@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { existsSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { InstallFlavor } from "@hapi/protocol";
+import { rejectionLogger, resolveBinary } from "@hapi/protocol/agentBinary";
+import { getProcessClaudePath } from "../federation/capabilityDetector";
 
 /**
  * Harness-binary resolution + install-flavor detection for the self-update
@@ -15,48 +17,40 @@ import type { InstallFlavor } from "@hapi/protocol";
  * `buildExecEnv()` so a native `claude install` finds its own helpers (OR-1,
  * the #1 runtime failure risk).
  *
- * ── Intentional overlap (flagged per the directive) ──
- * The multi-tier resolution mirrors the UNEXPORTED `findClaudePath()` in
- * `server/src/utils/mcpPoller.ts` and overlaps `server/src/metrics/aboutInfo.ts`
- * (#1984 harness enumeration). Consolidating the fleet onto ONE harness-binary
- * surface is a follow-up (see the #1774 worker handoff) — kept a NEW, additive
- * module here rather than refactoring the shared `findClaudePath` in place, so
- * this landing is collision-free with concurrent work on those files.
+ * The multi-tier resolution itself is the shared resolver
+ * (`@hapi/protocol/agentBinary`, #5216), the one the launcher, the capability
+ * detectors, `mcpPoller.ts` `findClaudePath` and the About page use.
  */
 
 /**
  * Resolve a harness binary (e.g. `"claude"`) to an absolute path, or `null`
- * when it cannot be found. Multi-tier, mirroring `mcpPoller.findClaudePath`:
- *   1. `HAPI_CLAUDE_PATH` env (absolute + on disk) — for `claude` only.
- *   2. `Bun.which(name)` — the Bun-native PATH lookup.
+ * when it cannot be found. Multi-tier, through the shared resolver:
+ *   0. This node's federation `claudePath` (`getProcessClaudePath`), for
+ *      `claude` only: Harness detection tries it first, so the update runs on
+ *      the binary detection reports (#5216).
+ *   1. `HAPI_CLAUDE_PATH` env (absolute + executable) — for `claude` only.
+ *   2. PATH.
  *   3. Well-known install locations (systemd daemons have a minimal PATH):
- *      `~/.local/bin/<name>`, `~/.npm-global/bin/<name>`, `/usr/local/bin/<name>`.
+ *      `~/.local/bin/<name>`, `~/.npm-global/bin/<name>`,
+ *      `/usr/local/bin/<name>`, `/usr/bin/<name>`. Kept for EVERY name: the
+ *      updater also resolves `npm` here (`updateOrchestrator.ts`).
+ * Only an executable file counts (#5216); a skipped candidate is logged once
+ * per process.
  */
 export function resolveHarnessBinary(name: string): string | null {
-  // Tier 1: explicit env override (claude only — matches HAPI_CLAUDE_PATH).
-  if (name === "claude" && process.env.HAPI_CLAUDE_PATH) {
-    const envPath = process.env.HAPI_CLAUDE_PATH;
-    if (envPath.startsWith("/") && existsSync(envPath)) {
-      return envPath;
-    }
-  }
-
-  // Tier 2: Bun-native PATH resolution.
-  const fromPath = Bun.which(name);
-  if (fromPath) return fromPath;
-
-  // Tier 3: well-known locations (minimal systemd PATH fallback).
-  const home = homedir();
-  const wellKnownPaths = [
-    join(home, ".local", "bin", name),
-    join(home, ".npm-global", "bin", name),
-    join("/usr", "local", "bin", name),
-  ];
-  for (const p of wellKnownPaths) {
-    if (existsSync(p)) return p;
-  }
-
-  return null;
+  const envVar = name === "claude" ? "HAPI_CLAUDE_PATH" : undefined;
+  return (
+    resolveBinary(name, {
+      configuredPath: name === "claude" ? getProcessClaudePath() : undefined,
+      envVar,
+      wellKnown: true,
+      onRejected: rejectionLogger(
+        name,
+        message => console.warn(message),
+        envVar
+      ),
+    })?.path ?? null
+  );
 }
 
 /**

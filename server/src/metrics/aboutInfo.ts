@@ -21,6 +21,12 @@ import {
   type HarnessInfo,
   type TailscaleInfo,
 } from "@hapi/protocol";
+import {
+  rejectionLogger,
+  resolveAgentBinary,
+  type BinaryLookupDeps,
+} from "@hapi/protocol/agentBinary";
+import { getProcessClaudePath } from "../federation/capabilityDetector";
 
 // Single-sourced from the schema enum so the gatherer can never emit a flavor
 // the schema would reject. Mirrors `KNOWN_AGENTS`
@@ -42,6 +48,29 @@ const TAILSCALE_TIMEOUT_MS = 3000;
 // re-spawning up to 4 `--version` subprocesses per request (expert-review D2 —
 // upgraded from optional to recommended).
 let cachedHarnesses: HarnessInfo[] | null = null;
+
+/** Runs `<absolute binary path> --version`; null on failure or timeout. */
+type HarnessVersionRunner = (binaryPath: string) => Promise<string | null>;
+
+/** Injected probe inputs (tests only); undefined → the real host. */
+let harnessLookupDeps: BinaryLookupDeps | undefined;
+let runHarnessVersion: HarnessVersionRunner = detectHarnessVersion;
+
+/**
+ * Test seam (#5216): resolve harnesses against injected inputs and record the
+ * version probe instead of spawning, so no test executes a host binary. `null`
+ * restores the real probe. Clears the cache.
+ */
+export function _setHarnessProbeForTests(
+  probe: {
+    lookupDeps?: BinaryLookupDeps;
+    runVersion?: HarnessVersionRunner;
+  } | null
+): void {
+  harnessLookupDeps = probe?.lookupDeps;
+  runHarnessVersion = probe?.runVersion ?? detectHarnessVersion;
+  cachedHarnesses = null;
+}
 
 /**
  * Friendly OS name: `PRETTY_NAME` from `/etc/os-release`, falling back to
@@ -77,14 +106,17 @@ function getDeviceModel(): string | null {
 }
 
 /**
- * Detect a single harness's version via a bounded `<flavor> --version` spawn.
- * Captures the raw first non-empty stdout line (the four CLIs format `--version`
- * differently — capturing raw is robust; do NOT over-parse). `null` on spawn
- * failure or timeout (R7 / OR-2).
+ * Detect a single harness's version via a bounded `<path> --version` spawn of
+ * the RESOLVED absolute path (#5216: a bare name would miss a binary found off
+ * PATH). Captures the raw first non-empty stdout line (the four CLIs format
+ * `--version` differently — capturing raw is robust; do NOT over-parse). `null`
+ * on spawn failure or timeout (R7 / OR-2).
  */
-async function detectHarnessVersion(flavor: string): Promise<string | null> {
+async function detectHarnessVersion(
+  binaryPath: string
+): Promise<string | null> {
   try {
-    const proc = Bun.spawn([flavor, "--version"], {
+    const proc = Bun.spawn([binaryPath, "--version"], {
       stdout: "pipe",
       stderr: "ignore",
       timeout: HARNESS_VERSION_TIMEOUT_MS,
@@ -104,18 +136,27 @@ async function detectHarnessVersion(flavor: string): Promise<string | null> {
 
 /**
  * Enumerate the launchable harnesses (agent flavors) with availability +
- * detected version. Availability is a `Bun.which` PATH lookup (no spawn — same
- * idiom as `detectAgentCapabilities()`); a version probe runs only for available
- * flavors. All flavors are probed concurrently. Cached for the process lifetime.
+ * detected version. Availability comes from the shared resolver the launcher
+ * and the capability detectors use (`resolveAgentBinary`, #5216; no spawn),
+ * with the node's federation `claudePath` for claude as the federation
+ * detector passes it, so the About page agrees with what this node
+ * advertises. A version probe runs only for an available flavor, through its
+ * resolved path. All flavors are probed concurrently. Cached for the process
+ * lifetime.
  */
 async function gatherHarnesses(): Promise<HarnessInfo[]> {
   if (cachedHarnesses) return cachedHarnesses;
   const harnesses = await Promise.all(
     HARNESS_FLAVORS.map(async (flavor): Promise<HarnessInfo> => {
-      const available =
-        typeof Bun !== "undefined" && Boolean(Bun.which(flavor));
-      const version = available ? await detectHarnessVersion(flavor) : null;
-      return { flavor, available, version };
+      const resolution = resolveAgentBinary(flavor, {
+        ...harnessLookupDeps,
+        configuredPath: flavor === "claude" ? getProcessClaudePath() : null,
+        onRejected: rejectionLogger(flavor, message => console.warn(message)),
+      });
+      const version = resolution
+        ? await runHarnessVersion(resolution.path)
+        : null;
+      return { flavor, available: resolution !== null, version };
     })
   );
   cachedHarnesses = harnesses;

@@ -93,7 +93,7 @@ export type QueueClearServiceResult =
   | { type: "error"; message: string; status: number };
 
 export type QueueDrainServiceResult =
-  | { type: "success"; sent: boolean; remaining: number }
+  | { type: "success"; sent: boolean; remaining: number; held?: true }
   | { type: "not-found" }
   | { type: "error"; message: string; status: number };
 
@@ -1472,12 +1472,9 @@ export class SessionService {
     namespace: string
   ): Promise<QueueDrainServiceResult> {
     if (this.isLocalSession(sessionId)) {
+      // #6911: the engine sends held only when true; carry it as is.
       const result = await this.engine.drainQueueHead(sessionId, namespace);
-      return {
-        type: "success",
-        sent: result.sent,
-        remaining: result.remaining,
-      };
+      return { type: "success", ...result };
     }
 
     const result = await this.proxyToNode(
@@ -1492,6 +1489,7 @@ export class SessionService {
         type: "success",
         sent: data.sent ?? false,
         remaining: data.remaining ?? 0,
+        ...(result.data.held === true ? { held: true as const } : {}),
       };
     }
     return result;

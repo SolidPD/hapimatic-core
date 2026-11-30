@@ -122,6 +122,7 @@ import {
   formatInsufficientMemoryMessage,
 } from "./memoryAdmission";
 import { getSpawnPaused } from "./spawnPauseState";
+import { testInstanceHostLoginRefusal } from "./testInstanceHostLogin";
 
 /**
  * #2852: bounded wait for the backgrounded worktree `bun install` to settle
@@ -803,6 +804,23 @@ export function createSessionSpawner(
         `[DAEMON RUN] spawn refused (no_bindable_account): ${errorMessage}`
       );
       return { type: "error", code: "no_bindable_account", errorMessage };
+    }
+
+    // Issue #6940 (S3, N2): on a test instance, a codex spawn that would run on a
+    // home it did not make, and every gemini, opencode or other non-claude spawn, is
+    // refused here, before the pause check and every side effect.
+    const hostLoginRefusal = testInstanceHostLoginRefusal({
+      agent,
+      kind: ctx.instanceKind?.kind,
+      boundCodexHome: providerBinding.codexHome,
+      token: options.token,
+      model: options.model,
+      host: os.hostname(),
+    });
+    if (hostLoginRefusal) {
+      const { code, errorMessage } = hostLoginRefusal;
+      logger.warn(`[DAEMON RUN] spawn refused (${code}): ${errorMessage}`);
+      return { type: "error", code, errorMessage };
     }
 
     // Issue #3731 (R4): observability — warn when a BOUND claude spawn happens while

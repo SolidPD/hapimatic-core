@@ -232,8 +232,10 @@ import {
   resolveBillableSwitchGate,
 } from "./config/billableSwitchConfig";
 import {
+  detectCapabilities,
   setProcessBillableSwitchGate,
   setProcessBillingCategoriesState,
+  setProcessClaudePath,
 } from "./federation/capabilityDetector";
 import {
   describeBillingCategoriesOwner,
@@ -1052,6 +1054,10 @@ async function main() {
   );
   const federationConfig = loadFederationConfig(settings);
   const federationApiToken = getFederationApiToken(settings);
+  // Issue #5216: claude detection tries this node's configured `claudePath`
+  // first, because peer spawns hand it to the session. Set before the
+  // announcer and the health aggregator call detectCapabilities().
+  setProcessClaudePath(federationConfig?.claudePath);
   // Issue #6779 (P-3): which node keeps the billing-category list, resolved
   // ONCE here, from this config's role and the settings' override, before the
   // federation block starts the announcer (which advertises the owner tag).
@@ -1544,6 +1550,8 @@ async function main() {
         alertSource: alertGenerator,
         config: healthSettings.config,
         jobRegistry,
+        // #5216: the `harness` alert reads this node's own agent:* tags.
+        getLocalCapabilities: () => detectCapabilities(),
       });
       healthAggregator.start();
 
@@ -1581,6 +1589,7 @@ async function main() {
       jobNode: jobNodeId,
       settings: resolveHealthAggregatorSettings(),
       jobRegistry,
+      getLocalCapabilities: () => detectCapabilities(),
     });
     healthAggregator.start();
   }

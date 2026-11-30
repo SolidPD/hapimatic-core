@@ -3443,8 +3443,10 @@ export class SyncEngine {
    * QueueDrainObserver's drainOnce path exactly, just user-initiated
    * rather than transition-driven.
    *
-   * Returns `{sent: boolean, remaining: number}` — `sent=false` when the
-   * queue was empty at pop time.
+   * Returns `{sent: boolean, remaining: number, held?: true}`. `sent=false`
+   * in three cases: the queue was empty at pop time (`remaining` 0); a
+   * pending context reset held the drain (`held: true`, nothing popped); or a
+   * message hook denied the head, which is dropped (#3124).
    */
   async drainQueueHead(
     sessionId: string,

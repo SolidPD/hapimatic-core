@@ -1,15 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * Detect which CLI agents are available on this node.
- * Uses Bun.which() for PATH-based detection — no process spawn needed.
- * Result is cached on first call since agent availability doesn't change at runtime.
+ * Detect which CLI agents are available on this node, with no process spawn.
+ * Result is cached on first call since agent availability doesn't change at
+ * runtime: a change takes effect after a server restart.
+ *
+ * Each agent is resolved by the ONE resolver the launcher uses
+ * (`resolveAgentBinary`, `@hapi/protocol/agentBinary`, issue #5216): for claude
+ * the node's federation `claudePath` (set once at boot by
+ * {@link setProcessClaudePath}, because peer spawns hand it to the session),
+ * then `HAPI_CLAUDE_PATH`, then PATH, then the four well-known install paths;
+ * for codex, gemini and opencode PATH only. Only an executable file counts. So
+ * `agent:claude` is advertised exactly when a spawn would find claude,
+ * including a `~/.local/bin`-only claude that a systemd unit's PATH leaves out.
  *
  * The stock-4 agent LIST is sourced from the shared harness-manifest registry
- * (`KNOWN_AGENT_IDS`, issue #3118) rather than a local literal, keeping this
- * file in lockstep with cli/src/utils/agentCapabilities.ts by construction —
- * both read the same registry, so the emitted `agent:<name>` sets (and order)
- * cannot desync. Order preservation is load-bearing for federation
- * cross-validation.
+ * (`KNOWN_AGENT_IDS`, issue #3118) rather than a local literal, and both twins
+ * call the same resolver with the same per-agent policy, keeping this file in
+ * lockstep with cli/src/utils/agentCapabilities.ts by construction, so the
+ * emitted `agent:<name>` sets (and order) cannot desync. Order preservation is
+ * load-bearing for federation cross-validation.
  */
 
 import { existsSync, readFileSync } from "node:fs";
@@ -23,6 +32,11 @@ import {
   KNOWN_AGENT_IDS,
   resolveToolCapabilities,
 } from "@hapi/protocol";
+import {
+  rejectionLogger,
+  resolveAgentBinary,
+  type BinaryLookupDeps,
+} from "@hapi/protocol/agentBinary";
 import { configuration } from "../configuration";
 import { ACCOUNT_LEASE_COORDINATOR_CAPABILITY } from "../services/rotationLeaseService";
 import {
@@ -61,6 +75,38 @@ export function _setToolProbeForTests(
 /** Test seam: clear the cached base set so the next detectCapabilities() re-probes. */
 export function _resetCapabilitiesCacheForTests(): void {
   cachedBaseCapabilities = null;
+}
+
+/** Injected resolver inputs (tests only); undefined → the real process and filesystem. */
+let agentLookupDeps: BinaryLookupDeps | undefined;
+
+/**
+ * Test seam (#5216): resolve agents against injected inputs (env, home,
+ * platform, execute check) instead of the host, so a test never depends on
+ * where the host has claude. `null` restores the real lookup. Clears the cache.
+ */
+export function _setAgentLookupDepsForTests(
+  deps: BinaryLookupDeps | null
+): void {
+  agentLookupDeps = deps ?? undefined;
+  cachedBaseCapabilities = null;
+}
+
+/**
+ * Issue #5216: this node's federation `claudePath` (`federation.claudePath` in
+ * settings.json), set ONCE at boot by `server/src/index.ts` right after the
+ * federation config is loaded, before the announcer starts. Peer spawns pass it
+ * to the session as `HAPI_CLAUDE_PATH`, so claude detection tries it first.
+ */
+let processClaudePath: string | undefined;
+
+export function setProcessClaudePath(path: string | undefined): void {
+  processClaudePath = path;
+}
+
+/** The federation `claudePath` set at boot, for the other claude lookups (the About page). */
+export function getProcessClaudePath(): string | undefined {
+  return processClaudePath;
 }
 
 /**
@@ -178,7 +224,7 @@ export function getProcessBillingCategoriesState():
  * Role-specific capabilities (issue #1644: the hub advertises
  * `account-lease-coordinator` so peers can discover the authoritative
  * rotation-lease ledger) are appended per-call and NOT cached — only the
- * expensive agent-detection (`Bun.which`) result is cached, so the role variant
+ * expensive agent-detection result is cached, so the role variant
  * never gets cached over the base set.
  */
 export function detectCapabilities(opts?: {
@@ -216,8 +262,12 @@ export function detectCapabilities(opts?: {
     ];
 
     for (const agent of KNOWN_AGENT_IDS) {
-      // Bun.which returns the full path if found, null if not
-      if (typeof Bun !== "undefined" && Bun.which(agent)) {
+      const found = resolveAgentBinary(agent, {
+        ...agentLookupDeps,
+        configuredPath: agent === "claude" ? processClaudePath : undefined,
+        onRejected: rejectionLogger(agent, message => console.warn(message)),
+      });
+      if (found) {
         capabilities.push(`agent:${agent}`);
       }
     }

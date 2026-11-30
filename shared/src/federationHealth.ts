@@ -129,13 +129,16 @@ export type FederationHealthNodesResponse = z.infer<
 // ─── Alerts ──────────────────────────────────────────────────
 
 // Alert. dimension is a SUPERSET of the resource dimensions (adds "reachability"
-// for offline transitions).
+// for offline transitions, and "harness" for a node that does not advertise
+// Claude Code, #5216). New values go at the END; the health node schema above
+// is deliberately unchanged (alerts never cross the federation wire).
 export const FederationAlertDimensionSchema = z.enum([
   "cpu",
   "ram",
   "disk",
   "latency",
   "reachability",
+  "harness",
 ]);
 export type FederationAlertDimension = z.infer<
   typeof FederationAlertDimensionSchema

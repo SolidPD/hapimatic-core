@@ -32,6 +32,7 @@ import { z } from "zod";
 import {
   answerOnRecord,
   countedClosure,
+  cutPairSafe,
   normalizePinId,
   PIN_CLOSURE_REASON_MAX_CHARS,
   PIN_MAX_OPEN_PER_SESSION,
@@ -47,10 +48,12 @@ import {
   PinFolderResponseSchema,
   PinResolveRequestSchema,
   PinSchema,
+  pinTextOnly,
   trimTrailingChars,
   type Pin,
   type PinAnswer,
   type PinMutationResponse,
+  type PinTextOnlyInput,
 } from "@hapi/protocol";
 import type { CapabilityToolDeps, FetchLike } from "./startHappyServer";
 
@@ -117,7 +120,53 @@ const BY_ID_RETRY =
 
 const CLOSED_STATUSES = new Set(["answered", "auto-answered", "dismissed"]);
 
+/**
+ * #6927 (R6): the authoring rule for what the card draws, in the input schema's
+ * field descriptions, because `pin_post`'s description is at its 2,048-character
+ * limit. Each field is the content schema's own, so parsing is unchanged.
+ */
+const PLAIN_TEXT_DESCRIPTION =
+  "The whole pin as plain text, for surfaces that cannot draw it. The card keeps it behind its Text button, so put everything the operator needs to decide in context, options, or steps.";
+const OPTIONS_DESCRIPTION =
+  "On a decision or variants pin, the answers. On a steps pin, the choices the operator types in the chat: each id is the words to type.";
+const STEPS_DESCRIPTION =
+  "Drawn on every kind, links and copy values included; only a steps pin's steps are ticked.";
+
+/** #6927 (R6): the most items the closing line names, and each one's length. */
+export const TEXT_ONLY_NOTE_ITEMS = 3;
+export const TEXT_ONLY_NOTE_ITEM_MAX = 85;
+
+/**
+ * #6927 (R6, Q2): the closing line of a `pin_post` or `pin_update` result whose
+ * plainText holds a link or a line no other part carries, or undefined.
+ */
+export function textOnlyNote(content: PinTextOnlyInput): string | undefined {
+  const found = pinTextOnly(content);
+  const items = [...found.links, ...found.lines];
+  if (items.length === 0) return undefined;
+  const named = items
+    .slice(0, TEXT_ONLY_NOTE_ITEMS)
+    // A cut never splits a surrogate pair: half an emoji in a tool result makes
+    // every later request fail (#1604).
+    .map(item =>
+      item.length > TEXT_ONLY_NOTE_ITEM_MAX
+        ? `"${cutPairSafe(item, TEXT_ONLY_NOTE_ITEM_MAX - 1)}…"`
+        : `"${item}"`
+    )
+    .join(", ");
+  const more =
+    items.length > TEXT_ONLY_NOTE_ITEMS
+      ? ` (+${items.length - TEXT_ONLY_NOTE_ITEMS} more)`
+      : "";
+  return `Only plainText carries ${named}${more}. The operator sees it only in the pin's Text view; put it in context, options, or steps.`;
+}
+
 export const pinPostInputSchema = PinContentObjectSchema.extend({
+  plainText: PinContentObjectSchema.shape.plainText.describe(
+    PLAIN_TEXT_DESCRIPTION
+  ),
+  options: PinContentObjectSchema.shape.options.describe(OPTIONS_DESCRIPTION),
+  steps: PinContentObjectSchema.shape.steps.describe(STEPS_DESCRIPTION),
   reopen: z
     .boolean()
     .optional()
@@ -687,6 +736,12 @@ export function createPinTools(deps: CapabilityToolDeps) {
     // #6456: up to 3 open Detected pins of this session, which the server adds
     // to its answer, so the agent can name one in `repeats`.
     const detected = mustExist ? [] : detectedOpenOf(sent.data);
+    // #6927 (R6, Q2): name what only the plainText carries, so the author puts
+    // it where the card draws it.
+    const lines = [
+      detected.length > 0 ? DETECTED_NOTE : undefined,
+      content.kind === "dashboard" ? undefined : textOnlyNote(content),
+    ].filter((line): line is string => line !== undefined);
     return result(
       {
         ...writeView(pin, openPinCount, changed),
@@ -694,7 +749,7 @@ export function createPinTools(deps: CapabilityToolDeps) {
         ...(detected.length > 0 ? { detectedOpen: detected } : {}),
       },
       false,
-      detected.length > 0 ? DETECTED_NOTE : undefined
+      lines.length > 0 ? lines.join("\n") : undefined
     );
   }
 

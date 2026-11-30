@@ -3,12 +3,14 @@ import {
   memo,
   useEffect,
   useId,
+  useMemo,
   useState,
   type CSSProperties,
   type FC,
   type ReactNode,
 } from "react";
 import { Star, TextAlignStart } from "lucide-react";
+import { hasPinTextOnly, pinTextOnly } from "@hapi/protocol";
 import { SimpleMarkdown } from "@/components/SimpleMarkdown";
 import { DecisionOptions } from "@/components/pins/DecisionOptions";
 import { PinEvidenceList } from "@/components/pins/PinEvidence";
@@ -76,18 +78,55 @@ export type PinBodyProps = {
   mode: "tab" | "chat";
 };
 
+/** #6927: no ticks, for the read-only steps of a pin of another kind. */
+const NO_TICKS: ReadonlySet<string> = new Set();
+/** #6927 (R2): above a steps pin's options, which are answered in the chat. */
+export const STEPS_CHOICES_CAPTION = "Type one of these in the chat to answer";
+/** #6927 (R4): above the Text view when it opened because it holds more. */
+export const TEXT_ONLY_CAPTION = "More of this pin is only in its text";
+
+/**
+ * #6927 (R3): a pin's rationale, "Why <recommended>:" or "Why:", on every kind
+ * that carries one. It was the decision body's own line.
+ */
+function PinRationaleLine(props: { pin: PinViewModel["pin"] }) {
+  const { pin } = props;
+  if (!pin.rationale) return null;
+  return (
+    <div
+      className="mt-2 grid gap-x-1.5 text-[length:var(--text-body-dense)] text-[var(--app-fg)]"
+      style={{ gridTemplateColumns: "16px minmax(0, 1fr)" }}
+    >
+      <Star
+        style={{ width: "13px", height: "13px", marginTop: "1px" }}
+        className="text-[var(--app-accent)]"
+        aria-hidden
+      />
+      <span>
+        <b>{pin.recommended ? `Why ${pin.recommended}:` : "Why:"}</b>{" "}
+        {pin.rationale}
+      </span>
+    </div>
+  );
+}
+
 /**
  * Read-only options when present (`PinDetail` renders the context above every
- * body). Text is the full fallback.
+ * body), then the rationale. Text is the full fallback.
  */
 export function GenericPinBody(props: PinBodyProps) {
   const { model } = props;
-  return model.options.length > 0 ? (
-    <DecisionOptions
-      options={orderedOptions(model)}
-      recommendedId={model.pin.recommended}
-    />
-  ) : null;
+  return (
+    <>
+      {model.options.length > 0 ? (
+        <DecisionOptions
+          options={orderedOptions(model)}
+          recommendedId={model.pin.recommended}
+        />
+      ) : null}
+      <PinRationaleLine pin={model.pin} />
+    </>
+  );
 }
 
 /**
@@ -136,22 +175,7 @@ function DecisionBody(props: PinBodyProps) {
       ) : (
         <DecisionOptions options={options} recommendedId={pin.recommended} />
       )}
-      {pin.rationale ? (
-        <div
-          className="mt-2 grid gap-x-1.5 text-[length:var(--text-body-dense)] text-[var(--app-fg)]"
-          style={{ gridTemplateColumns: "16px minmax(0, 1fr)" }}
-        >
-          <Star
-            style={{ width: "13px", height: "13px", marginTop: "1px" }}
-            className="text-[var(--app-accent)]"
-            aria-hidden
-          />
-          <span>
-            <b>{pin.recommended ? `Why ${pin.recommended}:` : "Why:"}</b>{" "}
-            {pin.rationale}
-          </span>
-        </div>
-      ) : null}
+      <PinRationaleLine pin={pin} />
       {/* #6452: when the pin decides itself if left unanswered. */}
       <PinDeadlineLine model={model} />
     </>
@@ -170,11 +194,33 @@ function StepsBody(props: PinBodyProps) {
   // #6539: a pin the operator chose to dismiss takes no ticks.
   const dismissed = useStagedPin(sessionId, model.pin.key)?.dismiss === true;
   return (
-    <StepsList
-      steps={model.steps}
-      checked={checked}
-      onToggle={isAnswerablePin(model.pin) && !dismissed ? toggle : undefined}
-    />
+    <>
+      <StepsList
+        steps={model.steps}
+        checked={checked}
+        onToggle={isAnswerablePin(model.pin) && !dismissed ? toggle : undefined}
+      />
+      {/* #6927 (R2): a steps pin's options are its choices to type in the
+          chat. They are read-only: only decision and variants pins are
+          answered by a choice here (`ANSWERABLE_KINDS`), and each id is the
+          words to type, tap-to-copy. */}
+      {model.options.length > 0 ? (
+        <>
+          <div
+            data-pin-chat-choices=""
+            className="mt-2 text-[length:var(--text-caption)] text-[var(--app-hint)]"
+          >
+            {STEPS_CHOICES_CAPTION}
+          </div>
+          <DecisionOptions
+            options={orderedOptions(model)}
+            recommendedId={model.pin.recommended}
+            copyIds
+          />
+        </>
+      ) : null}
+      <PinRationaleLine pin={model.pin} />
+    </>
   );
 }
 
@@ -228,9 +274,43 @@ export function PinDetail(props: {
   const { model, actions, summary, factsEnd } = props;
   const { pin } = model;
   const { sessionId, markSeen } = usePinsContext();
-  const [showText, setShowText] = useState(false);
+  // #6927 (R4, Matt's Q1 ruling): Text opens by default when the pin is
+  // degraded or its plainText holds a link or a line no drawn part carries. The
+  // default follows the pin's revision until the operator presses Text; a press
+  // is theirs, and a re-render never undoes it. A server-made prompt: or
+  // detected: pin draws its own body, which the rule does not read (a prompt
+  // pin's plainText repeats "waiting for your answer in the chat"), so only a
+  // degraded one opens Text by default.
+  const [textChoice, setTextChoice] = useState<boolean | null>(null);
+  const textByDefault = useMemo(
+    () =>
+      summary === undefined &&
+      (model.degraded ||
+        (!isPromptPinKey(model.pin.key) &&
+          !isDetectedPinKey(model.pin.key) &&
+          hasPinTextOnly(
+            pinTextOnly({
+              title: model.pin.title,
+              context: model.pin.context,
+              rationale: model.pin.rationale,
+              options: model.options,
+              steps: model.steps,
+              evidence: model.evidence,
+              plainText: model.pin.plainText,
+            })
+          ))),
+    [model, summary]
+  );
+  const showText = textChoice ?? textByDefault;
   const panels = useAnswerPanels();
   const Body = pinBodyFor(pin);
+  // #6927 (R1): steps on a pin of another kind draw as a read-only list.
+  const readOnlySteps =
+    summary === undefined &&
+    model.steps.length > 0 &&
+    pin.kind !== "steps" &&
+    !isPromptPinKey(pin.key) &&
+    !isDetectedPinKey(pin.key);
   const answerable = summary === undefined && isAnswerablePin(pin);
   const staged = useStagedPin(sessionId, pin.key);
   // #6803: a chosen write-in with words answers the pin again, as a choice does.
@@ -298,6 +378,9 @@ export function PinDetail(props: {
       {summary === undefined ? (
         <Body model={model} sessionId={sessionId} mode={props.mode ?? "tab"} />
       ) : null}
+      {readOnlySteps ? (
+        <StepsList variant="list" steps={model.steps} checked={NO_TICKS} />
+      ) : null}
       {summary === undefined ? (
         <>
           <PinEvidenceList
@@ -307,6 +390,21 @@ export function PinDetail(props: {
           />
           <PinFilesLine pin={pin} />
           <PinIssuesLine pin={pin} />
+        </>
+      ) : null}
+      {/* #6927 (R4): what the operator must read comes before the answer
+          buttons, so Text sits above the action row in both states. */}
+      {showText ? (
+        <>
+          {textChoice === null ? (
+            <div
+              data-pin-text-only=""
+              className="mt-2 text-[length:var(--text-caption)] text-[var(--app-hint)]"
+            >
+              {TEXT_ONLY_CAPTION}
+            </div>
+          ) : null}
+          <PinTextView text={pin.plainText} />
         </>
       ) : null}
       {model.degraded ? (
@@ -323,7 +421,7 @@ export function PinDetail(props: {
           rank={ACTION_COLLAPSE_RANK.text}
           content="Show the plain-text version every pin carries"
           aria-pressed={showText}
-          onClick={() => setShowText(on => !on)}
+          onClick={() => setTextChoice(!showText)}
           icon={<TextAlignStart style={ACTION_ICON} aria-hidden />}
           label="Text"
         />
@@ -334,7 +432,6 @@ export function PinDetail(props: {
       {answerable ? <PinAnswerFields model={model} panels={panels} /> : null}
       {/* #6803 (R1): what was sent on this pin that left it open. */}
       {answerable ? <PinSentAnswers pin={pin} /> : null}
-      {showText ? <PinTextView text={pin.plainText} /> : null}
     </div>
   );
 }

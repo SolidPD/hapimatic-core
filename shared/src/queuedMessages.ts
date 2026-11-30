@@ -47,5 +47,8 @@ export const DrainQueueResponseSchema = z.object({
   ok: z.literal(true),
   sent: z.boolean(),
   remaining: z.number().int().nonnegative(),
+  // #6911: present (and true) only when a pending context reset held the
+  // drain: nothing was sent and `remaining` messages wait. Absent otherwise.
+  held: z.literal(true).optional(),
 });
 export type DrainQueueResponse = z.infer<typeof DrainQueueResponseSchema>;

@@ -98,12 +98,20 @@ export function readNodeAccountHealth(
           folderSignInAt: finiteOrNull(
             deps.readFolderSignInAt?.(row.accountUuid)
           ),
+          // Issue #6895 (R5): `adopted` when the boot adoption wrote the
+          // record. Only a string passes, because the parse below throws for
+          // the whole node on one bad entry (review F5).
+          capturedAtSource:
+            typeof stored.capturedAtSource === "string"
+              ? stored.capturedAtSource
+              : null,
         }
       : {
           signInDeadlineAt: null,
           signInDeadlineSource: null,
           folderDeadlineAt: null,
           folderSignInAt: null,
+          capturedAtSource: null,
         };
     const entry = deriveAccountHealth(
       {

@@ -20,6 +20,7 @@ import {
 import { configuration } from "@/configuration";
 import { logger } from "@/ui/logger";
 import {
+  CAPTURED_AT_ADOPTED,
   HOST_CHAIN_SHARED_REASON,
   isEnvTokenAccount,
   validateAccountIndex,
@@ -595,6 +596,10 @@ export class AccountStore {
    * store unless a Provider Accounts sign-in happened within the current token's
    * lifetime, because the marker is written only by a sign-in while every refresh
    * replaces the folder's token; one sign-in clears it.
+   * Each adopted record (quarantined or not) carries `capturedAtSource:
+   * "adopted"` ({@link CAPTURED_AT_ADOPTED}, issue #6895), because its
+   * `capturedAt` is the adoption time, not the login's sign-in time; the
+   * deadline rule (`resolveSignInDeadline`) reads it as such.
    * Fails closed for the boot (adopts nothing, one warn) when there is no reader
    * of the account `~/.claude.json` names, when `~/.claude.json` still cannot be
    * read after {@link HOST_NAMED_READ_ATTEMPTS} reads, or when the tombstone
@@ -737,6 +742,8 @@ export class AccountStore {
           expiresAt: oauth.expiresAt ?? 0,
           scopes: oauth.scopes ?? [],
           capturedAt: now,
+          // Issue #6895: capturedAt is the adoption time, not a sign-in time.
+          capturedAtSource: CAPTURED_AT_ADOPTED,
           lastUsedAt: 0,
           lastRefreshedAt: 0,
           ...(quarantine

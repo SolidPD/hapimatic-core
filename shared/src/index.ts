@@ -24,6 +24,7 @@ export * from "./sessionMetadata";
 export * from "./fileClaims";
 export * from "./bookmarks";
 export * from "./pins";
+export * from "./pinTextOnly";
 export * from "./pinId";
 export * from "./pinDashboard";
 export * from "./pinDashboardApi";

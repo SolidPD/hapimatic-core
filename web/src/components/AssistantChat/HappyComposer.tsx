@@ -55,6 +55,7 @@ import { ComposerButtons } from "@/components/AssistantChat/ComposerButtons";
 import { PromptTextTools } from "@/components/AssistantChat/PromptTextTools";
 import { SessionConfigCluster } from "@/components/AssistantChat/SessionConfigCluster";
 import { QueueManagementModal } from "@/components/AssistantChat/QueueManagementModal";
+import { queueDrainToast } from "@/components/AssistantChat/queueDrainToast";
 import { AttachmentManagementModal } from "@/components/AssistantChat/AttachmentManagementModal";
 import { FullscreenPromptEditorModal } from "@/components/AssistantChat/FullscreenPromptEditorModal";
 import { usePromptPopOut } from "@/components/AssistantChat/usePromptPopOut";
@@ -593,15 +594,8 @@ export function HappyComposer(props: {
     setShowQueueModal(false);
     try {
       const result = await apiClient.drainQueueHead(sessionId);
-      if (result.sent) {
-        showToast(
-          result.remaining > 0
-            ? `Sending queue (${result.remaining} remaining)`
-            : "Sending queued message"
-        );
-      } else {
-        showToast("Queue was empty");
-      }
+      // #6911: a held drain (pending context reset) has its own message.
+      showToast(queueDrainToast(result));
     } catch (err) {
       console.warn("[HappyComposer] drainQueueHead failed:", err);
       showToast("Failed to send queue", { type: "error" });

@@ -4,7 +4,11 @@
 
 # Hapimatic
 
-**Reach and resume your AI coding-agent sessions from any browser or phone, served from a machine you&nbsp;own**
+<!-- Claim trace: the tagline is Matt's ruled line (2026-11-21), byte for byte, all lowercase, no period; the opening line is from the copy deck Matt approved on 2026-11-28 (#7043), section 3; docs/public-site/ia.md §C rows F4 and F1 -->
+
+**the harness for intelligence**
+
+Hapimatic runs dozens of AI coding agents at the same time, across all of your projects and machines, and lets you direct them from one app on any device.
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-5ae6ab?style=flat-square)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/SolidPD/hapimatic-core?style=flat-square&color=5ae6ab)](https://github.com/SolidPD/hapimatic-core/releases/latest)
@@ -21,12 +25,13 @@
 
 ## What is Hapimatic?
 
-Hapimatic is a local-first meta-harness for the AI coding agents you already use. It runs your agent
-sessions on your own machine and serves them to an installable web app, so a full session (chat, tool
-calls, a real terminal, notifications, and approvals) works from your phone as well as from your desk.
-Claude Code, Codex, Gemini CLI, and OpenCode are supported at launch; each one is the provider's own
-unmodified program, signed in with your own account. This repository is the open-source core of
-Hapimatic, released under the GNU Affero General Public License v3.0.
+<!-- Claim trace: the copy deck Matt approved on 2026-11-28 (#7043), section 3; docs/public-site/ia.md §C rows F6, F2, F4 and F1 (the first paragraph) and P6 (the count) -->
+
+Most AI coding tools help you work with one agent at a time. Hapimatic is built for directing many of them. It gives each task its own agent and its own copy of the code, and it keeps every session running through restarts, outages, and rate limits. Any session can read, message, or start any other session on any of your machines. You follow all of it from one app on your phone, tablet, or desktop.
+
+Hapimatic is also how Hapimatic is built. One engineer has directed its agents through 2,730 merged pull requests since January 2026.
+
+This repository is the open-source core, and it is free under the AGPL-3.0 license.
 
 <div align="center">
 
@@ -49,6 +54,32 @@ Hapimatic, released under the GNU Affero General Public License v3.0.
 <img src="docs/readme-assets/mobile-chat.png" alt="The same session in the installed web app on a phone" width="250" />
 
 </div>
+
+---
+
+## What is free, and what is paid
+
+<!-- Claim trace: the copy deck Matt approved on 2026-11-28 (#7043), section 2 (the same two lists as the Home page) and section 3 (the sentence after them); docs/public-site/ia.md §C rows FL and PL, which map each item to the rows it restates -->
+
+The open-source core is free, and it includes everything on this list.
+
+- You can run many agent sessions at once, and each one works in its own copy of the code.
+- Every machine you run joins one network, and any session can read, message, or start any other session.
+- One app works on your phone, your tablet, and your desktop.
+- Sessions survive restarts, outages, and rate limits, and every transcript is kept and can be searched.
+- A scheduler starts work for you, notifications tell you when you are needed, and one tab collects the decisions that are waiting for you.
+- Hapimatic works with Claude Code, Codex, Gemini CLI, and OpenCode, and each of them runs on your own account.
+
+Gemini CLI and OpenCode sessions do not persist through a restart of the Hapimatic background service.
+
+The paid add-ons come with the hosted service, which is in pilot.
+
+- The Issue Workflow turns your GitHub issues into the work queue and moves each task through fixed stages, with the evidence attached.
+- The Project Manager is an agent that assigns the work, watches its progress, clears whatever blocks it, and brings you only the decisions that are yours.
+- The Hardware Bench gives your agents lab instruments, a bench camera, and PCB design tools.
+- The hosted service gives you your own VM, with everything installed and kept up to date.
+
+Everything in the first list is in this repository, and it runs without a payment and without an account with us. The add-ons are separate products that are sold with the hosted service, and they are not in this repository.
 
 ---
 
@@ -77,10 +108,10 @@ Matt Starfield, the Senior Electrical Engineer at Solid Product Design, shows ho
 Restarting the Hapimatic server or its background service (the daemon) does not end a running Claude
 Code session: it keeps running and stays connected to the web app. With tmux persistence on
 (`HAPI_TMUX_PERSISTENCE=true`), the sessions the daemon starts run inside tmux, and a restarted daemon
-takes them back. Gemini CLI and OpenCode sessions are not taken back after a daemon restart. One known
-issue: after a server restart, a Claude Code session started from a terminal runs its earlier prompts
-again; the [install guide](https://hapimatic.com/docs/guide/installation) describes it and the
-workaround.
+takes them back. Gemini CLI and OpenCode sessions do not persist through a restart of the Hapimatic
+background service. One known issue: after a server restart, a Claude Code session started from a
+terminal runs its earlier prompts again; the
+[install guide](https://hapimatic.com/docs/guide/installation) describes it and the workaround.
 
 ### 📱 One app on every device
 
@@ -117,7 +148,7 @@ continue the work, by hand or from another agent.
 
 ### 🔔 Notifications when an agent needs you
 
-When an agent needs a judgement or an authorization, Hapimatic tells you by push notification on your
+When an agent needs a judgment or an authorization, Hapimatic tells you by push notification on your
 phone, or by Telegram with your own bot.
 
 ---
@@ -224,7 +255,7 @@ The one-command installer also installs a small core toolkit of hooks and guidan
 [SolidPD/hapimatic-toolkit](https://github.com/SolidPD/hapimatic-toolkit), a separate MIT-licensed
 repository.
 
-The hosted onboarding gateway, managed hosting, single sign-on, and premium plugins are separate
+The hosted onboarding gateway, managed hosting, single sign-on, and add-ons are separate
 products and are not part of this repository.
 
 ---

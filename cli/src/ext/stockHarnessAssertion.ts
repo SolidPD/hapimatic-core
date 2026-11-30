@@ -8,16 +8,21 @@
  * that its installed version MATCHES, failing LOUD on a missing or mismatched binary.
  *
  * No second version store (R2): the stock-4 LIST comes from `KNOWN_AGENT_IDS` (#3118), the
- * PRESENCE check reuses `Bun.which` (same as `cli/src/utils/agentCapabilities.ts`), and the
+ * PRESENCE check is the shared resolver for claude (#5216) and `Bun.which` for the rest, and the
  * VERSION probe reuses the {@link HarnessUpdateRegistry} port's `probe` (which mirrors #1769's
  * detection contract). The pinned versions are a PARAMETER supplied by the provisioner — this
  * module hardcodes no stock-4 version constant.
  */
 import { KNOWN_AGENT_IDS } from "@hapi/protocol";
 import {
+  rejectionLogger,
+  resolveAgentBinary,
+} from "@hapi/protocol/agentBinary";
+import {
   createHarnessUpdateRegistry,
   type CommandRunner,
 } from "@/ext/harnessUpdateRegistry";
+import { logger } from "@/ui/logger";
 
 /** Semver extraction used for every stock probe (mirrors #1769's claude `version_regex`). */
 const STOCK_VERSION_REGEX = "(\\d+\\.\\d+\\.\\d+)";
@@ -29,7 +34,7 @@ export interface StockAssertionOptions {
    * pinned entry are presence-only.
    */
   pinnedVersions?: Partial<Record<string, string>>;
-  /** Presence check (defaults to `Bun.which`). Injectable for tests. */
+  /** Presence check (default: the shared resolver for claude, `Bun.which` for the rest). Injectable for tests. */
   which?: (bin: string) => string | null;
   /** Version-probe subprocess runner (defaults to `spawnSync`). Injectable for tests. */
   run?: CommandRunner;
@@ -67,21 +72,29 @@ export class StockHarnessAssertionError extends Error {
 export async function assertStockHarnesses(
   opts: StockAssertionOptions = {}
 ): Promise<StockAssertionResult> {
+  // #5216: claude is found as the launcher finds it, so a ~/.local/bin-only claude counts.
   const which =
     opts.which ??
     ((bin: string): string | null =>
-      typeof Bun !== "undefined" ? Bun.which(bin) : null);
+      bin === "claude"
+        ? (resolveAgentBinary("claude", {
+            onRejected: rejectionLogger("claude", m => logger.warn(m)),
+          })?.path ?? null)
+        : typeof Bun !== "undefined"
+          ? Bun.which(bin)
+          : null);
   const registry = createHarnessUpdateRegistry(opts.run);
 
   const results: StockAgentResult[] = [];
   const failures: string[] = [];
 
   for (const id of KNOWN_AGENT_IDS) {
-    const present = which(id) !== null;
+    const found = which(id);
+    const present = found !== null;
     const pinned = opts.pinnedVersions?.[id];
     if (!present) {
       failures.push(
-        `stock harness '${id}' is not installed (Bun.which found no binary)`
+        `stock harness '${id}' is not installed (${id === "claude" ? "no executable on PATH or at the well-known paths" : "Bun.which found no binary"})`
       );
       results.push({ id, present: false, version: null, pinned, match: false });
       continue;
@@ -91,8 +104,19 @@ export async function assertStockHarnesses(
       results.push({ id, present: true, version: null, match: true });
       continue;
     }
+    // claude is probed through the path found. The probe splits its cmd on whitespace, so a
+    // path that holds whitespace cannot be probed as one argument: fail and name the path,
+    // never probe the bare name, which could be a different claude on PATH (#5216).
+    if (id === "claude" && found !== null && /\s/.test(found)) {
+      failures.push(
+        `stock harness 'claude' at "${found}" cannot be version-checked: the version probe splits its command on whitespace`
+      );
+      results.push({ id, present: true, version: null, pinned, match: false });
+      continue;
+    }
+    const bin = id === "claude" && found !== null ? found : id;
     const version = await registry.probe({
-      cmd: `${id} --version`,
+      cmd: `${bin} --version`,
       versionRegex: STOCK_VERSION_REGEX,
     });
     const match = version !== null && version === pinned;

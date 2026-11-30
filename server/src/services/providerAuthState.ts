@@ -60,7 +60,8 @@ export interface ProviderAuthStateDeps {
   /**
    * Issue #6756 (R4, M7): this instance's kind. Default: the boot reading
    * (`getServerInstanceKind`, `real` until the boot sets it). On a `test` instance no
-   * OpenAI row is built from the host `~/.codex` or the shared folders' `codex/` dirs.
+   * OpenAI row is built from the host `~/.codex` or the shared folders' `codex/` dirs,
+   * and the Google row reads no host `~/.gemini/settings.json` (#6940 N1).
    */
   instanceKind?: () => InstanceKind;
 }
@@ -262,14 +263,17 @@ function mapGeminiAuthType(raw: unknown): GoogleAuthState["selectedAuthType"] {
 /** Derive the Gemini (Google) auth state for this node. */
 async function readGoogleState(
   deps: ProviderAuthStateDeps,
-  homeDir: string
+  homeDir: string,
+  testInstance: boolean
 ): Promise<GoogleAuthState> {
   // selectedAuthType from ~/.gemini/settings.json (gemini-cli 0.57.0 is
   // post-v2-migration: `security.auth.selectedType ?? selectedAuthType`).
+  // Issue #6940 (N1): a test instance reads no host gemini settings, so its auth
+  // type is "none"; the keySource below is the instance's own and is unchanged.
   const settingsPath =
     deps.geminiSettingsPath ?? join(homeDir, ".gemini", "settings.json");
   let rawAuthType: unknown = undefined;
-  if (existsSync(settingsPath)) {
+  if (!testInstance && existsSync(settingsPath)) {
     try {
       const s = JSON.parse(await readFile(settingsPath, "utf8"));
       rawAuthType =
@@ -309,7 +313,7 @@ export async function readProviderAuthState(
     (deps.instanceKind ?? getServerInstanceKind)() === "test";
   const [openai, google] = await Promise.all([
     testInstance ? Promise.resolve([]) : readOpenAiState(deps, homeDir),
-    readGoogleState(deps, homeDir),
+    readGoogleState(deps, homeDir, testInstance),
   ]);
   return { openai, google };
 }

@@ -81,6 +81,8 @@ export interface LocalOnlyHealthAggregatorOptions {
   jobNode: string;
   settings: HealthAggregatorSettings;
   jobRegistry?: JobRegistry | null;
+  /** #5216: this node's capability list, for the `harness` alert. */
+  getLocalCapabilities?: () => readonly string[];
 }
 
 /**
@@ -106,5 +108,6 @@ export function createLocalOnlyHealthAggregator(
     alertSource: alertGenerator,
     config: opts.settings.config,
     jobRegistry: opts.jobRegistry,
+    getLocalCapabilities: opts.getLocalCapabilities,
   });
 }

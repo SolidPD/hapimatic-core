@@ -104,6 +104,15 @@ export const AccountHealthEntrySchema = z.object({
   folderDeadlineAt: z.number().nullable().optional(),
   /** The `writtenAt` of the folder's sign-in marker, read live (DEC-1). */
   folderSignInAt: z.number().nullable().optional(),
+  /**
+   * Issue #6895: the store record's `capturedAtSource` (`adopted` when the
+   * daemon's boot adoption wrote it, so `capturedAt` is the adoption time). A
+   * node with #6895 always sends the key: null when the record has none, and for
+   * any record that is not Anthropic `oauth`. An ABSENT key means an older node,
+   * which resolves as today. A plain string, never an enum (#5420), so an older
+   * hub never drops the entry for it.
+   */
+  capturedAtSource: z.string().nullable().optional(),
 });
 export type AccountHealthEntry = z.infer<typeof AccountHealthEntrySchema>;
 
@@ -302,6 +311,8 @@ export type AccountHealthRecordInput = {
   /** Issue #6161 (R8): the folder file's deadline and marker time, read live. */
   folderDeadlineAt?: number | null;
   folderSignInAt?: number | null;
+  /** Issue #6895 (R5): the store record's `capturedAtSource` (`adopted`). */
+  capturedAtSource?: string | null;
 };
 
 /** A fact the envelope may carry: a finite number, else null. */
@@ -385,12 +396,18 @@ export function deriveAccountHealth(
               : null,
           folderDeadlineAt: finiteOrNull(record.folderDeadlineAt),
           folderSignInAt: finiteOrNull(record.folderSignInAt),
+          // Issue #6895 (R5): always emitted with the four facts.
+          capturedAtSource:
+            typeof record.capturedAtSource === "string"
+              ? record.capturedAtSource
+              : null,
         }
       : {
           signInDeadlineAt: null,
           signInDeadlineSource: null,
           folderDeadlineAt: null,
           folderSignInAt: null,
+          capturedAtSource: null,
         }),
   };
 }
@@ -418,6 +435,8 @@ export type SignInAgeInput = Pick<
   | "signInDeadlineSource"
   | "folderDeadlineAt"
   | "folderSignInAt"
+  // Issue #6895 (R5): `adopted` means capturedAt is the adoption time.
+  | "capturedAtSource"
 >;
 
 /**
@@ -455,6 +474,9 @@ export function resolveEntryDeadline(
     signInDeadline: entry.signInDeadlineAt ?? null,
     folderDeadline: entry.folderDeadlineAt ?? null,
     folderSignInAt: entry.folderSignInAt ?? null,
+    // Issue #6895 (R5, R6): an absent key (an older node or hub) or null reads
+    // as a sign-in, as today.
+    capturedAtSource: entry.capturedAtSource ?? null,
     nowMs,
   });
 }

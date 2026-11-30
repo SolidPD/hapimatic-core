@@ -23,7 +23,7 @@ import { z } from "zod";
 // deliberately NOT harnesses. See the harness decision on epic #1981.
 export const HarnessInfoSchema = z.object({
   flavor: z.enum(["claude", "codex", "gemini", "opencode"]),
-  available: z.boolean(), // binary present on PATH (Bun.which)
+  available: z.boolean(), // the shared resolver finds an executable binary (@hapi/protocol/agentBinary, #5216)
   version: z.string().nullable(), // raw first `--version` stdout line; null if absent/timed-out
 });
 export type HarnessInfo = z.infer<typeof HarnessInfoSchema>;

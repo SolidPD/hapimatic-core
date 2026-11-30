@@ -267,6 +267,16 @@ function blankOfflineNode(
 export interface AlertEvaluator {
   /** Inspect a node's prev→next health and push any alerts. */
   evaluate(prev: FederationNodeHealth | null, next: FederationNodeHealth): void;
+  /**
+   * #5216 R6: this node's capability list, read for `agent:claude`. `null` =
+   * the list is unknown this cycle. Optional, so a bare evaluator stays valid.
+   */
+  evaluateHarness?(
+    nodeId: string,
+    nodeLabel: string,
+    capabilities: readonly string[] | null,
+    ts: number
+  ): void;
 }
 
 export interface AlertSource {
@@ -327,6 +337,11 @@ export interface HealthAggregatorOptions {
   alertGenerator: AlertEvaluator;
   /** Read accessor for the alert feed (the AlertGenerator's ring buffer). */
   alertSource: AlertSource;
+  /**
+   * #5216: this node's own capability list (`detectCapabilities`), for the
+   * `harness` alert on the local node. Unset → the local node is not checked.
+   */
+  getLocalCapabilities?: () => readonly string[];
   config: HealthAggregatorConfig;
   /** Runtime job registry to register the supervised loop into (#1963). */
   jobRegistry?: JobRegistry | null;
@@ -460,6 +475,45 @@ export class HealthAggregator {
     // Skipped (offline/backoff) peers get no fresh sample — re-evaluate clock.
     for (const state of skipped) {
       this.commitStale(state.config.id, state.config.label, now);
+    }
+
+    this.evaluateHarness(states, now);
+  }
+
+  /**
+   * #5216 R6: a node that does not advertise `agent:claude` raises one
+   * `harness` warning per transition. The local node is read in-process; a
+   * peer only when the registry holds it `online` with a polled capability
+   * list, otherwise its state is unknown (null) and left as it was.
+   */
+  private evaluateHarness(states: FederationNodeState[], now: number): void {
+    const evaluator = this.opts.alertGenerator;
+    if (!evaluator.evaluateHarness) return;
+    if (this.opts.getLocalCapabilities) {
+      let local: readonly string[] | null = null;
+      try {
+        local = this.opts.getLocalCapabilities();
+      } catch (err) {
+        console.error(
+          "[Federation] HealthAggregator local capability read failed:",
+          err
+        );
+      }
+      evaluator.evaluateHarness(
+        this.opts.localNodeId,
+        this.opts.localNodeLabel,
+        local,
+        now
+      );
+    }
+    for (const state of states) {
+      const caps = state.info?.capabilities;
+      evaluator.evaluateHarness(
+        state.config.id,
+        state.config.label,
+        state.status === "online" && Array.isArray(caps) ? caps : null,
+        now
+      );
     }
   }
 

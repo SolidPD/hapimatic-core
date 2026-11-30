@@ -11,7 +11,13 @@ import { PenLine, Star } from "lucide-react";
 import type { PinOption } from "@hapi/protocol";
 import { HoverTooltip } from "@/components/ui/tooltip";
 import { collapseCount } from "@/lib/pins/actionRowFit";
-import { OptionIdCell, optionIdCellStyle, optionIdColumnCh } from "./optionId";
+import { CopyValueChip } from "./CopyValueChip";
+import {
+  OPTION_ID_CAP,
+  OptionIdCell,
+  optionIdCellStyle,
+  optionIdColumnCh,
+} from "./optionId";
 
 /**
  * #6803: the decision's "Something else" row, the operator's own answer. Only
@@ -53,8 +59,19 @@ type DecisionOptionsProps = {
   selectedId?: string;
   disabled?: boolean;
 } & (
-  | { onSelect?: undefined; name?: undefined; writeIn?: undefined }
   | {
+      onSelect?: undefined;
+      name?: undefined;
+      writeIn?: undefined;
+      /**
+       * #6927: each id as a tap-to-copy value, for a steps pin's choices, which
+       * are answered by typing the id in the chat. Read-only rows only, because
+       * a radio row is a `<label>` and a label may not hold a button.
+       */
+      copyIds?: boolean;
+    }
+  | {
+      copyIds?: undefined;
       onSelect: (optionId: string) => void;
       /** #6803: the last row, "Something else", when the pin takes one. */
       writeIn?: WriteInRow;
@@ -79,6 +96,21 @@ const WRITE_IN_ICON: CSSProperties = { width: "13px", height: "13px" };
 
 /** The line's `gap-1.5`, between the label and the chip. */
 const LINE_GAP_PX = 6;
+
+/** A copy chip's width beside its value: padding, border, gap and icon. */
+const COPY_CHIP_CHROME_PX = 30;
+
+/**
+ * #6927: the id cell of a `copyIds` row. Every row's cell has the same width,
+ * the chip for the pin's longest id up to the cap, so every label starts at the
+ * same x. The width is in `ch` of the chip's own font; a longer id wraps inside
+ * its chip, whole, because a copy chip never hides what it copies.
+ */
+function copyIdCellStyle(ids: readonly string[]): CSSProperties {
+  const longest = ids.reduce((max, id) => Math.max(max, [...id].length), 1);
+  const ch = Math.min(longest, OPTION_ID_CAP);
+  return { width: `calc(${ch}ch + ${COPY_CHIP_CHROME_PX}px)` };
+}
 
 /**
  * #6539 (R14): the recommended option's label with its Recommended chip. The
@@ -179,9 +211,11 @@ export function DecisionOptions(props: DecisionOptionsProps) {
   const { options, recommendedId, selectedId, onSelect, disabled, writeIn } =
     props;
   const choosing = onSelect !== undefined;
+  const copyIds = !choosing && props.copyIds === true;
   const ids = options.map(option => option.id);
   const idCh = optionIdColumnCh(ids);
-  const idColumn = idCh === null ? "16px" : "max-content";
+  const idColumn = idCh === null && !copyIds ? "16px" : "max-content";
+  const copyCell = copyIds ? copyIdCellStyle(ids) : undefined;
   return (
     <div
       className="mt-1.5 border-t border-[var(--app-divider)]"
@@ -202,19 +236,31 @@ export function DecisionOptions(props: DecisionOptionsProps) {
                 className="mt-0.5 h-4 w-4 accent-[var(--app-accent)]"
               />
             ) : null}
-            <span
-              className={`pt-px ${ID_CELL_FONT} ${
-                selected ? "text-[var(--app-accent)]" : "text-[var(--app-hint)]"
-              }${idCh === null ? "" : " truncate"}`}
-              style={idCh === null ? undefined : optionIdCellStyle(idCh)}
-              title={idCh === null ? undefined : option.id}
-            >
-              {idCh === null ? (
-                option.id
-              ) : (
-                <OptionIdCell id={option.id} ids={ids} idCh={idCh} />
-              )}
-            </span>
+            {copyCell ? (
+              <span
+                data-option-copy-id=""
+                className="font-mono text-[length:var(--text-body-dense)]"
+                style={copyCell}
+              >
+                <CopyValueChip value={option.id} />
+              </span>
+            ) : (
+              <span
+                className={`pt-px ${ID_CELL_FONT} ${
+                  selected
+                    ? "text-[var(--app-accent)]"
+                    : "text-[var(--app-hint)]"
+                }${idCh === null ? "" : " truncate"}`}
+                style={idCh === null ? undefined : optionIdCellStyle(idCh)}
+                title={idCh === null ? undefined : option.id}
+              >
+                {idCh === null ? (
+                  option.id
+                ) : (
+                  <OptionIdCell id={option.id} ids={ids} idCh={idCh} />
+                )}
+              </span>
+            )}
             <span className="min-w-0">
               {option.id === recommendedId ? (
                 <RecommendedLabel label={option.label} />

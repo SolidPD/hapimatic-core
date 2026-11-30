@@ -4,118 +4,75 @@
  * Provides helper functions for path resolution and logging
  */
 
-import { existsSync } from "node:fs";
 import { execSync } from "node:child_process";
 import { homedir } from "node:os";
+import {
+  describeBinaryRejection,
+  resolveAgentBinary,
+} from "@hapi/protocol/agentBinary";
 import { logger } from "@/ui/logger";
 
 /**
- * Try to find globally installed Claude CLI.
- * Returns an absolute path on Unix (via `which`), bare "claude" only on Windows.
- * Runs from home directory to avoid local cwd side effects.
- *
- * Uses execSync with hardcoded command strings (not user input) — shell
- * injection is not a concern here.
+ * Windows only: bare "claude" is acceptable there because spawn() uses
+ * shell: true on Windows (query.ts:499). Runs from the home directory to avoid
+ * local cwd side effects. Uses execSync with a hardcoded command string (not
+ * user input), so shell injection is not a concern.
  */
-function findGlobalClaudePath(): string | null {
-  const homeDir = homedir();
-
-  // PRIMARY for Unix: use `which` to get the absolute path directly.
-  // This avoids returning bare "claude" which requires PATH resolution
-  // at spawn time — a source of ENOENT failures (#862).
-  if (process.platform !== "win32") {
-    try {
-      const whichCmd = "which claude";
-      const result = execSync(whichCmd, {
-        encoding: "utf8",
-        stdio: ["pipe", "pipe", "pipe"],
-        cwd: homeDir,
-      }).trim();
-      if (result && existsSync(result)) {
-        logger.debug(
-          `[Claude SDK] Found global claude path via which: ${result}`
-        );
-        return result;
-      }
-    } catch {
-      // which didn't find it
-    }
+function findWindowsBareClaude(): string | null {
+  try {
+    execSync("claude --version", {
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "pipe"],
+      cwd: homedir(),
+    });
+    logger.debug("[Claude SDK] Global claude command available (Windows)");
+    return "claude";
+  } catch {
+    return null;
   }
-
-  // FALLBACK: Windows — bare "claude" is acceptable because
-  // spawn() uses shell: true on Windows (query.ts:499)
-  if (process.platform === "win32") {
-    try {
-      const versionCmd = "claude --version";
-      execSync(versionCmd, {
-        encoding: "utf8",
-        stdio: ["pipe", "pipe", "pipe"],
-        cwd: homeDir,
-      });
-      logger.debug("[Claude SDK] Global claude command available (Windows)");
-      return "claude";
-    } catch {
-      // claude command not available
-    }
-  }
-
-  return null;
 }
 
 /**
  * Get default path to Claude Code executable.
  *
+ * Resolution is the shared one (`@hapi/protocol/agentBinary`, issue #5216), the
+ * same tiers the capability detectors use, so a binary this function would
+ * start is the one a node advertises: `HAPI_CLAUDE_PATH` (absolute and
+ * executable; a leading `~/` expands to the home), then PATH, then
+ * `~/.local/bin`, `~/.npm-global/bin`, `/usr/local/bin` and `/usr/bin`, because
+ * systemd daemons inherit a minimal PATH that excludes ~/.local/bin. Only an
+ * executable regular file counts; a skipped candidate (a bad HAPI_CLAUDE_PATH,
+ * or a non-executable file at a well-known path) is logged, so "not found" is
+ * never the only clue. Not cached: a native update can move the path.
+ *
+ * On Windows a PATH hit returns the bare "claude", as before #5216: the spawns
+ * there use `shell: true` (`query.ts`, `claudeLocal.ts`), which re-splits an
+ * absolute path that holds a space. A bare "claude" also stays the last tier.
+ *
  * Environment variables:
  * - HAPI_CLAUDE_PATH: Force a specific path to claude executable
  */
 export function getDefaultClaudeCodePath(): string {
-  // Allow explicit override via env var — but validate it first (#862)
-  if (process.env.HAPI_CLAUDE_PATH) {
-    const envPath = process.env.HAPI_CLAUDE_PATH;
-
-    // Absolute path — validate it exists before trusting it
-    if (envPath.startsWith("/") || envPath.includes("\\")) {
-      if (existsSync(envPath)) {
-        logger.debug(`[Claude SDK] Using HAPI_CLAUDE_PATH: ${envPath}`);
-        return envPath;
-      }
+  const resolved = resolveAgentBinary("claude", {
+    onRejected: (candidate, tier, reason) => {
       logger.warn(
-        `[Claude SDK] HAPI_CLAUDE_PATH set to ${envPath} but file not found, falling through`
+        `[Claude SDK] ${describeBinaryRejection(candidate, tier, reason, "HAPI_CLAUDE_PATH")}, falling through`
       );
-    } else {
-      // Bare command (e.g., "claude") — resolve to absolute path instead
-      // of using bare name, which can fail with ENOENT when spawn() runs
-      // without a shell and PATH doesn't include the binary's directory
-      logger.debug(
-        `[Claude SDK] HAPI_CLAUDE_PATH is bare command "${envPath}", resolving to absolute path`
-      );
+    },
+  });
+  if (resolved) {
+    logger.debug(
+      `[Claude SDK] Resolved claude (${resolved.source}): ${resolved.path}`
+    );
+    if (process.platform === "win32" && resolved.source === "path") {
+      return "claude";
     }
-    // Fall through to normal resolution
+    return resolved.path;
   }
 
-  // Find global claude via PATH
-  const globalPath = findGlobalClaudePath();
-  if (globalPath) {
-    return globalPath;
-  }
-
-  // Fallback: check well-known install locations.
-  // systemd daemons inherit a minimal PATH that excludes ~/.local/bin,
-  // ~/.nvm paths, etc., so the above lookup may fail even when claude
-  // is installed.  Check common locations before giving up.
-  const home = homedir();
-  const wellKnownPaths = [
-    `${home}/.local/bin/claude`,
-    `${home}/.npm-global/bin/claude`,
-    "/usr/local/bin/claude",
-  ];
-  for (const candidate of wellKnownPaths) {
-    if (existsSync(candidate)) {
-      logger.debug(
-        `[Claude SDK] Found claude at well-known path: ${candidate}`
-      );
-      return candidate;
-    }
+  if (process.platform === "win32") {
+    const bare = findWindowsBareClaude();
+    if (bare) return bare;
   }
 
   throw new Error(

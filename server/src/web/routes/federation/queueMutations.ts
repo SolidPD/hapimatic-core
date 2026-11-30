@@ -441,6 +441,8 @@ export function createQueueMutationRoutes(
           ok: true,
           sent: result.sent,
           remaining: result.remaining,
+          // #6911: a drain held by a pending context reset says so.
+          ...(result.held === true ? { held: true } : {}),
         });
       } catch (error) {
         // Issue #1362: fallbackMessage only fires when the thrown value

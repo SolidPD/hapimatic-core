@@ -3930,6 +3930,8 @@ export function createSessionsRoutes(
           ok: true,
           sent: result.sent,
           remaining: result.remaining,
+          // #6911: a drain held by a pending context reset says so.
+          ...(result.held === true ? { held: true } : {}),
         });
       }
       if (result.type === "not-found") {

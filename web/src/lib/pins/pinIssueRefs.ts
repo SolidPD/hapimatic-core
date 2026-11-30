@@ -56,25 +56,30 @@ export function withoutCodeSpans(text: string): string {
   return out + text.slice(at);
 }
 
+/** #6927: options, steps and evidence arrive unchecked; skip bad items. */
+function items(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value)
+    ? value.filter(item => item && typeof item === "object")
+    : [];
+}
+
 /** Every text in a pin a reference may appear in, in reading order. */
 function pinTexts(pin: Pin): string[] {
   const texts = [pin.title];
+  const add = (value: unknown) =>
+    typeof value === "string" && value && texts.push(value);
   if (pin.context) texts.push(withoutCodeSpans(pin.context));
   if (pin.rationale) texts.push(pin.rationale);
-  for (const option of pin.options ?? []) {
-    texts.push(option.label);
-    if (option.consequence) texts.push(option.consequence);
+  for (const option of items(pin.options)) {
+    add(option.label);
+    add(option.consequence);
   }
-  for (const step of pin.steps ?? []) {
-    texts.push(step.where);
-    for (const part of step.parts) {
-      const words = "text" in part ? part.text : part.label;
-      if (words) texts.push(words);
-    }
+  for (const step of items(pin.steps)) {
+    add(step.where);
+    for (const part of items(step.parts))
+      add("text" in part ? part.text : part.label);
   }
-  for (const item of pin.evidence ?? []) {
-    if (item.label) texts.push(item.label);
-  }
+  for (const item of items(pin.evidence)) add(item.label);
   return texts;
 }
 

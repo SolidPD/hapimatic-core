@@ -54,13 +54,15 @@
  */
 
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
 import {
   PLUGIN_NAME_PATTERN,
   isValidMarketplaceSource,
   type PluginDescriptor,
 } from "@hapi/protocol/porter";
+import {
+  rejectionLogger,
+  resolveAgentBinary,
+} from "@hapi/protocol/agentBinary";
 import type { InstanceKind } from "@hapi/protocol/instanceKind";
 import { getServerInstanceKind } from "../services/serverInstanceKind";
 import { isMarketplaceTrusted, stripMarketplaceRef } from "./pluginTrust";
@@ -132,28 +134,18 @@ function truncateOutput(s: string): string {
 }
 
 /**
- * Locate the `claude` binary. Mirrors `mcpPoller.ts` `findClaudePath`: explicit
- * `HAPI_CLAUDE_PATH`, then Bun's PATH resolution, then well-known install dirs
- * (systemd daemons have a minimal PATH).
+ * Locate the `claude` binary through the shared resolver (#5216) the launcher,
+ * the capability detectors and `mcpPoller.ts` `findClaudePath` use: explicit
+ * `HAPI_CLAUDE_PATH`, then PATH, then the four well-known install paths
+ * (systemd daemons have a minimal PATH). Only an executable file counts; a
+ * skipped candidate is logged once per process.
  */
 export function findClaudeBinary(): string | null {
-  const envPath = process.env.HAPI_CLAUDE_PATH;
-  if (envPath && envPath.startsWith("/") && existsSync(envPath)) return envPath;
-  // Bun.which is available in the server runtime (Bun) and bun:test.
-  const fromPath =
-    typeof Bun !== "undefined" && typeof Bun.which === "function"
-      ? Bun.which("claude")
-      : null;
-  if (fromPath) return fromPath;
-  const home = homedir();
-  for (const p of [
-    `${home}/.local/bin/claude`,
-    `${home}/.npm-global/bin/claude`,
-    "/usr/local/bin/claude",
-  ]) {
-    if (existsSync(p)) return p;
-  }
-  return null;
+  return (
+    resolveAgentBinary("claude", {
+      onRejected: rejectionLogger("claude", message => console.warn(message)),
+    })?.path ?? null
+  );
 }
 
 /**

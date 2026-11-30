@@ -193,5 +193,10 @@ export function pickSignInAgeInput(entry: AccountHealthEntry): SignInAgeInput {
     ...(entry.folderSignInAt !== undefined
       ? { folderSignInAt: entry.folderSignInAt }
       : {}),
+    // Issue #6895 (R5): `adopted` means capturedAt is the boot adoption's time.
+    // Absent stays absent (an older node), which resolves as today.
+    ...(entry.capturedAtSource !== undefined
+      ? { capturedAtSource: entry.capturedAtSource }
+      : {}),
   };
 }

@@ -8,7 +8,7 @@
  */
 
 import fs from "fs/promises";
-import { accessSync, realpathSync } from "fs";
+import { realpathSync } from "fs";
 import os from "os";
 import { join, resolve as resolvePath, sep, dirname } from "path";
 
@@ -3458,6 +3458,13 @@ export function buildClaudeCommand(options: BuildCommandOptions): string[] {
  * Resolve the claude CLI path for env propagation to spawned sessions.
  * Returns an object to spread into envVars — either { HAPI_CLAUDE_PATH: path }
  * or {} if the path can't be resolved (daemon may have minimal PATH).
+ *
+ * Issue #5216: the `~/.local/bin/claude` fallback that used to follow here now
+ * lives in the shared resolver `getDefaultClaudeCodePath()` calls
+ * (`@hapi/protocol/agentBinary`), which checks that path first among its
+ * well-known paths and requires an executable file. The fallback is moved, not
+ * removed (Fallback Preservation Rule); `cli/src/claude/sdk/utils.test.ts`
+ * proves a `~/.local/bin`-only claude still yields `HAPI_CLAUDE_PATH`.
  */
 function resolveClaudePath(): Record<string, string> {
   try {
@@ -3470,7 +3477,7 @@ function resolveClaudePath(): Record<string, string> {
       logger.warn(
         `[TmuxSpawnAdapter] getDefaultClaudeCodePath() returned non-absolute "${claudePath}", not propagating`
       );
-      // Fall through to well-known path below
+      // Fall through: rely on PATH
     } else {
       logger.debug(
         `[TmuxSpawnAdapter] Resolved claude path for spawned sessions: ${claudePath}`
@@ -3481,23 +3488,14 @@ function resolveClaudePath(): Record<string, string> {
     // getDefaultClaudeCodePath() threw — daemon may have minimal PATH
   }
 
-  // Fall back to well-known location: ~/.local/bin/claude
-  const homedir = os.homedir();
-  const fallbackPath = join(homedir, ".local", "bin", "claude");
-  try {
-    accessSync(fallbackPath);
-    logger.debug(
-      `[TmuxSpawnAdapter] Using fallback claude path: ${fallbackPath}`
-    );
-    return { HAPI_CLAUDE_PATH: fallbackPath };
-  } catch {
-    // Fallback path doesn't exist
-  }
   logger.warn(
     "[TmuxSpawnAdapter] Could not resolve claude path — spawned sessions will rely on PATH"
   );
   return {};
 }
+
+/** Test seam (#5216): the spawn-env claude resolution, unexported otherwise. */
+export const _resolveClaudePathForTests = resolveClaudePath;
 
 // Consolidated single-quote escaper (issue #3748, Sub H). The local alias keeps
 // the 7 call sites (:349/:724/:773/:2030/:2049/:2054/:2070) unchanged while

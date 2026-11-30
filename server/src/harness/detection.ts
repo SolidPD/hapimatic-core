@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { existsSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { realpathSync } from "node:fs";
 import type { HarnessDescriptor, InstallFlavor } from "@hapi/protocol";
+import {
+  isExecutableFile,
+  rejectionLogger,
+  resolveBinary,
+  type BinaryLookupDeps,
+} from "@hapi/protocol/agentBinary";
 
 /**
  * Harness detection primitives (issue #1770). Each function is TOTAL and
@@ -13,9 +17,10 @@ import type { HarnessDescriptor, InstallFlavor } from "@hapi/protocol";
  * (`harnessPollService.ts`) records those nulls as state (`last_error`) rather
  * than letting a failure trip the SupervisedLoop's death handling.
  *
- * Binary resolution mirrors `server/src/utils/mcpPoller.ts` `findClaudePath`
- * (KD-5): a systemd-launched server has a minimal PATH, so a naive `which` alone
- * fails in production. The npm-latest fetch (KD-6) uses the registry HTTP API,
+ * Binary resolution uses the shared resolver (`@hapi/protocol/agentBinary`,
+ * #5216), the one the launcher and the capability detectors use (KD-5): a
+ * systemd-launched server has a minimal PATH, so a naive `which` alone fails in
+ * production. The npm-latest fetch (KD-6) uses the registry HTTP API,
  * NOT a `npm view` subprocess — no subprocess to fail under that minimal PATH.
  *
  * Subprocess execution uses `execFile` (argv array, NO shell) with a hard
@@ -32,51 +37,43 @@ const FETCH_TIMEOUT_MS = 15_000;
 
 /**
  * Resolve the absolute path of the detect binary. For a session-backend harness
- * prefer the explicitly-configured `claudePath` (federation #933); otherwise
- * resolve the first token of `detect.cmd` via `Bun.which` then well-known
- * install locations. Returns null when unresolvable (→ caller records an error).
+ * prefer the explicitly-configured `claudePath` (federation #933), then
+ * `HAPI_CLAUDE_PATH`; for every harness then PATH, then the well-known install
+ * locations (any harness name keeps the well-known tier here). Only an
+ * executable file counts (#5216). Returns null when unresolvable (→ caller
+ * records an error). `lookupDeps` is a test seam.
  */
 export function resolveDetectBinary(
   descriptor: HarnessDescriptor,
-  opts: { claudePath?: string } = {}
+  opts: { claudePath?: string; lookupDeps?: BinaryLookupDeps } = {}
 ): string | null {
   try {
     const firstToken = descriptor.detect.cmd.trim().split(/\s+/)[0];
     if (!firstToken) return null;
 
-    // An absolute path baked into the cmd → use as-is if it exists.
+    // An absolute path baked into the cmd → use as-is if it is executable.
     if (firstToken.startsWith("/")) {
-      return existsSync(firstToken) ? firstToken : null;
+      const isExecutable = opts.lookupDeps?.isExecutable ?? isExecutableFile;
+      return isExecutable(firstToken) ? firstToken : null;
     }
 
-    // Session backend: prefer the configured claude path (#933) when it is an
-    // existing absolute path.
-    if (
-      descriptor.is_session_backend &&
-      opts.claudePath &&
-      opts.claudePath.startsWith("/") &&
-      existsSync(opts.claudePath)
-    ) {
-      return opts.claudePath;
-    }
-
-    // Bun-native PATH resolution.
-    const fromPath = Bun.which(firstToken);
-    if (fromPath) return fromPath;
-
-    // Well-known install locations (systemd daemons have a minimal PATH).
-    const home = homedir();
-    const candidates = [
-      join(home, ".local", "bin", firstToken),
-      join(home, ".npm-global", "bin", firstToken),
-      `/usr/local/bin/${firstToken}`,
-      `/usr/bin/${firstToken}`,
-    ];
-    for (const candidate of candidates) {
-      if (existsSync(candidate)) return candidate;
-    }
-
-    return null;
+    const envVar = descriptor.is_session_backend
+      ? "HAPI_CLAUDE_PATH"
+      : undefined;
+    const resolved = resolveBinary(firstToken, {
+      ...opts.lookupDeps,
+      configuredPath: descriptor.is_session_backend
+        ? opts.claudePath
+        : undefined,
+      envVar,
+      wellKnown: true,
+      onRejected: rejectionLogger(
+        firstToken,
+        message => console.warn(message),
+        envVar
+      ),
+    });
+    return resolved?.path ?? null;
   } catch {
     return null;
   }

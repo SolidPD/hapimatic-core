@@ -6,7 +6,7 @@ import { CopyValueChip } from "@/components/pins/CopyValueChip";
 
 // ── Rendering ───────────────────────────────────────────────────────────────
 
-function linkHost(url: string): string {
+export function linkHost(url: string): string {
   try {
     return new URL(url).host;
   } catch {
@@ -19,20 +19,27 @@ function linkHost(url: string): string {
  * merely contains a host ("github.com/evil.co" for https://evil.co) must not
  * hide where the link goes.
  */
-function labelNamesDestination(label: string, url: string, host: string) {
+export function labelNamesDestination(
+  label: string,
+  url: string,
+  host: string
+) {
   const normalized = label.trim().toLowerCase();
   return normalized === host.toLowerCase() || normalized === url.toLowerCase();
 }
 
-function StepPart(props: { part: PinStepPart }) {
+/** #6927: a link's tooltip, shared with the Text view's links. */
+export function linkTooltip(url: string): string {
+  return `${url}. Opens in a new tab; in the iPhone app press and hold to open in Safari`;
+}
+
+export function StepPart(props: { part: PinStepPart }) {
   const { part } = props;
   if ("text" in part) return <span>{part.text}</span>;
   if ("link" in part) {
     const host = linkHost(part.link);
     return (
-      <HoverTooltip
-        content={`${part.link}. Opens in a new tab; in the iPhone app press and hold to open in Safari`}
-      >
+      <HoverTooltip content={linkTooltip(part.link)}>
         <a
           href={part.link}
           target="_blank"
@@ -58,13 +65,19 @@ function StepPart(props: { part: PinStepPart }) {
  * step with its native checkbox, number, place, and parts. A link shows its
  * host beside its label and a copy value shows itself, so a label cannot hide
  * where a tap goes or what is copied. Read-only without `onToggle`.
+ *
+ * #6927: `variant="list"` is the same steps as a numbered read-only list, with
+ * no checkbox and no "n of N done", for a pin of another kind that carries
+ * steps: they take no ticks there.
  */
 export function StepsList(props: {
   steps: readonly PinStep[];
   checked: ReadonlySet<string>;
   onToggle?: (stepId: string) => void;
+  variant?: "checklist" | "list";
 }) {
   const { steps, checked, onToggle } = props;
+  if (props.variant === "list") return <StepsReadOnlyList steps={steps} />;
   const done = steps.filter(step => checked.has(step.id)).length;
   return (
     <div className="mt-1">
@@ -97,22 +110,53 @@ export function StepsList(props: {
                 {index + 1}
               </span>
             </label>
-            <span className="min-w-0">
-              <span
-                className="block font-bold uppercase tracking-wide text-[var(--app-hint)]"
-                style={{ fontSize: "10px" }}
-              >
-                {step.where}
-              </span>
-              <span className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[length:var(--text-body)] text-[var(--app-fg)]">
-                {step.parts.map((part, partIndex) => (
-                  <StepPart key={partIndex} part={part} />
-                ))}
-              </span>
-            </span>
+            <StepContent step={step} />
           </li>
         ))}
       </ol>
     </div>
+  );
+}
+
+/** A step's place and its parts, beside its number. */
+function StepContent(props: { step: PinStep }) {
+  const { step } = props;
+  return (
+    <span className="min-w-0">
+      <span
+        className="block font-bold uppercase tracking-wide text-[var(--app-hint)]"
+        style={{ fontSize: "10px" }}
+      >
+        {step.where}
+      </span>
+      <span className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[length:var(--text-body)] text-[var(--app-fg)]">
+        {step.parts.map((part, partIndex) => (
+          <StepPart key={partIndex} part={part} />
+        ))}
+      </span>
+    </span>
+  );
+}
+
+/** #6927: `StepsList`'s `variant="list"`, numbered, with nothing to tick. */
+function StepsReadOnlyList(props: { steps: readonly PinStep[] }) {
+  return (
+    <ol
+      data-steps-list="read-only"
+      className="mt-1.5 border-t border-[var(--app-divider)]"
+    >
+      {props.steps.map((step, index) => (
+        <li
+          key={step.id}
+          className="grid items-start gap-x-1.5 border-b border-[var(--app-divider)] py-1.5"
+          style={{ gridTemplateColumns: "16px minmax(0, 1fr)" }}
+        >
+          <span className="pt-px text-[length:var(--text-body-dense)] font-bold text-[var(--app-hint)]">
+            {index + 1}
+          </span>
+          <StepContent step={step} />
+        </li>
+      ))}
+    </ol>
   );
 }

@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { execFile } from "node:child_process";
-import { readFileSync, existsSync, writeFileSync, renameSync } from "node:fs";
+import { readFileSync, writeFileSync, renameSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { McpStatusUpdate, McpServerStatus } from "@hapi/protocol";
 import { parseMcpList, classifyHostedServers } from "@hapi/protocol";
+import {
+  rejectionLogger,
+  resolveAgentBinary,
+} from "@hapi/protocol/agentBinary";
 import { findCanonicalGitRoot } from "@hapi/protocol/gitRoot";
 import type { InstanceKind } from "@hapi/protocol/instanceKind";
 import {
@@ -129,31 +133,18 @@ function readDisabledServers(projectDir: string): string[] {
   }
 }
 
+/**
+ * Locate the `claude` binary through the shared resolver (#5216) the launcher
+ * and the capability detectors use: `HAPI_CLAUDE_PATH`, then PATH, then the
+ * four well-known install paths (systemd daemons have a minimal PATH). Only an
+ * executable file counts; a skipped candidate is logged once per process.
+ */
 export function findClaudePath(): string | null {
-  // Check explicit env var
-  if (process.env.HAPI_CLAUDE_PATH) {
-    const envPath = process.env.HAPI_CLAUDE_PATH;
-    if (envPath.startsWith("/") && existsSync(envPath)) {
-      return envPath;
-    }
-  }
-
-  // Bun-native PATH resolution
-  const fromPath = Bun.which("claude");
-  if (fromPath) return fromPath;
-
-  // Well-known install locations (systemd daemons have minimal PATH)
-  const home = homedir();
-  const wellKnownPaths = [
-    `${home}/.local/bin/claude`,
-    `${home}/.npm-global/bin/claude`,
-    "/usr/local/bin/claude",
-  ];
-  for (const p of wellKnownPaths) {
-    if (existsSync(p)) return p;
-  }
-
-  return null;
+  return (
+    resolveAgentBinary("claude", {
+      onRejected: rejectionLogger("claude", message => console.warn(message)),
+    })?.path ?? null
+  );
 }
 
 /** Shared post-`claude mcp list` pipeline (mirrors the CLI poller's, REM-4c). */

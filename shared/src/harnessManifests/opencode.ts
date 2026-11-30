@@ -98,8 +98,14 @@ export const opencodeManifest: HarnessManifest = {
   // per-provider `api-key` from the #1955 apiKeys vault (delivered into the
   // OPENCODE_CONFIG_CONTENT provider block, #3349 native path) OR the OpenRouter
   // `gateway-key` (settings.json openRouterApiKey → OPENROUTER_API_KEY env, the
-  // pre-#3349 path). No `subscription-account` (opencode has no ChatGPT-style
-  // OAuth path) and no `inherited`.
+  // pre-#3349 path). Hapimatic binds no `subscription-account` and no `inherited`
+  // kind. Corrected by #6940: opencode does have a ChatGPT-style OAuth path. In
+  // opencode 1.18.32 (read from the installed package and the upstream source,
+  // never run) the built-in openai plugin signs in with ChatGPT and keeps that
+  // sign-in in `~/.local/share/opencode/auth.json`, where it replaces the
+  // configured key and is refreshed in place. A spawn inherits the node's HOME,
+  // so it can load that sign-in; a test instance therefore refuses every
+  // opencode spawn (#6940).
   authBinding: { kinds: ["api-key", "gateway-key"] },
   // verified: Tier-0 delivered as a leading text block on the FIRST ACP turn
   // (runAgentSession, shared with gemini), once per session (R6); disabled by

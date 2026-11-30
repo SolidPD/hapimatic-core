@@ -114,11 +114,12 @@ Control Flow:
 
 The daemon supports spawning sessions with different AI agents:
 
-| Agent              | Command       | Token Environment                                                                      |
-| ------------------ | ------------- | -------------------------------------------------------------------------------------- |
-| `claude` (default) | `hapi claude` | `HAPI_ACCOUNT_UUID` (bound) or the node's instance `CLAUDE_CODE_OAUTH_TOKEN` (unbound) |
-| `codex`            | `hapi codex`  | `CODEX_HOME` (temp directory with `auth.json`)                                         |
-| `gemini`           | `hapi gemini` | -                                                                                      |
+| Agent              | Command         | Token Environment                                                                                                                  |
+| ------------------ | --------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `claude` (default) | `hapi claude`   | `HAPI_ACCOUNT_UUID` (bound) or the node's instance `CLAUDE_CODE_OAUTH_TOKEN` (unbound)                                             |
+| `codex`            | `hapi codex`    | `CODEX_HOME`: a bound OpenAI account's folder, else a scratch home for a token or an OpenRouter model, else codex's own `~/.codex` |
+| `gemini`           | `hapi gemini`   | `GEMINI_API_KEY` from the vault or the daemon env; gemini-cli also reads the inherited `~/.gemini`                                 |
+| `opencode`         | `hapi opencode` | `OPENCODE_CONFIG_CONTENT` (env only); opencode also reads the inherited `~/.local/share/opencode` and `~/.config/opencode`         |
 
 ### Token Authentication
 
@@ -128,7 +129,8 @@ When spawning a session:
 - **Claude, un-pinned** (no account selected): the daemon binds this instance's default account (`active.json`), explicitly, through `HAPI_ACCOUNT_UUID` — or, with no usable default, the healthiest other account (issue #6800). The account `~/.claude.json` names is bound like any other; `~/.claude` is for terminal `claude` only.
 - **Claude, unbound**: only a respawn or successor of a session that was started unbound (one warn each), or a node with no bindable account that holds an instance credential. The daemon delivers the node's instance credential — the onboarding `CLAUDE_CODE_OAUTH_TOKEN` it captured at boot (`ctx.instanceOAuthToken`) — on the tmux arm via the 0600 spawn env file, on the direct arm via the child's spawn env. After the boot seed stores the primary account, the daemon deletes the AMBIENT copy from its own env, so no tmux server or child inherits it, and records the outcome in `daemon.state.json` for `hapi doctor` (#3731). With no bindable account and no instance credential, a claude spawn with no explicit token is refused (`no_bindable_account`, #6800).
 - **Claude, explicit token**: a `token` passed with the spawn request is set as `CLAUDE_CODE_OAUTH_TOKEN` and wins over the instance credential on both arms (#3731).
-- **Codex**: Creates temp directory at `os.tmpdir()/hapi-codex-*`, writes token to `auth.json`, sets `CODEX_HOME`
+- **Codex**: a bound OpenAI account's `codexHome` is set as `CODEX_HOME` (#3808). Otherwise, for a token or an OpenRouter model, the daemon makes a scratch `CODEX_HOME` (tmux arm: `<HAPI_HOME>/codex-homes/<id>`; direct arm: `os.tmpdir()/hapi-codex-*`) and writes the token to its `auth.json`; with neither, codex keeps its own `~/.codex`.
+- **On a test instance** (#6940): the daemon refuses a codex spawn that would run on `~/.codex` or on an account's folder, and every gemini and opencode spawn, with `test_instance_host_login` before any side effect; only claude and a codex spawn with a token or an OpenRouter model run there. Spawns the daemon does not start (a terminal `hapi codex` or `hapi gemini`) are not covered.
 
 ## 3. Session Management
 

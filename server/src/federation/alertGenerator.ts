@@ -6,12 +6,20 @@
 // is silent for the MVP (#1037 derives current state from the aggregate, not by
 // replaying the alert feed).
 //
-// Two rules, one alert per logical event (no double-firing):
+// Three rules, one alert per logical event (no double-firing):
 //   R4 — online→offline transition ⇒ ONE "reachability"/critical alert.
 //   R5 — a resource dimension RISING into warning/critical ⇒ ONE alert tagged
 //        with that dimension. General non-offline severity worsening is fully
 //        represented by its causing dimension(s), so there is no separate
 //        "overall" alert for non-offline cases.
+//   R6 — (#5216) a node whose capability list does not advertise
+//        `agent:claude` ⇒ ONE "harness"/warning alert per transition into that
+//        state (a first sighting counts). It names the Create page only when
+//        the node advertises another `agent:*` tag (a node with none is offered
+//        every harness there). Recovery is silent; an unknown list
+//        (offline, never polled) leaves the state unchanged, so an offline-and-
+//        back cycle does not fire again. The state lives here, never in the
+//        health schema the web reads.
 import type {
   FederationAlert,
   FederationAlertDimension,
@@ -68,6 +76,8 @@ function dimensionMessage(
 export class AlertGenerator implements AlertEvaluator, AlertSource {
   private readonly buffer: AlertRingBuffer;
   private readonly getNow: () => number;
+  /** R6: last known claude advertisement per node (absent = never known). */
+  private readonly harnessState = new Map<string, "present" | "missing">();
 
   constructor(
     buffer: AlertRingBuffer,
@@ -120,6 +130,44 @@ export class AlertGenerator implements AlertEvaluator, AlertSource {
         });
       }
     }
+  }
+
+  /**
+   * R6 (#5216): track whether a node advertises `agent:claude`, from its
+   * capability list. `null` means the list is unknown this cycle (offline, not
+   * yet polled, no list) and leaves the state as it was. A list without
+   * `agent:claude`, after any state other than "missing" (a first sighting
+   * included), emits ONE warning. The message says what the node advertises,
+   * not whether claude is installed, so it stays true for a peer still running
+   * a binary from before #5216. It names the Create page only when the node
+   * advertises another `agent:*` tag: a node that advertises none is offered
+   * every harness there (the optimistic empty-set rule).
+   */
+  evaluateHarness(
+    nodeId: string,
+    nodeLabel: string,
+    capabilities: readonly string[] | null,
+    ts: number = this.getNow()
+  ): void {
+    if (capabilities === null) return;
+    const prev = this.harnessState.get(nodeId);
+    if (capabilities.includes("agent:claude")) {
+      this.harnessState.set(nodeId, "present");
+      return;
+    }
+    this.harnessState.set(nodeId, "missing");
+    if (prev === "missing") return;
+    const createPageNote = capabilities.some(c => c.startsWith("agent:"))
+      ? "; the Create page shows it unavailable there"
+      : "";
+    this.emit({
+      severity: "warning",
+      nodeId,
+      nodeLabel,
+      timestamp: ts,
+      message: `${nodeLabel} does not advertise Claude Code (agent:claude)${createPageNote}`,
+      dimension: "harness",
+    });
   }
 
   private emit(alert: Omit<FederationAlert, "seq" | "id">): FederationAlert {

@@ -584,6 +584,9 @@ export class AccountLoginService {
           accountUuid,
           this.isolatedSyncOptions
         ),
+        // Issue #6895 (R7): a replaced adopted login's capturedAt is its
+        // adoption time, so its death gets no boot-based prediction.
+        capturedAtSource: replaced.capturedAtSource ?? null,
         nowMs,
       }).at;
     } catch (err) {

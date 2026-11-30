@@ -82,7 +82,11 @@ import type {
   TrackingRecord,
   TrackingSettingsInput,
 } from "@hapi/protocol";
-import type { QueuedMessage, SessionView } from "@hapi/protocol/types";
+import type {
+  DrainQueueResponse,
+  QueuedMessage,
+  SessionView,
+} from "@hapi/protocol/types";
 import type { ClaudeRemoteLauncherKind } from "@hapi/protocol/launcherResolver";
 import type {
   BulkSessionActionResponse,
@@ -2917,16 +2921,12 @@ export class ApiClient {
     );
   }
 
-  async drainQueueHead(
-    sessionId: string
-  ): Promise<{ ok: true; sent: boolean; remaining: number }> {
-    return await this.request<{
-      ok: true;
-      sent: boolean;
-      remaining: number;
-    }>(`/api/sessions/${encodeURIComponent(sessionId)}/queue/drain`, {
-      method: "POST",
-    });
+  // #6911: `held: true` only when a pending context reset held the drain.
+  async drainQueueHead(sessionId: string): Promise<DrainQueueResponse> {
+    return await this.request<DrainQueueResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/queue/drain`,
+      { method: "POST" }
+    );
   }
 
   async updateSessionLinkedIssue(

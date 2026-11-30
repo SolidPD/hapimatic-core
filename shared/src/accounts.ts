@@ -156,6 +156,15 @@ export const StoredAccountSchema = z
     // time plus {@link SIGN_IN_DEFAULT_LIFETIME_MS}). A plain string, so a later
     // value never invalidates an older reader's record.
     refreshTokenExpiresAtSource: z.string().optional().catch(undefined),
+    // Issue #6895: where `capturedAt` came from. Absent is the sign-in (every
+    // Provider Accounts sign-in, and every record written before this field);
+    // `adopted` ({@link CAPTURED_AT_ADOPTED}) is the daemon's boot adoption of an
+    // independent account folder (#6800), whose `capturedAt` is the adoption
+    // time. Written only by adoption; a sign-in rebuilds the record without it;
+    // rotations and the folder mirror keep it. A plain string, so a later value
+    // never invalidates an older reader's record; a malformed value (a hand-edited
+    // `null`) reads as absent instead of making the whole record invalid.
+    capturedAtSource: z.string().optional().catch(undefined),
     // Issue #5020: the newest `expiresAt` this instance has observed on the
     // account's isolated `.credentials.json` (mirrored by the daemon each tick
     // and written by every Hapimatic rotation). Spawn-time recovery never seeds
@@ -202,6 +211,14 @@ export function isEnvTokenAccount(account: StoredAccount): boolean {
  * here, for the CLI and the server.
  */
 export const HOST_CHAIN_SHARED_REASON = "host-chain-shared";
+
+/**
+ * Issue #6895: the `capturedAtSource` the daemon's boot adoption writes
+ * (`AccountStore.adoptIndependentAccountFolders`, #6800). The record's
+ * `capturedAt` is then the adoption time, and the login's sign-in time is
+ * unknown. Defined once here, for the CLI and the server.
+ */
+export const CAPTURED_AT_ADOPTED = "adopted";
 
 /**
  * Issue #6801 (R14): the ONE list of `unrefreshableReason` values that flag a
@@ -428,6 +445,12 @@ export interface SignInDeadlineFacts {
   folderDeadline?: number | null;
   /** The `writtenAt` of the account folder's sign-in marker, read live. */
   folderSignInAt?: number | null;
+  /**
+   * The store record's `capturedAtSource` (#6895): `adopted`
+   * ({@link CAPTURED_AT_ADOPTED}) means `capturedAt` is the adoption time, not
+   * a sign-in time. Absent, `null` or any other value reads as a sign-in.
+   */
+  capturedAtSource?: string | null;
   nowMs: number;
 }
 
@@ -452,6 +475,11 @@ export interface SignInDeadlineFacts {
  *   only a later sign-in can produce it; a folder value no later than the
  *   earliest live estimate is used, marked unconfirmed; else the earliest estimate
  *   that is not disproved (`capturedAt` + 30 d, or the marker time + 30 d).
+ * - An adopted record (#6895, `capturedAtSource` {@link CAPTURED_AT_ADOPTED})
+ *   with no usable folder value reports `unknown` where the only remaining
+ *   candidate is `capturedAt` + 30 d (no marker, or a marker whose estimate is
+ *   disproved): its `capturedAt` is the adoption time, not a sign-in time, so
+ *   that estimate can fall after the login's real end.
  *
  * The rule takes the EARLIEST candidate that is not disproved, never the latest.
  * The marker is written whenever the account folder exists, but the tokens only
@@ -483,6 +511,7 @@ export function resolveSignInDeadline(input: SignInDeadlineFacts): {
       ? input.folderSignInAt
       : null;
   const est = capturedAt + SIGN_IN_DEFAULT_LIFETIME_MS;
+  const adopted = input.capturedAtSource === CAPTURED_AT_ADOPTED;
 
   // Signed in on a build with #6161: the record holds its own deadline.
   if (isPlausibleDeadline(input.signInDeadline, nowMs)) {
@@ -516,6 +545,10 @@ export function resolveSignInDeadline(input: SignInDeadlineFacts): {
         return { at: folder, source: "folder-unconfirmed" };
       }
     }
+    // Issue #6895 (R1, R2): an adopted record's capturedAt is the adoption
+    // time, so `est` is the adoption plus 30 days, which can fall after the
+    // login's real end: with no usable folder value its end is unknown.
+    if (adopted) return { at: null, source: "unknown" };
     if (!disproved(est)) return { at: est, source: "estimated" };
     return { at: null, source: "disproved" };
   }
@@ -532,6 +565,13 @@ export function resolveSignInDeadline(input: SignInDeadlineFacts): {
     if (folder >= lower && (live.length === 0 || folder <= live[0])) {
       return { at: folder, source: "folder-unconfirmed" };
     }
+  }
+  // Issue #6895 (D1, ruled INCLUDE by the epic #6799 PM, 2026-11-26T08:44Z):
+  // when the marker estimate is disproved, an adopted record's only live
+  // candidate is the adoption plus 30 days, the same late estimate as the
+  // no-marker case above, so its end is unknown too.
+  if (adopted && live.length === 1 && live[0] === est) {
+    return { at: null, source: "unknown" };
   }
   if (live.length > 0) {
     return {
