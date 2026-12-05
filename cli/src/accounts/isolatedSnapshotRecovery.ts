@@ -66,7 +66,9 @@ import {
   type StoredAccount,
 } from "@hapi/protocol/accounts";
 import {
+  pendingWriteBackBlocks,
   readIsolatedCredentials,
+  readPendingWriteBack,
   seedAccountConfigDir,
 } from "@/accounts/accountConfigDir";
 import { accountStore } from "@/accounts/accountStore";
@@ -76,6 +78,8 @@ import {
   refreshTokenFingerprint,
   withAccountCredentialLock,
   withUnrefreshableFlag,
+  type RepairPendingDeps,
+  type RepairResult,
 } from "@/accounts/machineRotator";
 import {
   TokenRefreshService,
@@ -83,6 +87,10 @@ import {
 } from "@/accounts/tokenRefreshService";
 import { logger } from "@/ui/logger";
 import { sharesHostChain } from "@/accounts/hostChainQuarantine";
+import {
+  repairPendingHoldingRotateLock,
+  repairPendingWriteBack,
+} from "@/accounts/pendingWriteBackRepair";
 
 /** OAuth profile endpoint — same wire target as `oauthProfile.ts` (CC source). */
 export const PROBE_URL = "https://api.anthropic.com/api/oauth/profile";
@@ -149,6 +157,26 @@ export interface SnapshotRecoveryDeps {
   ) => Promise<void>;
   /** Probe timeout override (tests). */
   probeTimeoutMs?: number;
+  /** Issue #5058 test seams: the pending write-back repairs. */
+  repairPending?: (deps: RepairPendingDeps) => Promise<RepairResult>;
+  repairPendingHoldingRotateLock?: (
+    deps: RepairPendingDeps
+  ) => Promise<RepairResult>;
+}
+
+/** Issue #5058: the repair deps for a spawn-time presenter of `accountUuid`. */
+function repairDepsFor(
+  accountUuid: string,
+  deps: SnapshotRecoveryDeps,
+  now: () => number
+): RepairPendingDeps {
+  return {
+    accountUuid,
+    sharesHostChain: deps.sharesHostChain ?? (t => sharesHostChain(t)),
+    mergeStore: fn => accountStore.update(accountUuid, fn),
+    now,
+    expiryBufferMs: EXPIRY_BUFFER_MS,
+  };
 }
 
 /**
@@ -206,13 +234,29 @@ export async function validateAndRecoverIsolatedSnapshot(
     return "fallback";
   }
   try {
+    // Issue #5058 (R11): a parked pair names the on-disk token as consumed.
+    // Neither the healthy cache nor a probe may start a session on it: repair
+    // first, under `.recovery.lock` below. A pending file that cannot be read
+    // may name it too, and its repair keeps it: fallback (the review's F1).
+    const hasPending = pendingWriteBackBlocks(
+      await readPendingWriteBack(accountUuid)
+    );
     const cachedAt = healthyCache.get(accountUuid);
-    if (cachedAt !== undefined && now() - cachedAt < HEALTHY_CACHE_TTL_MS) {
+    if (
+      !hasPending &&
+      cachedAt !== undefined &&
+      now() - cachedAt < HEALTHY_CACHE_TTL_MS
+    ) {
       return "ok";
     }
 
-    const oauth = await readIsolatedCredentials(accountUuid);
-    if (!oauth) {
+    let oauth = hasPending ? null : await readIsolatedCredentials(accountUuid);
+    if (hasPending) {
+      healthyCache.delete(accountUuid);
+      logger.info(
+        `[SNAPSHOT_RECOVERY] ${accountUuid} has a pending write-back; repairing before any probe (#5058)`
+      );
+    } else if (!oauth) {
       // Dir exists per the caller's check but the credentials are unreadable,
       // malformed, or refresh-less (readIsolatedCredentials' both-tokens
       // contract returns null). This is UNCOMMON — not the steady post-session
@@ -257,6 +301,25 @@ export async function validateAndRecoverIsolatedSnapshot(
       accountUuid,
       RECOVERY_LOCK_NAME,
       async () => {
+        if (hasPending) {
+          const repair = await (deps.repairPending ?? repairPendingWriteBack)(
+            repairDepsFor(accountUuid, deps, now)
+          );
+          // The file may still hold the consumed token: never start on it.
+          if (repair === "kept") return "fallback";
+          healthyCache.delete(accountUuid);
+          const after = await readIsolatedCredentials(accountUuid);
+          if (
+            after &&
+            after.expiresAt - now() > EXPIRY_BUFFER_MS &&
+            (await probeAccessToken(after.accessToken, deps)) !== "revoked"
+          ) {
+            healthyCache.set(accountUuid, now());
+            return "ok";
+          }
+          // Validate as usual from the repaired (or unchanged) file.
+          oauth = after;
+        }
         // Tier a0: re-read — a concurrent spawn may have recovered while we
         // waited on the lock. A changed (or newly-readable) refresh token =
         // a fresher family head.
@@ -581,11 +644,29 @@ async function recoverUnreadableFile(
     ROTATE_LOCK_NAME,
     async (): Promise<
       | { kind: "readable"; refreshToken: string }
-      | { kind: "seeded" | "none" | "older-lineage" }
+      | { kind: "seeded" | "none" | "older-lineage" | "blocked" }
     > => {
       const onDisk = await readIsolatedCredentials(uuid);
       if (onDisk)
         return { kind: "readable", refreshToken: onDisk.refreshToken };
+      // Issue #5058 (R11): a parked pair is written back before any seed, so a
+      // last-resort seed of an older store head never lands over it. This body
+      // holds `.rotate.lock` (not re-entrant): the repair takes the rest.
+      if (pendingWriteBackBlocks(await readPendingWriteBack(uuid))) {
+        await (
+          ctx.deps.repairPendingHoldingRotateLock ??
+          repairPendingHoldingRotateLock
+        )(repairDepsFor(uuid, ctx.deps, ctx.now));
+        const repaired = await readIsolatedCredentials(uuid);
+        if (repaired) {
+          return { kind: "readable", refreshToken: repaired.refreshToken };
+        }
+        // The review's F1: a pending file that cannot be read may hold the
+        // pair a seed or a rotation would supersede: neither runs.
+        if ((await readPendingWriteBack(uuid)).kind === "unreadable") {
+          return { kind: "blocked" };
+        }
+      }
       const seedability = storeHeadSeedability(ctx.account, null, null);
       if (seedability === "older-lineage") return { kind: "older-lineage" };
       if (seedability !== "seedable") return { kind: "none" };
@@ -596,6 +677,12 @@ async function recoverUnreadableFile(
   );
   if (step.kind === "readable") {
     return recoverReadableFile(ctx, step.refreshToken);
+  }
+  if (step.kind === "blocked") {
+    logger.warn(
+      `[SNAPSHOT_RECOVERY] ${uuid} has a pending write-back that cannot be read; no seed, no rotation, falling back (#5058)`
+    );
+    return "fallback";
   }
   // #5020 R5: never present a consumed pair, and skip the rotation below —
   // it would only find no readable file to rotate.

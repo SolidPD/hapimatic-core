@@ -17,6 +17,7 @@ import { queryKeys } from "@/lib/query-keys";
 import {
   createPinRefetchCoalescer,
   patchOpenPinCount,
+  publishPinChange,
   removePinQueries,
 } from "@/lib/pinEvents";
 import { notePinChange, noteSessionUpdate } from "@/lib/pins/dashboardEvents";
@@ -410,6 +411,8 @@ export function useSSE(options: {
         pinRefetch.schedule(event.sessionId, event.key);
         patchOpenPinCount(queryClient, event.sessionId, event.openPinCount);
         notePinChange(queryClient, event); // #6454: the Project Managers section
+        // #6994 (SR1): the app-level words guard, for every session's pins.
+        publishPinChange(event);
       }
 
       if (event.type === "machine-updated") {

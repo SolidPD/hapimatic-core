@@ -4,6 +4,7 @@ import {
   useEffect,
   useId,
   useMemo,
+  useRef,
   useState,
   type CSSProperties,
   type FC,
@@ -12,7 +13,10 @@ import {
 import { Star, TextAlignStart } from "lucide-react";
 import { hasPinTextOnly, pinTextOnly } from "@hapi/protocol";
 import { SimpleMarkdown } from "@/components/SimpleMarkdown";
-import { DecisionOptions } from "@/components/pins/DecisionOptions";
+import {
+  DecisionOptions,
+  WriteInKeptBlock,
+} from "@/components/pins/DecisionOptions";
 import { PinEvidenceList } from "@/components/pins/PinEvidence";
 import {
   PinChatButton,
@@ -32,6 +36,7 @@ import {
   PinAnswerFields,
   useAnswerPanels,
   WriteInField,
+  WriteInKeptCaption,
 } from "@/components/pins/PinAnswerControls";
 import { PinDeadlineLine } from "@/components/pins/PinDeadlineLine";
 import { PinIdControl } from "@/components/pins/PinIdControl";
@@ -58,10 +63,13 @@ import {
   type PinViewModel,
 } from "@/lib/pins/ledger";
 import { ACTION_COLLAPSE_RANK } from "@/lib/pins/actionRowFit";
+import { flushNoteDrafts } from "@/lib/pins/noteDrafts";
 import {
   chooseWriteIn,
+  clearUnsent,
   hasChosenWriteIn,
   stageChoice,
+  unsentWords,
   useStagedPin,
   useStepTicks,
 } from "@/lib/pins/staging";
@@ -144,9 +152,32 @@ function DecisionBody(props: PinBodyProps) {
   const options = orderedOptions(model);
   // #6803: no words yet on a chosen write-in, so the row says what sending needs.
   const writeInEmpty = !staged?.writeIn?.trim();
+  const choosable = isChoosablePin(model);
+  // #6994 (RM4): forgets the field's own text, so its Clear is not undone.
+  const discardWriteIn = useRef<(() => void) | null>(null);
+  const field = (
+    <WriteInField
+      sessionId={sessionId}
+      pin={pin}
+      via={via}
+      staged={staged?.writeIn ?? ""}
+      describedBy={writeInEmpty ? writeInHint : undefined}
+      discardRef={discardWriteIn}
+    />
+  );
+  // #6994 (R7): words typed under Something else and not chosen stay on screen.
+  const kept =
+    choosable && unsentWords(staged)?.writeIn !== undefined ? (
+      <WriteInKeptCaption
+        onClear={() => {
+          discardWriteIn.current?.();
+          clearUnsent(sessionId, pin.key, ["own-answer"]);
+        }}
+      />
+    ) : undefined;
   return (
     <>
-      {isChoosablePin(model) && staged?.dismiss !== true ? (
+      {choosable && staged?.dismiss !== true ? (
         <DecisionOptions
           options={options}
           recommendedId={pin.recommended}
@@ -154,26 +185,27 @@ function DecisionBody(props: PinBodyProps) {
           name={name}
           onSelect={id => {
             const option = options.find(o => o.id === id);
-            if (option) stageChoice(sessionId, pin, option, via);
+            if (!option) return;
+            // #6994 (SR3): words still inside a composition stage first, so
+            // they stay a draft on screen instead of leaving with the field.
+            flushNoteDrafts();
+            stageChoice(sessionId, pin, option, via);
           }}
           writeIn={{
             selected: staged?.writeInChosen === true,
             onSelect: () => chooseWriteIn(sessionId, pin, via),
             empty: writeInEmpty,
             hintId: writeInHint,
-            field: (
-              <WriteInField
-                sessionId={sessionId}
-                pin={pin}
-                via={via}
-                staged={staged?.writeIn ?? ""}
-                describedBy={writeInEmpty ? writeInHint : undefined}
-              />
-            ),
+            field,
+            kept,
           }}
         />
       ) : (
-        <DecisionOptions options={options} recommendedId={pin.recommended} />
+        <>
+          <DecisionOptions options={options} recommendedId={pin.recommended} />
+          {/* #6994 (RM3): a staged dismissal keeps the words, so they show. */}
+          {kept ? <WriteInKeptBlock field={field} kept={kept} /> : null}
+        </>
       )}
       <PinRationaleLine pin={pin} />
       {/* #6452: when the pin decides itself if left unanswered. */}

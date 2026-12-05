@@ -67,6 +67,11 @@ import {
  *  - {@link UpdateDrawerBanner} — the tap-to-update banner and its confirm dialog,
  *    inside the settings drawer under its "Settings" heading.
  *
+ * The flow itself is exported in two parts (#6215): {@link useHapimaticUpdatePhase}
+ * (phase, label, icon and spinner; no mutations) for a surface that only shows the
+ * update, and {@link useHapimaticUpdateFlow} with {@link HapimaticUpdateDialog}
+ * for the one component that owns the confirm dialog (today the banner).
+ *
  * All three take their phase from {@link derivePhase}, fed by the shared
  * `updateStatus` query and a page-scoped store (the terminal-reload flags and the
  * acknowledged failure), so the badge and the banner never disagree.
@@ -250,7 +255,7 @@ function useSwPending(): boolean {
   return swPending;
 }
 
-type BarPhase =
+export type BarPhase =
   | "pending"
   | "available"
   | "staging"
@@ -572,44 +577,40 @@ function MismatchAutoActivator({
   return null;
 }
 
+/** The instance name the update copy uses (an older server may send none). */
+function machineNameOf(data: UpdateStatus | undefined): string {
+  return data?.machineName?.trim() || "this instance";
+}
+
 /**
- * The tap-to-update banner and its confirm dialog (#3277 R3), rendered in the
- * settings drawer below the "Settings" heading. It owns no terminal effect: the
- * engine does.
+ * A job record's identity (#6215): the flow records it when a stage begins, so
+ * a job that reaches `failed` after that is told apart from a failed record that
+ * was already there (the retry case, which must still auto-open on `ready`).
  */
-export function UpdateDrawerBanner() {
-  const { data, refetch } = useUpdateStatus();
-  const stage = useStageUpdate();
-  const trigger = useTriggerUpdate();
-  const cancelDeferral = useCancelDeferral();
+function jobKeyOf(data: UpdateStatus | undefined): string | null {
+  const job = data?.job;
+  return job
+    ? `${job.phase}|${job.targetVersion}|${job.jobId ?? ""}|${job.updatedAt}`
+    : null;
+}
+
+/** What a Hapimatic-update surface shows for the current phase (#6215). */
+export interface HapimaticUpdatePhaseView {
+  phase: BarPhase;
+  label: string;
+  icon: string;
+  /** Staging, applying, or reloading before the stall: the row is inert. */
+  spinning: boolean;
+}
+
+function usePhaseView(
+  data: UpdateStatus | undefined
+): HapimaticUpdatePhaseView {
   const phase = useUpdatePhase(data);
   const { reloadStalled, mismatchClient, mismatchServer } = useUpdateUiState();
-
-  const [dialogOpen, setDialogOpen] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [awaitingReady, setAwaitingReady] = useState(false);
-
-  const jobPhase = data?.job?.phase;
   const target = data?.job?.targetVersion;
-  const available = data?.updateAvailable === true;
-  const pendingDeferral = data?.deferred?.pending === true;
-  const sessionImpact = data?.sessionImpact;
-  const machine = data?.machineName?.trim() || "this instance";
-  const jobIsForLatest = isJobForLatest(data);
+  const machine = machineNameOf(data);
 
-  // The initiating click opens the confirm dialog once staging reaches `ready` (R3).
-  // Closing the drawer mid-staging unmounts this, so the dialog then waits for a
-  // later tap on the `ready` row instead of opening by itself.
-  useEffect(() => {
-    if (awaitingReady && jobPhase === "ready" && jobIsForLatest) {
-      setDialogOpen(true);
-      setAwaitingReady(false);
-    }
-  }, [awaitingReady, jobPhase, jobIsForLatest]);
-
-  if (phase === null) return null;
-
-  const busy = stage.isPending || trigger.isPending || cancelDeferral.isPending;
   // #4924: once the terminal reload has stalled, the row says "reload to finish"
   // and must take the tap (a spinning row is disabled and its click handler
   // returns early).
@@ -617,17 +618,6 @@ export function UpdateDrawerBanner() {
     phase === "staging" ||
     phase === "applying" ||
     (phase === "reloading" && !reloadStalled);
-
-  // ── Copy ────────────────────────────────────────────────────────────────────
-  const honestCopy =
-    `A new version (v${data?.latestVersion}) is available (currently v${data?.currentVersion}). ` +
-    `Updating briefly restarts this instance of Hapimatic (${machine}); active Claude Code ` +
-    `sessions running on ${machine} will be interrupted, then reconnect automatically. ` +
-    `Update now?`;
-  const pendingCopy =
-    `An update to v${data?.latestVersion} is scheduled to apply automatically once every ` +
-    `Claude Code session on ${machine} has finished responding. It survives closing this ` +
-    `tab and a server restart. You can apply it now or cancel it below.`;
 
   const label = ((): string => {
     switch (phase) {
@@ -667,12 +657,106 @@ export function UpdateDrawerBanner() {
     return "⬆";
   })();
 
-  // ── Actions ─────────────────────────────────────────────────────────────────
+  return { phase, label, icon, spinning };
+}
+
+/**
+ * The Hapimatic update's phase, label, icon and spinner (#6215 Task 6), for a
+ * surface that shows the update without owning its dialog. It reads only the
+ * shared status and the page-scoped store: no mutation and no query client of its
+ * own, so it renders where no query provider is mounted (the drawer test). It
+ * runs no always-on effect; those stay in {@link UpdateReloadEngine}.
+ */
+export function useHapimaticUpdatePhase(): HapimaticUpdatePhaseView {
+  const { data } = useUpdateStatus();
+  return usePhaseView(data);
+}
+
+type StageMutation = ReturnType<typeof useStageUpdate>;
+type TriggerMutation = ReturnType<typeof useTriggerUpdate>;
+type CancelMutation = ReturnType<typeof useCancelDeferral>;
+
+/** The #3277 update flow, as {@link useHapimaticUpdateFlow} returns it (#6215). */
+export interface HapimaticUpdateFlow {
+  /** The same phase view {@link useHapimaticUpdatePhase} returns. */
+  view: HapimaticUpdatePhaseView;
+  data: UpdateStatus | undefined;
+  stage: StageMutation;
+  trigger: TriggerMutation;
+  cancelDeferral: CancelMutation;
+  dialogOpen: boolean;
+  closeDialog: () => void;
+  /** The last stage, trigger, cancel or retry error, or null. */
+  error: string | null;
+  /** A stage this flow began is waiting for `ready` to open the dialog (R3). */
+  awaitingReady: boolean;
+  /** A stage, trigger or cancel call is in flight. */
+  busy: boolean;
+  beginStage: () => Promise<void>;
+  retry: () => Promise<void>;
+  /** POST /api/update-trigger. Only {@link HapimaticUpdateDialog}'s buttons call it (R4). */
+  runUpdate: (mode: UpdateMode) => Promise<void>;
+  runCancel: () => Promise<void>;
+  /**
+   * The tap: open the dialog for `ready` and `pending` (with a fresh status read),
+   * retry a failure, start a stage, or reload for an app-asset refresh. Inert
+   * while busy or spinning (the duplicate-start guard). It never navigates and
+   * never applies.
+   */
+  activate: () => void;
+}
+
+/**
+ * The #3277 update flow (#6215 Task 6): the stage, trigger and cancel mutations,
+ * the confirm dialog's open state, the error, and the auto-open once a stage this
+ * flow began reaches `ready`. Use it once, in the component that renders
+ * {@link HapimaticUpdateDialog} for it. `dialogOpen` and `awaitingReady` are this
+ * component's own state, never module state, so a second mount (another surface,
+ * another tab) can never win the auto-open and open a dialog it does not render.
+ * It runs no always-on effect; those stay in {@link UpdateReloadEngine}.
+ */
+export function useHapimaticUpdateFlow(): HapimaticUpdateFlow {
+  const { data, refetch } = useUpdateStatus();
+  const stage = useStageUpdate();
+  const trigger = useTriggerUpdate();
+  const cancelDeferral = useCancelDeferral();
+  const view = usePhaseView(data);
+  const { phase, spinning } = view;
+
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [awaitingReady, setAwaitingReady] = useState(false);
+  // The job record when the awaited stage began (see jobKeyOf).
+  const stageBaselineRef = useRef<string | null>(null);
+
+  const jobPhase = data?.job?.phase;
+  const available = data?.updateAvailable === true;
+  const jobIsForLatest = isJobForLatest(data);
+  const jobKey = jobKeyOf(data);
+
+  // The initiating click opens the confirm dialog once staging reaches `ready` (R3).
+  // Unmounting mid-staging (closing the drawer) drops the wait, so the dialog then
+  // waits for a later tap on the `ready` row instead of opening by itself. A job
+  // that reaches `failed` after the stage began ends the wait (#6215), so a later
+  // `ready` from somewhere else never opens the dialog unasked.
+  useEffect(() => {
+    if (!awaitingReady || !jobIsForLatest) return;
+    if (jobPhase === "ready") {
+      setDialogOpen(true);
+      setAwaitingReady(false);
+    } else if (jobPhase === "failed" && jobKey !== stageBaselineRef.current) {
+      setAwaitingReady(false);
+    }
+  }, [awaitingReady, jobPhase, jobIsForLatest, jobKey]);
+
+  const busy = stage.isPending || trigger.isPending || cancelDeferral.isPending;
+
   const errMsg = (err: unknown, fallback: string): string =>
     err instanceof Error ? err.message : fallback;
 
-  const beginStage = async () => {
+  const beginStage = async (): Promise<void> => {
     setError(null);
+    stageBaselineRef.current = jobKey;
     setAwaitingReady(true);
     try {
       await stage.mutateAsync();
@@ -683,7 +767,7 @@ export function UpdateDrawerBanner() {
     }
   };
 
-  const retry = async () => {
+  const retry = async (): Promise<void> => {
     setError(null);
     setUiState({ failureDismissed: false });
     if (available) {
@@ -698,7 +782,7 @@ export function UpdateDrawerBanner() {
     }
   };
 
-  const onBarClick = () => {
+  const activate = (): void => {
     if (busy || spinning) return; // duplicate-start guard
     setError(null);
     if (phase === "pending" || phase === "ready") {
@@ -719,7 +803,7 @@ export function UpdateDrawerBanner() {
     }
   };
 
-  const runUpdate = async (mode: UpdateMode) => {
+  const runUpdate = async (mode: UpdateMode): Promise<void> => {
     setError(null);
     try {
       await trigger.mutateAsync({ mode });
@@ -730,7 +814,7 @@ export function UpdateDrawerBanner() {
     }
   };
 
-  const runCancel = async () => {
+  const runCancel = async (): Promise<void> => {
     setError(null);
     try {
       await cancelDeferral.mutateAsync();
@@ -743,7 +827,211 @@ export function UpdateDrawerBanner() {
     }
   };
 
-  const closeDialog = () => setDialogOpen(false);
+  const closeDialog = (): void => setDialogOpen(false);
+
+  return {
+    view,
+    data,
+    stage,
+    trigger,
+    cancelDeferral,
+    dialogOpen,
+    closeDialog,
+    error,
+    awaitingReady,
+    busy,
+    beginStage,
+    retry,
+    runUpdate,
+    runCancel,
+    activate,
+  };
+}
+
+/**
+ * The #2589 restart confirm dialog (#6215 Task 6), driven by
+ * {@link useHapimaticUpdateFlow}. Its Update now, Update when idle and Apply
+ * anyway buttons are the only callers of `runUpdate` (R4): nothing applies an
+ * update without a click here.
+ */
+export function HapimaticUpdateDialog({
+  flow,
+}: {
+  flow: HapimaticUpdateFlow;
+}): ReactElement {
+  const {
+    data,
+    dialogOpen,
+    closeDialog,
+    error,
+    busy,
+    trigger,
+    cancelDeferral,
+    runUpdate,
+    runCancel,
+  } = flow;
+  const pendingDeferral = data?.deferred?.pending === true;
+  const sessionImpact = data?.sessionImpact;
+  const machine = machineNameOf(data);
+
+  const honestCopy =
+    `A new version (v${data?.latestVersion}) is available (currently v${data?.currentVersion}). ` +
+    `Updating briefly restarts this instance of Hapimatic (${machine}); active Claude Code ` +
+    `sessions running on ${machine} will be interrupted, then reconnect automatically. ` +
+    `Update now?`;
+  const pendingCopy =
+    `An update to v${data?.latestVersion} is scheduled to apply automatically once every ` +
+    `Claude Code session on ${machine} has finished responding. It survives closing this ` +
+    `tab and a server restart. You can apply it now or cancel it below.`;
+
+  return (
+    <Dialog open={dialogOpen} onOpenChange={open => !open && closeDialog()}>
+      <DialogContent className="max-w-sm">
+        <DialogHeader>
+          <DialogTitle>Update Hapimatic</DialogTitle>
+          <DialogDescription className="mt-2">
+            {pendingDeferral ? pendingCopy : honestCopy}
+          </DialogDescription>
+        </DialogHeader>
+
+        {/* R1: live session impact (only when the server could read it). */}
+        {!pendingDeferral && sessionImpact ? (
+          <p className="mt-3 text-sm text-[var(--app-muted-fg)]">
+            {sessionImpact.active} active session
+            {sessionImpact.active === 1 ? "" : "s"} on {machine}
+            {sessionImpact.thinking > 0
+              ? `, ${sessionImpact.thinking} mid-response`
+              : ""}
+            .
+          </p>
+        ) : null}
+
+        {/* #3735: while a deferral is pending, surface the count the gate is
+            actually waiting on. `blocking` is the SAME predicate the server gate
+            uses (excludes stuck-but-not-inferring sessions); fall back to `thinking`
+            for an older/peer server that omits it. */}
+        {pendingDeferral && sessionImpact
+          ? (() => {
+              const blocking = sessionImpact.blocking ?? sessionImpact.thinking;
+              return (
+                <p className="mt-3 text-sm text-[var(--app-muted-fg)]">
+                  {blocking > 0
+                    ? `${blocking} session${
+                        blocking === 1 ? "" : "s"
+                      } still responding on ${machine} — the update applies automatically when they finish, or apply it now below.`
+                    : `No sessions are blocking on ${machine} — the update should apply momentarily.`}
+                </p>
+              );
+            })()
+          : null}
+
+        {error ? (
+          <div className="mt-3 rounded-md bg-red-900/20 p-3 text-sm text-red-400">
+            {error}
+          </div>
+        ) : null}
+
+        <div className="mt-4 flex flex-wrap justify-end gap-2">
+          {pendingDeferral ? (
+            <>
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={closeDialog}
+                disabled={busy}
+              >
+                Keep waiting
+              </Button>
+              {/* #3735: force path. Reuses the SAME apply as "Update now" —
+                  runUpdate("now") → POST /update-trigger {mode:"now"} clears the
+                  deferral and fires the apply, bypassing the wedged idle-gate.
+                  Reachable WITHOUT cancelling first (R3). */}
+              <Button
+                type="button"
+                variant="default"
+                onClick={() => runUpdate("now")}
+                disabled={busy}
+              >
+                {trigger.isPending ? (
+                  <span className="inline-flex items-center gap-1.5">
+                    <Spinner size="sm" label={null} className="!text-inherit" />
+                    Applying…
+                  </span>
+                ) : (
+                  "Apply anyway"
+                )}
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                onClick={runCancel}
+                disabled={busy}
+              >
+                {cancelDeferral.isPending ? (
+                  <span className="inline-flex items-center gap-1.5">
+                    <Spinner size="sm" label={null} className="!text-inherit" />
+                    Cancelling…
+                  </span>
+                ) : (
+                  "Cancel update"
+                )}
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={closeDialog}
+                disabled={busy}
+              >
+                Later
+              </Button>
+              {/* R4 — the deferral choice only appears when the server can report
+                  session state; without it we degrade to two choices (R6). */}
+              {sessionImpact ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={() => runUpdate("when-idle")}
+                  disabled={busy}
+                >
+                  Update when idle
+                </Button>
+              ) : null}
+              <Button
+                type="button"
+                variant="default"
+                onClick={() => runUpdate("now")}
+                disabled={busy}
+              >
+                {trigger.isPending ? (
+                  <span className="inline-flex items-center gap-1.5">
+                    <Spinner size="sm" label={null} className="!text-inherit" />
+                    Starting update…
+                  </span>
+                ) : (
+                  "Update now"
+                )}
+              </Button>
+            </>
+          )}
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/**
+ * The tap-to-update banner (#3277 R3), rendered in the settings drawer below the
+ * "Settings" heading. It owns the update flow and renders its dialog in place
+ * (#6215 PR-B); it owns no terminal effect: the engine does.
+ */
+export function UpdateDrawerBanner(): ReactElement | null {
+  const flow = useHapimaticUpdateFlow();
+  const { phase, label, icon, spinning } = flow.view;
+
+  if (phase === null) return null;
 
   return (
     <>
@@ -755,7 +1043,7 @@ export function UpdateDrawerBanner() {
           contract). `BareButton` keeps a spinning row focusable but inert (#3462). */}
       <BareButton
         type="button"
-        onClick={onBarClick}
+        onClick={flow.activate}
         disabled={spinning}
         title={label}
         aria-label={label}
@@ -769,153 +1057,7 @@ export function UpdateDrawerBanner() {
         <span>{label}</span>
       </BareButton>
 
-      <Dialog open={dialogOpen} onOpenChange={open => !open && closeDialog()}>
-        <DialogContent className="max-w-sm">
-          <DialogHeader>
-            <DialogTitle>Update Hapimatic</DialogTitle>
-            <DialogDescription className="mt-2">
-              {pendingDeferral ? pendingCopy : honestCopy}
-            </DialogDescription>
-          </DialogHeader>
-
-          {/* R1: live session impact (only when the server could read it). */}
-          {!pendingDeferral && sessionImpact ? (
-            <p className="mt-3 text-sm text-[var(--app-muted-fg)]">
-              {sessionImpact.active} active session
-              {sessionImpact.active === 1 ? "" : "s"} on {machine}
-              {sessionImpact.thinking > 0
-                ? `, ${sessionImpact.thinking} mid-response`
-                : ""}
-              .
-            </p>
-          ) : null}
-
-          {/* #3735: while a deferral is pending, surface the count the gate is
-              actually waiting on. `blocking` is the SAME predicate the server gate
-              uses (excludes stuck-but-not-inferring sessions); fall back to `thinking`
-              for an older/peer server that omits it. */}
-          {pendingDeferral && sessionImpact
-            ? (() => {
-                const blocking =
-                  sessionImpact.blocking ?? sessionImpact.thinking;
-                return (
-                  <p className="mt-3 text-sm text-[var(--app-muted-fg)]">
-                    {blocking > 0
-                      ? `${blocking} session${
-                          blocking === 1 ? "" : "s"
-                        } still responding on ${machine} — the update applies automatically when they finish, or apply it now below.`
-                      : `No sessions are blocking on ${machine} — the update should apply momentarily.`}
-                  </p>
-                );
-              })()
-            : null}
-
-          {error ? (
-            <div className="mt-3 rounded-md bg-red-900/20 p-3 text-sm text-red-400">
-              {error}
-            </div>
-          ) : null}
-
-          <div className="mt-4 flex flex-wrap justify-end gap-2">
-            {pendingDeferral ? (
-              <>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  onClick={closeDialog}
-                  disabled={busy}
-                >
-                  Keep waiting
-                </Button>
-                {/* #3735: force path. Reuses the SAME apply as "Update now" —
-                    runUpdate("now") → POST /update-trigger {mode:"now"} clears the
-                    deferral and fires the apply, bypassing the wedged idle-gate.
-                    Reachable WITHOUT cancelling first (R3). */}
-                <Button
-                  type="button"
-                  variant="default"
-                  onClick={() => runUpdate("now")}
-                  disabled={busy}
-                >
-                  {trigger.isPending ? (
-                    <span className="inline-flex items-center gap-1.5">
-                      <Spinner
-                        size="sm"
-                        label={null}
-                        className="!text-inherit"
-                      />
-                      Applying…
-                    </span>
-                  ) : (
-                    "Apply anyway"
-                  )}
-                </Button>
-                <Button
-                  type="button"
-                  variant="destructive"
-                  onClick={runCancel}
-                  disabled={busy}
-                >
-                  {cancelDeferral.isPending ? (
-                    <span className="inline-flex items-center gap-1.5">
-                      <Spinner
-                        size="sm"
-                        label={null}
-                        className="!text-inherit"
-                      />
-                      Cancelling…
-                    </span>
-                  ) : (
-                    "Cancel update"
-                  )}
-                </Button>
-              </>
-            ) : (
-              <>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  onClick={closeDialog}
-                  disabled={busy}
-                >
-                  Later
-                </Button>
-                {/* R4 — the deferral choice only appears when the server can report
-                    session state; without it we degrade to two choices (R6). */}
-                {sessionImpact ? (
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    onClick={() => runUpdate("when-idle")}
-                    disabled={busy}
-                  >
-                    Update when idle
-                  </Button>
-                ) : null}
-                <Button
-                  type="button"
-                  variant="default"
-                  onClick={() => runUpdate("now")}
-                  disabled={busy}
-                >
-                  {trigger.isPending ? (
-                    <span className="inline-flex items-center gap-1.5">
-                      <Spinner
-                        size="sm"
-                        label={null}
-                        className="!text-inherit"
-                      />
-                      Starting update…
-                    </span>
-                  ) : (
-                    "Update now"
-                  )}
-                </Button>
-              </>
-            )}
-          </div>
-        </DialogContent>
-      </Dialog>
+      <HapimaticUpdateDialog flow={flow} />
     </>
   );
 }

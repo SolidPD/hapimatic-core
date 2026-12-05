@@ -34,6 +34,10 @@ import {
  *  3. **Registry + heartbeat (R3).** Registers a `{name, node, kind, intervalMs,
  *     lastTickAt, status, lastError}` row and updates `lastTickAt` each tick —
  *     the telemetry Sub-Issue D (#1964) reads.
+ *  4. **Recovery event (#6245).** A `stalled` event carries its threshold
+ *     (`thresholdMs`), and a stalled or dead loop that completes a run emits one
+ *     `ok` event, so a consumer can tell a stall that cleared by itself from one
+ *     that did not.
  *
  * Scheduling is drift-free `setTimeout`-reschedule (R5): the next tick is armed
  * `intervalMs` AFTER the previous one completes, so ticks never overlap and
@@ -214,8 +218,14 @@ export class SupervisedLoop {
     }
   }
 
-  /** Stop the loop. Idempotent. Clears both timers and marks the row `"stopped"`. */
+  /**
+   * Stop the loop. Idempotent. Clears both timers and marks the row
+   * `"stopped"`. A loop stopped while stalled or dead emits one `"stopped"`
+   * event (#6245), so an outage always ends with an event and no consumer is
+   * left holding one that is over.
+   */
   stop(): void {
+    const wasUnhealthy = this.status === "stalled" || this.status === "dead";
     this.running = false;
     this.generation++; // invalidate any in-flight tick's reschedule
     this.inFlight.clear();
@@ -229,6 +239,15 @@ export class SupervisedLoop {
     }
     this.status = "stopped";
     this.safeUpdate({ status: "stopped", lastError: this.lastError });
+    if (wasUnhealthy) {
+      this.safeEvent({
+        name: this.name,
+        node: this.node,
+        status: "stopped",
+        error: null,
+        at: this.now(),
+      });
+    }
   }
 
   /** Fire one out-of-cycle tick now (parity with HeartbeatService.triggerNow). */
@@ -309,14 +328,19 @@ export class SupervisedLoop {
     const gen = this.generation;
     const token = ++this.tickSeq;
     this.inFlight.set(token, this.now());
+    // #6245: the status as it stood when this run settled, so the recovery
+    // event below fires only on the stalled/dead -> ok edge.
+    let settledFrom: JobHealthStatus | null = null;
     try {
       await this.tickFn();
+      settledFrom = this.status;
       // A successful tick clears any prior error, resets the crash-loop
       // counter, and recovers a stalled/dead status.
       this.lastError = null;
       this.consecutiveThrows = 0;
       this.status = "ok";
     } catch (error) {
+      settledFrom = this.status;
       this.lastError = error instanceof Error ? error.message : String(error);
       this.consecutiveThrows++;
       if (this.consecutiveThrows >= this.failureThreshold) {
@@ -354,6 +378,21 @@ export class SupervisedLoop {
       if (this.running && gen === this.generation) {
         this.scheduleNext();
       }
+      // #6245: one recovery event when a stalled or dead loop completes a run.
+      // It goes out AFTER the re-arm and through safeEvent (which swallows a
+      // throwing sink), so nothing can sit between a tick and its reschedule.
+      if (
+        this.status === "ok" &&
+        (settledFrom === "stalled" || settledFrom === "dead")
+      ) {
+        this.safeEvent({
+          name: this.name,
+          node: this.node,
+          status: "ok",
+          error: null,
+          at: this.now(),
+        });
+      }
     }
   }
 
@@ -386,6 +425,7 @@ export class SupervisedLoop {
               status: "stalled",
               error: this.lastError,
               at: this.now(),
+              thresholdMs,
             });
           }
           // Restart (#4060): only when nothing is in flight (a lost timer —

@@ -21,6 +21,13 @@ function isMetadata(value: unknown): value is Metadata {
  * (runner identity's own sanction, #6647): a `hapi` typed in a session's shell
  * inherits the session's tag and must not take it over. A row that already
  * reads `running` is left alone, so an ordinary attach writes nothing.
+ *
+ * Issue #6121: the attach also strips the hub's archive mark (`hubArchivedAt`,
+ * `hubArchiveReap`, `hubArchiveReason`, named literally because this module
+ * takes no import; see server/src/sync/archiveHold.ts). A row that reads
+ * `running` but still carries one of those keys (a stale mark, for example
+ * left by an older binary's attach) loses them with its lifecycle unchanged;
+ * without any of them it is still left alone.
  */
 export function attachedMetadata(
   stored: unknown,
@@ -30,8 +37,30 @@ export function attachedMetadata(
   if (!isMetadata(stored) || !isMetadata(registration)) return null;
   if (registration.lifecycleState !== "running") return null;
   if (registration.startedBy !== "daemon") return null;
-  if (stored.lifecycleState === "running") return null;
-  const { archivedBy: _by, archiveReason: _reason, ...kept } = stored;
+  if (stored.lifecycleState === "running") {
+    if (
+      !Object.prototype.hasOwnProperty.call(stored, "hubArchivedAt") &&
+      !Object.prototype.hasOwnProperty.call(stored, "hubArchiveReap") &&
+      !Object.prototype.hasOwnProperty.call(stored, "hubArchiveReason")
+    ) {
+      return null;
+    }
+    const {
+      hubArchivedAt: _at,
+      hubArchiveReap: _reap,
+      hubArchiveReason: _hubReason,
+      ...rest
+    } = stored;
+    return rest;
+  }
+  const {
+    archivedBy: _by,
+    archiveReason: _reason,
+    hubArchivedAt: _at,
+    hubArchiveReap: _reap,
+    hubArchiveReason: _hubReason,
+    ...kept
+  } = stored;
   return {
     ...kept,
     lifecycleState: "running",

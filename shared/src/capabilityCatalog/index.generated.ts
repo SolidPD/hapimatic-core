@@ -1088,7 +1088,7 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "user"
     },
-    "description": "On a tenant VM, start or resume a Claude sign-in: create a per-account config dir, start the unmodified binary there, and return its sign-in page plus a terminal command.",
+    "description": "On a tenant VM, start or resume a Claude sign-in in a new config dir, or in a given native account's own folder to sign it in again; returns the binary's sign-in page and a terminal command.",
     "domain": "accounts",
     "id": "accounts.native-login-start",
     "invocation": {
@@ -2325,7 +2325,7 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "user"
     },
-    "description": "Upload a file (image, document, code, or video up to 200MB) into a session's upload directory.",
+    "description": "Upload a file of any type (up to 200MB) into a session's upload directory; files are stored as-is, never unpacked, and anything other than an image or PDF is served back as a download.",
     "domain": "files-git",
     "id": "files-git.create-upload",
     "invocation": {
@@ -5116,7 +5116,7 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "operator"
     },
-    "description": "Return the harness poll service status.",
+    "description": "Return the harness detection status. The read re-detects a harness whose binary changed or whose reading is stale before it answers.",
     "domain": "harness-admin",
     "id": "harness-admin.status",
     "invocation": {
@@ -5236,7 +5236,7 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "operator"
     },
-    "description": "Cancel a deferred harness self-update.",
+    "description": "Cancel a deferred Hapimatic update.",
     "domain": "harness-admin",
     "id": "harness-admin.update-cancel-deferral",
     "invocation": {
@@ -5256,7 +5256,7 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "user"
     },
-    "description": "Check the update bucket for a newer harness version now, instead of waiting for the 6-hourly timer.",
+    "description": "Check the update bucket for a newer Hapimatic version now, instead of waiting for the 6-hourly timer.",
     "domain": "harness-admin",
     "id": "harness-admin.update-check",
     "invocation": {
@@ -5269,7 +5269,27 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "surface": "rest",
     "telemetry": "sampled",
     "trusted": true,
-    "whenToUse": "When a user refreshes the app and wants a pending harness update to surface at once."
+    "whenToUse": "When a user refreshes the app and wants a pending Hapimatic update to surface at once."
+  },
+  {
+    "auth": "jwt",
+    "availability": {
+      "scope": "user"
+    },
+    "description": "Return the release notes of every Hapimatic release between the installed and the available version, read from the staged-update marker.",
+    "domain": "harness-admin",
+    "id": "harness-admin.update-notes",
+    "invocation": {
+      "kind": "rest",
+      "method": "GET",
+      "path": "/api/update-notes"
+    },
+    "probe": "safe",
+    "riskTier": "readonly",
+    "surface": "rest",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "When a client shows what a pending Hapimatic update contains, or the installed version's own notes."
   },
   {
     "auth": "jwt",
@@ -5296,7 +5316,7 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "operator"
     },
-    "description": "Stage a harness self-update for later application.",
+    "description": "Stage a Hapimatic update for later application.",
     "domain": "harness-admin",
     "id": "harness-admin.update-stage",
     "invocation": {
@@ -5309,14 +5329,14 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "surface": "rest",
     "telemetry": "sampled",
     "trusted": true,
-    "whenToUse": "When the operator prepares a harness update without applying it."
+    "whenToUse": "When the operator prepares a Hapimatic update without applying it."
   },
   {
     "auth": "none",
     "availability": {
       "scope": "user"
     },
-    "description": "Return the current harness self-update status (public, like /version).",
+    "description": "Return Hapimatic's own update status: the running version and whether a newer Hapimatic release is staged (public, like /version).",
     "domain": "harness-admin",
     "id": "harness-admin.update-status",
     "invocation": {
@@ -5329,14 +5349,14 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "surface": "rest",
     "telemetry": "sampled",
     "trusted": true,
-    "whenToUse": "When a client polls whether a harness update is available or staged."
+    "whenToUse": "When a client polls whether a Hapimatic update is available or staged."
   },
   {
     "auth": "jwt",
     "availability": {
       "scope": "operator"
     },
-    "description": "Trigger the harness self-update now via a transient systemd-run unit (restarts the service).",
+    "description": "Apply the staged Hapimatic update now via a transient systemd-run unit (restarts the service).",
     "domain": "harness-admin",
     "id": "harness-admin.update-trigger",
     "invocation": {
@@ -5349,7 +5369,7 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "surface": "rest",
     "telemetry": "sampled",
     "trusted": true,
-    "whenToUse": "When the operator applies a staged harness update."
+    "whenToUse": "When the operator applies a staged Hapimatic update."
   },
   {
     "auth": "none",
@@ -8993,7 +9013,7 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "operator"
     },
-    "description": "Move, stop, or restart a pin's automatic pick on the node that owns the session. Peer-incoming; the hub proxies here for a remote-owned session.",
+    "description": "Move, stop, or restart a pin's automatic pick, or keep it off, also on a closed pin or one with none yet, on the owning node. Peer-incoming; the hub proxies here for a remote session.",
     "domain": "session-introspection",
     "id": "session-introspection.api-federation-sessions-pins-deadline",
     "invocation": {
@@ -10545,7 +10565,7 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "user"
     },
-    "description": "Move, stop, or restart the automatic pick on one of a session's open pins: an instant at least a minute and at most a year away, or off. Refuses an agent caller.",
+    "description": "Move, stop, or restart the automatic pick on one of a session's open pins (one minute to a year away), or keep it off, also on a closed pin and the pins re-asking it. Refuses an agent caller.",
     "domain": "session-introspection",
     "id": "session-introspection.set-pin-deadline",
     "invocation": {

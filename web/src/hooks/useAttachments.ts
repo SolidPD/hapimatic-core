@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useRef, useSyncExternalStore } from "react";
 import { useAppContext } from "@/lib/app-context";
-import { isFileAllowed } from "@/lib/allowed-file-types";
+import { UPLOAD_MAX_FILE_BYTES } from "@hapi/protocol/attachmentPolicy";
 import {
   type Attachment,
   type AttachmentStatus,
@@ -42,6 +42,19 @@ interface UseAttachmentsReturn {
   uploadedCount: number;
   hasErrors: boolean;
   hasInvalidFiles: boolean;
+}
+
+/**
+ * Issue #6497: the client accepts a file of ANY type. The one thing it checks
+ * before uploading is the shared 200 MB limit (the server's own limit), so an
+ * oversized file is marked invalid at once instead of uploading in full first.
+ */
+export const ATTACHMENT_TOO_LARGE_MESSAGE = `File too large. Maximum size is ${
+  UPLOAD_MAX_FILE_BYTES / 1024 / 1024
+} MB`;
+
+export function isAttachmentSizeAllowed(file: File): boolean {
+  return file.size <= UPLOAD_MAX_FILE_BYTES;
 }
 
 function generateId(): string {
@@ -104,7 +117,7 @@ export function useAttachments(sessionId: string): UseAttachmentsReturn {
       updateSessionAttachments(sessionId, prev => {
         const taken = new Set(prev.map(a => a.name));
         const additions: Attachment[] = fileArray.map(file => {
-          const valid = isFileAllowed(file.name);
+          const valid = isAttachmentSizeAllowed(file);
           const name = dedupeFilename(file.name, taken);
           taken.add(name);
           return {
@@ -113,7 +126,7 @@ export function useAttachments(sessionId: string): UseAttachmentsReturn {
             name,
             isValid: valid,
             status: (valid ? "pending" : "error") as AttachmentStatus,
-            error: valid ? undefined : "Unsupported file type",
+            error: valid ? undefined : ATTACHMENT_TOO_LARGE_MESSAGE,
           };
         });
         return [...prev, ...additions];
@@ -135,7 +148,7 @@ export function useAttachments(sessionId: string): UseAttachmentsReturn {
       const drafts = fileArray.map(file => ({
         id: generateId(),
         file,
-        isValid: isFileAllowed(file.name),
+        isValid: isAttachmentSizeAllowed(file),
       }));
 
       // Add to the store first — dedup names against the fresh slice and within
@@ -151,7 +164,7 @@ export function useAttachments(sessionId: string): UseAttachmentsReturn {
             name,
             isValid: d.isValid,
             status: (d.isValid ? "pending" : "error") as AttachmentStatus,
-            error: d.isValid ? undefined : "Unsupported file type",
+            error: d.isValid ? undefined : ATTACHMENT_TOO_LARGE_MESSAGE,
           };
         });
         return [...prev, ...additions];

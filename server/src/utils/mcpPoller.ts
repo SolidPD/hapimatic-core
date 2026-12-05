@@ -5,7 +5,11 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { McpStatusUpdate, McpServerStatus } from "@hapi/protocol";
-import { parseMcpList, classifyHostedServers } from "@hapi/protocol";
+import {
+  parseMcpList,
+  classifyHostedServers,
+  fieldMcpServerStatuses,
+} from "@hapi/protocol";
 import {
   rejectionLogger,
   resolveAgentBinary,
@@ -171,7 +175,10 @@ function buildMcpStatus(
   );
   pruneAuthNeedsCache(connectedNames);
 
-  return { servers, disabledServers };
+  // #7011 R15: the field pass ends the pipeline, after the auth-cache override
+  // and the disabled filter, so `statusText` matches the final `status`. The
+  // refresh route answers with these rows before ingest.
+  return { servers: fieldMcpServerStatuses(servers), disabledServers };
 }
 
 let testInstanceLogged = false;

@@ -24,7 +24,7 @@ import {
   type PinSubmissionRequest,
   type PinSubmissionResponse,
 } from "@hapi/protocol";
-import { ApiError, type ApiClient } from "@/api/client";
+import { ApiError, isMissingPin, type ApiClient } from "@/api/client";
 import { resolveNoteMax } from "@/lib/pins/staging";
 import { queryKeys } from "@/lib/query-keys";
 import { patchOpenPinCount, subscribePinChanges } from "@/lib/pinEvents";
@@ -140,14 +140,6 @@ async function fetchPinRecord(
 
 /** Past this many changed pins in one burst, one list fetch is cheaper. */
 export const PIN_CHANGE_FETCH_MAX = 20;
-
-function isMissingPin(error: unknown): boolean {
-  return (
-    error instanceof ApiError &&
-    error.status === 404 &&
-    (error.body ?? "").includes("Pin not found")
-  );
-}
 
 // ── One sync owner per session ──────────────────────────────────────────────
 
@@ -939,8 +931,14 @@ export function pinReopenErrorMessage(error: unknown): string {
     : "The pin could not be reopened";
 }
 
-/** A failed deadline change in the server's words ("This pin is no longer open"). */
-export function pinDeadlineErrorMessage(error: unknown): string {
+/**
+ * A failed deadline change in the server's words ("This pin is no longer open").
+ * `failed` names what failed when the server gave no words (a pin read, #6994).
+ */
+export function pinDeadlineErrorMessage(
+  error: unknown,
+  failed = "The automatic pick could not be changed"
+): string {
   if (error instanceof ApiError) {
     try {
       const body = JSON.parse(error.body ?? "") as { error?: unknown };
@@ -948,11 +946,9 @@ export function pinDeadlineErrorMessage(error: unknown): string {
     } catch {
       // Not JSON: fall through to the status.
     }
-    return `The automatic pick could not be changed (HTTP ${error.status})`;
+    return `${failed} (HTTP ${error.status})`;
   }
-  return error instanceof Error && error.message
-    ? error.message
-    : "The automatic pick could not be changed";
+  return error instanceof Error && error.message ? error.message : failed;
 }
 
 /**

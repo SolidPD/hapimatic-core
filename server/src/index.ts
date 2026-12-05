@@ -83,7 +83,14 @@ import {
   resolveSignInEndingAlertSwitch,
 } from "./notifications/signInDeadlineAlertLoop";
 import { SignInDeadlineAlertService } from "./accounts/signInDeadlineAlertService";
+import { SignInDeathAlertService } from "./accounts/signInDeathAlertService";
+import {
+  createSignInDeathAlertLoop,
+  describeSignInDeathAlertSwitch,
+} from "./notifications/signInDeathAlertLoop";
 import { readNodeAccountHealth } from "./services/accountHealth";
+import { resolveInVmAccountConfigsDir } from "./services/accountLoginService";
+import { readNativeSignInState } from "./services/nativeSignInState";
 import {
   readFolderDeadline,
   readFolderSignInAt,
@@ -117,6 +124,7 @@ import { loadWorkflowReconcileConfig } from "./config/workflowReconcileConfig";
 import { InitiativeEventObserver } from "./sync/initiativeEventObserver";
 import { createPinDeadlineLoop } from "./sync/pinDeadlines";
 import { createPinFollowLoop } from "./sync/pinFollow";
+import { createApiKeyOrganizationPass } from "./services/apiKeyOrganizationPass";
 import { resolvePinsEnabled } from "./config/pinsConfig";
 import {
   enginePinByIdDeps,
@@ -143,9 +151,9 @@ import { loadContextWatermarkConfig } from "./config/contextWatermarkConfig";
 import { seedCompactAtOnce } from "./config/compactAtConfig";
 import { DeferredApplyWatcher } from "./update/deferredApply";
 import {
-  computeStatus,
   launchUpdater,
   resolveLauncherConfig,
+  watcherUpdateAvailable,
 } from "./web/routes/update";
 import { createSuccessorHandoffStep } from "./sync/successorHandoffStep";
 import { ContextResetService, challengePendingOnDisk } from "./contextReset";
@@ -210,12 +218,21 @@ import {
 } from "./metrics/systemHealth";
 import { parseEnvInt } from "./utils/rateLimitCounter";
 import { JobRegistry, SupervisedLoop } from "@hapi/protocol";
+import { isTenantVm } from "@hapi/protocol/tenantMode";
 import { getSettingsFile, readSettingsOrThrow } from "./config/settings";
 import * as transcriptIndexer from "./services/transcriptIndexer";
 import * as throughput from "./throughput";
+import * as recordKeeper from "./recordKeeper";
 import * as cacheKeepalive from "./cacheKeepalive";
 import * as turnMirrorWiring from "./federation/turnMirrorWiring";
-import { JobAlertRouter } from "./systemJobs/jobAlertRouter";
+import {
+  JOB_ALERTS_ENV,
+  JOB_ALERT_CONFIRM_MS_ENV,
+  JobAlertRouter,
+  resolveConfirmFloorMs,
+  resolveJobAlertGate,
+} from "./systemJobs/jobAlertRouter";
+import { readSelfUnit } from "./systemJobs/jobAlertMessage";
 import {
   DaemonJobsReader,
   DaemonJobsMonitor,
@@ -242,7 +259,10 @@ import {
   resolveBillingCategoriesOwner,
 } from "./config/billingCategoriesConfig";
 import { BillableSwitchService } from "./billableSwitch/billableSwitchService";
-import { initServerInstanceKind } from "./services/serverInstanceKind";
+import {
+  getServerInstanceKind,
+  initServerInstanceKind,
+} from "./services/serverInstanceKind";
 import {
   describeBillableTrackingStartup,
   runBillableTrackingStartup,
@@ -341,8 +361,10 @@ let walCheckpointLoop: SupervisedLoop | null = null;
 let cpuSamplerLoop: SupervisedLoop | null = null; // #6156
 let pinDeadlineLoop: SupervisedLoop | null = null; // #6452
 let pinFollowLoop: SupervisedLoop | null = null; // #6456
+let apiKeyOrganizationPass: SupervisedLoop | null = null; // #6790
 let notificationPurgeLoop: SupervisedLoop | null = null; // #4913
 let signInDeadlineAlertLoop: SupervisedLoop | null = null; // #6161
+let signInDeathAlertLoop: SupervisedLoop | null = null; // #6162
 let feedbackSinkLoop: SupervisedLoop | null = null; // #2911
 let notificationService: NotificationService | null = null;
 
@@ -508,26 +530,64 @@ async function main() {
     loadFederationConfig(
       await readSettingsOrThrow(getSettingsFile(config.dataDir))
     )?.nodeId ?? "standalone";
-  // #1963 R6: route stall/death events to ErrorLogger — the durable,
-  // non-Toast producer side Sub-D (#1964) escalates. One sink for all loops.
-  // #1964 (Sub-D): durable non-Toast alert router (push + notify-pm) on
-  // stall/death — the "fail loudly" channel. Augments (does NOT replace) the
-  // ErrorLogger record below; both share the single registry event sink.
-  const jobAlertRouter = new JobAlertRouter({ pushService, errorLogger });
-  jobRegistry.setEventSink(event => {
-    errorLogger.warn(
-      `Supervised loop ${event.name} ${event.status}: ${event.error ?? "no detail"}`,
-      {
-        category: "supervised-loop",
-        context: {
-          job: event.name,
-          node: event.node,
-          status: event.status,
-          lastError: event.error,
-        },
-      }
+  // #1963 R6: every stall and death is written to ErrorLogger. One sink for
+  // all loops. #1964 (Sub-D) + #6245: the job alert router then decides whether
+  // anyone is paged. A stall pages only after it outlasts its confirmation
+  // window, a death at once, and only for a job whose policy row allows it, on
+  // an instance whose gate is on (not a test or dev instance, not a tenant VM).
+  const jobAlertGate = resolveJobAlertGate(process.env, {
+    instanceKind: getServerInstanceKind(),
+    listenPort: config.webappPort,
+    tenantVm: isTenantVm(),
+  });
+  console.log(
+    `[JobAlerts] paging ${jobAlertGate.enabled ? "on" : "off"} (source: ${jobAlertGate.source})`
+  );
+  if (jobAlertGate.ignored !== undefined) {
+    console.warn(
+      `[JobAlerts] ignoring ${JOB_ALERTS_ENV}=${JSON.stringify(jobAlertGate.ignored)} (use 1/true/yes/on or 0/false/no/off)`
     );
-    jobAlertRouter.route(event);
+  }
+  const jobAlertConfirmFloor = resolveConfirmFloorMs(process.env);
+  if (jobAlertConfirmFloor.ignored !== undefined) {
+    console.warn(
+      `[JobAlerts] ignoring ${JOB_ALERT_CONFIRM_MS_ENV}=${JSON.stringify(jobAlertConfirmFloor.ignored)} (use a positive whole number of milliseconds)`
+    );
+  }
+  const jobAlertRouter = new JobAlertRouter({
+    pushService,
+    errorLogger,
+    enabled: jobAlertGate.enabled,
+    minConfirmMs: jobAlertConfirmFloor.ms,
+    self: readSelfUnit(),
+    // The current row of one job: the server's own registry, or the daemon
+    // monitor's cached snapshot (assigned below, before any loop starts).
+    getJob: (name, jobProcess) =>
+      jobProcess === "daemon"
+        ? daemonJobsMonitor.getCached().find(row => row.name === name)
+        : jobRegistry.get(name),
+    // The server's registry is always readable; the daemon's rows are only
+    // as good as the last poll, and a failed poll leaves none.
+    canReadJobs: jobProcess =>
+      jobProcess === "server" || daemonJobsMonitor.hasSnapshot(),
+  });
+  jobRegistry.setEventSink(event => {
+    // A recovery (`ok`) is recorded by the router, with the stall's length.
+    if (event.status === "stalled" || event.status === "dead") {
+      errorLogger.warn(
+        `Supervised loop ${event.name} ${event.status}: ${event.error ?? "no detail"}`,
+        {
+          category: "supervised-loop",
+          context: {
+            job: event.name,
+            node: event.node,
+            status: event.status,
+            lastError: event.error,
+          },
+        }
+      );
+    }
+    jobAlertRouter.route(event, "server");
   });
 
   // #1964 (Sub-D): pull the daemon process's job registry (a co-located separate
@@ -540,19 +600,21 @@ async function main() {
     errorLogger,
   });
   const daemonJobsMonitor = new DaemonJobsMonitor(daemonJobsReader, event => {
-    errorLogger.warn(
-      `Daemon loop ${event.name} ${event.status}: ${event.error ?? "no detail"}`,
-      {
-        category: "supervised-loop",
-        context: {
-          job: event.name,
-          node: event.node,
-          status: event.status,
-          lastError: event.error,
-        },
-      }
-    );
-    jobAlertRouter.route(event);
+    if (event.status === "stalled" || event.status === "dead") {
+      errorLogger.warn(
+        `Daemon loop ${event.name} ${event.status}: ${event.error ?? "no detail"}`,
+        {
+          category: "supervised-loop",
+          context: {
+            job: event.name,
+            node: event.node,
+            status: event.status,
+            lastError: event.error,
+          },
+        }
+      );
+    }
+    jobAlertRouter.route(event, "daemon");
   });
   const daemonJobsPollLoop = new SupervisedLoop({
     name: "daemon-jobs-poll",
@@ -1105,7 +1167,15 @@ async function main() {
   // reuse the SAME instance (its getRaw is a fresh file read, so sharing it is
   // staleness-safe) via `getAccountService: () => usageAccountService` — no
   // post-construction injection from web/server.ts.
-  const usageAccountService = new AccountService(config.dataDir);
+  // #5354 (R10): an ended native sign-in reads unrefreshable, from its own folder
+  // under the same in-VM base the login service writes to.
+  const inVmAccountConfigsDir = resolveInVmAccountConfigsDir({
+    dataDir: config.dataDir,
+  });
+  const usageAccountService = new AccountService(config.dataDir, {
+    readNativeSignInState: record =>
+      readNativeSignInState(record, inVmAccountConfigsDir),
+  });
   const usageService = new UsageService({
     accountService: usageAccountService,
     dataDir: config.dataDir,
@@ -1988,38 +2058,59 @@ async function main() {
       listenPort: config.webappPort,
     });
     console.log(describeSignInEndingAlertSwitch(alertSwitch));
+    // #6162 (R7, M-3): the login-death notifier runs on the same switch.
+    console.log(describeSignInDeathAlertSwitch(alertSwitch));
     const notifier = notificationService;
+    const namespace =
+      parseAccessToken(config.cliApiToken)?.namespace ?? "default";
+    const readLocalEntries = () => {
+      const local = resolveLocalNodeIdentity(federationConfig);
+      return readNodeAccountHealth({
+        accountService: usageAccountService,
+        nicknameStore: usageNicknameStore,
+        usageService,
+        now: Date.now,
+        readFolderDeadline: uuid =>
+          readFolderDeadline(uuid, { dataDir: config.dataDir }),
+        readFolderSignInAt: uuid =>
+          readFolderSignInAt(uuid, { dataDir: config.dataDir }),
+        // #5354 (R9): a native entry's folder deadline feeds the #6161 producer.
+        readNativeSignInState: record =>
+          readNativeSignInState(record, inVmAccountConfigsDir),
+      }).accounts.map(entry => ({
+        entry,
+        nodeId: local.nodeId,
+        nodeLabel: local.nodeLabel,
+      }));
+    };
     const alertService = new SignInDeadlineAlertService({
       store: store.signInDeadlineAlerts,
       notify: input => notifier.notify(input),
-      push: (namespace, payload) =>
-        pushService.sendToNamespace(namespace, payload),
-      namespace: parseAccessToken(config.cliApiToken)?.namespace ?? "default",
+      push: (ns, payload) => pushService.sendToNamespace(ns, payload),
+      namespace,
     });
     signInDeadlineAlertLoop = createSignInDeadlineAlertLoop({
       service: alertService,
-      readEntries: () => {
-        const local = resolveLocalNodeIdentity(federationConfig);
-        return readNodeAccountHealth({
-          accountService: usageAccountService,
-          nicknameStore: usageNicknameStore,
-          usageService,
-          now: Date.now,
-          readFolderDeadline: uuid =>
-            readFolderDeadline(uuid, { dataDir: config.dataDir }),
-          readFolderSignInAt: uuid =>
-            readFolderSignInAt(uuid, { dataDir: config.dataDir }),
-        }).accounts.map(entry => ({
-          entry,
-          nodeId: local.nodeId,
-          nodeLabel: local.nodeLabel,
-        }));
-      },
+      readEntries: readLocalEntries,
       node: jobNodeId,
       registry: jobRegistry,
       enabled: alertSwitch.enabled,
     });
     signInDeadlineAlertLoop.start();
+    const deathService = new SignInDeathAlertService({
+      store: store.signInDeathAlerts,
+      notify: input => notifier.notify(input),
+      push: (ns, payload) => pushService.sendToNamespace(ns, payload),
+      namespace,
+    });
+    signInDeathAlertLoop = createSignInDeathAlertLoop({
+      service: deathService,
+      readEntries: readLocalEntries,
+      node: jobNodeId,
+      registry: jobRegistry,
+      enabled: alertSwitch.enabled,
+    });
+    signInDeathAlertLoop.start();
   }
 
   // WAL checkpoint loop — weekly passive checkpoint
@@ -2094,6 +2185,15 @@ async function main() {
     enabled: resolvePinsEnabled(),
   });
   pinFollowLoop.start();
+  // #6790: once per start, record the organization of Anthropic keys that have
+  // none (first probe ~60 s after listen; stops itself when done).
+  apiKeyOrganizationPass = createApiKeyOrganizationPass({
+    settingsFile,
+    node: jobNodeId,
+    registry: jobRegistry,
+    log: errorLogger,
+  });
+  apiKeyOrganizationPass.start();
   transcriptIndexer.start({ config, jobNodeId, jobRegistry, syncEngine });
   // Issue #6164 (A1): throughput telemetry loops + the routes' summary service.
   throughput.start({
@@ -2106,6 +2206,17 @@ async function main() {
     usageService,
     getNodeRegistry: () => nodeRegistry,
     errorLogger,
+  });
+
+  // Issue #5975: the live record keeper (off unless enabled on this node).
+  recordKeeper.start({
+    config,
+    settings,
+    settingsFile,
+    jobNodeId,
+    jobRegistry,
+    syncEngine,
+    getNodeRegistry: () => nodeRegistry,
   });
 
   // Issue #6169 (C2): prompt-cache keep-alive for sessions idle on a person.
@@ -2188,8 +2299,10 @@ async function main() {
     // wedge the apply. The isBlockingThinking predicate excludes the tui-blocked /
     // rate-limited "perpetual thinking" classes on top of this.
     getActiveSessions: () => syncEngine?.getActiveSessions() ?? [],
+    // #6215 R12: throws on a torn/unreadable marker, so the watcher keeps a
+    // pending deferral and skips that tick; an absent marker still clears it.
     isUpdateAvailable: () =>
-      computeStatus(updaterLauncherConfig.dataDir).updateAvailable,
+      watcherUpdateAvailable(updaterLauncherConfig.dataDir),
     // #3057: the deferral is only created once the update is staged+ready, so the
     // idle-fire is an `--apply-only` (re-verify staged bytes → swap → restart),
     // NOT the combined fetch-and-apply. The watcher owns completion via the durable
@@ -2231,12 +2344,17 @@ async function main() {
     feedbackSinkLoop?.stop();
     notificationPurgeLoop?.stop();
     signInDeadlineAlertLoop?.stop();
+    signInDeathAlertLoop?.stop();
     walCheckpointLoop?.stop();
     cpuSamplerLoop?.stop();
+    daemonJobsPollLoop.stop(); // #6245: was never stopped
+    jobAlertRouter.stop(); // #6245: cancel pending confirmation timers
     pinDeadlineLoop?.stop();
     pinFollowLoop?.stop();
+    apiKeyOrganizationPass?.stop();
     transcriptIndexer.stop();
     throughput.stop(); // issue #6164
+    recordKeeper.stop(); // issue #5975
     telemetryExecutor.stop(); // issue #6516: never waits for the worker's close
     cacheKeepalive.stop(); // issue #6169
     turnMirrorWiring.stopTurnMirrorPull(); // issue #4614

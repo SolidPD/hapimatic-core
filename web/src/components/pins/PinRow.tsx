@@ -19,6 +19,7 @@ import {
   PinDetailsToggle,
   PinIndicator,
   PinKindBadge,
+  PinRowMarker,
   PinTipButton,
   stopRowToggle,
   usePinsContext,
@@ -38,6 +39,8 @@ import {
   useStagedPin,
   useStepTicks,
 } from "@/lib/pins/staging";
+import { usePickOffFailure } from "@/lib/pins/wordsGuard";
+import { PICK_OFF_LINES } from "@/components/pins/PinAnswerControls";
 
 // Mockup v6 :144-169, with the session list's 32px chevron box (the issue
 // names it; the mockup drew 26px). #6555: 32px, because the pin's box adds a
@@ -248,6 +251,12 @@ export const PinRow = memo(function PinRow(props: PinRowProps) {
   const { model, expanded, armed, onToggle, onStar, observe } = props;
   const { pin } = model;
   const isNew = isPinNew(pin);
+  // #6994 (the Pins PM's Q2): a failed turn-off may leave the automatic pick
+  // armed beside the operator's words, or let one be added (round 4, BH1), so
+  // the collapsed row shows it; the expanded pin shows the line itself, with
+  // Retry.
+  const { sessionId } = usePinsContext();
+  const pickFailure = usePickOffFailure(sessionId, pin.key);
   const toggle = useCallback(() => onToggle(pin.key), [onToggle, pin.key]);
   const register = useCallback(
     (element: HTMLDivElement | null) => observe(pin.key, element),
@@ -339,6 +348,12 @@ export const PinRow = memo(function PinRow(props: PinRowProps) {
           ) : (
             <FadeTruncate data-pin-title-text="">{pin.title}</FadeTruncate>
           )}
+          {pickFailure && !expanded ? (
+            <PinRowMarker
+              armed={armed}
+              label={PICK_OFF_LINES[pickFailure.pick].tooltip}
+            />
+          ) : null}
         </div>
         <PinSignals {...signals} stowed={wraps} />
         <span

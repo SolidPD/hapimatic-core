@@ -21,6 +21,13 @@
  *      "assistant", isApiErrorMessage: true, apiErrorStatus: 401 }` entry.
  *   2. SDK launcher — `{ type: "system", subtype: "api_error", error: {
  *      statusCode: 401, ... } }` injected by parseStderrApiError().
+ *   3. (#6162) Claude Code's OAuth-refresh-dead record: a synthetic assistant
+ *      API-error entry with `error: "authentication_failed"` and NO HTTP status
+ *      ("Failed to authenticate: OAuth session expired and could not be
+ *      refreshed"). Shape 1's status/substring test never matched it, so the
+ *      latch never set and the tmux launcher burst-retried a session no respawn
+ *      can heal; `isAuthenticationFailedCarrier` (from ApiErrorDetector) now
+ *      latches it, and every other `authentication_failed` carrier too.
  *
  * Latch semantics: `authErrorObserved()` reports whether an auth-class error
  * has been seen SINCE the last forward-progress signal. A successful result or
@@ -35,6 +42,7 @@
 import type { RawJSONLines } from "../types";
 import { logger } from "@/ui/logger";
 import { isSyntheticAssistantRecord } from "./apiLimitSignal";
+import { isAuthenticationFailedCarrier } from "./apiErrorDetector";
 
 /**
  * Substrings that identify an auth-class API error in message text. Matched
@@ -135,6 +143,16 @@ export class AuthErrorDetector {
  */
 function matchAuthError(message: RawJSONLines): string | null {
   const msg = message as Record<string, unknown>;
+
+  // Shape C (#6162): an `authentication_failed` carrier with or without an HTTP
+  // status, the refresh-death record among them (G1 kept this latch as broad
+  // as it was, so only the R8 error_logs branch narrowed to the death texts).
+  if (isAuthenticationFailedCarrier(message)) {
+    return (
+      extractAssistantText(msg.message) ||
+      "OAuth session expired and could not be refreshed"
+    );
+  }
 
   // Shape A — transcript assistant synthetic error (pty/tmux/local via scanner)
   if (msg.type === "assistant" && msg.isApiErrorMessage === true) {

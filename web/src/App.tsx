@@ -15,6 +15,10 @@ import { useAuthSource } from "@/hooks/useAuthSource";
 import { useServerUrl } from "@/hooks/useServerUrl";
 import { useVersion } from "@/hooks/useVersion";
 import { useSSE } from "@/hooks/useSSE";
+import {
+  PickRestoreFailedToast,
+  usePinsWordsGuard,
+} from "@/components/pins/usePinsWordsGuard";
 import { usePwaRecovery } from "@/hooks/usePwaRecovery";
 import { useSyncingState } from "@/hooks/useSyncingState";
 import { usePushNotifications } from "@/hooks/usePushNotifications";
@@ -466,6 +470,14 @@ export function App() {
     getToken: getSseToken,
   });
 
+  // #6994 (R14, SR1): the one words guard for the whole app, beside useSSE and
+  // fed by its `pin-changed` frames: any words typed on a pin turn its running
+  // automatic pick off, on every session, while the Pins gate is open.
+  usePinsWordsGuard({
+    api,
+    enabled: versionInfo?.pinsEnabled === true && Boolean(token),
+  });
+
   // Issue #2854: bounded full-reload fallback when the SSE stays wedged after
   // an offline→online transition (the primary state-preserving reconnect lives
   // in useSSE). No UI — observes the same online/SSE lifecycle as the banners.
@@ -568,6 +580,7 @@ export function App() {
           rate-limited pop-up for every `notification` SyncEvent. */}
       <NotificationListener />
       <ErrorOutboxDropToastListener />
+      <PickRestoreFailedToast />
       <ReloginLinkListener />
       {/* #2150: a remote spawn that fails or times out after the node accepted it */}
       <RemoteSpawnFailedToastListener />

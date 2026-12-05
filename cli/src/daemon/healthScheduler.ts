@@ -89,6 +89,9 @@ export function createHealthScheduler(
   let mcpPollInProgress = false;
   // Issue #6171: the RAM sampler's inputs, held across maintenance ticks: the
   // server list from the last global poll, a tick count and an in-flight guard.
+  // Issue #7011 (DW-1): the list holds RAW stdio command lines from the poll's
+  // `onCommands` callback (`url` is the command, `mcpServerCommands`' input
+  // shape). It stays in this process: never sent, stored or logged.
   let lastGlobalMcpServers: Array<{ name: string; url: string }> = [];
   let mcpCostTick = 0;
   let mcpCostSampleInProgress = false;
@@ -678,10 +681,18 @@ export function createHealthScheduler(
               try {
                 const status = await pollMcpStatus(undefined, {
                   instanceKind,
+                  // Issue #6171: the RAM sampler names processes from this
+                  // list. #7011 (DW-1): a status row no longer carries a
+                  // command, so the poll hands over the raw command list,
+                  // which never leaves this process.
+                  onCommands: commands => {
+                    lastGlobalMcpServers = commands.map(c => ({
+                      name: c.name,
+                      url: c.command,
+                    }));
+                  },
                 });
                 if (status) {
-                  // Issue #6171: the RAM sampler names processes from this list.
-                  lastGlobalMcpServers = status.servers;
                   await api.updateMcpStatus(status);
                 }
                 recordMcpPollSuccess(MCP_POLL_FAILURE_GLOBAL_KEY);
@@ -781,6 +792,19 @@ export function createHealthScheduler(
         );
       }
 
+      // Issue #5058 (R5): write parked pairs back after the detector (a
+      // quarantined account is skipped) and before the backstop, so the
+      // backstop never presents a consumed token. On every non-tenant daemon,
+      // rotator or not: spawn recovery in any instance can leave a pending
+      // file. Skipped on a test instance inside the method. Never throws.
+      try {
+        await tokenRefreshService.retryPendingWriteBacks();
+      } catch (err) {
+        logger.warn(
+          `[DAEMON RUN] pending write-back pass failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+
       if (ctx.machineRotator) {
         try {
           await tokenRefreshService.refreshIdleIsolatedAccounts();
@@ -835,6 +859,19 @@ export function createHealthScheduler(
     tick: maintenanceTick,
   });
   maintenanceLoop.start(); // Every 60 seconds in production
+  // Issue #5058 (R12): the pending write-back pass once at daemon start. A
+  // holder that ended after OAuth (a crash, a deploy restart) left a pending
+  // file, and this daemon is the first program able to repair it. Not awaited:
+  // with abandoned locks the pass can wait about a minute per account.
+  if (!ctx.tenantVm) {
+    void Promise.resolve()
+      .then(() => tokenRefreshService.retryPendingWriteBacks())
+      .catch(err =>
+        logger.warn(
+          `[DAEMON RUN] pending write-back pass at start failed: ${err instanceof Error ? err.message : String(err)}`
+        )
+      );
+  }
 
   return { maintenanceLoop };
 }

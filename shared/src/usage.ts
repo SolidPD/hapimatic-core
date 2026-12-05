@@ -191,8 +191,9 @@ export type Utilization = z.infer<typeof UtilizationSchema>;
  *                   shared chain or sign-in, an unanswered holder, no provenance,
  *                   or a marker-only pair after its one rotation), a sibling-
  *                   instance binding, or a degraded view. The skip's cause is
- *                   logged by the daemon only; #6162 owns the time limit on this
- *                   status and any carrying of that cause to the display.
+ *                   logged by the daemon only. (#6162) The time limit is
+ *                   `classifyRefreshingState` (`refreshingState.ts`): past
+ *                   `REFRESHING_GRACE_MS` after expiry a copy reads `overdue`.
  *  - `rate_limited` — (#2608) the upstream returned HTTP 429 and a bounded,
  *                   Retry-After-aware retry did not clear within the sampler
  *                   budget. Transient and retriable (distinct from `error`); the

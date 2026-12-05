@@ -509,6 +509,32 @@ export class ApiError extends Error {
 }
 
 /**
+ * A pin read answered that the pin's node holds no such pin (`getSessionPin`).
+ * Any other 404 says nothing about the pin: the hub found no node for its
+ * session, the session's own node no longer has it ("Session not found"), or
+ * the Pins gate is closed.
+ */
+export function isMissingPin(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 404 &&
+    (error.body ?? "").includes("Pin not found")
+  );
+}
+
+/**
+ * #6994 (PR-A2, step4-F1): `PIN_DEADLINE_WRITER_PARAM=PIN_DEADLINE_WORDS_GUARD_WRITER`
+ * from `@hapi/protocol`, copied because this module is in the main bundle,
+ * which leaves the Zod modules out; client.test.ts keeps them equal.
+ */
+export const PIN_DEADLINE_WORDS_GUARD_QUERY = "writer=words-guard";
+/**
+ * #6994 (PR-A3, step4-F2): `PIN_DEADLINE_WRITER_PARAM=PIN_DEADLINE_WORDS_GUARD_OFF_WRITER`,
+ * copied the same way; client.test.ts keeps them equal.
+ */
+export const PIN_DEADLINE_WORDS_GUARD_OFF_QUERY = "writer=words-guard-off";
+
+/**
  * Issue #6170: the context breakdown read, as `getSessionContextBreakdown`
  * returns it. `code` is the server's or the CLI's machine code (see the method).
  */
@@ -2095,13 +2121,23 @@ export class ApiClient {
   }
 
   // Issue #4349: in-VM sign-in on a tenant VM. `start` creates an empty per-account config dir
-  // and returns the command to run in a terminal on the VM (the user then types /login);
-  // `complete` registers the account from the identity the binary writes — `not_signed_in`
-  // (HTTP 202) until it appears. No token is ever sent or returned.
-  async startInVmAccountLogin(): Promise<InVmLoginStartResponse> {
+  // and returns the sign-in page of Claude Code running there; the user signs in on that page
+  // and pastes its code (M-SIGNIN: no user is sent to a terminal; the answer's command is for
+  // operators and support). `complete` registers the account from the identity the binary
+  // writes, `not_signed_in` (HTTP 202) until it appears. No token is ever sent or returned.
+  // #5354: with an `accountUuid` it signs that native account in again, in its own folder
+  // (404 when it is not one here).
+  async startInVmAccountLogin(
+    opts: { accountUuid?: string } = {}
+  ): Promise<InVmLoginStartResponse> {
     return await this.request<InVmLoginStartResponse>(
       "/api/accounts/native-login/start",
-      { method: "POST", body: JSON.stringify({}) }
+      {
+        method: "POST",
+        body: JSON.stringify(
+          opts.accountUuid ? { accountUuid: opts.accountUuid } : {}
+        ),
+      }
     );
   }
 
@@ -2683,14 +2719,29 @@ export class ApiClient {
    * the server's `code` and message in the `ApiError` body: 400 a time under a
    * minute or over a year away, 403 an agent caller, 409 a closed pin or one
    * with no pick, 501 a node built before #6452.
+   *
+   * #6994 (PR-A2, step4-F1; PR-A3, step4-F2): `wordsGuard` marks the words
+   * guard's own writes: its restore ({@link PIN_DEADLINE_WORDS_GUARD_QUERY}),
+   * which the hub counts in their own bucket, and its off
+   * ({@link PIN_DEADLINE_WORDS_GUARD_OFF_QUERY}), which it lets through
+   * uncounted and refuses unless the body is `{ off: true }`. Every other
+   * caller (the deadline dialog, a dismissal's Undo, the Submit dialog) leaves
+   * it off and stays in the shared pin-write bucket.
    */
   async setSessionPinDeadline(
     sessionId: string,
     key: string,
-    body: PinDeadlineRequest
+    body: PinDeadlineRequest,
+    opts: { wordsGuard?: "off" | "restore" } = {}
   ): Promise<PinMutationResponse> {
+    const query =
+      opts.wordsGuard === "off"
+        ? `?${PIN_DEADLINE_WORDS_GUARD_OFF_QUERY}`
+        : opts.wordsGuard === "restore"
+          ? `?${PIN_DEADLINE_WORDS_GUARD_QUERY}`
+          : "";
     return await this.request<PinMutationResponse>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/pins/${encodeURIComponent(key)}/deadline`,
+      `/api/sessions/${encodeURIComponent(sessionId)}/pins/${encodeURIComponent(key)}/deadline${query}`,
       { method: "PUT", body: JSON.stringify(body) },
       0,
       undefined,
@@ -2717,7 +2768,9 @@ export class ApiClient {
       0,
       undefined,
       ApiClient.DEFAULT_TIMEOUT_MS,
-      { expectedStatuses: [400, 409, 413, 501] }
+      // #6994 (R13): 426 is the hub refusing a request without `pinsClient`
+      // (a pending Submit an older copy saved), never an API fault.
+      { expectedStatuses: [400, 409, 413, 426, 501] }
     );
   }
 

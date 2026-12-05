@@ -30,6 +30,20 @@
  * launcher: on the SDK launcher the converter carries `apiErrorCode` but not
  * `isApiErrorMessage`, so Branch 1 never sees these records there.
  *
+ * OAuth-refresh-dead branch (#6162 R8), after the spend-limit branch and before
+ * Branch 1: Claude Code's synthetic record for an `OAuthRefreshDeadError`
+ * (`error: "authentication_failed"`, text such as "Failed to authenticate:
+ * OAuth session expired and could not be refreshed", no HTTP status) is
+ * reported once per session and once per record uuid as `phase: "exhausted"`,
+ * `errorType: "authentication_error"` (the server's notify-only class), with
+ * `context.oauthRefreshDead: true` and the bound account's uuid. The record is
+ * matched by its text (OAUTH_REFRESH_DEAD_TEXTS), never by the
+ * `authentication_failed` value alone, which every 401/403 carrier has (G1);
+ * any other auth-failure carrier stays with Branch 1, one row per record. It
+ * runs on every launcher: on the SDK launcher the converter carries the
+ * frame's flag as `sdkApiErrorMessage` and its `error` as `apiErrorType`,
+ * never as `isApiErrorMessage`.
+ *
  * Single-session contract: each instance lives for the lifetime of one session
  * scanner. Launchers with a crash-restart loop (claudeRemoteLauncher) MUST call
  * reset() between attempts to clear rate-limit state so a recycled session does
@@ -49,7 +63,10 @@ import {
   type ApiLimitClass,
   type ApiLimitSignal,
 } from "@hapi/protocol/apiErrorClasses";
-import { extractApiLimitSignal } from "./apiLimitSignal";
+import {
+  extractApiLimitSignal,
+  isSyntheticAssistantRecord,
+} from "./apiLimitSignal";
 
 /** Max length for the report `message` and the `context.innerText` field. */
 const MAX_MESSAGE_LENGTH = 500;
@@ -57,6 +74,76 @@ const MAX_MESSAGE_LENGTH = 500;
 const RETRY_REPORT_WINDOW_MS = 60_000;
 /** Bound on the spend-limit uuid de-dup set (#4936). */
 const SPEND_LIMIT_DEDUP_CAP = 64;
+
+/**
+ * Claude Code's `error` value on every 401/403 API-error carrier (#6162 G1).
+ * Claude Code 2.1.321 sets it for a refresh death, a plain "API Error: 401",
+ * a transient "Authentication error", an invalid API key and a revoked token,
+ * so on its own it never marks a refresh death.
+ */
+export const AUTHENTICATION_FAILED_ERROR = "authentication_failed";
+/**
+ * The texts Claude Code 2.1.321 writes when an OAuth refresh dies (its
+ * refresh-failure branch, read from the binary's text, #6162 G1): the expired
+ * login and the login past its time limit, each in its long and its short
+ * wording. A carrier is a refresh death only when its text starts with one.
+ */
+export const OAUTH_REFRESH_DEAD_TEXTS: readonly string[] = [
+  "Failed to authenticate: OAuth session expired",
+  "Failed to authenticate: this login reached its time limit",
+  "Login expired · Please run /login",
+  "Login reached its time limit · Please run /login",
+];
+
+/**
+ * True for an assistant API-error carrier: `isApiErrorMessage` (transcript
+ * launchers), `sdkApiErrorMessage` (the SDK converter) or a `<synthetic>`
+ * model record. The gate keeps a real model turn that quotes an error out.
+ */
+function isApiErrorCarrier(message: RawJSONLines): boolean {
+  const msg = message as Record<string, unknown>;
+  if (msg.type !== "assistant") return false;
+  return (
+    msg.isApiErrorMessage === true ||
+    msg.sdkApiErrorMessage === true ||
+    isSyntheticAssistantRecord(message)
+  );
+}
+
+/**
+ * True for Claude Code's OAuth-refresh-dead record (#6162 R8; G1 narrowed it):
+ * an API-error carrier whose text starts with one of OAUTH_REFRESH_DEAD_TEXTS.
+ * The `authentication_failed` value alone is not enough, because Claude Code
+ * puts it on every 401/403 carrier, and treating those as deaths both
+ * mislabels their row and, through the once-per-session rule, hides the real
+ * death row that follows them in the same session.
+ */
+export function isOAuthRefreshDeadRecord(message: RawJSONLines): boolean {
+  if (!isApiErrorCarrier(message)) return false;
+  const inner = (message as Record<string, unknown>).message as
+    | Record<string, unknown>
+    | undefined;
+  const text = firstTextBlock(inner)?.trimStart();
+  if (text === undefined) return false;
+  return OAUTH_REFRESH_DEAD_TEXTS.some(prefix => text.startsWith(prefix));
+}
+
+/**
+ * True for any API-error carrier whose `error` / `apiErrorType` is
+ * `authentication_failed` (any 401/403), and for a refresh-death record.
+ * AuthErrorDetector's Shape C latch reads this, so an auth-class record of
+ * any kind still stops the burst retry; the R8 error_logs branch reads only
+ * isOAuthRefreshDeadRecord.
+ */
+export function isAuthenticationFailedCarrier(message: RawJSONLines): boolean {
+  if (!isApiErrorCarrier(message)) return false;
+  const msg = message as Record<string, unknown>;
+  return (
+    msg.error === AUTHENTICATION_FAILED_ERROR ||
+    msg.apiErrorType === AUTHENTICATION_FAILED_ERROR ||
+    isOAuthRefreshDeadRecord(message)
+  );
+}
 
 /**
  * Exact substrings identifying the Claude-Code-authored connection-drop /
@@ -91,11 +178,25 @@ export class ApiErrorDetector {
   private readonly lastRetryReportAt = new Map<string, number>();
   /** Record uuids already reported as a spend limit (#4936; bounded, FIFO). */
   private readonly reportedSpendLimitUuids = new Set<string>();
+  /** Sessions whose OAuth-refresh death is already reported (#6162). */
+  private readonly reportedOAuthDeadSessions = new Set<string>();
+  /** Record uuids already reported as an OAuth-refresh death (bounded, FIFO). */
+  private readonly reportedOAuthDeadUuids = new Set<string>();
   /** Injectable clock — defaults to Date.now(); tests inject a fixed clock. */
   private readonly getNow: () => number;
+  /** The session's bound account (#6162), named in the OAuth-death row. */
+  private readonly accountUuid: string | null;
 
-  constructor(opts?: { getNow?: () => number }) {
+  /**
+   * `accountUuid` defaults to the daemon-set `HAPI_ACCOUNT_UUID` (what
+   * `readBoundAccountUuid` reads), so the util imports no account module.
+   */
+  constructor(opts?: { getNow?: () => number; accountUuid?: string | null }) {
     this.getNow = opts?.getNow ?? (() => Date.now());
+    this.accountUuid =
+      opts?.accountUuid !== undefined
+        ? opts.accountUuid
+        : process.env.HAPI_ACCOUNT_UUID || null;
   }
 
   /**
@@ -106,6 +207,9 @@ export class ApiErrorDetector {
   reset(): void {
     this.lastRetryReportAt.clear();
     this.reportedSpendLimitUuids.clear();
+    // A new attempt may die again and report once more; the same record
+    // (by uuid) never reports twice, so the uuid set is kept.
+    this.reportedOAuthDeadSessions.clear();
   }
 
   /**
@@ -143,6 +247,13 @@ export class ApiErrorDetector {
       }
     }
 
+    // OAuth-refresh-dead branch (#6162 R8): before Branch 1, so the record is
+    // reported once, with its account, and never also as a plain exhaustion.
+    if (isOAuthRefreshDeadRecord(message)) {
+      this.reportOAuthRefreshDead(msg, sessionId);
+      return;
+    }
+
     if (msg.type === "assistant" && msg.isApiErrorMessage === true) {
       this.reportExhausted(msg, sessionId);
       return;
@@ -174,7 +285,8 @@ export class ApiErrorDetector {
   private reportExhausted(
     msg: Record<string, unknown>,
     sessionId: string,
-    forcedErrorType?: string
+    forcedErrorType?: string,
+    extraContext?: Record<string, unknown>
   ): void {
     const rawErrorType = typeof msg.error === "string" ? msg.error : undefined;
     const apiErrorStatus =
@@ -218,7 +330,37 @@ export class ApiErrorDetector {
         requestId,
         model,
         innerText: innerText?.slice(0, MAX_MESSAGE_LENGTH),
+        ...extraContext,
       }),
+    });
+  }
+
+  /**
+   * OAuth-refresh-dead branch (#6162 R8): once per session and once per record
+   * uuid (one session can switch launcher modes and see one record in two
+   * forms), as Branch 1's exhausted row with the `authentication_error` class,
+   * `oauthRefreshDead: true` and the bound account. The server names the node
+   * (`cliErrorNodeStamp`). The context stays well under the route's cap.
+   */
+  private reportOAuthRefreshDead(
+    msg: Record<string, unknown>,
+    sessionId: string
+  ): void {
+    if (this.reportedOAuthDeadSessions.has(sessionId)) return;
+    const uuid = typeof msg.uuid === "string" ? msg.uuid : undefined;
+    if (uuid !== undefined) {
+      if (this.reportedOAuthDeadUuids.has(uuid)) return;
+      if (this.reportedOAuthDeadUuids.size >= SPEND_LIMIT_DEDUP_CAP) {
+        const oldest = this.reportedOAuthDeadUuids.values().next().value;
+        if (oldest !== undefined) this.reportedOAuthDeadUuids.delete(oldest);
+      }
+      this.reportedOAuthDeadUuids.add(uuid);
+    }
+    this.reportedOAuthDeadSessions.add(sessionId);
+    this.reportExhausted(msg, sessionId, "authentication_error", {
+      detectorBranch: "reportOAuthRefreshDead",
+      oauthRefreshDead: true,
+      accountUuid: this.accountUuid ?? undefined,
     });
   }
 

@@ -7,6 +7,7 @@ import type { FederationDeps } from "./shared";
 import { checkCallerNamespace, checkFederationToken } from "./shared";
 import type { TrackingReceiverDeps } from "./billableTrackingReceivers";
 import { logAndJson } from "../routeErrorHelper";
+import type { ArchiveOutcome } from "../../../sync/sessionLifecycleOps";
 import { archiveResponseBody } from "../pinRouteHelpers";
 import { spawnForPeer } from "./peerSpawn";
 import {
@@ -25,9 +26,9 @@ import {
 } from "@hapi/protocol";
 import { cataloged } from "../../../capabilities/cataloged";
 import {
-  isFileTypeAllowed,
   generateStoredFilename,
-  getExtension,
+  isSafeUploadFilename,
+  uploadServeHeaders,
   verifyWrittenFile,
   logUploadAudit,
   MAX_FILE_SIZE,
@@ -106,6 +107,8 @@ export function createSessionLifecycleRoutes(
         return c.json({ error: "Session is inactive" }, 409);
       }
 
+      // #5655: what an archive of a folder-gone session did, for the hub to relay.
+      let outcome: ArchiveOutcome | undefined;
       try {
         // #1603: federation peer-archive is a TERMINAL archive — reap window B.
         // #2245 [2245-4]: ALSO pass preserveForReconnect so window A is tagged
@@ -113,7 +116,7 @@ export function createSessionLifecycleRoutes(
         // Without it, a cross-node archive left window A untagged, so the #2245
         // recovery guard could not recognize it and this node's daemon restart
         // would resurrect the archived session.
-        await engine.archiveSession(sessionId, {
+        outcome = await engine.archiveSession(sessionId, {
           reapRemoteWindow: true,
           preserveForReconnect: true,
         });
@@ -133,7 +136,12 @@ export function createSessionLifecycleRoutes(
       }
       // #6454: the open pins the session asked, for the hub to relay.
       return c.json(
-        archiveResponseBody(engine.pins, sessionId, deps.pinsEnabled === true)
+        archiveResponseBody(
+          engine.pins,
+          sessionId,
+          deps.pinsEnabled === true,
+          outcome
+        )
       );
     }
   );
@@ -695,13 +703,8 @@ export function createSessionLifecycleRoutes(
         );
       }
 
-      // Validate file type (same allowlist as main upload route)
-      if (!isFileTypeAllowed(file.type, file.name)) {
-        return c.json(
-          { success: false, error: `File type not allowed: ${file.type}` },
-          400
-        );
-      }
+      // Issue #6497 (U1a): no type check, as on the main upload route. Any
+      // file type is accepted; the stored name and the serving rule keep it safe.
 
       // Read file content
       const arrayBuffer = await file.arrayBuffer();
@@ -847,13 +850,7 @@ export function createSessionLifecycleRoutes(
       }
 
       const filename = c.req.param("filename");
-      if (
-        !filename ||
-        filename.includes("/") ||
-        filename.includes("\\") ||
-        filename.includes("..") ||
-        filename.includes("\0")
-      ) {
+      if (!isSafeUploadFilename(filename)) {
         return c.json({ error: "Invalid filename" }, 400);
       }
 
@@ -867,46 +864,13 @@ export function createSessionLifecycleRoutes(
       }
 
       const data = await readFile(filePath);
-      const ext = getExtension(filename);
 
-      const INLINE_SAFE_EXTENSIONS = new Set([
-        ".jpg",
-        ".jpeg",
-        ".png",
-        ".gif",
-        ".webp",
-        ".heic",
-        ".heif",
-        ".pdf",
-      ]);
-      const EXTENSION_TO_MIME: Record<string, string> = {
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".png": "image/png",
-        ".gif": "image/gif",
-        ".webp": "image/webp",
-        ".heic": "image/heic",
-        ".heif": "image/heif",
-        ".pdf": "application/pdf",
-      };
-
-      const isInlineSafe = INLINE_SAFE_EXTENSIONS.has(ext);
-      const mimeType = isInlineSafe
-        ? (EXTENSION_TO_MIME[ext] ?? "application/octet-stream")
-        : "application/octet-stream";
-
-      const headers: Record<string, string> = {
-        "Content-Type": mimeType,
-        "Content-Length": String(data.length),
-        "Cache-Control": "private, max-age=3600, immutable",
-        "X-Content-Type-Options": "nosniff",
-      };
-      if (!isInlineSafe) {
-        headers["Content-Disposition"] =
-          `attachment; filename="${encodeURIComponent(filename)}"`;
-      }
-
-      return new Response(data, { headers });
+      // #6497 (R3): the one serving rule shared with the local route and the
+      // hub proxy: only images and PDFs inline, everything else a download with
+      // a sandbox CSP.
+      return new Response(data, {
+        headers: uploadServeHeaders(filename, data.length),
+      });
     }
   );
 
@@ -974,14 +938,7 @@ export function createSessionLifecycleRoutes(
       const { rm } = await import("node:fs/promises");
       let deleted = 0;
       for (const filename of filenames) {
-        if (
-          typeof filename !== "string" ||
-          !filename ||
-          filename.includes("/") ||
-          filename.includes("\\") ||
-          filename.includes("..") ||
-          filename.includes("\0")
-        ) {
+        if (typeof filename !== "string" || !isSafeUploadFilename(filename)) {
           return c.json({ error: "Invalid filename" }, 400);
         }
         await rm(join(cwd, "UserFileUploads", filename), { force: true });

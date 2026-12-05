@@ -149,10 +149,27 @@ export const HarnessDetectionStateSchema = z
     last_checked_at: z.number().nullable(),
     last_error: z.string().nullable(),
     last_error_at: z.number().nullable(),
+    // #6549: epoch ms of the last SUCCESSFUL installed / latest reading
+    // (`last_checked_at` stays the time of the last attempt). Optional because
+    // an older peer's payload lacks them once #6552 reads states over
+    // federation.
+    installed_checked_at: z.number().nullable().optional(),
+    latest_checked_at: z.number().nullable().optional(),
   })
   .passthrough();
 
 export type HarnessDetectionState = z.infer<typeof HarnessDetectionStateSchema>;
+
+/**
+ * Freshness bounds for a harness reading (#6549). The server's status read
+ * re-detects an installed version older than `HARNESS_INSTALLED_MAX_AGE_MS`
+ * and re-fetches a latest version older than `HARNESS_LATEST_MAX_AGE_MS`;
+ * `server/src/harness/freshnessBounds.ts` re-exports both, and the web harness
+ * update card reads them to decide when to show the reading ages, so the
+ * numbers live in one place.
+ */
+export const HARNESS_INSTALLED_MAX_AGE_MS = 60 * 60_000;
+export const HARNESS_LATEST_MAX_AGE_MS = 15 * 60_000;
 
 // ─── Registry ────────────────────────────────────────────────
 

@@ -44,6 +44,7 @@ import {
   type TrackingRegistration,
 } from "../billableSwitch/trackingStart";
 import { clampAliveTime } from "./aliveTime";
+import { isHubArchiveHeld } from "./archiveHold";
 import { EventPublisher } from "./eventPublisher";
 import { buildSessionRecord } from "./sessionRecord";
 import { extractTodoWriteTodosFromMessageContent, TodosSchema } from "./todos";
@@ -187,6 +188,12 @@ export class SessionCache {
   private readonly firstInactiveAt: Map<string, number> = new Map();
   private static readonly FORCE_KILL_THRESHOLD_MS = 300_000; // 5 minutes
   private onForceKill?: (sessionId: string) => void;
+  /**
+   * Issue #6121: called for each heartbeat this cache holds because the
+   * session's stored metadata carries the hub's archive mark; the engine
+   * re-sends the kill (rate-limited).
+   */
+  private onHeldArchivedHeartbeat?: (sessionId: string) => void;
 
   /**
    * Issue #6264: a gap this long between `expireInactive` ticks (three 5 s tick
@@ -252,12 +259,14 @@ export class SessionCache {
     private readonly publisher: EventPublisher,
     options?: {
       onForceKill?: (sessionId: string) => void;
+      onHeldArchivedHeartbeat?: (sessionId: string) => void;
       onStallReset?: (gapMs: number, inactiveSessions: number) => void;
       billableTracker?: BillableIntervalTracker;
       billableWrites?: IntervalWriteService;
     }
   ) {
     this.onForceKill = options?.onForceKill;
+    this.onHeldArchivedHeartbeat = options?.onHeldArchivedHeartbeat;
     this.onStallReset = options?.onStallReset;
     this.billableTracker = options?.billableTracker;
     this.billableWrites = options?.billableWrites;
@@ -400,6 +409,15 @@ export class SessionCache {
 
   isOrphaned(sessionId: string): boolean {
     return this.orphanedSessions.has(sessionId);
+  }
+
+  /**
+   * Issue #5655: drop the orphan mark of a session whose working folder exists
+   * again, so the inactivity watchdog covers it again (and the #1443 delete
+   * gates read its active state again). Touches nothing else.
+   */
+  clearOrphaned(sessionId: string): void {
+    this.orphanedSessions.delete(sessionId);
   }
 
   /**
@@ -1071,6 +1089,23 @@ export class SessionCache {
     const session =
       this.sessions.get(payload.sid) ?? this.refreshSession(payload.sid);
     if (!session) return NO_ALIVE_EDGES;
+
+    // Issue #6121 (R2): the hub archived this session (its stored metadata
+    // carries the hub's archive mark), so a heartbeat comes from a wrapper the
+    // archive meant to stop. Keep the record archived (no active, no activeAt,
+    // no edge) and ask the engine to send the kill again. The mark is read
+    // from the stored row, so this holds after a hub restart, when the #678
+    // guard above is empty.
+    if (isHubArchiveHeld(session.metadata)) {
+      try {
+        this.onHeldArchivedHeartbeat?.(payload.sid);
+      } catch (error) {
+        console.warn(
+          `[SessionCache] #6121 held heartbeat callback threw for session ${payload.sid}: ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+      return NO_ALIVE_EDGES;
+    }
 
     const wasActive = session.active;
     const wasThinking = session.thinking;

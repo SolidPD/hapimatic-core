@@ -29,7 +29,8 @@
 // stronger than #3784's (R3):
 //  (a) every node holding a live binding answered the probe with a fingerprint
 //      (remote-only: with its layouts too; an older receiver's lone
-//      fingerprint does not cover it, F3);
+//      fingerprint does not cover it, F3; nor does a holder with a chain
+//      source it could not read, or one that does not say, S1);
 //  (b) no answering node's fingerprint, in any folder layout or its host login
 //      chain, equals this node's (copy-collision);
 //  (c) no answering node reports a sign-in deadline within 60 s of this node's,
@@ -47,7 +48,10 @@ import {
   accountConfigDirFor,
   readIsolatedCredentials,
 } from "@/accounts/accountConfigDir";
-import { refreshTokenFingerprint } from "@/accounts/machineRotator";
+import {
+  type MachineRotatorRole,
+  refreshTokenFingerprint,
+} from "@/accounts/machineRotator";
 
 /** A sign-in marker's comparable facts: its fingerprint and time, never a token. */
 export interface SignInMarkerFacts {
@@ -74,6 +78,13 @@ export interface RemoteChainNodeFacts {
    * every fingerprint it gives. Absent ⇒ false.
    */
   olderReceiver?: boolean;
+  /**
+   * #6997 PR 2 (S1): true when the node reported a chain source that exists but
+   * that it could not read (a corrupt folder layout, an unreadable host login or
+   * sign-in marker), or did not say whether it could (a receiver before PR 2).
+   * Such a node's (b) and (c) facts may be missing a chain. Absent ⇒ false.
+   */
+  unreadable?: boolean;
 }
 
 /** Refresh-token chain fingerprints held by OTHER federation nodes for an
@@ -127,6 +138,46 @@ export type RemoteBindingMode = "mixed" | "remote-only";
 
 /** Issue #6997 (R3(c)): two sign-in deadlines this close are one sign-in. */
 export const SAME_SIGN_IN_TOLERANCE_MS = 60_000;
+
+/**
+ * Issue #6997 PR 2 (simplify-8): a REMOTE-ONLY account the backstop could not
+ * prove (`unknown`) is probed again after this long, not on every 60 s pass,
+ * while its token and its holder nodes stay the same. Each probe mints a JWT
+ * and fans out to every node that is not offline; an expired, unprovable
+ * account would repeat that every pass. Skipping it costs only a stale stored
+ * token on this node (no session here uses it), and a new token or a changed
+ * holder set probes at once.
+ */
+export const REMOTE_ONLY_UNKNOWN_REPROBE_MS = 15 * 60 * 1000;
+
+/** Issue #6997 PR 2 (simplify-8): what a held `unknown` verdict was taken for. */
+export function remoteOnlyProbeKey(
+  expiresAt: number,
+  holderNodeIds: ReadonlySet<string>
+): string {
+  return `${expiresAt}|${[...holderNodeIds].sort().join(",")}`;
+}
+
+/**
+ * Issue #6997: the daemon's startup line for the switch. PR 2 turned it on by
+ * default, so the ON line names what an operator will see: a proven mixed
+ * account restarts this node's idle bound sessions when it rotates. Review L2:
+ * with the idle backstop itself off nothing rotates, and the line says so. The
+ * backstop runs only on the machine rotator (`role.rotator`: HAPI_IDLE_REFRESH
+ * on, not a worktree or test instance) and never on a tenant VM (closer review).
+ */
+export function crossNodeRotationStartupLine(
+  enabled: boolean,
+  role: Pick<MachineRotatorRole, "rotator">,
+  tenantVm: boolean
+): string {
+  if (!enabled) {
+    return "[IDLE_REFRESH] cross-node independent-chain rotation: off (mixed + remote-only, #6997); the kill switch HAPI_IDLE_ROTATE_REMOTE_INDEPENDENT is set";
+  }
+  return role.rotator && !tenantVm
+    ? "[IDLE_REFRESH] cross-node independent-chain rotation: on (mixed + remote-only, #6997); a proven mixed account restarts this node's idle bound sessions when it rotates (a visible restart); kill switch HAPI_IDLE_ROTATE_REMOTE_INDEPENDENT=0"
+    : "[IDLE_REFRESH] cross-node independent-chain rotation: on (mixed + remote-only, #6997), but the idle backstop is not running, so nothing rotates";
+}
 
 /**
  * Issue #6997: what the backstop knows that the remote probe does not. Every
@@ -299,8 +350,14 @@ export async function assessChainIndependenceDetailed(
     }
     // F3 (#6997): on the remote-only path a holder must also report its other
     // layouts and sign-in facts, which an older receiver does not, so (b) and
-    // (c) cannot be checked against it. The mixed path keeps #3784's rule (R2).
-    if (context.mode === "remote-only" && facts.olderReceiver === true) {
+    // (c) cannot be checked against it. S1 (#6997 PR 2): the same holds for a
+    // holder whose chain source exists but could not be read, or that did not
+    // say whether it could (a PR 1 receiver). The mixed path keeps #3784's rule
+    // (R2).
+    if (
+      context.mode === "remote-only" &&
+      (facts.olderReceiver === true || facts.unreadable === true)
+    ) {
       return { verdict: "unknown", cause: "holder-uncovered" };
     }
   }
@@ -372,6 +429,7 @@ interface AggregatorEntry {
   deadlineAt?: unknown;
   layouts?: unknown;
   markers?: unknown;
+  unreadable?: unknown;
 }
 
 function fingerprintOrNull(value: unknown): string | null {
@@ -416,12 +474,15 @@ function nodeFactsFromEntry(e: AggregatorEntry): RemoteChainNodeFacts {
   // F3 (#6997): a fingerprint with no layout behind it comes from a receiver
   // without PR 1, which compared none of its other layouts or sign-in facts.
   const olderReceiver = fingerprints.size > 0 && layoutCount === 0;
+  // S1 (#6997 PR 2): only an explicit `false` says every source was read.
+  const unreadable = e.unreadable !== false;
   return {
     fingerprints: [...fingerprints],
     deadlineAt: topDeadline,
     deadlines: [...deadlines],
     markers,
     ...(olderReceiver ? { olderReceiver: true } : {}),
+    ...(unreadable ? { unreadable: true } : {}),
   };
 }
 

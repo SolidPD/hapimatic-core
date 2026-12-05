@@ -32,7 +32,13 @@ import {
   toLastValidation,
   validateApiKeyById,
   type FetchLike,
+  type ProbeResult,
 } from "../../services/apiKeyValidation";
+import {
+  carryIntoReplacement,
+  redactOrganization,
+  withOrganizationReport,
+} from "../../services/apiKeyOrganization";
 import type { AccountService } from "../../services/accountService";
 import {
   computeApiKeyBudget,
@@ -97,6 +103,8 @@ export { maskApiKey };
  * secret-bearing field to StoredApiKey cannot accidentally surface it here.
  */
 export function toRedactedApiKey(entry: StoredApiKey): RedactedApiKey {
+  // #6790: the organization view, re-checked and built field by field.
+  const org = redactOrganization(entry);
   return {
     id: entry.id,
     provider: entry.provider,
@@ -147,6 +155,7 @@ export function toRedactedApiKey(entry: StoredApiKey): RedactedApiKey {
           },
         }
       : {}),
+    ...(org ? { organization: org } : {}),
   };
 }
 
@@ -930,10 +939,8 @@ export function createApiKeysRoutes(
       }
 
       // D-1 A: probe first; only a `valid` key is stored. Neither refusal writes.
-      let validated: Pick<
-        StoredApiKey,
-        "status" | "lastValidatedAt" | "lastValidation"
-      > = {};
+      // #6790: `probed` keeps the probe's organization report for the write.
+      let probed: ProbeResult | null = null;
       if (parsed.data.validate) {
         const probe = await probeProvider(provider, key, {
           fetchImpl: opts.fetchImpl,
@@ -962,12 +969,20 @@ export function createApiKeysRoutes(
             424
           );
         }
-        validated = {
-          status: "valid",
-          lastValidatedAt: new Date().toISOString(),
-          lastValidation: toLastValidation(probe),
-        };
+        probed = probe;
       }
+      // #6790: one clock for every time this add writes.
+      const nowIso = new Date(now()).toISOString();
+      const validated: Pick<
+        StoredApiKey,
+        "status" | "lastValidatedAt" | "lastValidation"
+      > = probed
+        ? {
+            status: "valid",
+            lastValidatedAt: nowIso,
+            lastValidation: toLastValidation(probed),
+          }
+        : {};
 
       const id = randomUUID();
       const boundUuid = mint ? uuidV5(`google:${id}`) : accountUuid;
@@ -980,7 +995,7 @@ export function createApiKeysRoutes(
         ...(boundUuid ? { accountUuid: boundUuid } : {}),
         ...(label ? { label } : {}),
         key,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
         // B4 (#1957): persist the conversational-registration descriptor when the
         // (secure entry card's) request carries one. Non-secret provider config.
         ...(descriptor ? { descriptor } : {}),
@@ -989,7 +1004,16 @@ export function createApiKeysRoutes(
         ...(share ? { shareAcrossNodes: true } : {}),
       };
 
-      const outcome: { duplicate: boolean } = { duplicate: false };
+      // #6790 R7: `stored` is the entry as written (after the carry and the
+      // organization merge), and is what the 201 answers.
+      const outcome: { duplicate: boolean; stored: StoredApiKey | null } = {
+        duplicate: false,
+        stored: null,
+      };
+      const place = (base: StoredApiKey): StoredApiKey =>
+        (outcome.stored = probed
+          ? withOrganizationReport(base, probed, nowIso)
+          : base);
       try {
         await updateSettings(settingsFile, fresh => {
           const existing = fresh.apiKeys ?? [];
@@ -1002,7 +1026,7 @@ export function createApiKeysRoutes(
           }
           let apiKeys: StoredApiKey[];
           if (mode === "append" || mint) {
-            apiKeys = [...existing, entry];
+            apiKeys = [...existing, place(entry)];
           } else {
             // Upsert by (provider, accountUuid ?? null) (#3808): replace EXACTLY
             // ONE match in place — the one already holding this key, else the
@@ -1022,9 +1046,13 @@ export function createApiKeysRoutes(
             const target =
               matches.find(({ e }) => e.key.trim() === key.trim()) ??
               matches[0];
+            // #6790 R6: the replaced entry's organization state is carried.
+            const written = place(
+              target ? carryIntoReplacement(target.e, entry, nowIso) : entry
+            );
             apiKeys = target
-              ? existing.map((e, i) => (i === target.i ? entry : e))
-              : [...existing, entry];
+              ? existing.map((e, i) => (i === target.i ? written : e))
+              : [...existing, written];
           }
           const next: Settings = { ...fresh, apiKeys };
           // OpenRouter write-through (R9/KD-3).
@@ -1037,6 +1065,9 @@ export function createApiKeysRoutes(
         throw error;
       }
       if (outcome.duplicate) return c.json(duplicateBody, 409);
+      // Never answer the pre-write object (#6790 R7).
+      const stored = outcome.stored;
+      if (!stored) return c.json({ error: "Failed to store the key" }, 500);
 
       if (mint && accountService && boundUuid) {
         // The record is exactly the importer's shape (providerAccountImport.ts):
@@ -1113,7 +1144,7 @@ export function createApiKeysRoutes(
         }
         if (monogram) syncAccountIdentity(id, boundUuid, { monogram });
       }
-      return c.json(withCredit(entry), 201);
+      return c.json(withCredit(stored), 201);
     }
   );
 

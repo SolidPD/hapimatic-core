@@ -170,6 +170,11 @@ export const ClaudeAccountInfoSchema = z
     planLabel: z.string().optional(),
     /** Email address from OAuth account (stored in ~/.claude.json) */
     email: z.string().optional(),
+    /**
+     * #5354 (R6, D6): "native" for an account signed in inside its VM, which
+     * carries no plan or tier. A plain string, never a closed enum (#5420).
+     */
+    authKind: z.string().optional(),
   })
   .passthrough();
 
@@ -3206,6 +3211,64 @@ export const ApiKeyLastValidationSchema = z.object({
 });
 export type ApiKeyLastValidation = z.infer<typeof ApiKeyLastValidationSchema>;
 
+/** #6790: an Anthropic organization or workspace ID exactly as the provider's
+ *  `anthropic-organization-id` / `anthropic-workspace-id` response header
+ *  reports it: 1 to 128 visible ASCII characters, with no space, no comma and
+ *  no control character (a repeated header joins as `"a, b"` and is refused).
+ *  Opaque: never parsed (no UUID check). Non-secret, but never logged and never
+ *  written to an error report. */
+export const ApiKeyOrganizationIdSchema = z
+  .string()
+  .regex(/^[\x21-\x2B\x2D-\x7E]{1,128}$/);
+
+/** #6790: the organization Anthropic last reported for a key, with the time of
+ *  that answer (`confirmedAt`, ISO 8601). Written only from an accepted header;
+ *  an answer without one never erases or changes it. Deleting the key deletes
+ *  it (Sub-Issue D, #6792, keeps its own per-organization state). */
+export const ApiKeyOrganizationSchema = z.object({
+  id: ApiKeyOrganizationIdSchema,
+  workspaceId: ApiKeyOrganizationIdSchema.optional(),
+  confirmedAt: z.string(),
+});
+export type ApiKeyOrganization = z.infer<typeof ApiKeyOrganizationSchema>;
+
+/** #6790: the key now reports an organization other than its baseline (its
+ *  stored organization, or that of the key it replaced). Its presence is the
+ *  mismatch signal. An unresolved change keeps its FIRST `previousId`; a later
+ *  report equal to `previousId` removes it. Nothing else in #6790 clears it:
+ *  accepting a deliberate move is Sub-Issue D's write (it deletes this field by
+ *  key id inside `updateSettings`). `previousId` never leaves the node. */
+export const ApiKeyOrganizationChangeSchema = z.object({
+  previousId: ApiKeyOrganizationIdSchema,
+  changedAt: z.string(),
+});
+export type ApiKeyOrganizationChange = z.infer<
+  typeof ApiKeyOrganizationChangeSchema
+>;
+
+/** #6790: the organization of the key a default (upsert) add replaced, kept as
+ *  the new key's baseline until its first report. Never leaves the node. */
+export const ApiKeyReplacedOrganizationSchema = z.object({
+  id: ApiKeyOrganizationIdSchema,
+  replacedAt: z.string(),
+});
+export type ApiKeyReplacedOrganization = z.infer<
+  typeof ApiKeyReplacedOrganizationSchema
+>;
+
+/** #6790: the organization view a client sees, built field by field.
+ *  `mismatchSince` is the stored change's `changedAt`; `previousId` and the
+ *  replaced key's organization stay on the node. */
+export const RedactedApiKeyOrganizationSchema = z.object({
+  id: ApiKeyOrganizationIdSchema,
+  workspaceId: ApiKeyOrganizationIdSchema.optional(),
+  confirmedAt: z.string(),
+  mismatchSince: z.string().optional(),
+});
+export type RedactedApiKeyOrganization = z.infer<
+  typeof RedactedApiKeyOrganizationSchema
+>;
+
 /** The largest dollar amount a key budget or top-up accepts. */
 export const API_KEY_BUDGET_MAX_USD = 1_000_000;
 
@@ -3306,6 +3369,20 @@ export const StoredApiKeySchema = z
      *  balance is too low" answer (ISO 8601). Superseded by any later metered
      *  spend, budget edit or top-up. */
     outOfCreditAt: z.string().optional(),
+    /** #6790: the organization Anthropic reports for this key (non-secret,
+     *  never logged). These three fields are `.optional().catch(undefined)`: a
+     *  malformed stored value (a hand edit) reads as absent and never takes the
+     *  key out of any read path, and no writer ever writes `null`. Deleting the
+     *  key deletes all three. */
+    organization: ApiKeyOrganizationSchema.optional().catch(undefined),
+    /** #6790: the mismatch signal (see {@link ApiKeyOrganizationChangeSchema}).
+     *  Node-local: never in a redacted view except as `mismatchSince`. */
+    organizationChange:
+      ApiKeyOrganizationChangeSchema.optional().catch(undefined),
+    /** #6790: the replaced key's organization, the baseline until this key's
+     *  first report (node-local). */
+    replacedKeyOrganization:
+      ApiKeyReplacedOrganizationSchema.optional().catch(undefined),
   })
   .passthrough();
 export type StoredApiKey = z.infer<typeof StoredApiKeySchema>;
@@ -3361,6 +3438,10 @@ export const RedactedApiKeySchema = z.object({
    *  client shows "No estimate", never "No budget" or $0. Set only on a key with
    *  `budget` or `budgetRecurrence`. */
   creditUnavailable: z.boolean().optional(),
+  /** #6790: the organization Anthropic reports for the key, and
+   *  `mismatchSince` when it differs from the key's baseline. Absent until the
+   *  key's first accepted report. Non-secret, never logged. */
+  organization: RedactedApiKeyOrganizationSchema.optional(),
 });
 export type RedactedApiKey = z.infer<typeof RedactedApiKeySchema>;
 

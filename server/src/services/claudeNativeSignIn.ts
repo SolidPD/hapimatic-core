@@ -489,12 +489,27 @@ export type NativeSignInStartResult =
 export type StartClaudeNativeSignIn = (opts: {
   claudePath: string;
   configDir: string;
+  /**
+   * #5354 (P4): pre-fill this email on the sign-in page (`claude auth login --email`), for a
+   * re-sign of an existing account. Passed as ONE argv element; no shell is involved.
+   */
+  email?: string;
   env?: NodeJS.ProcessEnv;
   urlTimeoutMs?: number;
   maxLifetimeMs?: number;
   killGraceMs?: number;
   submitWaitMs?: number;
 }) => Promise<NativeSignInStartResult>;
+
+/**
+ * #5354: the login's argv. A re-sign adds `--email=<email>` as one element, so an
+ * email never splits into a second option.
+ */
+export function nativeSignInArgs(email?: string): string[] {
+  const args = ["auth", "login", "--claudeai"];
+  if (email) args.push(`--email=${email}`);
+  return args;
+}
 
 /**
  * Spawns the login and resolves once its authorize URL is known. `cwd` is the
@@ -506,7 +521,7 @@ export const startClaudeNativeSignIn: StartClaudeNativeSignIn = opts => {
   return new Promise(resolve => {
     let child: ChildProcessWithoutNullStreams;
     try {
-      child = spawn(opts.claudePath, ["auth", "login", "--claudeai"], {
+      child = spawn(opts.claudePath, nativeSignInArgs(opts.email), {
         cwd: opts.configDir,
         env: buildNativeSignInEnv(opts.configDir, opts.claudePath, opts.env),
         stdio: ["pipe", "pipe", "pipe"],

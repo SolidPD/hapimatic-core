@@ -27,6 +27,7 @@ import {
   useOnboardingState,
 } from "@/hooks/useOnboardingState";
 import { useAppContext } from "@/lib/app-context";
+import { RELOGIN_DIALOG_EVENT } from "@/components/AccountUsage/ReloginDeepLink";
 import { OnboardingGuide, useGuideTarget } from "./OnboardingGuide";
 import {
   buildOnboardingSteps,
@@ -72,14 +73,16 @@ export function OnboardingHost() {
   const { state, resume, restart, goToStep } = actions;
   const pathname = useLocation({ select: location => location.pathname });
   const hasDrawerParam = useLocation({
-    select: location =>
-      (location.search as { drawer?: unknown } | undefined)?.drawer !==
-      undefined,
+    select: location => {
+      const s = location.search as Record<string, unknown> | undefined;
+      return s?.drawer !== undefined || s?.relogin !== undefined; // #5354 OOS-8
+    },
   });
   const navigate = useNavigate();
 
   const [open, setOpen] = useState(false);
   const [backupPromptOpen, setBackupPromptOpen] = useState(false);
+  const [reloginOpen, setReloginOpen] = useState(false);
   const [closedOnThisVisit, setClosedOnThisVisit] = useState(false);
   const openRef = useRef(false);
 
@@ -100,11 +103,15 @@ export function OnboardingHost() {
   useEffect(() => {
     const onBackupOpen = () => setBackupPromptOpen(true);
     const onBackupClose = () => setBackupPromptOpen(false);
+    const onRelogin = (e: Event) =>
+      setReloginOpen((e as CustomEvent).detail === true); // #5354 OOS-8
     window.addEventListener(BACKUP_PROMPT_OPEN_EVENT, onBackupOpen);
     window.addEventListener(BACKUP_PROMPT_CLOSE_EVENT, onBackupClose);
+    window.addEventListener(RELOGIN_DIALOG_EVENT, onRelogin);
     return () => {
       window.removeEventListener(BACKUP_PROMPT_OPEN_EVENT, onBackupOpen);
       window.removeEventListener(BACKUP_PROMPT_CLOSE_EVENT, onBackupClose);
+      window.removeEventListener(RELOGIN_DIALOG_EVENT, onRelogin);
     };
   }, []);
 
@@ -153,7 +160,7 @@ export function OnboardingHost() {
     pathname,
     stepRoute: onboardingStepRoute(flow?.step),
     hasDrawerParam,
-    backupPromptOpen,
+    backupPromptOpen: backupPromptOpen || reloginOpen, // OOS-8: the link's dialog holds it
     closedOnThisVisit,
   });
 

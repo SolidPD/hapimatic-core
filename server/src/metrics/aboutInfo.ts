@@ -15,6 +15,8 @@
  */
 import * as os from "node:os";
 import * as fs from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import {
   HarnessInfoSchema,
   type AboutInfo,
@@ -27,49 +29,98 @@ import {
   type BinaryLookupDeps,
 } from "@hapi/protocol/agentBinary";
 import { getProcessClaudePath } from "../federation/capabilityDetector";
+import {
+  readBinaryIdentity,
+  type BinaryIdentity,
+} from "../harness/binaryIdentity";
+import {
+  INSTALLED_MAX_AGE_MS,
+  RETRY_AFTER_FAILURE_MS,
+} from "../harness/freshnessBounds";
+
+const execFileAsync = promisify(execFile);
 
 // Single-sourced from the schema enum so the gatherer can never emit a flavor
 // the schema would reject. Mirrors `KNOWN_AGENTS`
 // (`cli/src/utils/agentCapabilities.ts`) / `AgentFlavor` (`shared/src/modes.ts`).
 const HARNESS_FLAVORS = HarnessInfoSchema.shape.flavor.options;
+type HarnessFlavor = (typeof HARNESS_FLAVORS)[number];
 
-// Bounds for the two external-command probes. There is NO in-repo precedent for
-// a spawn timeout (`getDiskUsage` has none), but `await new Response(...).text()`
-// alone can hang on a wedged CLI — so both probes use Bun.spawn's native timeout.
-// 3000ms captures node-launched CLIs whose cold start runs ~2.2s (measured:
-// `opencode --version` on a Pi 5 → 2.24s), and matches the tailscale bound so
-// the endpoint's concurrent-probe worst case stays ~3s (probes run in parallel
-// and the result is cached for the process lifetime — only the first call pays).
+// Bounds for the two external-command probes. 3000ms captures node-launched
+// CLIs whose cold start runs ~2.2s (measured: `opencode --version` on a Pi 5 →
+// 2.24s), and matches the tailscale bound so the endpoint's concurrent-probe
+// worst case stays ~3s (probes run in parallel, and a version is cached per
+// binary identity, so an unchanged binary is never probed twice inside its
+// bound).
 const HARNESS_VERSION_TIMEOUT_MS = 3000;
 const TAILSCALE_TIMEOUT_MS = 3000;
 
-// Harness versions are stable for a process's lifetime (like
-// `detectAgentCapabilities()`'s cache). B2 polls `/api/about`, so caching avoids
-// re-spawning up to 4 `--version` subprocesses per request (expert-review D2 —
-// upgraded from optional to recommended).
-let cachedHarnesses: HarnessInfo[] | null = null;
+/**
+ * Harness versions are cached PER BINARY IDENTITY (#6549, R6), not for the
+ * process lifetime: B2 polls `/api/about`, so an unchanged binary must not be
+ * re-probed (up to 4 `--version` subprocesses per request), but an update
+ * outside the page must show on the next call without a server restart. One
+ * memo per flavor:
+ *   - reused while the resolved binary's identity (`binaryIdentity.ts`) equals
+ *     `identityKey` and the attempt is inside its window: `INSTALLED_MAX_AGE_MS`
+ *     after a good probe, `RETRY_AFTER_FAILURE_MS` after a failed one (the
+ *     window keys on `ok`, never on whether a version is kept);
+ *   - a changed identity is re-probed on the next call;
+ *   - a failed probe of an unchanged identity keeps the last good version.
+ */
+interface HarnessVersionMemo {
+  identityKey: string;
+  version: string | null;
+  ok: boolean;
+  attemptAt: number;
+}
+
+/** Attempt key of a resolved binary whose identity cannot be read (a failed
+ *  attempt); a real key is a JSON array, so this never equals one. */
+const NO_IDENTITY = "no-identity";
+
+const harnessMemo = new Map<HarnessFlavor, HarnessVersionMemo>();
+/** Probes in flight, keyed by flavor + identity key, so concurrent calls share
+ *  one probe per flavor and identity. */
+const harnessInFlight = new Map<string, Promise<string | null>>();
+/** Flavors whose current failure episode already logged its warn. */
+const harnessFailureWarned = new Set<HarnessFlavor>();
 
 /** Runs `<absolute binary path> --version`; null on failure or timeout. */
 type HarnessVersionRunner = (binaryPath: string) => Promise<string | null>;
+type HarnessIdentityReader = (path: string) => BinaryIdentity | null;
 
 /** Injected probe inputs (tests only); undefined → the real host. */
 let harnessLookupDeps: BinaryLookupDeps | undefined;
 let runHarnessVersion: HarnessVersionRunner = detectHarnessVersion;
+let readHarnessIdentity: HarnessIdentityReader = p => readBinaryIdentity(p);
+let harnessNow: () => number = () => Date.now();
+
+function clearHarnessCache(): void {
+  harnessMemo.clear();
+  harnessInFlight.clear();
+  harnessFailureWarned.clear();
+}
 
 /**
- * Test seam (#5216): resolve harnesses against injected inputs and record the
- * version probe instead of spawning, so no test executes a host binary. `null`
- * restores the real probe. Clears the cache.
+ * Test seam (#5216, #6549): resolve harnesses against injected inputs, read
+ * their identity and record the version probe instead of spawning or statting,
+ * so no test executes or stats a host binary. `null` restores the real probe.
+ * Clears the cache.
  */
 export function _setHarnessProbeForTests(
   probe: {
     lookupDeps?: BinaryLookupDeps;
     runVersion?: HarnessVersionRunner;
+    readIdentity?: HarnessIdentityReader;
+    now?: () => number;
   } | null
 ): void {
   harnessLookupDeps = probe?.lookupDeps;
   runHarnessVersion = probe?.runVersion ?? detectHarnessVersion;
-  cachedHarnesses = null;
+  readHarnessIdentity = probe?.readIdentity ?? (p => readBinaryIdentity(p));
+  harnessNow = probe?.now ?? (() => Date.now());
+  clearHarnessCache();
 }
 
 /**
@@ -106,25 +157,27 @@ function getDeviceModel(): string | null {
 }
 
 /**
- * Detect a single harness's version via a bounded `<path> --version` spawn of
+ * Detect a single harness's version via a bounded `<path> --version` run of
  * the RESOLVED absolute path (#5216: a bare name would miss a binary found off
  * PATH). Captures the raw first non-empty stdout line (the four CLIs format
  * `--version` differently — capturing raw is robust; do NOT over-parse). `null`
  * on spawn failure or timeout (R7 / OR-2).
+ *
+ * #6549: `execFile` with SIGKILL at the timeout, so every probe settles at its
+ * timeout. The earlier `Bun.spawn` + `new Response(stdout).text()` read stayed
+ * pending while a grandchild of the tool held stdout (measured), even after
+ * the direct child exited. The killed tool's own children are not reaped (they
+ * survive as orphans); that is accepted, nothing waits on them.
  */
 async function detectHarnessVersion(
   binaryPath: string
 ): Promise<string | null> {
   try {
-    const proc = Bun.spawn([binaryPath, "--version"], {
-      stdout: "pipe",
-      stderr: "ignore",
+    const { stdout } = await execFileAsync(binaryPath, ["--version"], {
       timeout: HARNESS_VERSION_TIMEOUT_MS,
       killSignal: "SIGKILL",
     });
-    const output = await new Response(proc.stdout).text();
-    await proc.exited;
-    const firstLine = output
+    const firstLine = String(stdout)
       .split("\n")
       .map(l => l.trim())
       .find(l => l.length > 0);
@@ -134,6 +187,88 @@ async function detectHarnessVersion(
   }
 }
 
+/** One probe per flavor and identity at a time (concurrent callers share it). */
+function probeVersion(
+  flavor: HarnessFlavor,
+  identityKey: string,
+  path: string
+): Promise<string | null> {
+  const key = `${flavor}\u0000${identityKey}`;
+  const existing = harnessInFlight.get(key);
+  if (existing) return existing;
+  const run = runHarnessVersion(path)
+    .catch(() => null)
+    .finally(() => {
+      if (harnessInFlight.get(key) === run) harnessInFlight.delete(key);
+    });
+  harnessInFlight.set(key, run);
+  return run;
+}
+
+/** One warn per flavor per failure episode (#6549 R6). */
+function warnProbeFailure(flavor: HarnessFlavor, kept: string | null): void {
+  if (harnessFailureWarned.has(flavor)) return;
+  harnessFailureWarned.add(flavor);
+  console.warn(
+    `[about] ${flavor} --version probe failed; ${
+      kept === null ? "no version kept" : `keeping ${kept}`
+    }; retrying after ${RETRY_AFTER_FAILURE_MS / 60_000} min`
+  );
+}
+
+/** The version of one resolved, available flavor, through the memo. */
+async function harnessVersion(
+  flavor: HarnessFlavor,
+  path: string
+): Promise<string | null> {
+  const now = harnessNow();
+  const identityKey = readHarnessIdentity(path)?.key ?? NO_IDENTITY;
+  const memo = harnessMemo.get(flavor);
+  if (
+    memo &&
+    memo.identityKey === identityKey &&
+    now - memo.attemptAt <
+      (memo.ok ? INSTALLED_MAX_AGE_MS : RETRY_AFTER_FAILURE_MS)
+  ) {
+    return memo.version;
+  }
+  if (identityKey === NO_IDENTITY) {
+    // An unreadable identity is a failed attempt, held for the retry window;
+    // there is no identity to vouch for a kept version.
+    harnessMemo.set(flavor, {
+      identityKey,
+      version: null,
+      ok: false,
+      attemptAt: now,
+    });
+    warnProbeFailure(flavor, null);
+    return null;
+  }
+  const version = await probeVersion(flavor, identityKey, path);
+  const afterKey = readHarnessIdentity(path)?.key ?? NO_IDENTITY;
+  if (afterKey !== identityKey) {
+    // The binary changed during the probe: memoize nothing; the next call
+    // probes the new identity.
+    return version;
+  }
+  const attemptAt = harnessNow();
+  if (version !== null) {
+    harnessMemo.set(flavor, { identityKey, version, ok: true, attemptAt });
+    harnessFailureWarned.delete(flavor);
+    return version;
+  }
+  // A failed probe of an unchanged binary keeps its last good version.
+  const kept = memo && memo.identityKey === identityKey ? memo.version : null;
+  harnessMemo.set(flavor, {
+    identityKey,
+    version: kept,
+    ok: false,
+    attemptAt,
+  });
+  warnProbeFailure(flavor, kept);
+  return kept;
+}
+
 /**
  * Enumerate the launchable harnesses (agent flavors) with availability +
  * detected version. Availability comes from the shared resolver the launcher
@@ -141,26 +276,26 @@ async function detectHarnessVersion(
  * with the node's federation `claudePath` for claude as the federation
  * detector passes it, so the About page agrees with what this node
  * advertises. A version probe runs only for an available flavor, through its
- * resolved path. All flavors are probed concurrently. Cached for the process
- * lifetime.
+ * resolved path, and only when that binary's identity changed or its memo
+ * expired (#6549). All flavors are handled concurrently.
  */
 async function gatherHarnesses(): Promise<HarnessInfo[]> {
-  if (cachedHarnesses) return cachedHarnesses;
-  const harnesses = await Promise.all(
+  return Promise.all(
     HARNESS_FLAVORS.map(async (flavor): Promise<HarnessInfo> => {
       const resolution = resolveAgentBinary(flavor, {
         ...harnessLookupDeps,
         configuredPath: flavor === "claude" ? getProcessClaudePath() : null,
         onRejected: rejectionLogger(flavor, message => console.warn(message)),
       });
-      const version = resolution
-        ? await runHarnessVersion(resolution.path)
-        : null;
-      return { flavor, available: resolution !== null, version };
+      if (!resolution) {
+        harnessMemo.delete(flavor);
+        harnessFailureWarned.delete(flavor);
+        return { flavor, available: false, version: null };
+      }
+      const version = await harnessVersion(flavor, resolution.path);
+      return { flavor, available: true, version };
     })
   );
-  cachedHarnesses = harnesses;
-  return harnesses;
 }
 
 /**
@@ -254,9 +389,10 @@ export async function gatherAboutInfo(opts?: {
 }
 
 /**
- * Reset the harness cache. Exported for tests only — runtime callers never need
- * it (harness availability/versions are stable across the process lifetime).
+ * Reset the harness cache (the per-identity memo and the in-flight probes).
+ * Exported for tests only — runtime callers never need it: a changed binary is
+ * re-probed through its identity (#6549).
  */
 export function _resetHarnessCache(): void {
-  cachedHarnesses = null;
+  clearHarnessCache();
 }

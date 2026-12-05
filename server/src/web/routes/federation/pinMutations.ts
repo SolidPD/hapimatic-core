@@ -572,7 +572,7 @@ export function createPinMutationRoutes(deps: FederationDeps): Hono<WebAppEnv> {
         domain: "session-introspection",
         surface: "rest",
         description:
-          "Move, stop, or restart a pin's automatic pick on the node that owns the session. Peer-incoming; the hub proxies here for a remote-owned session.",
+          "Move, stop, or restart a pin's automatic pick, or keep it off, also on a closed pin or one with none yet, on the owning node. Peer-incoming; the hub proxies here for a remote session.",
         whenToUse:
           "When changing the automatic pick of a pin whose session lives on a remote federation node.",
         invocation: {

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useRef, useSyncExternalStore } from "react";
 import { useAppContext } from "@/lib/app-context";
-import { isFileAllowed } from "@/lib/allowed-file-types";
 import { useToast } from "@/components/Toast";
 import { MAX_NOTES_ATTACHMENTS, type NotesAttachment } from "@hapi/protocol";
 import {
@@ -11,7 +10,11 @@ import {
   getAttachmentsSnapshot,
   updateSessionAttachments,
 } from "@/lib/attachment-store";
-import { dedupeFilename } from "@/hooks/useAttachments";
+import {
+  ATTACHMENT_TOO_LARGE_MESSAGE,
+  dedupeFilename,
+  isAttachmentSizeAllowed,
+} from "@/hooks/useAttachments";
 
 /**
  * Notes attachment hook (issue #1075) — the persisted sibling of
@@ -109,7 +112,7 @@ export function useNotesAttachments(
         if (taken.length === 0) return prev;
         const names = new Set(prev.map(a => a.name));
         const additions: Attachment[] = taken.map(file => {
-          const valid = isFileAllowed(file.name);
+          const valid = isAttachmentSizeAllowed(file);
           const name = dedupeFilename(file.name, names);
           names.add(name);
           return {
@@ -118,7 +121,7 @@ export function useNotesAttachments(
             name,
             isValid: valid,
             status: (valid ? "pending" : "error") as AttachmentStatus,
-            error: valid ? undefined : "Unsupported file type",
+            error: valid ? undefined : ATTACHMENT_TOO_LARGE_MESSAGE,
           };
         });
         return [...prev, ...additions];
@@ -141,7 +144,7 @@ export function useNotesAttachments(
       const drafts = accepted.map(file => ({
         id: generateId(),
         file,
-        isValid: isFileAllowed(file.name),
+        isValid: isAttachmentSizeAllowed(file),
       }));
 
       updateSessionAttachments(key, prev => {
@@ -155,7 +158,7 @@ export function useNotesAttachments(
             name,
             isValid: d.isValid,
             status: (d.isValid ? "pending" : "error") as AttachmentStatus,
-            error: d.isValid ? undefined : "Unsupported file type",
+            error: d.isValid ? undefined : ATTACHMENT_TOO_LARGE_MESSAGE,
           };
         });
         return [...prev, ...additions];

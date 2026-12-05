@@ -18,16 +18,95 @@ import {
 import type { OwnershipResult } from "@/tmux/windowOwnership";
 import { logger } from "@/ui/logger";
 import { existsSync, readFileSync } from "node:fs";
-import { cleanupGhostWindows } from "./tmuxSpawnAdapter";
+import { cleanupGhostWindows, setArchiveTag } from "./tmuxSpawnAdapter";
 
 let recoveryService: RecoveryService | null = null;
 
-interface ServerSession {
+export interface ServerSession {
   id: string;
   tag: string;
   metadata?: {
     name?: string;
+    /** #6121: read with `hubArchivedAt` as the hub's archive mark. */
+    lifecycleState?: string;
+    hubArchivedAt?: number;
   };
+}
+
+/**
+ * #6121: the hub's archive-mark key. Keep in step with HUB_ARCHIVED_AT_KEY in
+ * server/src/sync/archiveHold.ts (the cli package does not import server code).
+ */
+const HUB_ARCHIVED_AT_KEY = "hubArchivedAt";
+
+/**
+ * #6121 (R6): the tags of sessions whose server record carries the hub's
+ * archive mark (`lifecycleState "archived"` with a numeric `hubArchivedAt`,
+ * the hub's own held rule). Keyed on `hubArchivedAt`, never on `archivedBy`,
+ * which the wrapper's exit write overwrites with "cli".
+ */
+export function hubArchivedSessionTags(
+  sessionsMap: Map<string, ServerSession>
+): Set<string> {
+  const tags = new Set<string>();
+  for (const session of sessionsMap.values()) {
+    const metadata = session.metadata as Record<string, unknown> | undefined;
+    if (
+      metadata?.lifecycleState === "archived" &&
+      typeof metadata[HUB_ARCHIVED_AT_KEY] === "number"
+    ) {
+      tags.add(session.tag);
+    }
+  }
+  return tags;
+}
+
+/**
+ * #2245 / #4218 / #6121: keep the archived partition of the restart
+ * auto-reconnect offline. A held-back session (its window read faulted) is
+ * only set offline, as before. A session whose server record carries the hub's
+ * archive mark gets `@hapi_archive` on its window, best-effort (so the #2683
+ * reaper keeps the idle window), and its own log line. Every other one is an
+ * archive-tagged window and logs the #2245 line. Exported for tests.
+ */
+export async function keepArchivedSessionsOffline(
+  archived: PersistedSession[],
+  opts: {
+    heldBack: ReadonlySet<string>;
+    hubArchived: ReadonlySet<string>;
+    updateStatus: (hapiSessionId: string) => Promise<unknown>;
+    tagWindow?: (
+      hapiSessionId: string
+    ) => Promise<{ success: boolean; message?: string }>;
+    log?: (line: string) => void;
+  }
+): Promise<void> {
+  const tagWindow = opts.tagWindow ?? setArchiveTag;
+  const log = opts.log ?? ((line: string) => logger.info(line));
+  for (const session of archived) {
+    const id = session.hapiSessionId;
+    if (opts.heldBack.has(id)) {
+      // #4218: a faulted window read; preserved as before.
+    } else if (opts.hubArchived.has(id)) {
+      let tagged = "tag write failed";
+      try {
+        const result = await tagWindow(id);
+        tagged = result.success
+          ? "tagged @hapi_archive"
+          : `tag not written (${result.message ?? "no reason given"})`;
+      } catch (error) {
+        tagged = `tag write threw (${error instanceof Error ? error.message : String(error)})`;
+      }
+      log(
+        `[RecoveryIntegration] #6121 server record carries the hub archive mark; NOT killing/reconnecting ${id}; ${tagged}; keeping offline`
+      );
+    } else {
+      log(
+        `[RecoveryIntegration] #2245 belt-and-braces skip: window "${session.tmuxWindow}" is archive-tagged (@hapi_archive) — NOT killing/reconnecting ${id}; keeping archived (offline)`
+      );
+    }
+    await opts.updateStatus(id);
+  }
 }
 
 /**
@@ -334,18 +413,19 @@ async function autoReconnectZombieSessions(
     tmux,
     sessions
   );
+  // #6121 (R6): a session whose server record carries the hub's archive mark
+  // is kept offline too, even when its window is untagged (a folder-gone
+  // archive never tags it, and a tag write can fail).
+  const hubArchived = hubArchivedSessionTags(sessionsMap);
   const { toReconnect, archived } = partitionArchivedSessions(
     sessions,
-    new Set([...archivedIds, ...heldBack])
+    new Set([...archivedIds, ...heldBack, ...hubArchived])
   );
-  for (const session of archived) {
-    if (!heldBack.has(session.hapiSessionId)) {
-      logger.info(
-        `[RecoveryIntegration] #2245 belt-and-braces skip: window "${session.tmuxWindow}" is archive-tagged (@hapi_archive) — NOT killing/reconnecting ${session.hapiSessionId}; keeping archived (offline)`
-      );
-    }
-    await store.updateStatus(session.hapiSessionId, "offline");
-  }
+  await keepArchivedSessionsOffline(archived, {
+    heldBack,
+    hubArchived,
+    updateStatus: id => store.updateStatus(id, "offline"),
+  });
 
   if (toReconnect.length === 0) return;
 

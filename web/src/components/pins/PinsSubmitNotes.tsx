@@ -3,19 +3,26 @@
  * #6768: the Submit dialog's Not sent rows, and the words they keep. Out of
  * `PinsSubmitDialog.tsx` so it stays under the `max-lines` guard (#2077).
  */
-import type { CSSProperties } from "react";
-import { MessageCircleQuestion, X } from "lucide-react";
+import type { CSSProperties, ReactNode } from "react";
+import { MessageCircleQuestion, StickyNote, X } from "lucide-react";
 import type { PinSubmissionResult } from "@hapi/protocol";
 import { HoverTooltipButton } from "@/components/ui/tooltip";
 import { FadeTruncate } from "@/components/session/FadeTruncate";
 import {
   PIN_ACTION_CLASS,
   PIN_ACTION_STYLE,
+  PinActionButton,
+  PinActionRow,
 } from "@/components/pins/PinAnswerControls";
+import { ACTION_COLLAPSE_RANK } from "@/lib/pins/actionRowFit";
 import type { HeldStaged } from "@/lib/pins/submission";
-import { useStagedPin } from "@/lib/pins/staging";
+import { unsentWords, useStagedPin } from "@/lib/pins/staging";
 import { overLimitReason } from "@/lib/pins/textLimit";
-import { keepsStaged } from "./pinsSubmitRecovery";
+import {
+  draftFitsQuestion,
+  keepsStaged,
+  type HeldAct,
+} from "./pinsSubmitRecovery";
 import { CopyWords } from "./PinSentAnswers";
 
 const ICON: CSSProperties = { width: "12px", height: "12px" };
@@ -24,6 +31,9 @@ export const HELD_TEXT = "your note is empty";
 /** #6969 (E1): why a pin was left for the next Submit. */
 export const MESSAGE_FULL_TEXT =
   "too long to go with the others; it goes in your next Submit";
+/** #6994 (R2): why Submit held a pin whose answer would settle it. */
+export const WORDS_UNSENT_TEXT =
+  "you typed words on this pin that are not part of your answer";
 
 /**
  * #6969 (R-4): why a long note waits when the session's list could not be read,
@@ -46,6 +56,8 @@ export function heldReasonText(row: HeldStaged): string {
       return overLimitReason(row.over, row.limit, "answer");
     case "message_full":
       return MESSAGE_FULL_TEXT;
+    case "words_unsent":
+      return WORDS_UNSENT_TEXT;
   }
 }
 
@@ -68,10 +80,16 @@ export function DroppedRows(props: {
   titleOf: (key: string) => string;
   /** Forget one pin's staged entry, releasing any pick it held. */
   onClear: (key: string) => void;
-  /** Forget a held pin's words (B2), then check again (#6969 review F1). */
-  onClearHeld: (key: string) => void;
+  /**
+   * Act on a held pin's words, then check again (#6969 review F1): forget
+   * them (B2), or #6994 (R2, R3) add them as the note or a question, or forget
+   * only the drafts.
+   */
+  onClearHeld: (key: string, act?: HeldAct) => void;
   /** The empty phase: Clear these forgets kept rows too (#6768 review 1e09b712). */
   forgetsKept?: boolean;
+  /** #6994 (RM14): a Submit is pending or its outcome unknown, so its words stay as they are. */
+  heldLocked?: boolean;
 }) {
   const held = props.held ?? [];
   if (props.rows.length === 0 && held.length === 0) return null;
@@ -133,11 +151,20 @@ export function DroppedRows(props: {
                   {heldReasonText(row)}
                 </span>
               </div>
-              <UnsentNote
-                sessionId={props.sessionId}
-                pinKey={row.key}
-                onClear={props.onClearHeld}
-              />
+              {row.reason === "words_unsent" ? (
+                <HeldWords
+                  sessionId={props.sessionId}
+                  pinKey={row.key}
+                  locked={props.heldLocked === true}
+                  onAct={props.onClearHeld}
+                />
+              ) : (
+                <UnsentNote
+                  sessionId={props.sessionId}
+                  pinKey={row.key}
+                  onClear={props.onClearHeld}
+                />
+              )}
             </li>
           )
         )}
@@ -159,13 +186,34 @@ export function UnsentNote(props: {
   pinKey: string;
   /** Absent: no Clear, because the entry is not this row's to forget. */
   onClear?: (key: string) => void;
+  /**
+   * #6994 (R2, R8): only the drafts no Submit sends (a write-in not chosen, a
+   * question not added) are shown, copied and named, so Clear, which then
+   * forgets only them, never names the note or a chosen answer (RM5).
+   */
+  drafts?: boolean;
+  /** The footer's words; "Kept on this device" by default. */
+  label?: string;
+  /** #6994 (R2): the row's own actions, before Copy. */
+  actions?: ReactNode;
+  /** #6994 (RM14): Clear is shown but off, while a Submit is pending. */
+  disabled?: boolean;
 }) {
   const entry = useStagedPin(props.sessionId, props.pinKey);
-  const note = entry?.note?.trim() ? entry.note : undefined;
-  const questions = entry?.questions ?? [];
+  const unsent = props.drafts ? unsentWords(entry) : null;
+  const note = !props.drafts && entry?.note?.trim() ? entry.note : undefined;
+  const questions = props.drafts ? [] : (entry?.questions ?? []);
   // #6803 (R11): write-in words are kept like a note, chosen or a draft.
-  const writeIn = entry?.writeIn?.trim() ? entry.writeIn : undefined;
-  const draft = entry?.questionDraft?.trim() ? entry.questionDraft : undefined;
+  const writeIn = props.drafts
+    ? unsent?.writeIn
+    : entry?.writeIn?.trim()
+      ? entry.writeIn
+      : undefined;
+  const draft = props.drafts
+    ? unsent?.questionDraft
+    : entry?.questionDraft?.trim()
+      ? entry.questionDraft
+      : undefined;
   if (!writeIn && !note && questions.length === 0 && !draft) return null;
   const what = joinWords([
     writeIn
@@ -237,16 +285,18 @@ export function UnsentNote(props: {
           ) : null}
         </ul>
       ) : null}
-      <div className="mt-1 flex min-w-0 items-center gap-1">
+      <PinActionRow className="mt-1">
         <FadeTruncate className="flex-1 text-[var(--app-hint)]">
-          Kept on this device
+          {props.label ?? "Kept on this device"}
         </FadeTruncate>
+        {props.actions}
         <CopyWords text={words} label={`Copy your ${what}`} />
         {props.onClear ? (
           <HoverTooltipButton
             type="button"
             content={`Forget your ${what} on this device`}
             aria-label={`Clear your ${what}`}
+            disabled={props.disabled}
             onClick={() => props.onClear?.(props.pinKey)}
             className={`shrink-0 ${PIN_ACTION_CLASS}`}
             style={PIN_ACTION_STYLE}
@@ -255,7 +305,7 @@ export function UnsentNote(props: {
             Clear
           </HoverTooltipButton>
         ) : null}
-      </div>
+      </PinActionRow>
     </div>
   );
 }
@@ -263,30 +313,135 @@ export function UnsentNote(props: {
 /** #6969 (review F2): the words that say a sent pin's typed question stays. */
 export const SENT_DRAFT_TEXT =
   "Your question was not added, so it is not sent: ";
+/** #6994 (item 2a): the words that say a sent pin's unchosen own answer stays. */
+export const SENT_DRAFT_ANSWER_TEXT =
+  "Your own answer was not chosen, so it is not sent: ";
 
 /**
- * #6969 (closer review F2): a question typed on a pin this Submit sends, but
- * not added. Sending can close the pin, and Ask shows only on an open pin, so
- * the draft is named here, in full and with Copy, before Send. Reads the live
- * entry, so adding the question or clearing it shows at once.
+ * #6969 (closer review F2), #6994 (item 2a): the drafts typed on a pin this
+ * Submit sends that the Submit does not carry: a question not added, and an own
+ * answer not chosen. Sending can close the pin, and both boxes show only on an
+ * open pin, so each draft is named here, in full and with Copy, before Send.
+ * Reads the live entry, so adding, choosing or clearing it shows at once. A pin
+ * held for its words (#6994 R1) lists them in its held row, once (RM14).
  */
-export function SentDraftQuestion(props: {
+export function SentDraftWords(props: {
   sessionId: string;
   pinKey: string;
+  held?: readonly HeldStaged[];
 }) {
-  const draft = useStagedPin(props.sessionId, props.pinKey)?.questionDraft;
-  if (!draft?.trim()) return null;
+  const unsent = unsentWords(useStagedPin(props.sessionId, props.pinKey));
+  if (
+    !unsent ||
+    props.held?.some(
+      row => row.key === props.pinKey && row.reason === "words_unsent"
+    )
+  ) {
+    return null;
+  }
+  return (
+    <>
+      {unsent.writeIn !== undefined ? (
+        <SentDraft
+          testId="sent-writein-draft"
+          lead={SENT_DRAFT_ANSWER_TEXT}
+          text={unsent.writeIn}
+          label="Copy your draft answer"
+        />
+      ) : null}
+      {unsent.questionDraft !== undefined ? (
+        <SentDraft
+          testId="sent-question-draft"
+          lead={SENT_DRAFT_TEXT}
+          text={unsent.questionDraft}
+          label="Copy your draft question"
+        />
+      ) : null}
+    </>
+  );
+}
+
+function SentDraft(props: {
+  testId: string;
+  lead: string;
+  text: string;
+  label: string;
+}) {
   return (
     <div className="mt-0.5 flex min-w-0 items-start gap-1 text-[length:var(--text-caption)]">
       <span
-        data-testid="sent-question-draft"
+        data-testid={props.testId}
         className="min-w-0 flex-1 whitespace-pre-wrap break-words text-[var(--app-fg)]"
       >
-        <span className="text-[var(--status-warn)]">{SENT_DRAFT_TEXT}</span>
-        {draft}
+        <span className="text-[var(--status-warn)]">{props.lead}</span>
+        {props.text}
       </span>
-      <CopyWords text={draft} label="Copy your draft question" />
+      <CopyWords text={props.text} label={props.label} />
     </div>
+  );
+}
+
+/**
+ * #6994 (R2, R3, S2): a pin Submit held because its answer would settle it
+ * while words typed on it stay unsent. The words show in full, with Copy, and
+ * what can be done with them: Add question for a question draft that fits one,
+ * else Add as note (which takes every draft), and Clear, which forgets only the
+ * drafts. Built from the staged entry, so it works when the dialog does not
+ * hold the pin, and off while a Submit is pending (RM14).
+ */
+function HeldWords(props: {
+  sessionId: string;
+  pinKey: string;
+  locked: boolean;
+  onAct: (key: string, act: HeldAct) => void;
+}) {
+  const entry = useStagedPin(props.sessionId, props.pinKey);
+  const asQuestion = draftFitsQuestion(entry);
+  const asNote = unsentWords(entry)?.writeIn !== undefined || !asQuestion;
+  const button = (
+    act: HeldAct,
+    icon: ReactNode,
+    label: string,
+    tip: string
+  ) => (
+    <PinActionButton
+      rank={ACTION_COLLAPSE_RANK[act === "note" ? "note" : "ask"]}
+      content={tip}
+      disabled={props.locked}
+      onClick={() => props.onAct(props.pinKey, act)}
+      icon={icon}
+      label={label}
+    />
+  );
+  return (
+    <UnsentNote
+      sessionId={props.sessionId}
+      pinKey={props.pinKey}
+      drafts
+      label="Not part of your answer"
+      disabled={props.locked}
+      onClear={key => props.onAct(key, "drafts")}
+      actions={
+        <>
+          {asQuestion
+            ? button(
+                "question",
+                <MessageCircleQuestion style={ICON} aria-hidden />,
+                "Add question",
+                "Add your typed question to this pin, so it goes with your answer"
+              )
+            : null}
+          {asNote
+            ? button(
+                "note",
+                <StickyNote style={ICON} aria-hidden />,
+                "Add as note",
+                "Add the words to this pin's note, so they go with your answer"
+              )
+            : null}
+        </>
+      }
+    />
   );
 }
 

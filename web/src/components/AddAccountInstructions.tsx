@@ -43,10 +43,10 @@ const ANTHROPIC_INTRO = "Add a Claude account in Hapimatic itself:";
  * The Anthropic variant (the default) points to Hapimatic's own sign-in under
  * Settings → Provider Accounts (#6837 R1). Since #6800 a sign-in made from the
  * user's own shell writes `~/.claude`, which Hapimatic sessions do not read, so
- * nothing captures it. The Add dialog's "Use a terminal instead" route is a
- * terminal sign-in Hapimatic does use, but the dialog offers it only on a tenant
- * VM (`AnthropicLoginStep.tsx`, `step.inVm`), so the popover step names it
- * conditionally. It is shown by the `AccountSelectorEmptyState`
+ * nothing captures it. #5354 (M-SIGNIN, Matt's requirement): the Add dialog's
+ * sign-in page is the only user path; when it cannot open, the dialog shows a
+ * plain error with Try again (`AnthropicLoginStep.tsx`), never terminal steps,
+ * and the popover step says so. It is shown by the `AccountSelectorEmptyState`
  * "Other ways to add an account" panel and the Accounts page's popover of the
  * same name (#4466 R10), so the copy lives in exactly one place. The `provider`
  * prop adds the OpenAI (Codex) and Google Gemini host-side procedures, which the
@@ -129,8 +129,8 @@ export function AddAccountInstructions({
           <>
             <li>In Anthropic, choose Add, then Sign in to Claude Code</li>
             <li>
-              If that dialog offers Use a terminal instead, you can sign in from
-              a terminal there
+              If the dialog says the sign-in page could not open, press Try
+              again there
             </li>
           </>
         )}

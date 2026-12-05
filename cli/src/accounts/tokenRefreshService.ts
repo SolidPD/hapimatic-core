@@ -5,9 +5,15 @@ import { logger } from "@/ui/logger";
 import type { JobHealthStatus, JobRegistry } from "@hapi/protocol";
 import {
   isIsolatedAccountAnywhere,
+  listPendingWriteBackUuids,
+  PENDING_WRITE_BACK_NO_DEADLINE_MAX_AGE_MS,
+  pendingWriteBackBlocks,
   readIsolatedCredentials,
+  readPendingWriteBack,
   readSignInMarkerFingerprint,
+  removeStaleCredentialTempFiles,
 } from "@/accounts/accountConfigDir";
+import { AccountStoreLockTimeoutError } from "@/accounts/accountStore";
 import {
   fingerprintedFlagIsStale,
   logRotationValue,
@@ -17,9 +23,18 @@ import {
   withUnrefreshableFlag,
   withoutFailedTokenFingerprint,
   type ExpectedRotation,
+  type HeldPair,
+  type HeldPairReport,
+  type IsolatedRotationDeps,
+  type RepairPendingDeps,
   type SiblingBindingScan,
 } from "@/accounts/machineRotator";
 import { runIsolatedCredentialsMirror } from "@/accounts/isolatedCredentialsMirror";
+import {
+  mergeParkedPair,
+  repairPendingWriteBackReport,
+  type RepairReport,
+} from "@/accounts/pendingWriteBackRepair";
 import {
   boundOnMachine,
   productionQuarantineDeps,
@@ -32,6 +47,8 @@ import {
   assessmentFromVerdict,
   decideRemoteBindingRotation,
   readLocalChainFacts,
+  REMOTE_ONLY_UNKNOWN_REPROBE_MS,
+  remoteOnlyProbeKey,
   type ChainAssessContext,
   type ChainAssessment,
   type ChainIndependence,
@@ -45,6 +62,7 @@ import type {
 import {
   HOST_CHAIN_SHARED_REASON,
   describeExpiresIn,
+  refreshDeadline,
   finiteExpiresIn,
   isEnvTokenAccount,
 } from "@hapi/protocol/accounts";
@@ -356,7 +374,8 @@ export interface TokenRefreshServiceOptions {
    * (instead of the unconditional P-REVOKE skip) when
    * {@link assessRemoteChainIndependence} proves this node's chain is a DISTINCT
    * grant from every remote holder's. Default **false** ⇒ byte-identical to the
-   * pre-#3784 skip (ship gated; daemon reads `HAPI_IDLE_ROTATE_REMOTE_INDEPENDENT`).
+   * pre-#3784 skip; the daemon passes `HAPI_IDLE_ROTATE_REMOTE_INDEPENDENT`,
+   * which is ON by default since #6997 PR 2.
    * Issue #6997 (PR 1, Matt's D1 = R1): the same switch also lets the
    * REMOTE-ONLY case (a live session on another node, none here) rotate this
    * node's own chain once its independence is proven (no session is restarted;
@@ -513,6 +532,14 @@ export interface TokenRefreshServiceOptions {
   maxTickMs?: number;
   /** Max ms `stop()` waits for in-flight refreshes before returning. */
   stopTimeoutMs?: number;
+  /** Issue #5058 (R8): how long a failed store-token save retries (test seam). */
+  storePersistDeadlineMs?: number;
+  /** Issue #5058 (review F10): the repair pass budget's clock (test seam). */
+  pendingRepairPassClock?: () => number;
+  /** Issue #5058 (review F10): the repair write's seams (test seam). */
+  pendingRepairSeams?: PendingRepairSeams;
+  /** Issue #5058 (ruling R3M): the isolated rotation's park and write seams (test seam). */
+  rotationSeams?: RotationSeams;
   /**
    * Consecutive-tick-error threshold (issue #2035): after this many scheduler
    * ticks catch an error in a row, the `token-refresh` registry row flips to
@@ -546,7 +573,99 @@ type RefreshOutcome =
   | { status: "transient"; detail?: string }
   // Issue #4423: an isolated rotation found no readable credentials once it held
   // the machine lock. Never produced by the store-token path (refreshOnceImpl).
-  | { status: "not-found" };
+  | { status: "not-found" }
+  // Issue #5058 (R4, R8): OAuth consumed the token but the new pair was not
+  // saved; it is parked or held, and the next pass writes it back. Not
+  // transient: a retry would present the consumed token.
+  | { status: "unsaved"; detail: string };
+
+/**
+ * Issue #5058 (R8, RR1): a store-token pair this daemon holds in memory after a
+ * failed save. Merged only over the token it was refreshed from.
+ */
+interface StoreHeldPair {
+  fromFingerprint: string;
+  pair: { accessToken: string; refreshToken: string; expiresAt: number };
+  refreshTokenExpiresIn: number | null;
+  refreshTokenExpiresInTag: string;
+  /** The pair's sign-in deadline, when known; else 30 days after `heldAt`. */
+  deadlineAt?: number;
+  heldAt: number;
+}
+
+/** Issue #5058 (R8): how long the store-token path retries a failed save. */
+const STORE_TOKEN_PERSIST_DEADLINE_MS = 20_000;
+
+/**
+ * Issue #5058 (review F10, the epic PM's ruling option 1): the daemon repair
+ * pass's time budget on the real clock. One account's repair can wait out the
+ * 60 s write deadline (a full disk) and the pass runs inside the 60 s
+ * maintenance tick, so accounts not reached within the budget wait for the
+ * next tick. A pass then ends within the budget plus one account's repair,
+ * inside the SupervisedLoop stall line (stallFactor 3 × 60 s = 180 s).
+ */
+export const PENDING_REPAIR_PASS_BUDGET_MS = 60_000;
+
+/** Issue #5058 (review F10): the repair write's seams a test may set. */
+export type PendingRepairSeams = Partial<
+  Pick<
+    RepairPendingDeps,
+    "writeDeadlineMs" | "writeClock" | "writeSleep" | "writeRotated"
+  >
+>;
+/** Issue #5058 (ruling R3M): the isolated rotation's seams a test may set. */
+export type RotationSeams = Partial<
+  Pick<IsolatedRotationDeps, "writeRotated" | "writePending">
+>;
+/** Issue #5058 (R13): a credentials temp file older than this is a dead writer's. */
+const STALE_CREDENTIAL_TEMP_FILE_MS = 10 * 60_000;
+
+/**
+ * Issue #5058 (ruling RR2, condition (a)): the longest `stop()` waits for a
+ * rotation that is past its OAuth call with its credentials write in flight,
+ * from the start of `stop()`. It ends at least 10 s inside the daemon unit's
+ * stop timeout: no unit template sets one, so systemd's default applies (ms1
+ * reads `TimeoutStopUSec=1min 30s`, `KillMode=process`), and 90 s minus 10 s is
+ * 80 s.
+ */
+export const STOP_POST_OAUTH_WAIT_CAP_MS = 80_000;
+
+/**
+ * Issue #5058 (ruling FL3): the daemon's shutdown fallback (#4755, `run.ts`),
+ * which force-exits about 1.1 s after any shutdown request. `timer` is the armed
+ * fallback; `fire` is its exit.
+ */
+export interface ShutdownFallback {
+  timer: ReturnType<typeof setTimeout> | undefined;
+  fire: () => void | Promise<void>;
+}
+
+/** Issue #5058 (ruling FL3): how long after the RR2 cap a moved fallback fires. */
+export const SHUTDOWN_FALLBACK_MARGIN_MS = 5_000;
+
+/**
+ * Issue #5058 (ruling FL3; the Fallback Preservation Rule): ONLY while a
+ * rotation is past its OAuth call with its credentials write in flight, move
+ * the daemon's shutdown fallback from about 1.1 s to
+ * {@link STOP_POST_OAUTH_WAIT_CAP_MS} plus {@link SHUTDOWN_FALLBACK_MARGIN_MS}
+ * (85 s, inside the daemon unit's 90 s stop timeout), so `stop()` can wait that
+ * rotation out; without it the fallback cuts the wait at about 1.1 s. At any
+ * other time the fallback stays exactly as armed (RR2 condition (c)). The
+ * daemon calls this just before it awaits `stop()`. Returns whether it moved.
+ */
+export function extendShutdownFallback(
+  svc: Pick<TokenRefreshService, "hasRotationPastOAuth">,
+  fallback: ShutdownFallback
+): boolean {
+  if (!svc.hasRotationPastOAuth()) return false;
+  clearTimeout(fallback.timer);
+  const ms = STOP_POST_OAUTH_WAIT_CAP_MS + SHUTDOWN_FALLBACK_MARGIN_MS;
+  fallback.timer = setTimeout(() => void fallback.fire(), ms);
+  logger.warn(
+    `[TOKEN_REFRESH] a rotation is past its OAuth call; the shutdown fallback moves to ${ms / 1000} s so stop() can wait it out (#5058)`
+  );
+  return true;
+}
 
 /**
  * Structured outcome of {@link TokenRefreshService.forceRefresh} — the on-demand
@@ -559,7 +678,9 @@ export type ForceRefreshOutcome =
   // #4423: `rejectedTokenFingerprint` names the token that failed (isolated path).
   | { kind: "permanent"; detail: string; rejectedTokenFingerprint?: string }
   | { kind: "transient"; detail: string }
-  | { kind: "not-found" };
+  | { kind: "not-found" }
+  // Issue #5058 (R4): the refresh succeeded but the new pair is not yet saved.
+  | { kind: "unsaved"; detail: string };
 
 /** Map a single-attempt outcome to the force-refresh harness's shape. */
 function toForceRefreshOutcome(outcome: RefreshOutcome): ForceRefreshOutcome {
@@ -579,6 +700,8 @@ function toForceRefreshOutcome(outcome: RefreshOutcome): ForceRefreshOutcome {
       };
     case "not-found":
       return { kind: "not-found" };
+    case "unsaved":
+      return { kind: "unsaved", detail: outcome.detail };
   }
 }
 
@@ -770,6 +893,22 @@ export class TokenRefreshService {
     string,
     { expiresAt: number; day: string }
   >();
+  /**
+   * #6997 PR 2 (simplify-8): a remote-only `unknown` decision, held so the
+   * account is not probed again before `until` while its token and holder
+   * nodes (`key`) stay the same.
+   */
+  private readonly unknownProbeHeld = new Map<
+    string,
+    {
+      key: string;
+      until: number;
+      decision: Extract<
+        Awaited<ReturnType<typeof decideRemoteBindingRotation>>,
+        { action: "skip" }
+      >;
+    }
+  >();
   /** #3023: per-tick utilization sampler for the un-pinned spawn veto (see option). */
   private readonly sampleUtilization?: (
     entries: readonly AccountIndexEntry[]
@@ -781,6 +920,7 @@ export class TokenRefreshService {
   private readonly minTickMs: number;
   private readonly maxTickMs: number;
   private readonly stopTimeoutMs: number;
+  private readonly storePersistDeadlineMs: number;
   private readonly jobRegistry: JobRegistry | null;
   private readonly jobNode: string;
   private readonly failureThreshold: number;
@@ -791,6 +931,31 @@ export class TokenRefreshService {
   private consecutiveTickErrors = 0;
   /** In-flight single-attempt refreshes keyed by accountUuid (dedup). */
   private readonly inFlight = new Map<string, Promise<RefreshOutcome>>();
+  /**
+   * Issue #5058 (R7): isolated pairs held in memory (no pending file). Ruling
+   * R3M: changed only by {@link applyHeldReport}, from the held pair's own fate.
+   */
+  private readonly heldPairs = new Map<string, HeldPair>();
+  /** Issue #5058 (R8): store-token pairs held in memory after a failed save. */
+  private readonly heldStorePairs = new Map<string, StoreHeldPair>();
+  /** Issue #5058 (RR2): rotations past their OAuth call, write in flight. */
+  private readonly postOAuthWrites = new Map<string, { since: number }>();
+  /** Issue #5058 (R5): accounts whose pending file was seen malformed once. */
+  private readonly malformedPendingSeen = new Set<string>();
+  /** Issue #5058 (review F1): unreadable pending files already reported. */
+  private readonly unreadablePendingReported = new Set<string>();
+  /** Issue #5058 (review F5): the last "not yet saved" line per held pair. */
+  private readonly heldStoreKeptLoggedAt = new Map<string, number>();
+  /** Issue #5058 (review F10): when the repair pass last reached each account. */
+  private readonly pendingVisitedAt = new Map<string, number>();
+  /** Issue #5058 (review F10): the last "budget reached" line. */
+  private passBudgetLoggedAt: number | undefined;
+  /** Issue #5058 (review F10): the repair pass budget's clock (real by default). */
+  private readonly pendingRepairPassClock: () => number;
+  /** Issue #5058 (review F10): test seams for the repair's write. */
+  private readonly pendingRepairSeams: PendingRepairSeams;
+  /** Issue #5058 (ruling R3M): test seams for the rotation's park and write. */
+  private readonly rotationSeams: RotationSeams;
 
   constructor(options: TokenRefreshServiceOptions) {
     this.store = options.accountStore;
@@ -890,6 +1055,11 @@ export class TokenRefreshService {
     this.minTickMs = options.minTickMs ?? 1_000;
     this.maxTickMs = options.maxTickMs ?? 60_000;
     this.stopTimeoutMs = options.stopTimeoutMs ?? 5_000;
+    this.storePersistDeadlineMs =
+      options.storePersistDeadlineMs ?? STORE_TOKEN_PERSIST_DEADLINE_MS;
+    this.pendingRepairPassClock = options.pendingRepairPassClock ?? Date.now;
+    this.pendingRepairSeams = options.pendingRepairSeams ?? {};
+    this.rotationSeams = options.rotationSeams ?? {};
     this.jobRegistry = options.jobRegistry ?? null;
     this.jobNode = options.jobNode ?? "standalone";
     this.failureThreshold = Math.max(2, options.failureThreshold ?? 3);
@@ -922,11 +1092,21 @@ export class TokenRefreshService {
   }
 
   /**
+   * Issue #5058 (ruling FL3): true while a rotation is past its OAuth call with
+   * its credentials write (and store merge) in flight, the state in which
+   * {@link stop} waits it out.
+   */
+  hasRotationPastOAuth(): boolean {
+    return this.postOAuthWrites.size > 0;
+  }
+
+  /**
    * Stop the scheduler (R8). Clears the timer and awaits any in-flight refresh
    * within {@link TokenRefreshServiceOptions.stopTimeoutMs} so daemon shutdown
    * never hangs on a slow refresh.
    */
   async stop(): Promise<void> {
+    const stopStartedAt = Date.now();
     this.stopped = true;
     this.started = false;
     this.jobRegistry?.update(TOKEN_REFRESH_JOB_NAME, { status: "stopped" });
@@ -940,6 +1120,38 @@ export class TokenRefreshService {
         Promise.allSettled(pending),
         delay(this.stopTimeoutMs),
       ]);
+    }
+    // Issue #5058 (ruling RR2): a rotation past its OAuth call with its
+    // credentials write in flight holds a pair the server has issued. Ending it
+    // now would abandon both locks with the consumed token on disk, so wait for
+    // exactly those rotations, up to the cap measured from the start of stop().
+    // At any other time shutdown is unchanged (condition (c)).
+    const pastOAuth = [...this.postOAuthWrites.keys()];
+    if (pastOAuth.length > 0) {
+      const waits = pastOAuth.flatMap(uuid => {
+        const p = this.inFlight.get(uuid);
+        return p ? [p] : [];
+      });
+      const remaining =
+        stopStartedAt + STOP_POST_OAUTH_WAIT_CAP_MS - Date.now();
+      let capped = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled(waits),
+        new Promise<void>(resolve => {
+          timer = setTimeout(
+            () => {
+              capped = true;
+              resolve();
+            },
+            Math.max(0, remaining)
+          );
+        }),
+      ]);
+      clearTimeout(timer);
+      logger.warn(
+        `[TOKEN_REFRESH] stop waited for ${pastOAuth.length} rotation(s) past OAuth (${pastOAuth.join(", ")}): ${capped ? "the cap ended the wait" : "settled"} (#5058)`
+      );
     }
     logger.info("[TOKEN_REFRESH] service stopped");
   }
@@ -1089,7 +1301,27 @@ export class TokenRefreshService {
     accountUuid: string,
     expected?: ExpectedRotation
   ): Promise<ForceRefreshOutcome> {
-    const oauth = await readIsolatedCredentials(accountUuid);
+    let oauth = await readIsolatedCredentials(accountUuid);
+    // Issue #5058 (R11): a file native cleared reads as null. With a parked pair
+    // for it, repair first (no OAuth call): a repaired file is adopted as is.
+    if (
+      !oauth &&
+      (pendingWriteBackBlocks(await readPendingWriteBack(accountUuid)) ||
+        this.heldPairs.has(accountUuid))
+    ) {
+      const repair = await this.repairPending(accountUuid);
+      this.applyHeldReport(accountUuid, { prior: repair.held });
+      if (repair.result === "kept") {
+        return {
+          kind: "unsaved",
+          detail: "pending write-back not yet repaired (kept)",
+        };
+      }
+      oauth = await readIsolatedCredentials(accountUuid);
+      if (oauth && repair.result === "repaired") {
+        return { kind: "success", accessToken: oauth.accessToken };
+      }
+    }
     if (!oauth) {
       // The isolated dir is unseeded/unreadable — there is no live token to test.
       // Treat as not-found so the harness surfaces "no isolated credentials".
@@ -1139,12 +1371,12 @@ export class TokenRefreshService {
    * `unrefreshable` flag still keys the "re-login required" UX of spawn-time
    * recovery and the env-token resolver.
    */
-  private rotateIsolatedOnceImpl(
+  private async rotateIsolatedOnceImpl(
     accountUuid: string,
     oauth: NonNullable<Awaited<ReturnType<typeof readIsolatedCredentials>>>,
     expected?: ExpectedRotation
   ): Promise<RefreshOutcome> {
-    return rotateIsolatedCredentials({
+    const outcome = await rotateIsolatedCredentials({
       accountUuid,
       presentedRefreshToken: oauth.refreshToken,
       refreshFn: this.refreshFn,
@@ -1154,7 +1386,239 @@ export class TokenRefreshService {
       expiryBufferMs: this.expiryBufferMs,
       expected,
       sharesHostChain: token => this.sharesHostChain(token),
+      // Ruling R4M (RV1): read under the rotation's locks, never a copy.
+      heldNow: () => this.heldPairs.get(accountUuid),
+      onPostOAuthWrite: phase => {
+        if (phase === "begin") {
+          this.postOAuthWrites.set(accountUuid, { since: Date.now() });
+        } else {
+          this.postOAuthWrites.delete(accountUuid);
+        }
+      },
+      ...this.rotationSeams,
     });
+    // Ruling R3M: the held pair's own fate, reported on every outcome kind.
+    this.applyHeldReport(accountUuid, outcome.held);
+    // Issue #5058 (R7): field by field, so a held pair never leaves this service.
+    switch (outcome.status) {
+      case "success":
+        return { status: "success", accessToken: outcome.accessToken };
+      case "permanent":
+        return {
+          status: "permanent",
+          detail: outcome.detail,
+          rejectedTokenFingerprint: outcome.rejectedTokenFingerprint,
+        };
+      case "transient":
+        return { status: "transient", detail: outcome.detail };
+      case "not-found":
+        return { status: "not-found" };
+      case "unsaved":
+        return { status: "unsaved", detail: outcome.detail };
+    }
+  }
+
+  /**
+   * Issue #5058 (ruling R3M): the one place `heldPairs` changes, from a held
+   * pair's own fate as a rotation or a repair reported it. A pair its repair
+   * wrote or gave up is released (a given-up pair gets one warn line, 8-character
+   * fingerprints only); a pair a rotation could neither write nor park is held,
+   * in place of any earlier one (which is then given up). A report about a pair
+   * the map no longer holds changes nothing, so an interleaved caller never
+   * releases a pair it did not repair.
+   */
+  private applyHeldReport(
+    accountUuid: string,
+    report: HeldPairReport | undefined
+  ): void {
+    const prior = report?.prior;
+    if (prior && prior.fate !== "kept") {
+      if (this.heldPairs.get(accountUuid) === prior.pair) {
+        this.heldPairs.delete(accountUuid);
+        if (prior.fate === "given-up") {
+          this.logHeldGivenUp(accountUuid, prior.pair, prior.why);
+        }
+      }
+    }
+    const next = report?.next;
+    if (next) {
+      const earlier = this.heldPairs.get(accountUuid);
+      if (earlier && earlier !== next) {
+        this.logHeldGivenUp(
+          accountUuid,
+          earlier,
+          "a newer pair is held in its place"
+        );
+      }
+      this.heldPairs.set(accountUuid, next);
+    }
+  }
+
+  /** Ruling R3M: one warn line when a held pair is given up, no token. */
+  private logHeldGivenUp(
+    accountUuid: string,
+    pair: HeldPair,
+    why: string
+  ): void {
+    logger.warn(
+      `[TOKEN_REFRESH] held pair for ${accountUuid} given up: ${why} (held refresh=${pair.toFingerprint.slice(0, 8)}, refreshed from refresh=${pair.fromFingerprint.slice(0, 8)}) (#5058)`
+    );
+  }
+
+  /** Issue #5058: the repair deps for one account, from this service. */
+  private repairPending(
+    accountUuid: string,
+    opts: { deleteMalformed?: boolean } = {}
+  ): Promise<RepairReport> {
+    return repairPendingWriteBackReport({
+      accountUuid,
+      // Ruling R4M (RV1): read under the repair's locks, never a copy.
+      heldNow: () => this.heldPairs.get(accountUuid),
+      ...opts,
+      sharesHostChain: token => this.sharesHostChain(token),
+      mergeStore: mergeFn => this.persistMerge(accountUuid, mergeFn),
+      now: this.now,
+      expiryBufferMs: this.expiryBufferMs,
+      ...this.pendingRepairSeams,
+    });
+  }
+
+  /**
+   * Issue #5058 (R5, R7, R8, R13): the daemon pass that writes parked pairs
+   * back. Finds pending files by listing the account folders (stat only), so a
+   * removed account's file is still visited, plus the pairs held in memory.
+   * Deletes a pending file whose pair's sign-in deadline has passed, keeps a
+   * malformed one for one pass then deletes it, removes stale credential temp
+   * files, retries held store-token saves, and restarts bound sessions after a
+   * repair. Skipped on a test instance (#6756). Never throws.
+   *
+   * The review's F10 (ruling option 1): the pass stops starting new accounts
+   * once {@link PENDING_REPAIR_PASS_BUDGET_MS} has passed on the real clock;
+   * the rest wait for the next tick, least recently visited first, so the pass
+   * ends within the budget plus one account's repair, inside the maintenance
+   * loop's stall line.
+   */
+  async retryPendingWriteBacks(): Promise<void> {
+    if (this.inheritedStore || this.testInstance) return;
+    try {
+      const startedAt = this.pendingRepairPassClock();
+      const overBudget = () =>
+        this.pendingRepairPassClock() - startedAt >=
+        PENDING_REPAIR_PASS_BUDGET_MS;
+      const listed = await listPendingWriteBackUuids();
+      const uuids = new Set([...listed, ...this.heldPairs.keys()]);
+      const order = [...uuids].sort(
+        (a, b) =>
+          (this.pendingVisitedAt.get(a) ?? 0) -
+          (this.pendingVisitedAt.get(b) ?? 0)
+      );
+      for (const uuid of this.pendingVisitedAt.keys()) {
+        if (!uuids.has(uuid)) this.pendingVisitedAt.delete(uuid);
+      }
+      let left = 0;
+      for (const uuid of order) {
+        if (overBudget()) {
+          left++;
+          continue;
+        }
+        this.pendingVisitedAt.set(uuid, this.pendingRepairPassClock());
+        try {
+          await this.retryOnePendingWriteBack(uuid);
+        } catch (err) {
+          logger.warn(
+            `[TOKEN_REFRESH] pending write-back pass for ${uuid}: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+      const folders = new Set([
+        ...uuids,
+        ...(await this.listAnthropicEntries()).map(e => e.accountUuid),
+      ]);
+      for (const uuid of folders) {
+        await removeStaleCredentialTempFiles(
+          uuid,
+          STALE_CREDENTIAL_TEMP_FILE_MS
+        );
+      }
+      for (const [uuid, held] of [...this.heldStorePairs]) {
+        if (overBudget()) {
+          left++;
+          continue;
+        }
+        await this.persistHeldStorePair(uuid, held, true);
+      }
+      if (left > 0) this.logPassBudgetReached(left);
+    } catch (err) {
+      logger.warn(
+        `[TOKEN_REFRESH] pending write-back pass error: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  /** The review's F10: say once an hour that the pass left accounts for later. */
+  private logPassBudgetReached(left: number): void {
+    const at = this.pendingRepairPassClock();
+    if (
+      this.passBudgetLoggedAt !== undefined &&
+      at - this.passBudgetLoggedAt < 60 * 60_000
+    ) {
+      return;
+    }
+    this.passBudgetLoggedAt = at;
+    logger.warn(
+      `[TOKEN_REFRESH] pending write-back pass reached its ${PENDING_REPAIR_PASS_BUDGET_MS / 1_000} s budget; ${left} account(s) wait for the next tick (#5058)`
+    );
+  }
+
+  private async retryOnePendingWriteBack(uuid: string): Promise<void> {
+    const pending = await readPendingWriteBack(uuid);
+    if (pending.kind === "unreadable") {
+      // The review's F1: it may name the on-disk token, so it is never deleted
+      // here and it blocks every presenter (the repair below returns kept).
+      this.malformedPendingSeen.delete(uuid);
+      if (!this.unreadablePendingReported.has(uuid)) {
+        this.unreadablePendingReported.add(uuid);
+        const message = `[TOKEN_REFRESH] the pending write-back of ${uuid} cannot be read (${pending.detail}); it is kept and blocks every refresh of the account until it can be read (#5058)`;
+        logger.error(message);
+        logger.reportError({
+          message,
+          category: "accounts",
+          severity: "error",
+          context: JSON.stringify({
+            accountUuid: uuid,
+            detail: pending.detail,
+          }),
+        });
+      }
+      const repair = await this.repairPending(uuid);
+      this.applyHeldReport(uuid, { prior: repair.held });
+      return;
+    }
+    this.unreadablePendingReported.delete(uuid);
+    if (pending.kind === "malformed") {
+      // A malformed file names no token and blocks no presenter: keep it for
+      // one pass (it may be mid-write), then the repair deletes it under the
+      // locks if it is still malformed there (ruling R4M, RV6).
+      if (!this.malformedPendingSeen.has(uuid)) {
+        this.malformedPendingSeen.add(uuid);
+        logger.warn(
+          `[TOKEN_REFRESH] the pending write-back of ${uuid} is malformed (${pending.detail}); deleted on the next pass (#5058)`
+        );
+        return;
+      }
+      this.malformedPendingSeen.delete(uuid);
+      const repair = await this.repairPending(uuid, { deleteMalformed: true });
+      this.applyHeldReport(uuid, { prior: repair.held });
+      if (repair.result === "repaired") this.onSuccessfulRefresh?.(uuid);
+      return;
+    }
+    this.malformedPendingSeen.delete(uuid);
+    // Ruling R4M (RV6): an expired entry is deleted by its own repair, under
+    // the locks, never here.
+    if (pending.kind !== "entry" && !this.heldPairs.has(uuid)) return;
+    const repair = await this.repairPending(uuid);
+    this.applyHeldReport(uuid, { prior: repair.held });
+    if (repair.result === "repaired") this.onSuccessfulRefresh?.(uuid);
   }
 
   /**
@@ -1294,9 +1758,35 @@ export class TokenRefreshService {
         // Issue #6997 (R9): the fingerprint the check proved, re-checked by the
         // locked rotation, and whether the rotation restarts nothing.
         let provenFingerprint: string | null = null;
+        // #6997 PR 2 (review M1): this node's sign-in deadline the check read.
+        let provenDeadlineAt: number | null = null;
         let remoteOnlyRotation = false;
         if (boundRemotely) {
           const mode = boundLocally ? "mixed" : "remote-only";
+          const holderNodeIds = holderNodesFor(
+            live,
+            uuid,
+            account.emailAddress
+          );
+          // #6997 PR 2 (simplify-8): a remote-only account this check could not
+          // prove is not probed again until the hold ends, unless its token or
+          // its holder nodes changed. The held line still goes through R6.
+          const probeKey = remoteOnlyProbeKey(expiresAt, holderNodeIds);
+          const held = this.unknownProbeHeld.get(uuid);
+          if (
+            mode === "remote-only" &&
+            held?.key === probeKey &&
+            this.now() < held.until
+          ) {
+            this.logRemoteBindingSkip(
+              held.decision,
+              uuid,
+              expiresAt,
+              inLeadOnly
+            );
+            continue;
+          }
+          this.unknownProbeHeld.delete(uuid);
           let facts: LocalChainFacts | null = null;
           const decision = await decideRemoteBindingRotation({
             accountUuid: uuid,
@@ -1313,7 +1803,7 @@ export class TokenRefreshService {
               );
               return this.assessChainIndependence(u, {
                 mode,
-                holderNodeIds: holderNodesFor(live, uuid, account.emailAddress),
+                holderNodeIds,
                 localFingerprint: facts.fingerprint,
                 localDeadlineAt: facts.deadlineAt,
                 localMarker: facts.marker,
@@ -1324,6 +1814,20 @@ export class TokenRefreshService {
             },
           });
           if (decision.action === "skip") {
+            // #6997 PR 2 (review M2): hold only the causes that last; a
+            // degraded or failed probe is tried again on the next pass (R8).
+            if (
+              mode === "remote-only" &&
+              decision.verdict === "unknown" &&
+              (decision.cause === "no-provenance" ||
+                decision.cause === "holder-uncovered")
+            ) {
+              this.unknownProbeHeld.set(uuid, {
+                key: probeKey,
+                until: this.now() + REMOTE_ONLY_UNKNOWN_REPROBE_MS,
+                decision,
+              });
+            }
             this.logRemoteBindingSkip(decision, uuid, expiresAt, inLeadOnly);
             continue;
           }
@@ -1332,6 +1836,8 @@ export class TokenRefreshService {
           // no readable fingerprint is not acted on.
           provenFingerprint =
             (facts as LocalChainFacts | null)?.fingerprint ?? null;
+          provenDeadlineAt =
+            (facts as LocalChainFacts | null)?.deadlineAt ?? null;
           if (provenFingerprint === null) {
             logger.info(
               `[IDLE_REFRESH] skip ${uuid} (${account.emailAddress}) — this node's chain fingerprint is unreadable; a proven rotation cannot be re-checked (fail-safe; #6997)`
@@ -1560,9 +2066,47 @@ export class TokenRefreshService {
         if (boundLocally && outcome.kind === "success") {
           this.onSuccessfulRefresh?.(uuid);
         }
-        logger.info(
-          `[IDLE_REFRESH] ${uuid} (${account.emailAddress}) → ${outcome.kind}`
-        );
+        // #6997 PR 2 (RR1): a failed rotation says why, at warn, so an account
+        // whose rotation keeps failing does not slide to expiry on reason-free
+        // "→ transient" lines. The detail is an error code or a step, never a token.
+        if (outcome.kind === "unsaved") {
+          // Issue #5058 (R4): the pair is parked; the rotator already reported
+          // it. Nothing restarts until the write-back lands.
+          logger.error(
+            `[IDLE_REFRESH] ${uuid} (${account.emailAddress}) → unsaved: ${outcome.detail}`
+          );
+        } else if (
+          outcome.kind === "transient" ||
+          outcome.kind === "permanent"
+        ) {
+          logger.warn(
+            `[IDLE_REFRESH] ${uuid} (${account.emailAddress}) → ${outcome.kind}: ${outcome.detail}`
+          );
+        } else {
+          logger.info(
+            `[IDLE_REFRESH] ${uuid} (${account.emailAddress}) → ${outcome.kind}`
+          );
+        }
+        // #6997 PR 2 (RR2-A, the epic #6799 PM's ruling): a chain the
+        // cross-node check proved independent that is still REJECTED may be a
+        // stale copy of another node's chain (a manual folder copy whose source
+        // rotated since), which the check cannot see when no deadline or marker
+        // is recorded. Say so loudly; detection only, nothing else changes.
+        // Review M1: a rejection after this node's own sign-in deadline has
+        // passed is the expected end of that sign-in, not a copy.
+        if (provenIndependent && outcome.kind === "permanent") {
+          if (provenDeadlineAt !== null && provenDeadlineAt <= this.now()) {
+            logger.warn(
+              `[IDLE_REFRESH] ${uuid} (${account.emailAddress}) rejected after a proven cross-node rotation: this node's sign-in deadline has passed, so a re-login is needed (#6997); ${outcome.detail}`
+            );
+          } else {
+            const line = `[IDLE_REFRESH] ${uuid} (${account.emailAddress}) rejected after a proven cross-node rotation: possible stale cross-node copy (#6997 RR2); ${outcome.detail}`;
+            logger.error(line);
+            this.jobRegistry?.update(TOKEN_REFRESH_JOB_NAME, {
+              lastError: line,
+            });
+          }
+        }
       }
     } catch (err) {
       // R7: never throw into the daemon maintenance loop (fail-safe).
@@ -1728,7 +2272,9 @@ export class TokenRefreshService {
             const res = await this.store.get(uuid);
             return res && res.ok ? res.account : null;
           },
-          mergeStore: (uuid, mergeFn) => this.persistMerge(uuid, mergeFn),
+          mergeStore: async (uuid, mergeFn) => {
+            await this.persistMerge(uuid, mergeFn);
+          },
           isBound,
           now: this.now,
           readHostRefreshFingerprint: this.readHostFp,
@@ -1762,7 +2308,9 @@ export class TokenRefreshService {
         const res = await this.store.get(uuid);
         return res && res.ok ? res.account : null;
       },
-      mergeStore: (uuid, mergeFn) => this.persistMerge(uuid, mergeFn),
+      mergeStore: async (uuid, mergeFn) => {
+        await this.persistMerge(uuid, mergeFn);
+      },
       now: this.now,
       sharesHostChain: token => this.sharesHostChain(token),
     });
@@ -1955,12 +2503,20 @@ export class TokenRefreshService {
   private async refreshScheduled(account: StoredAccount): Promise<void> {
     for (let attempt = 1; attempt <= this.maxScheduledAttempts; attempt++) {
       const outcome = await this.refreshOnce(account);
-      if (outcome.status === "success" || outcome.status === "permanent") {
+      // Issue #5058 (R8): `unsaved` is not transient. The refresh consumed the
+      // token; a retry would present it again, so the held pair is saved by
+      // the next pass instead.
+      if (
+        outcome.status === "success" ||
+        outcome.status === "permanent" ||
+        outcome.status === "unsaved"
+      ) {
         return;
       }
-      // Transient — back off and retry. A failed refresh does NOT rotate the
-      // refresh token, so reusing `account.refreshToken` for the retry is
-      // correct (only a SUCCESS rotates it, and that returns above).
+      // Transient — back off and retry. A transient failure received no new
+      // pair (a received pair that could not be saved returns `unsaved` above;
+      // a 2xx whose body is lost is named limit L5), so reusing
+      // `account.refreshToken` for the retry is correct.
       if (attempt < this.maxScheduledAttempts) {
         await delay(
           exponentialBackoffDelay(
@@ -2025,6 +2581,31 @@ export class TokenRefreshService {
       return { status: "transient", detail: "account has no refresh token" };
     }
     const refreshToken = account.refreshToken;
+    // Issue #5058 (R8): while this daemon holds a pair refreshed from this
+    // token, save it instead of presenting the consumed token. A record that
+    // holds another token (a sign-in) drops the hold and refreshes normally.
+    const held = this.heldStorePairs.get(account.accountUuid);
+    if (held) {
+      if (this.heldStorePairExpired(held)) {
+        this.heldStorePairs.delete(account.accountUuid);
+        logger.warn(
+          `[TOKEN_REFRESH] the held pair of ${account.accountUuid} reached its sign-in deadline; dropped (#5058)`
+        );
+      } else if (
+        refreshTokenFingerprint(refreshToken) === held.fromFingerprint
+      ) {
+        return await this.persistHeldStorePair(
+          account.accountUuid,
+          held,
+          fireCallback
+        );
+      } else {
+        this.heldStorePairs.delete(account.accountUuid);
+        logger.warn(
+          `[TOKEN_REFRESH] a newer pair is in the record of ${account.accountUuid}; the held pair is dropped (#5058)`
+        );
+      }
+    }
     // Issue #6800 (Task 1b, invariant I1): never present the ~/.claude login
     // chain — terminal `claude` refreshes it too (the #1520 race). No OAuth
     // call and no flag; the shared-chain detector owns flagging.
@@ -2043,19 +2624,54 @@ export class TokenRefreshService {
       // patch built before it), so the deadline follows Claude Code's refresh
       // rule over the CURRENT value and never moves later.
       const refreshedAt = this.now();
-      await this.persistMerge(account.accountUuid, current =>
-        withRefreshDeadline(
-          {
-            ...current,
-            accessToken: result.accessToken,
-            refreshToken: result.refreshToken,
-            expiresAt: result.expiresAt,
-            lastRefreshedAt: refreshedAt,
-          },
-          refreshedAt,
-          result.refreshTokenExpiresIn
-        )
+      // Issue #5058 (R8): the token is consumed now. Retry the save past the
+      // store lock's stale time; a save that never lands holds the pair. The
+      // review's F3: every attempt merges only over the token just presented
+      // (or the new pair), so a sign-in that lands during the OAuth call or
+      // between attempts is never overwritten (RR1's condition).
+      const fromFp = refreshTokenFingerprint(refreshToken);
+      const toFp = refreshTokenFingerprint(result.refreshToken);
+      let movedOn = false;
+      const saved = await this.persistWithDeadline(
+        account.accountUuid,
+        current => {
+          const fp = current.refreshToken
+            ? refreshTokenFingerprint(current.refreshToken)
+            : "";
+          movedOn = fp !== fromFp && fp !== toFp;
+          if (movedOn) return current;
+          return withRefreshDeadline(
+            {
+              ...current,
+              accessToken: result.accessToken,
+              refreshToken: result.refreshToken,
+              expiresAt: result.expiresAt,
+              lastRefreshedAt: refreshedAt,
+            },
+            refreshedAt,
+            result.refreshTokenExpiresIn
+          );
+        }
       );
+      if (saved.kind === "missing") {
+        logger.warn(
+          `[TOKEN_REFRESH] refreshed account ${account.accountUuid}, but its record is gone (the account was removed); nothing to save (#5058)`
+        );
+        return { status: "unsaved", detail: "the account record was removed" };
+      }
+      if (movedOn) {
+        logger.warn(
+          `[TOKEN_REFRESH] refreshed account ${account.accountUuid} (refresh=${fromFp.slice(0, 8)} → ${toFp.slice(0, 8)}), but a newer pair is in its record (a sign-in); the refreshed pair is dropped (#5058)`
+        );
+        return {
+          status: "unsaved",
+          detail:
+            "a newer pair is in the record; the refreshed pair was dropped",
+        };
+      }
+      if (saved.kind === "failed") {
+        return this.holdStorePair(account, result, refreshedAt, saved.detail);
+      }
       logRotationValue(
         account.accountUuid,
         result.refreshTokenExpiresInTag,
@@ -2125,11 +2741,11 @@ export class TokenRefreshService {
    * the store). The get-then-put fallback remains for test fakes and any
    * store implementation without `update()`.
    */
-  private persistPatch(
+  private async persistPatch(
     accountUuid: string,
     patch: Partial<StoredAccount>
   ): Promise<void> {
-    return this.persistMerge(accountUuid, current => ({
+    await this.persistMerge(accountUuid, current => ({
       ...current,
       ...patch,
     }));
@@ -2140,11 +2756,15 @@ export class TokenRefreshService {
     return sharesHostChain(refreshToken, this.readHostFp);
   }
 
-  /** {@link persistPatch} with a merge function (issue #4423: conditional clears). */
+  /**
+   * {@link persistPatch} with a merge function (issue #4423: conditional clears).
+   * Issue #5058 (R8): resolves `false` when it wrote nothing (a missing or
+   * malformed record), so a caller can tell a save from a no-op.
+   */
   private async persistMerge(
     accountUuid: string,
     mergeFn: (current: StoredAccount) => StoredAccount
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (typeof this.store.update === "function") {
       const applied = await this.store.update(accountUuid, mergeFn);
       if (!applied) {
@@ -2152,15 +2772,169 @@ export class TokenRefreshService {
           `[TOKEN_REFRESH] cannot persist refresh for account ${accountUuid}: record missing or malformed`
         );
       }
-      return;
+      return applied === true;
     }
     const current = await this.store.get(accountUuid);
     if (!current || !current.ok) {
       logger.warn(
         `[TOKEN_REFRESH] cannot persist refresh for account ${accountUuid}: record ${current ? "malformed" : "missing"}`
       );
-      return;
+      return false;
     }
     await this.store.put(mergeFn(current.account));
+    return true;
+  }
+
+  /**
+   * Issue #5058 (R8): {@link persistMerge} retried until a deadline past the
+   * store lock's stale time. A lock timeout retries at once; any other failure
+   * backs off 1 s. A missing record ends it (`missing`); a malformed record
+   * counts as a failure and keeps retrying.
+   */
+  private async persistWithDeadline(
+    accountUuid: string,
+    mergeFn: (current: StoredAccount) => StoredAccount
+  ): Promise<
+    { kind: "saved" } | { kind: "missing" } | { kind: "failed"; detail: string }
+  > {
+    const deadline = Date.now() + this.storePersistDeadlineMs;
+    let detail = "no attempt ran";
+    for (;;) {
+      let lockTimeout = false;
+      try {
+        if (await this.persistMerge(accountUuid, mergeFn)) {
+          return { kind: "saved" };
+        }
+        if (!(await this.store.get(accountUuid))) return { kind: "missing" };
+        detail = "the record is malformed";
+      } catch (err) {
+        lockTimeout = err instanceof AccountStoreLockTimeoutError;
+        detail = err instanceof Error ? err.message : String(err);
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return { kind: "failed", detail };
+      if (!lockTimeout) await delay(Math.min(1_000, remaining));
+    }
+  }
+
+  /** Issue #5058 (R8, RR1): hold a refreshed pair whose save never landed. */
+  private holdStorePair(
+    account: StoredAccount,
+    result: {
+      accessToken: string;
+      refreshToken: string;
+      expiresAt: number;
+      refreshTokenExpiresIn: number | null;
+      refreshTokenExpiresInTag: string;
+    },
+    refreshedAt: number,
+    detail: string
+  ): RefreshOutcome {
+    const uuid = account.accountUuid;
+    const held: StoreHeldPair = {
+      fromFingerprint: refreshTokenFingerprint(account.refreshToken ?? ""),
+      pair: {
+        accessToken: result.accessToken,
+        refreshToken: result.refreshToken,
+        expiresAt: result.expiresAt,
+      },
+      refreshTokenExpiresIn: result.refreshTokenExpiresIn,
+      refreshTokenExpiresInTag: result.refreshTokenExpiresInTag,
+      deadlineAt: refreshDeadline(
+        account.refreshTokenExpiresAt,
+        refreshedAt,
+        result.refreshTokenExpiresIn
+      ),
+      heldAt: refreshedAt,
+    };
+    this.heldStorePairs.set(uuid, held);
+    this.heldStoreKeptLoggedAt.delete(uuid);
+    const from8 = held.fromFingerprint.slice(0, 8);
+    const to8 = refreshTokenFingerprint(result.refreshToken).slice(0, 8);
+    const message = `[TOKEN_REFRESH] refresh of ${uuid} → unsaved: the store write failed after OAuth consumed refresh=${from8}; new pair refresh=${to8} held in this process's memory only, lost if this process ends before a save lands (#5058)`;
+    logger.error(message);
+    logger.reportError({
+      message,
+      category: "accounts",
+      severity: "error",
+      context: JSON.stringify({ accountUuid: uuid, from: from8, to: to8 }),
+    });
+    return { status: "unsaved", detail: `store write: ${detail}` };
+  }
+
+  private heldStorePairExpired(held: StoreHeldPair): boolean {
+    return held.deadlineAt !== undefined
+      ? this.now() >= held.deadlineAt
+      : this.now() >= held.heldAt + PENDING_WRITE_BACK_NO_DEADLINE_MAX_AGE_MS;
+  }
+
+  /**
+   * Issue #5058 (R8, RR1): save a held store-token pair, only over the token it
+   * was refreshed from. A record that moved on (a sign-in) or was removed drops
+   * the hold; a save that fails keeps it. No OAuth call.
+   */
+  private async persistHeldStorePair(
+    uuid: string,
+    held: StoreHeldPair,
+    fireCallback: boolean
+  ): Promise<RefreshOutcome> {
+    if (this.heldStorePairExpired(held)) {
+      this.heldStorePairs.delete(uuid);
+      logger.warn(
+        `[TOKEN_REFRESH] the held pair of ${uuid} reached its sign-in deadline; dropped (#5058)`
+      );
+      return { status: "unsaved", detail: "the held pair expired" };
+    }
+    let merged: Awaited<ReturnType<typeof mergeParkedPair>>;
+    try {
+      merged = await mergeParkedPair(
+        fn => this.persistMerge(uuid, fn),
+        {
+          fromFingerprint: held.fromFingerprint,
+          oauth: held.pair,
+          refreshTokenExpiresIn: held.refreshTokenExpiresIn,
+        },
+        this.now(),
+        { lineage: false }
+      );
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.logHeldNotSaved(uuid, detail);
+      return {
+        status: "unsaved",
+        detail: `held pair not yet saved: ${detail}`,
+      };
+    }
+    if (merged === "applied" || merged === "already") {
+      this.heldStoreKeptLoggedAt.delete(uuid);
+      this.heldStorePairs.delete(uuid);
+      logRotationValue(uuid, held.refreshTokenExpiresInTag, this.now());
+      logger.info(`[TOKEN_REFRESH] saved the held pair of ${uuid} (#5058)`);
+      if (fireCallback) this.onSuccessfulRefresh?.(uuid);
+      return { status: "success", accessToken: held.pair.accessToken };
+    }
+    if (merged === "newer" || !(await this.store.get(uuid))) {
+      this.heldStorePairs.delete(uuid);
+      logger.warn(
+        `[TOKEN_REFRESH] ${merged === "newer" ? "a newer pair is in the record" : "the record is gone"} of ${uuid}; the held pair is dropped (#5058)`
+      );
+      return { status: "unsaved", detail: "the held pair was dropped" };
+    }
+    this.logHeldNotSaved(uuid, "the store merge wrote no record");
+    return { status: "unsaved", detail: "held pair not yet saved" };
+  }
+
+  /**
+   * Issue #5058 (review F5): a held store-token pair whose save keeps failing is
+   * said once an hour, so a hold of up to 30 days is never silent. No token.
+   */
+  private logHeldNotSaved(uuid: string, why: string): void {
+    const nowMs = this.now();
+    const last = this.heldStoreKeptLoggedAt.get(uuid);
+    if (last !== undefined && nowMs - last < 60 * 60_000) return;
+    this.heldStoreKeptLoggedAt.set(uuid, nowMs);
+    logger.warn(
+      `[TOKEN_REFRESH] the held pair of ${uuid} is not yet saved: ${why}; it stays in this process's memory and the next pass retries (#5058)`
+    );
   }
 }

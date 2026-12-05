@@ -21,11 +21,18 @@ import {
   type AnyStoredAccount,
   type OpenAiStoredAccount,
   type ProviderId,
+  type NativeAnthropicStoredAccount,
 } from "@hapi/protocol";
 import {
   importProviderAccounts,
   type GeminiVaultEntry,
 } from "./providerAccountImport";
+import {
+  nativeSignInEnded,
+  nativeSignInVerdict,
+  type NativeSignInState,
+  type NativeSignInVerdict,
+} from "./nativeSignInState";
 import {
   getServerInstanceKind,
   isInheritedTestStore,
@@ -98,7 +105,9 @@ export const RedactedAccountSchema = z.object({
   lastRefreshedAt: z.number(),
   // #1658: sticky dead-family flag (re-login required). Display metadata, not
   // a credential — normalized from StoredAccount's optional field at the
-  // redaction boundary (absent ⇒ false), so it is always present here.
+  // redaction boundary (absent ⇒ false), so it is always present here. For a
+  // native record (#5354 R10) it is instead computed per read: true when the
+  // folder's sign-in has ended. Nothing is written to the record.
   unrefreshable: z.boolean(),
   // #4568 (D-4568-3 A): an OpenAI record's login kind ("chatgpt" | "api-key") so
   // the spawn picker can label each Codex credential. Display metadata — it names
@@ -114,9 +123,13 @@ export type RedactedAccount = z.infer<typeof RedactedAccountSchema>;
  * cannot leak (mirrors `toSessionSummary`). Adding a token field to
  * `StoredAccount` cannot accidentally surface it here.
  */
-export function toRedactedAccount(account: AnyStoredAccount): RedactedAccount {
+export function toRedactedAccount(
+  account: AnyStoredAccount,
+  opts: { nativeEnded?: boolean } = {}
+): RedactedAccount {
   const provider = accountProviderOf(account);
   // #4349: a token-less account signed in inside the VM — identity only; no expiry, no refresh.
+  // #5354 (R10): `unrefreshable` is the caller's live folder fact, never a stored flag.
   if (isNativeAnthropicAccount(account)) {
     return {
       provider,
@@ -132,7 +145,7 @@ export function toRedactedAccount(account: AnyStoredAccount): RedactedAccount {
       capturedAt: account.capturedAt,
       lastUsedAt: account.lastUsedAt,
       lastRefreshedAt: 0,
-      unrefreshable: false,
+      unrefreshable: opts.nativeEnded === true,
     };
   }
   if (provider === "anthropic") {
@@ -216,9 +229,61 @@ export class AccountService {
   /** #3808: guards the once-per-process provider-record import (idempotent, but
    *  a per-`list()` filesystem sweep would be wasteful). */
   private providerImportDone = false;
+  /** #5354 (R10): reads a native record's sign-in state from its own folder (read-only). */
+  private readonly readNativeSignInState?: (
+    record: NativeAnthropicStoredAccount
+  ) => NativeSignInState;
+  private readonly now: () => number;
 
-  constructor(dataDir: string) {
+  constructor(
+    dataDir: string,
+    opts: {
+      readNativeSignInState?: (
+        record: NativeAnthropicStoredAccount
+      ) => NativeSignInState;
+      now?: () => number;
+    } = {}
+  ) {
     this.accountsDir = join(dataDir, "accounts");
+    this.readNativeSignInState = opts.readNativeSignInState;
+    this.now = opts.now ?? Date.now;
+  }
+
+  /**
+   * #5354 (R3, R10): true when a native record's folder sign-in has ended, false when it has not
+   * (or no folder reader is wired), null for an unknown uuid or a record that is not native.
+   */
+  nativeSignInEnded(accountUuid: string): boolean | null {
+    const account = this.getRawAny(accountUuid);
+    if (!account || !isNativeAnthropicAccount(account)) return null;
+    return this.nativeEnded(account);
+  }
+
+  /**
+   * #5354 R-1: one folder read's verdict for a native record (live, ended, or unreadable), for
+   * the switch and the pre-spawn gate; null for an unknown uuid or a record that is not native.
+   * With no folder reader wired it reads live, as {@link nativeSignInEnded} reads false.
+   */
+  nativeSignInVerdict(accountUuid: string): NativeSignInVerdict | null {
+    const account = this.getRawAny(accountUuid);
+    if (!account || !isNativeAnthropicAccount(account)) return null;
+    const state = this.readNativeSignInState?.(account);
+    return state ? nativeSignInVerdict(state, this.now()) : "live";
+  }
+
+  private nativeEnded(account: NativeAnthropicStoredAccount): boolean {
+    const state = this.readNativeSignInState?.(account);
+    return state ? nativeSignInEnded(state, this.now()) : false;
+  }
+
+  /** The redacted row; a native record's `unrefreshable` from one folder read (#5354 R10). */
+  private redact(
+    account: AnyStoredAccount,
+    readNative: boolean
+  ): RedactedAccount {
+    return isNativeAnthropicAccount(account) && readNative
+      ? toRedactedAccount(account, { nativeEnded: this.nativeEnded(account) })
+      : toRedactedAccount(account);
   }
 
   /** `<dataDir>/accounts`, the folder this service reads (#6756: the inherited-store check). */
@@ -381,12 +446,15 @@ export class AccountService {
    * All accounts on this node, redacted — ACROSS providers (#3808). Each row
    * carries its `provider`; the Task-1b enumerators filter to
    * `provider === "anthropic"` before any Anthropic-shaped processing.
+   * `skipNativeSignIn` (#5354): the health reader reads each native folder itself,
+   * once, so it asks this list not to read it again.
    */
-  list(): RedactedAccount[] {
+  list(opts: { skipNativeSignIn?: boolean } = {}): RedactedAccount[] {
     const out: RedactedAccount[] = [];
     for (const uuid of this.listAccountUuids()) {
       const account = this.getRawAny(uuid);
-      if (account) out.push(toRedactedAccount(account));
+      if (account)
+        out.push(this.redact(account, opts.skipNativeSignIn !== true));
     }
     return out;
   }
@@ -394,7 +462,7 @@ export class AccountService {
   /** One redacted account by UUID, or null if unknown. Provider-aware (#3808). */
   get(accountUuid: string): RedactedAccount | null {
     const account = this.getRawAny(accountUuid);
-    return account ? toRedactedAccount(account) : null;
+    return account ? this.redact(account, true) : null;
   }
 
   /**

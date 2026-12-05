@@ -132,14 +132,26 @@ function trackingNoticeKeys(row: NotificationToastRow): string[] {
 /**
  * Issue #6161 (R14, DEC-4): the re-login a `sign-in-ending` row's "Sign in
  * again" opens — the node and account its producer wrote into the context — or
- * null for any other kind, or a row with no node in its context.
+ * null for any other kind, or a row with no node in its context. Issue #6162
+ * (R7, M-10): a login-death row (`account-unrefreshable` with
+ * `context.source: "sign-in-died"`) gets the same; the gate is the source,
+ * never the kind alone, because the per-session refusal rows of that kind
+ * carry `context.nodeId` too and keep their own "Log in".
  */
 export function signInAgainTarget(row: {
   kind: string;
   context?: string | null;
 }): ReloginRequest | null {
-  if (row.kind !== "sign-in-ending") return null;
+  if (row.kind !== "sign-in-ending" && row.kind !== "account-unrefreshable") {
+    return null;
+  }
   const ctx = parseContext(row.context);
+  if (
+    row.kind === "account-unrefreshable" &&
+    str(ctx, "source") !== "sign-in-died"
+  ) {
+    return null;
+  }
   const nodeId = str(ctx, "nodeId");
   if (!nodeId) return null;
   const accountUuid = str(ctx, "accountUuid");
@@ -181,11 +193,14 @@ export function formatNotificationToast(
   if (row.kind === "account-unrefreshable") {
     // #4461 R8: the "Log in" action opens the re-login flow for the node whose
     // store refused. A peer-bridged row carries the node Sub B stamped.
+    // #5354 PRB-H2: the hub stamps the refused account too, so the link names
+    // it and opens that account's re-sign, as the stamped 409's link does.
     const nodeId = str(ctx, "nodeId") ?? row.nodeId;
     if (nodeId) {
       action = buildReloginToast({
         nodeId,
         nodeLabel: str(ctx, "nodeLabel") ?? nodeId,
+        accountUuid: str(ctx, "accountUuid"),
       }).action;
     }
   } else if (row.kind === "sign-in-ending") {

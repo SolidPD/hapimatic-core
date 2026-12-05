@@ -16,12 +16,23 @@ import type {
 import { ApiError } from "@/api/client";
 import { makeSubmissionId, type BuiltSubmission } from "@/lib/pins/submission";
 import {
+  addQuestion,
+  clearPendingSubmission,
   clearSubmitted,
+  clearUnsent,
+  clearWords,
+  getStagedPins,
   hasUpdates,
+  loadPendingSubmission,
+  moveUnsentToNote,
   resolveNoteMax,
+  STAGED_QUESTION_MAX_CHARS,
+  STAGED_QUESTIONS_MAX,
+  unsentWords,
   type PendingSubmission,
   type StagedPin,
   type StagedPins,
+  type StagingPin,
 } from "@/lib/pins/staging";
 
 /** A server refusal, read from an `ApiError`'s body. */
@@ -177,6 +188,13 @@ export const UNCERTAIN_TEXT =
   "The answer did not come back, so the session may already have your answers. Send again: it finishes the same Submit and never delivers twice.";
 
 /**
+ * #6994 (R13, ER1): the hub's refusal of a request without `pinsClient`,
+ * `PINS_CLIENT_OUTDATED_CODE` in `@hapi/protocol` (copied here, so this module
+ * keeps out of Zod's bundle; pinsSubmitRecovery.test.ts keeps them equal).
+ */
+export const PINS_CLIENT_OUTDATED = "pins_client_outdated";
+
+/**
  * #6458 (review D1): the Submit refusals the server returns only after it
  * found the id undelivered, in the session's chat and the named PM's
  * (`server/src/sync/pinSubmission.ts`). Any of them on a frozen request's dry
@@ -189,11 +207,46 @@ const UNDELIVERED_CODES: ReadonlySet<string> = new Set([
   "parent_mismatch",
   "pin_submission_empty",
   "pin_submission_too_large",
+  // #6994 (R13): the hub answers it to a request without `pinsClient` only
+  // after its dry run found the id undelivered.
+  PINS_CLIENT_OUTDATED,
 ]);
 
 export function provesUndelivered(error: unknown): boolean {
   const code = refusalOf(error)?.code;
   return typeof code === "string" && UNDELIVERED_CODES.has(code);
+}
+
+/**
+ * #6994 (R13, ER1): a pending Submit an older copy of the app saved carries no
+ * `pinsClient`, so the hub refuses its replay once it finds the id undelivered.
+ * Nothing of it arrived, so its pending record goes and the dialog builds the
+ * staging again under a new id, where the unsent-words hold applies. True when
+ * that happened.
+ */
+export function clearOutdatedPending(
+  error: unknown,
+  sessionId: string
+): boolean {
+  if (refusalOf(error)?.code !== PINS_CLIENT_OUTDATED) return false;
+  if (!loadPendingSubmission(sessionId)) return false;
+  clearPendingSubmission(sessionId);
+  return true;
+}
+
+/**
+ * #6994 (R9, issue item 1): a pin the preview sends keeps words no Submit
+ * sends (a write-in not chosen, a question not added), so the one-press "Send
+ * without" path stops at the preview, where that pin's sent row names them
+ * before Send, instead of sending at once.
+ */
+export function sentKeepUnsent(
+  preview: Pick<PinSubmissionResponse, "entries">,
+  staged: StagedPins
+): boolean {
+  return preview.entries.some(
+    e => e.outcome === "sent" && unsentWords(staged[e.key]) !== null
+  );
 }
 
 /**
@@ -318,4 +371,55 @@ export function stagingMovedSince(
     ([key, entry]) =>
       hasUpdates(entry) && built.from[key]?.updatedAt !== entry.updatedAt
   );
+}
+
+/**
+ * What a held row's action does to staging before the dialog checks again:
+ * #6969 (B2) `words` forgets the words a note-too-long or message-full row
+ * names; #6994 (R2, R3) `note` adds the unsent words as the note, `question`
+ * adds a question draft as a question, and `drafts` forgets only the drafts.
+ */
+export type HeldAct = "words" | "note" | "question" | "drafts";
+
+/**
+ * #6994 (S2): a question draft can go as a question when it fits one (1,000
+ * characters, five questions) and no dismissal is staged; else it goes as the
+ * note (`addQuestion` refuses it there).
+ */
+export function draftFitsQuestion(
+  entry: Readonly<StagedPin> | undefined
+): boolean {
+  const draft = unsentWords(entry)?.questionDraft?.trim();
+  return (
+    draft !== undefined &&
+    draft.length <= STAGED_QUESTION_MAX_CHARS &&
+    (entry?.questions?.length ?? 0) < STAGED_QUESTIONS_MAX &&
+    entry?.dismiss !== true
+  );
+}
+
+/**
+ * Apply a held row's action. Built from the staged entry's own revision, kind
+ * and via, because the dialog may not hold the pin (RM14).
+ */
+export function applyHeldAct(
+  sessionId: string,
+  key: string,
+  act: HeldAct
+): void {
+  if (act === "words") return clearWords(sessionId, key);
+  if (act === "drafts") return clearUnsent(sessionId, key);
+  if (act === "note") return moveUnsentToNote(sessionId, key);
+  const entry = getStagedPins(sessionId)[key];
+  const draft = unsentWords(entry)?.questionDraft;
+  if (!entry || draft === undefined) return;
+  // Staged from a real pin, so its kind is one of the pin kinds.
+  const pin: StagingPin = {
+    key,
+    revision: entry.rev,
+    kind: entry.kind as StagingPin["kind"],
+  };
+  if (!addQuestion(sessionId, pin, draft, entry.via)) {
+    moveUnsentToNote(sessionId, key, ["question"]);
+  }
 }

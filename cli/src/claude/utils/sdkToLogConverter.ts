@@ -205,6 +205,16 @@ export class SDKToLogConverter {
           Number.isFinite(rawAssistant.api_error_status)
             ? { apiErrorStatus: rawAssistant.api_error_status }
             : {}),
+          // #6162 (R8): the frame's API-error flag and its top-level `error`
+          // string, under NEW names, so `ApiErrorDetector`'s OAuth-refresh-dead
+          // branch can see an SDK-launcher death. Still NOT `isApiErrorMessage`
+          // (the #4936 reason above): only that branch reads these names.
+          ...(rawAssistant.is_api_error_message === true
+            ? { sdkApiErrorMessage: true }
+            : {}),
+          ...(typeof rawAssistant.error === "string"
+            ? { apiErrorType: rawAssistant.error }
+            : {}),
         };
         // if (assistantMsg.message.content && Array.isArray(assistantMsg.message.content)) {
         //     for (const content of assistantMsg.message.content) {

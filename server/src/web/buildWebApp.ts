@@ -87,7 +87,10 @@ import {
   type Caller,
   type SessionLike,
 } from "../capabilities/availabilityContext";
-import type { AvailabilityContext } from "@hapi/protocol";
+import type {
+  AvailabilityContext,
+  NativeAnthropicStoredAccount,
+} from "@hapi/protocol";
 import { SessionService } from "../services/sessionService";
 import { createAccountsRoutes, triggerProviderImport } from "./routes/accounts";
 import { createAccountsNativeLoginCodeRoutes } from "./routes/accountsNativeLoginCode";
@@ -105,7 +108,11 @@ import { createAboutRoutes } from "./routes/about";
 import { createNodeCapacityRoutes } from "./routes/nodeCapacity";
 import { createSystemJobsRoutes } from "./routes/systemJobs";
 import { AccountService } from "../services/accountService";
-import { AccountLoginService } from "../services/accountLoginService";
+import {
+  AccountLoginService,
+  resolveInVmAccountConfigsDir,
+} from "../services/accountLoginService";
+import { readNativeSignInState } from "../services/nativeSignInState";
 import { UsageService } from "../accounts/usageService";
 import type { ProviderUsageService } from "../accounts/providerUsageService";
 import { NicknameStore } from "../accounts/nicknameStore";
@@ -605,6 +612,8 @@ export function buildWebApp(options: {
       errorLogger: options.errorLogger,
       rotationLeaseService,
       sharedApiKeyService,
+      // #6162 (M-6): names this node in a session's OAuth-death error row.
+      getLocalNode: () => resolveLocalNodeIdentity(options.federationConfig),
     })
   );
 
@@ -725,7 +734,16 @@ export function buildWebApp(options: {
   // server; reads/writes <dataDir>/accounts — the same directory the cli
   // AccountStore writes (both HAPI_HOME-rooted). Shared by the accounts,
   // nodes, session-account, AND federation active-account (#1452) routes.
-  const accountService = new AccountService(configuration.dataDir);
+  // #5354 (R3, R10): one in-VM account-configs base for the login service and the
+  // native folder reader, so the reader looks where the in-VM sign-in writes.
+  const inVmAccountConfigsDir = resolveInVmAccountConfigsDir({
+    dataDir: configuration.dataDir,
+  });
+  const readNativeState = (record: NativeAnthropicStoredAccount) =>
+    readNativeSignInState(record, inVmAccountConfigsDir);
+  const accountService = new AccountService(configuration.dataDir, {
+    readNativeSignInState: readNativeState,
+  });
 
   // Issue #2456: live Claude model catalog (GET /api/claude/models). Fetches
   // Anthropic's /v1/models with an account OAuth token (account-independent),
@@ -770,6 +788,7 @@ export function buildWebApp(options: {
   // only in the store while every reader still resolves the isolated dir first.
   const accountLoginService = new AccountLoginService(accountService, {
     isolatedSyncOptions: { dataDir: configuration.dataDir },
+    accountConfigsDir: inVmAccountConfigsDir,
   });
 
   // Issue #1536 (Sub-Issue B): per-node system-jobs engine (runtime registry
@@ -898,6 +917,8 @@ export function buildWebApp(options: {
         readFolderDeadline(uuid, { dataDir: configuration.dataDir }),
       readFolderSignInAt: uuid =>
         readFolderSignInAt(uuid, { dataDir: configuration.dataDir }),
+      // Issue #5354 (R9, R10): a native record's own folder, read once per pass.
+      readNativeSignInState: readNativeState,
     });
   // Issue #4461: THIS node's identity, the one stamped on an
   // account_unrefreshable 409 and on this node's own SSE refusal events.
@@ -2042,7 +2063,7 @@ export function buildWebApp(options: {
     app.route("/api", createScorecardRoutes(options.getScorecardStore));
   }
 
-  // MCP server health status (per-project). #3546 (R9): `url` echo ACCEPTED under #2600 (JWT-gated); porter preview redacts it — see ADR-0006 read-back decision.
+  // MCP server health status (per-project). The rows arrive redacted (#5545: `SyncEngine.updateMcpStatus`); the porter preview redacts its own stanzas (#3546).
   app.get(
     "/api/mcp-status",
     cataloged(

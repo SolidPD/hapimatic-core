@@ -9,7 +9,7 @@ import { MessageStore } from "./messageStore";
 import { PushStore } from "./pushStore";
 import { QueuedMessageStore } from "./queuedMessageStore";
 import { RecentPathStore } from "./recentPathStore";
-import { HarnessStore } from "./harnessStore";
+import { HARNESS_DETECTION_STATE_DDL, HarnessStore } from "./harnessStore";
 import { ImpactAnalysisStore } from "./impactAnalysisStore";
 import { AuditStore } from "./auditStore";
 import { UpdateStatusStore } from "./updateStatusStore";
@@ -41,6 +41,10 @@ import {
   SIGN_IN_DEADLINE_ALERTS_DDL,
   SignInDeadlineAlertStore,
 } from "./signInDeadlineAlertStore";
+import {
+  SIGN_IN_DEATH_ALERTS_DDL,
+  SignInDeathAlertStore,
+} from "./signInDeathAlertStore";
 import { applyPinIdMigrations } from "./pinIds";
 import { applyBillableMigrations } from "./billable/schema";
 import { IntervalStore } from "./billable/intervalStore";
@@ -199,6 +203,7 @@ export type {
 } from "./usageHistoryStore";
 export { UsageAlertStore } from "./usageAlertStore";
 export { SignInDeadlineAlertStore } from "./signInDeadlineAlertStore";
+export { SignInDeathAlertStore } from "./signInDeathAlertStore";
 export { TurnStore } from "./turns/turnStore";
 export { PmRosterStore } from "./turns/pmRosterStore";
 export { BackgroundAgentUsageStore } from "./turns/backgroundAgentUsage";
@@ -267,6 +272,8 @@ export class Store {
   readonly usageAlertState: UsageAlertStore;
   /** Issue #6161 (R14): the sign-in deadline alert's one row per account. */
   readonly signInDeadlineAlerts: SignInDeadlineAlertStore;
+  /** Issue #6162 (R7): the login-death notification's one row per account. */
+  readonly signInDeathAlerts: SignInDeathAlertStore;
   readonly turns: TurnStore;
   /** Issue #6586: stored thinking intervals (billable time). */
   readonly billableIntervals: IntervalStore;
@@ -433,6 +440,7 @@ export class Store {
     this.usageHistory = new UsageHistoryStore(this.db);
     this.usageAlertState = new UsageAlertStore(this.db);
     this.signInDeadlineAlerts = new SignInDeadlineAlertStore(this.db);
+    this.signInDeathAlerts = new SignInDeathAlertStore(this.db);
     this.turns = new TurnStore(this.db);
     this.billableIntervals = new IntervalStore(this.db);
     this.turnMirror = new TurnMirrorStore(this.db);
@@ -656,28 +664,34 @@ export class Store {
     // there would crash existing DBs). `prior_version` is the rollback slot,
     // written only by #1774; the poll upsert preserves it. `changelog_text`
     // (~126 KB) is read back server-side only (HarnessStore.getChangelogText).
+    // The DDL lives in harnessStore.ts (HARNESS_DETECTION_STATE_DDL, #6549) so
+    // the tests build the same table.
     try {
-      this.db.exec(`
-                    CREATE TABLE IF NOT EXISTS harness_detection_state (
-                        node_id TEXT NOT NULL,
-                        harness_id TEXT NOT NULL,
-                        installed_version TEXT,
-                        latest_version TEXT,
-                        prior_version TEXT,
-                        update_available INTEGER NOT NULL DEFAULT 0,
-                        changelog_text TEXT,
-                        last_checked_at INTEGER,
-                        last_error TEXT,
-                        last_error_at INTEGER,
-                        PRIMARY KEY (node_id, harness_id)
-                    );
-                `);
+      this.db.exec(HARNESS_DETECTION_STATE_DDL);
     } catch (error) {
       console.error(
         `[Store] Migration failed: CREATE TABLE harness_detection_state:`,
         error
       );
     }
+    // Issue #6549: the last SUCCESSFUL installed / latest reading times. Placed
+    // directly after the CREATE (never at the top of runMigrations()), so a
+    // fresh database already holds the table and logs no false migration
+    // error; on a fresh database the DDL above already has both columns and
+    // these are no-ops. If an ALTER fails on an existing database (a locked or
+    // read-only file), every read of the row throws until it is fixed, because
+    // both columns are in HarnessStore's STATE_COLUMNS; no fallback column list
+    // is kept.
+    this.migrateAddColumn(
+      "harness_detection_state",
+      "installed_checked_at",
+      "INTEGER"
+    );
+    this.migrateAddColumn(
+      "harness_detection_state",
+      "latest_checked_at",
+      "INTEGER"
+    );
 
     // Issue #1772 (Sub C, epic #1769): on-demand impact-analysis artifacts,
     // keyed (node_id, harness_id, version_range) where version_range is the
@@ -1196,6 +1210,18 @@ export class Store {
       );
     }
 
+    // Issue #6162 (R7): the login-death notification's de-dupe state: one row
+    // per account holding the death time it was last notified for. Additive and
+    // outside REQUIRED_TABLES, like sign_in_deadline_alerts.
+    try {
+      this.db.run(SIGN_IN_DEATH_ALERTS_DDL);
+    } catch (error) {
+      console.error(
+        `[Store] Migration failed: CREATE TABLE sign_in_death_alerts:`,
+        error
+      );
+    }
+
     // Epic #1965, Sub A (#1966): per-session file-claim ledger for the File
     // Conflict Monitor. `path` + `(repo, path)` indexes back the "who claims X"
     // lookup; `session_id` index backs bulk release. Soft-release via released_at
@@ -1476,6 +1502,7 @@ export class Store {
         error
       );
     }
+    this.applyPinOffLinkMigrations();
 
     // Epic #1965, Sub G (#1972): prediction-accuracy dataset for the File
     // Conflict Monitor. Persists the predicted-vs-actual file footprint of each
@@ -2481,6 +2508,57 @@ export class Store {
     } catch (error) {
       console.error(
         "[Store] Migration failed: sessions.last_operator_message_at (#5254):",
+        error
+      );
+    }
+  }
+
+  /**
+   * Issue #6994 round 9 (A, F; D): `off_links_json` is every pin ID a pin's
+   * posts have ever named (it only grows), which the operator's off follows;
+   * `repeats_json` keeps its #6456 meaning (the latest post's `repeats`). It is
+   * backfilled from `repeats_json` once, in the start that adds the column.
+   * `session_pin_evictions` keeps, for each pin the 500-pin cap evicted or the
+   * prompt-pin trim deleted, its ID, key and links and whether it held the off,
+   * so the off outlives the pin; `PinClosureStore` bounds it per session by
+   * count. Both are
+   * unread by older code, so SCHEMA_VERSION stays 1 and a reverted binary
+   * opens the database and ignores them (its readers fall back to
+   * `repeats_json`, as before round 9).
+   */
+  private applyPinOffLinkMigrations(): void {
+    const hasLinks = () =>
+      (
+        this.db.prepare("PRAGMA table_info(session_pins)").all() as Array<{
+          name: string;
+        }>
+      ).some(col => col.name === "off_links_json");
+    try {
+      const had = hasLinks();
+      this.migrateAddColumn("session_pins", "off_links_json", "TEXT");
+      if (!had && hasLinks()) {
+        this.db.run(
+          "UPDATE session_pins SET off_links_json = repeats_json " +
+            "WHERE repeats_json IS NOT NULL AND off_links_json IS NULL"
+        );
+      }
+      this.db.run(
+        "CREATE TABLE IF NOT EXISTS session_pin_evictions (" +
+          "session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, " +
+          "pin_id TEXT NOT NULL, " +
+          "key TEXT NOT NULL, " +
+          "links_json TEXT, " +
+          "off INTEGER NOT NULL DEFAULT 0, " +
+          "evicted_at INTEGER NOT NULL, " +
+          "PRIMARY KEY (session_id, pin_id))"
+      );
+      this.db.run(
+        "CREATE INDEX IF NOT EXISTS idx_session_pin_evictions_key " +
+          "ON session_pin_evictions(session_id, key)"
+      );
+    } catch (error) {
+      console.error(
+        `[Store] Migration failed: session_pins.off_links_json / session_pin_evictions (#6994):`,
         error
       );
     }

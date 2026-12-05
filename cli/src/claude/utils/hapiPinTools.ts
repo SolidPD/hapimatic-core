@@ -305,7 +305,9 @@ export const PIN_TOOL_SPECS = {
       "(or status: all, or one status). Use it after a compaction or restart instead of asking the operator again. " +
       "With id (a pin ID, pin- and ten characters, as every pin result and hapi_pin_answers entry gives it), read any pin in your namespace, " +
       "on any node, read-only: yours says whether it is your own, and another session's pin comes with its owner. " +
-      "Pass id alone, without key or status.",
+      "Pass id alone, without key or status. " +
+      "A choice picks only that option and accepts nothing else the pin showed (its wording, a draft, or a plan); like every pin answer, it is never an approval. " +
+      "An automaticPick of {off: true} can mean the operator is typing on that pin.",
     inputSchema: pinGetInputSchema,
   },
   pin_resolve: {

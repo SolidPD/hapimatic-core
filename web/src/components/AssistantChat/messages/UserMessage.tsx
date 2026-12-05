@@ -23,6 +23,7 @@ import { PinAnswersMessage } from "@/components/AssistantChat/messages/PinAnswer
 import { BookmarkGutter } from "@/components/AssistantChat/messages/BookmarkGutter";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
+import { HoverTooltip } from "@/components/ui/tooltip";
 import { UserMarkerChip } from "@/components/UserMarkerChip";
 import {
   leadingHtmlCommentMarker,
@@ -129,6 +130,41 @@ function TextFileThumbnailButton({
   );
 }
 
+/**
+ * #6497 (D1): an attached file with no preview (not an image, PDF or text file:
+ * a .zip, a .step, a video...) shows as a small chip with its stored name, so a
+ * sent message keeps a trace of it. The chip is not a link and not a button, and
+ * the served-file URL (which carries the auth token) never reaches the DOM.
+ */
+function AttachedFileChip({ filename }: { filename: string }) {
+  return (
+    <HoverTooltip content={`Attached file: ${filename}`}>
+      <span
+        tabIndex={0}
+        data-testid="attached-file-chip"
+        className="inline-flex h-8 max-w-48 items-center gap-1.5 self-center rounded-md border border-[var(--app-border)] px-2 text-xs text-[var(--app-fg)]/80"
+      >
+        <svg
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+          className="flex-shrink-0"
+        >
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+          <polyline points="14 2 14 8 20 8" />
+        </svg>
+        <span className="truncate">{filename}</span>
+      </span>
+    </HoverTooltip>
+  );
+}
+
 function AttachedFileThumbnails({
   sessionId,
   files,
@@ -148,7 +184,9 @@ function AttachedFileThumbnails({
   const previewable = categorized.filter(
     f => f.category === "image" || f.category === "pdf" || f.category === "text"
   );
-  if (previewable.length === 0) return null;
+  // #6497 (D1): every other file gets a chip instead of being dropped.
+  const chips = categorized.filter(f => f.category === "unknown");
+  if (previewable.length === 0 && chips.length === 0) return null;
 
   return (
     <>
@@ -189,6 +227,9 @@ function AttachedFileThumbnails({
             />
           );
         })}
+        {chips.map(file => (
+          <AttachedFileChip key={file.path} filename={file.filename} />
+        ))}
       </div>
       {fullscreenSrc && (
         <ImageFullscreenModal

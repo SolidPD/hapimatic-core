@@ -4,9 +4,18 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
-import { defineCapability } from "@hapi/protocol";
+import {
+  defineCapability,
+  PUBLIC_CORE_REPO_URL,
+  type HapimaticReleaseNotes,
+} from "@hapi/protocol";
 import { cataloged } from "../../capabilities/cataloged";
 import { VERSION } from "../../version.generated";
+import { compareVersions } from "../../update/compareVersions";
+import {
+  parseMarkerReleaseNotes,
+  selectReleaseNotes,
+} from "../../update/releaseNotes";
 import type { SyncEngine } from "../../sync/syncEngine";
 import {
   clearDeferral,
@@ -23,6 +32,8 @@ import {
 } from "../../update/updateJobState";
 import { createAuthMiddleware, type WebAppEnv } from "../middleware/auth";
 import type { ErrorLogger } from "../../logging/errorLogger";
+
+export { compareVersions } from "../../update/compareVersions";
 
 /**
  * Update status/trigger routes (issue #1006, D999-10 control-plane push;
@@ -151,6 +162,11 @@ export interface UpdateRoutesOptions {
 
 const DEFAULT_TTL_MS = 5 * 60 * 1000;
 
+/** The public releases page, the notes fallback (#6215); null in a build that names no public core repository. */
+const RELEASES_URL: string | null = PUBLIC_CORE_REPO_URL
+  ? `${PUBLIC_CORE_REPO_URL}/releases`
+  : null;
+
 /**
  * `POST /update-check` single-flight window (issue #3277). `launchUpdater` resolves
  * when `systemd-run` exits, while the transient unit keeps running the `oci` fetch,
@@ -161,39 +177,6 @@ const DEFAULT_TTL_MS = 5 * 60 * 1000;
  */
 const DEFAULT_CHECK_COOLDOWN_MS = 15 * 1000;
 
-/**
- * Compare two versions using the repo grammar `^(\d+)\.(\d+)\.(\d+)(-[A-Z]{1,2})?$`.
- * A suffixed version is a PRERELEASE of the unsuffixed one (X.Y.Z-AA < X.Y.Z);
- * two suffixes compare lexicographically. Returns -1 | 0 | 1 (a vs b).
- */
-export function compareVersions(a: string, b: string): -1 | 0 | 1 {
-  const strip = (v: string): string => v.replace(/^v/, "");
-  const parse = (v: string): { core: number[]; suffix: string } => {
-    const s = strip(v);
-    const dash = s.indexOf("-");
-    const core = (dash === -1 ? s : s.slice(0, dash))
-      .split(".")
-      .map(n => Number.parseInt(n, 10) || 0);
-    const suffix = dash === -1 ? "" : s.slice(dash + 1);
-    return { core, suffix };
-  };
-  const pa = parse(a);
-  const pb = parse(b);
-  for (let i = 0; i < 3; i++) {
-    const ai = pa.core[i] ?? 0;
-    const bi = pb.core[i] ?? 0;
-    if (ai > bi) return 1;
-    if (ai < bi) return -1;
-  }
-  // Cores equal — no-suffix outranks suffix (suffix is a prerelease).
-  if (pa.suffix === "" && pb.suffix === "") return 0;
-  if (pa.suffix === "" && pb.suffix !== "") return 1;
-  if (pa.suffix !== "" && pb.suffix === "") return -1;
-  if (pa.suffix > pb.suffix) return 1;
-  if (pa.suffix < pb.suffix) return -1;
-  return 0;
-}
-
 function resolveDataDir(opts: UpdateRoutesOptions): string {
   return (
     opts.dataDir ??
@@ -202,35 +185,66 @@ function resolveDataDir(opts: UpdateRoutesOptions): string {
   );
 }
 
-/** Read the local staged-update marker. Returns null on missing/malformed (fail-safe). */
-function readMarker(dataDir: string): StagedMarker | null {
+/**
+ * The local staged-update marker as one read found it (issue #6215, R12):
+ *   - "absent":     no marker file (ENOENT), so no update is staged.
+ *   - "unreadable": a marker file exists but is not a marker: empty, cut off by
+ *                   the updater's non-atomic `printf >` rewrite, unparsable, or
+ *                   missing a required field. A reader racing that write sees
+ *                   this, so it must never be taken for "no update".
+ *   - "ok":         the marker with its three required fields (`version`,
+ *                   `sha256`, `binaryPath`), plus the raw parsed object so the
+ *                   notes route can read `releaseNotes` apart from availability.
+ */
+export type MarkerState =
+  | { state: "absent" }
+  | { state: "unreadable" }
+  | { state: "ok"; marker: StagedMarker; raw: Record<string, unknown> };
+
+export function readMarkerState(dataDir: string): MarkerState {
+  let text: string;
   try {
-    const raw = readFileSync(
+    text = readFileSync(
       path.join(dataDir, "staged-update", "marker.json"),
       "utf8"
     );
-    const parsed = JSON.parse(raw) as Partial<StagedMarker>;
-    if (
-      typeof parsed.version !== "string" ||
-      typeof parsed.sha256 !== "string" ||
-      typeof parsed.binaryPath !== "string"
-    ) {
-      return null;
-    }
-    return parsed as StagedMarker;
-  } catch {
-    return null;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | null)?.code === "ENOENT"
+      ? { state: "absent" }
+      : { state: "unreadable" };
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { state: "unreadable" };
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { state: "unreadable" };
+  }
+  const marker = parsed as Partial<StagedMarker>;
+  if (
+    typeof marker.version !== "string" ||
+    typeof marker.sha256 !== "string" ||
+    typeof marker.binaryPath !== "string"
+  ) {
+    return { state: "unreadable" };
+  }
+  return {
+    state: "ok",
+    marker: marker as StagedMarker,
+    raw: parsed as Record<string, unknown>,
+  };
 }
 
-/**
- * Compute the marker-derived status by reading the LOCAL marker — no network, no
- * PAT. Exported so the deferred-apply watcher (issue #2589) can read live
- * availability without going through the route's 5-min cache.
- */
-export function computeStatus(dataDir: string): UpdateStatus {
+/** Read the local staged-update marker. Returns null on missing/malformed (fail-safe). */
+function readMarker(dataDir: string): StagedMarker | null {
+  const read = readMarkerState(dataDir);
+  return read.state === "ok" ? read.marker : null;
+}
+
+function statusFromMarker(marker: StagedMarker | null): UpdateStatus {
   const now = new Date().toISOString();
-  const marker = readMarker(dataDir);
   if (!marker) {
     return {
       currentVersion: VERSION,
@@ -246,6 +260,49 @@ export function computeStatus(dataDir: string): UpdateStatus {
     updateAvailable,
     lastChecked: now,
   };
+}
+
+/**
+ * Compute the marker-derived status by reading the LOCAL marker — no network, no
+ * PAT. Exported so the deferred-apply watcher (issue #2589) can read live
+ * availability without going through the route's 5-min cache.
+ */
+export function computeStatus(dataDir: string): UpdateStatus {
+  return statusFromMarker(readMarker(dataDir));
+}
+
+/**
+ * Update availability for the deferred-apply watcher (issue #6215, R12). Throws
+ * when the marker exists but cannot be read, so the watcher keeps a pending
+ * "Update when idle" and skips that tick (nothing is applied on a torn read)
+ * instead of clearing it; an absent marker still reads as false, which
+ * clears a deferral whose update an apply or rollback consumed.
+ */
+export function watcherUpdateAvailable(dataDir: string): boolean {
+  const read = readMarkerState(dataDir);
+  if (read.state === "unreadable") {
+    throw new Error(
+      "staged-update marker.json exists but cannot be read (likely mid-write)"
+    );
+  }
+  return statusFromMarker(read.state === "ok" ? read.marker : null)
+    .updateAvailable;
+}
+
+/**
+ * The version a stage/apply job targets, read from the marker. An unreadable
+ * marker (a racing updater rewrite) is re-read once before falling back to the
+ * running version (issue #6215, R12). Synchronous on purpose: the routes check
+ * the job phase and `launchUpdater` writes the optimistic job state with no
+ * yield in between, so two taps can never both pass the check.
+ */
+function readTargetVersion(dataDir: string): string {
+  let read = readMarkerState(dataDir);
+  if (read.state === "unreadable") {
+    read = readMarkerState(dataDir);
+  }
+  return statusFromMarker(read.state === "ok" ? read.marker : null)
+    .latestVersion;
 }
 
 /**
@@ -322,7 +379,14 @@ export type UpdaterAction = "stage" | "apply" | "combined" | "check";
 export async function launchUpdater(
   cfg: LauncherConfig,
   action: UpdaterAction = "combined",
-  jobId?: string
+  jobId?: string,
+  /**
+   * The target the caller already verified (#6215 delta-2): the routes pass
+   * the `status.latestVersion` they checked, so a marker the updater is
+   * rewriting at that moment cannot turn the job's target into the running
+   * version. Without it, the marker is read (with one re-read).
+   */
+  targetVersion?: string
 ): Promise<{ ok: boolean; exitCode: number; unit: string }> {
   const unit = jobId ?? `hapi-update-${Math.random().toString(36).slice(2, 8)}`;
 
@@ -331,7 +395,7 @@ export async function launchUpdater(
       writeJobState(cfg.dataDir, {
         schemaVersion: 1,
         phase: action === "stage" ? "staging" : "applying",
-        targetVersion: computeStatus(cfg.dataDir).latestVersion,
+        targetVersion: targetVersion ?? readTargetVersion(cfg.dataDir),
         jobId: unit,
         updatedAt: new Date().toISOString(),
       });
@@ -397,7 +461,7 @@ export async function launchUpdater(
         writeJobState(cfg.dataDir, {
           schemaVersion: 1,
           phase: "failed",
-          targetVersion: computeStatus(cfg.dataDir).latestVersion,
+          targetVersion: targetVersion ?? readTargetVersion(cfg.dataDir),
           jobId: unit,
           updatedAt: new Date().toISOString(),
           errorCode: "launch_failed",
@@ -434,7 +498,13 @@ export function createUpdateRoutes(
     if (!forceRefresh && fresh && cache) {
       return cache;
     }
-    cache = computeStatus(dataDir);
+    const read = readMarkerState(dataDir);
+    if (read.state === "unreadable") {
+      // R12 (#6215): a torn read is not "no update". Serve the last good value
+      // and cache nothing new, so the next request reads the marker again.
+      return cache ?? statusFromMarker(null);
+    }
+    cache = statusFromMarker(read.state === "ok" ? read.marker : null);
     cachedAt = Date.now();
     return cache;
   };
@@ -468,6 +538,64 @@ export function createUpdateRoutes(
     return { pending: true, mode: rec.mode, requestedAt: rec.requestedAt };
   };
 
+  /** The `GET /update-notes` body (#6215). Reads the marker fresh. */
+  const buildReleaseNotes = (): HapimaticReleaseNotes => {
+    const read = readMarkerState(dataDir);
+    const common = {
+      installed: VERSION,
+      update_channel: existsSync(launcherCfg.scriptPath),
+      releases_url: RELEASES_URL,
+    };
+    const empty = { available: false, versions: [], truncated: false };
+    if (read.state === "absent") {
+      return {
+        ...common,
+        ...empty,
+        latest: VERSION,
+        update_available: false,
+        reason: "no-marker",
+      };
+    }
+    if (read.state === "unreadable") {
+      // Availability as /update-status reports it during a torn read: the last
+      // good value, else none.
+      return {
+        ...common,
+        ...empty,
+        latest: cache?.latestVersion ?? VERSION,
+        update_available: cache?.updateAvailable ?? false,
+        reason: "marker-unreadable",
+      };
+    }
+    const status = statusFromMarker(read.marker);
+    const base = {
+      ...common,
+      latest: read.marker.version,
+      update_available: status.updateAvailable,
+    };
+    if (!("releaseNotes" in read.raw)) {
+      return { ...base, ...empty, reason: "no-notes" };
+    }
+    const parsed = parseMarkerReleaseNotes(read.raw.releaseNotes);
+    if (!parsed.ok) {
+      return { ...base, ...empty, reason: "invalid-notes" };
+    }
+    const selected = selectReleaseNotes(
+      parsed.notes,
+      VERSION,
+      read.marker.version
+    );
+    return {
+      ...base,
+      // As ChangelogSpan.available: true whenever valid notes are served,
+      // including an up-to-date selection with no versions (#6215 code-6).
+      available: true,
+      versions: selected.versions,
+      truncated: selected.truncated,
+      reason: "ok",
+    };
+  };
+
   // GET /update-status — public, mirrors version.ts. Reads the local marker (cached)
   // + live session impact / deferred state / machine name (per-request).
   app.get(
@@ -478,9 +606,9 @@ export function createUpdateRoutes(
         domain: "harness-admin",
         surface: "rest",
         description:
-          "Return the current harness self-update status (public, like /version).",
+          "Return Hapimatic's own update status: the running version and whether a newer Hapimatic release is staged (public, like /version).",
         whenToUse:
-          "When a client polls whether a harness update is available or staged.",
+          "When a client polls whether a Hapimatic update is available or staged.",
         invocation: {
           kind: "rest",
           method: "GET",
@@ -521,7 +649,37 @@ export function createUpdateRoutes(
     app.use("/update-trigger", authMiddleware);
     app.use("/update-cancel-deferral", authMiddleware);
     app.use("/update-check", authMiddleware);
+    app.use("/update-notes", authMiddleware);
   }
+
+  // GET /update-notes — JWT-required (#6215, R10). Registered AFTER the auth
+  // block on purpose: Hono runs `app.use` middleware only for handlers
+  // registered after it, so declaring this beside the public /update-status
+  // would serve it unauthenticated. Reads the marker fresh (never the 5-min
+  // status cache) and writes nothing. The notes never decide availability.
+  app.get(
+    "/update-notes",
+    cataloged(
+      defineCapability({
+        id: "harness-admin.update-notes",
+        domain: "harness-admin",
+        surface: "rest",
+        description:
+          "Return the release notes of every Hapimatic release between the installed and the available version, read from the staged-update marker.",
+        whenToUse:
+          "When a client shows what a pending Hapimatic update contains, or the installed version's own notes.",
+        invocation: {
+          kind: "rest",
+          method: "GET",
+          path: "/api/update-notes",
+        },
+        auth: "jwt",
+        riskTier: "readonly",
+        availability: { scope: "user" },
+      })
+    ),
+    c => c.json(buildReleaseNotes())
+  );
 
   // POST /update-stage — JWT-required (#3057 R2). Idempotently launches the
   // non-destructive stage/download (`--stage-only`): fetch + verify sha256/size/
@@ -536,9 +694,9 @@ export function createUpdateRoutes(
         id: "harness-admin.update-stage",
         domain: "harness-admin",
         surface: "rest",
-        description: "Stage a harness self-update for later application.",
+        description: "Stage a Hapimatic update for later application.",
         whenToUse:
-          "When the operator prepares a harness update without applying it.",
+          "When the operator prepares a Hapimatic update without applying it.",
         invocation: {
           kind: "rest",
           method: "POST",
@@ -570,7 +728,12 @@ export function createUpdateRoutes(
         return c.json({ error: "update_busy", phase: job.phase }, 409);
       }
 
-      const { ok, exitCode, unit } = await launchUpdater(launcherCfg, "stage");
+      const { ok, exitCode, unit } = await launchUpdater(
+        launcherCfg,
+        "stage",
+        undefined,
+        status.latestVersion
+      );
       if (!ok) {
         return c.json({ error: "launch_failed", exitCode }, 500);
       }
@@ -602,9 +765,9 @@ export function createUpdateRoutes(
         domain: "harness-admin",
         surface: "rest",
         description:
-          "Check the update bucket for a newer harness version now, instead of waiting for the 6-hourly timer.",
+          "Check the update bucket for a newer Hapimatic version now, instead of waiting for the 6-hourly timer.",
         whenToUse:
-          "When a user refreshes the app and wants a pending harness update to surface at once.",
+          "When a user refreshes the app and wants a pending Hapimatic update to surface at once.",
         invocation: {
           kind: "rest",
           method: "POST",
@@ -653,8 +816,8 @@ export function createUpdateRoutes(
         domain: "harness-admin",
         surface: "rest",
         description:
-          "Trigger the harness self-update now via a transient systemd-run unit (restarts the service).",
-        whenToUse: "When the operator applies a staged harness update.",
+          "Apply the staged Hapimatic update now via a transient systemd-run unit (restarts the service).",
+        whenToUse: "When the operator applies a staged Hapimatic update.",
         invocation: {
           kind: "rest",
           method: "POST",
@@ -711,7 +874,12 @@ export function createUpdateRoutes(
       // (finding 2589-3 — otherwise a stale deferral would fire a second apply).
       clearDeferral(dataDir);
 
-      const { ok, exitCode, unit } = await launchUpdater(launcherCfg, "apply");
+      const { ok, exitCode, unit } = await launchUpdater(
+        launcherCfg,
+        "apply",
+        undefined,
+        status.latestVersion
+      );
       if (!ok) {
         return c.json({ error: "launch_failed", exitCode }, 500);
       }
@@ -728,7 +896,7 @@ export function createUpdateRoutes(
         id: "harness-admin.update-cancel-deferral",
         domain: "harness-admin",
         surface: "rest",
-        description: "Cancel a deferred harness self-update.",
+        description: "Cancel a deferred Hapimatic update.",
         whenToUse: "When the operator un-defers a pending update.",
         invocation: {
           kind: "rest",

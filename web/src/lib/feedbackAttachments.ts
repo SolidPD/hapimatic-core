@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Client-side attachment validation for the feedback form (issue #2665, epic
- * #2663). Reuses the prompt attachment stack's helpers — `isFileAllowed`
- * (extension allowlist, `allowed-file-types.ts`) and `dedupeFilename`
- * (`useAttachments.ts`) — plus the SHARED caps from `@hapi/protocol/schemas`, so
+ * #2663). Uses the shared feedback predicate `isFeedbackAttachmentAllowed`
+ * (`@hapi/protocol/attachmentPolicy`; feedback keeps its own narrow list since
+ * #6497, while chat uploads take any type), the prompt stack's `dedupeFilename`
+ * (`useAttachments.ts`) and the SHARED caps from `@hapi/protocol/schemas`, so
  * the modal and the server route enforce ONE set of rules. The server
  * (`feedback.ts`) re-validates every field; this layer is UX-only.
  *
@@ -14,7 +15,7 @@
  * wasteful base64 read.
  */
 
-import { isFileAllowed } from "@/lib/allowed-file-types";
+import { isFeedbackAttachmentAllowed } from "@hapi/protocol/attachmentPolicy";
 import { dedupeFilename } from "@/hooks/useAttachments";
 import {
   FEEDBACK_MAX_ATTACHMENTS,
@@ -55,8 +56,9 @@ export interface PlannedAddition {
 }
 
 /**
- * Same "Unsupported file type" copy the prompt attachment feature surfaces
- * (`useAttachments.ts`), so the feedback rejection reads identically (V1 parity).
+ * The rejection copy for a file whose extension is off the shared feedback list
+ * (`isFeedbackAttachmentAllowed`). Chat uploads take any type since #6497, so
+ * only the feedback form shows it.
  */
 export const UNSUPPORTED_FILE_TYPE_MESSAGE = "Unsupported file type";
 
@@ -65,11 +67,11 @@ const TOTAL_CAP_MB = FEEDBACK_MAX_ATTACHMENT_TOTAL_BYTES / 1024 / 1024;
 
 /**
  * PURE. Given the already-pending attachments and a batch of freshly-picked
- * candidate files, decide which are acceptable. Enforces, in order: the
- * extension allowlist (prompt-feature parity), the shared count cap, and the
- * shared total-byte cap (summed across pending + accepted-so-far). Returns the
- * planned additions (with deduped filenames) plus a human-readable error per
- * rejected candidate. No bytes are read here.
+ * candidate files, decide which are acceptable. Enforces, in order: the shared
+ * feedback extension list (`isFeedbackAttachmentAllowed`), the shared count
+ * cap, and the shared total-byte cap (summed across pending +
+ * accepted-so-far). Returns the planned additions (with deduped filenames) plus
+ * a human-readable error per rejected candidate. No bytes are read here.
  */
 export function planAttachmentAdditions(
   existing: PendingFeedbackAttachment[],
@@ -82,7 +84,7 @@ export function planAttachmentAdditions(
   let total = existing.reduce((sum, a) => sum + a.size, 0);
 
   candidates.forEach((candidate, index) => {
-    if (!isFileAllowed(candidate.name)) {
+    if (!isFeedbackAttachmentAllowed(candidate.name)) {
       errors.push(`${candidate.name}: ${UNSUPPORTED_FILE_TYPE_MESSAGE}`);
       return;
     }

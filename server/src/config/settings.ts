@@ -162,6 +162,34 @@ export interface Settings {
       points?: Record<string, number>;
     };
   };
+  /**
+   * The live record keeper (issue #5975); see `server/src/recordKeeper/config.ts`.
+   * Node-local by design: never add it to `FEDERATION_SETTING_KEYS`, so it is
+   * enabled on exactly one node. No list and no board has a default value in code
+   * (`enabled` defaults to off, and a board's status field, done value and page cap to
+   * `Status`, `Done` and 100, in config.ts): the lists and the board mapping come from
+   * the operator at release time.
+   */
+  recordKeeper?: {
+    enabled?: boolean;
+    /**
+     * The first gate (#5975 R2-0): the projects whose sessions may ever be published, each
+     * `host/owner/repo` (a session's own git origin). Absent (`allow-list-unset`), invalid
+     * (`allow-list-invalid`) or `[]`: nothing is eligible.
+     */
+    allowProjects?: string[];
+    /** Absent: publish nothing (`deny-list-unset`). `[]`: no exclusions. */
+    denyPathPatterns?: string[];
+    boards?: Array<{
+      /** A session id or tag. */
+      session: string;
+      owner: string;
+      number: number;
+      statusField?: string;
+      doneValue?: string;
+      maxPages?: number;
+    }>;
+  };
 }
 
 export function getSettingsFile(dataDir: string): string {

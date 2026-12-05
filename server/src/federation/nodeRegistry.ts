@@ -48,6 +48,7 @@ import {
   displayNodeLabel,
   LIVE_SESSION_FRESHNESS_WINDOW_MS,
   projectBackgroundAgentsSummary,
+  fieldMcpStatusUpdate,
 } from "@hapi/protocol";
 import type {
   AuthBinding,
@@ -570,6 +571,33 @@ export function parseSpawnRefusal(
 }
 
 /**
+ * Issue #7011 R22 (expert re-review ruling A1): rebuild a peer's bridged
+ * `mcp-status-updated` event from separate fields before the hub rebroadcasts
+ * it. The event is host-global on SSE and arrives here as a cast with no
+ * schema parse, so a peer on an older build would put raw (pre-#5545) or
+ * redactor-level rows on every authenticated SSE connection of this hub.
+ *
+ * The rebuilt event holds `type`, `namespace` only when it is a string, and
+ * `data` (`fieldMcpStatusUpdate`: fielded rows, the string `checkedAt` and each
+ * optional key only at its schema type); every other key is dropped. When
+ * `data` is not an object with a readable `servers` array and a string
+ * `checkedAt`, the event is forwarded with no `data` (the web reads only
+ * `data.projectDir` and invalidates its queries either way). Every other event
+ * type is returned unchanged.
+ */
+export function fieldBridgedMcpStatusEvent(event: SyncEvent): SyncEvent {
+  if (event.type !== "mcp-status-updated") return event;
+  const raw = event as unknown as Record<string, unknown>;
+  const rebuilt: { type: "mcp-status-updated"; namespace?: string } & {
+    data?: NonNullable<ReturnType<typeof fieldMcpStatusUpdate>>;
+  } = { type: "mcp-status-updated" };
+  if (typeof raw.namespace === "string") rebuilt.namespace = raw.namespace;
+  const data = fieldMcpStatusUpdate(raw.data);
+  if (data !== null) rebuilt.data = data;
+  return rebuilt as SyncEvent;
+}
+
+/**
  * NodeRegistry polls remote federation nodes and caches their session lists.
  * Runs on hub and peer roles (any node with `role !== "node"`).
  */
@@ -1058,6 +1086,8 @@ export class NodeRegistry {
                 // own id and label for this peer win over anything the peer
                 // reported (hub-canonical identity), so the browser's toast and
                 // the 409 for the same refusal name the same node.
+                // Issue #7011 R22: a peer's `mcp-status-updated` rows are
+                // rebuilt from fields before the rebroadcast.
                 this.eventBridgeSseManager.broadcast(
                   event.type === "account-unrefreshable"
                     ? {
@@ -1065,7 +1095,7 @@ export class NodeRegistry {
                         nodeId: nodeConfig.id,
                         nodeLabel: nodeConfig.label,
                       }
-                    : event
+                    : fieldBridgedMcpStatusEvent(event)
                 );
                 this.bridgeStats.forwarded++;
                 // [perf] issue #2147 (interaction, bridge-hop): stamp when a
@@ -2576,9 +2606,10 @@ export class NodeRegistry {
    * federation boundary — only its fingerprint.
    *
    * Issue #6997: the reply may also carry every layout's fingerprint, the
-   * sign-in deadlines and the sign-in markers (hashes and times only); they are
-   * optional because an older peer omits them, and untyped beyond that because
-   * the aggregator normalizes them.
+   * sign-in deadlines and the sign-in markers (hashes and times only), and, PR 2
+   * (S1), whether a chain source could not be read; they are optional because
+   * an older peer omits them, and untyped beyond that because the aggregator
+   * normalizes them.
    */
   async getAccountChainFingerprintOnNode(
     nodeId: string,
@@ -2591,6 +2622,7 @@ export class NodeRegistry {
         deadlineAt?: unknown;
         layouts?: unknown;
         markers?: unknown;
+        unreadable?: unknown;
       }
     | { type: "error"; message: string }
   > {

@@ -86,6 +86,12 @@ export type RecommendablePin = StagingPin &
 
 export const STAGING_KEY_PREFIX = "hapi:pinsStaged:v1:";
 export const PENDING_KEY_PREFIX = "hapi:pinsPending:v1:";
+/**
+ * #6994 (RM1, SR16): the words guard's per-session map of automatic-pick times
+ * it turned off (`wordsGuard.ts`). Named here, beside staging's own keys, so the
+ * three prunes below forget it with the session's staging.
+ */
+export const PICK_HELD_KEY_PREFIX = "hapi:pinsPickHeld:v1:";
 export const STAGED_QUESTIONS_MAX = 5;
 /** `PIN_SUBMISSION_QUESTION_MAX_CHARS`, copied (Zod-free); staging.test.ts keeps them equal. */
 export const STAGED_QUESTION_MAX_CHARS = 1000;
@@ -160,6 +166,54 @@ export function hasOwnWords(
   );
 }
 
+/** #6994: where unsent words were typed: the "Something else" row, or the Ask box. */
+export type UnsentSource = "own-answer" | "question";
+
+/** #6994: a pin's unsent words, each draft whole. */
+export type UnsentWords = {
+  /** The drafts joined by a blank line, the write-in first: what Copy copies. */
+  text: string;
+  /** Their length, the separator left out. */
+  chars: number;
+  from: UnsentSource[];
+  writeIn?: string;
+  questionDraft?: string;
+};
+
+/**
+ * #6994 (R1, R7, R8): the words typed on a pin that no Submit sends: write-in
+ * words not chosen as the answer, and a question typed but not added. Null when
+ * there are none. The one test the Submit hold, the card, the completed pin and
+ * Clear use, beside {@link hasOwnWords}, so they agree on what is unsent.
+ */
+export function unsentWords(
+  entry:
+    | Pick<StagedPin, "writeIn" | "writeInChosen" | "questionDraft">
+    | undefined
+): UnsentWords | null {
+  const writeIn =
+    entry?.writeInChosen !== true && entry?.writeIn?.trim()
+      ? entry.writeIn
+      : undefined;
+  const questionDraft = entry?.questionDraft?.trim()
+    ? entry.questionDraft
+    : undefined;
+  if (writeIn === undefined && questionDraft === undefined) return null;
+  const parts = [writeIn, questionDraft].filter(
+    (text): text is string => text !== undefined
+  );
+  return {
+    text: parts.join("\n\n"),
+    chars: parts.reduce((n, text) => n + text.length, 0),
+    from: [
+      ...(writeIn !== undefined ? (["own-answer"] as const) : []),
+      ...(questionDraft !== undefined ? (["question"] as const) : []),
+    ],
+    ...(writeIn !== undefined ? { writeIn } : {}),
+    ...(questionDraft !== undefined ? { questionDraft } : {}),
+  };
+}
+
 /** True when a staged pin has something a Submit would send. */
 export function hasUpdates(entry: StagedPin | undefined): boolean {
   if (!entry) return false;
@@ -198,6 +252,38 @@ function storage(): Storage | null {
   } catch {
     return null;
   }
+}
+
+/** #6994 (R13): this origin's Pins client id; see {@link pinsClientId}. */
+export const PINS_CLIENT_KEY = "hapi:pinsClient:v1";
+const PINS_CLIENT_ID = /^[A-Za-z0-9_-]{8,80}$/;
+let pinsClient: string | null = null;
+
+/**
+ * #6994 (R13, ER1): one random id per origin store, which every Submit this
+ * copy of the app builds carries (`pinsClient`), so the hub can tell a Submit
+ * from a copy that predates the unsent-words hold and refuse it. Made with
+ * `getRandomValues`, which works on a plain-HTTP tailnet address
+ * (`makeSubmissionId`), and kept in memory when storage refuses it.
+ */
+export function pinsClientId(): string {
+  if (pinsClient) return pinsClient;
+  const store = storage();
+  try {
+    const stored = store?.getItem(PINS_CLIENT_KEY);
+    if (stored && PINS_CLIENT_ID.test(stored)) return (pinsClient = stored);
+  } catch {
+    // Storage disabled: an id for this page only.
+  }
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  const id = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+  try {
+    store?.setItem(PINS_CLIENT_KEY, id);
+  } catch {
+    // Full or disabled storage: the id lives for this page.
+  }
+  return (pinsClient = id);
 }
 
 function isStagedPin(value: unknown): value is StagedPin {
@@ -243,7 +329,10 @@ function readStored(sessionId: string): StagedPins {
   }
 }
 
-/** Drop sessions untouched for 30 days, once per page load. */
+/**
+ * Drop sessions untouched for 30 days, once per page load. #6994 (SR16): a
+ * held-pick map goes by its own `updatedAt` the same way.
+ */
 function pruneStale(): void {
   if (pruned) return;
   pruned = true;
@@ -252,7 +341,12 @@ function pruneStale(): void {
   const cutoff = Date.now() - STALE_MS;
   try {
     for (const key of Object.keys(store)) {
-      if (!key.startsWith(STAGING_KEY_PREFIX)) continue;
+      if (
+        !key.startsWith(STAGING_KEY_PREFIX) &&
+        !key.startsWith(PICK_HELD_KEY_PREFIX)
+      ) {
+        continue;
+      }
       try {
         const parsed = JSON.parse(store.getItem(key) ?? "") as {
           updatedAt?: unknown;
@@ -295,13 +389,35 @@ function load(sessionId: string): StagedPins {
   return loaded;
 }
 
+/** #6994 (SR1): told of every change to any session's staging. */
+export type StagingChangeListener = (
+  sessionId: string,
+  keys: readonly string[]
+) => void;
+const allListeners = new Set<StagingChangeListener>();
+
+/**
+ * #6994 (SR1): follow every session's staging, whether or not a Pins surface of
+ * that session is mounted: the app-level words guard re-checks each changed pin.
+ */
+export function subscribeAllStaging(
+  listener: StagingChangeListener
+): () => void {
+  allListeners.add(listener);
+  return () => {
+    allListeners.delete(listener);
+  };
+}
+
 function notify(sessionId: string, keys: Iterable<string>): void {
-  for (const key of keys) {
+  const changed = [...keys];
+  for (const key of changed) {
     for (const listener of keyListeners.get(keyId(sessionId, key)) ?? []) {
       listener();
     }
   }
   for (const listener of sessionListeners.get(sessionId) ?? []) listener();
+  for (const listener of [...allListeners]) listener(sessionId, changed);
 }
 
 function setFailed(): void {
@@ -725,6 +841,8 @@ export function canStageRecommendation(
     entry?.choice === undefined &&
     // #6803: the operator answered in their own words.
     entry?.writeInChosen !== true &&
+    // #6994 (R12): words typed on it are not yet sent, so a pick goes only by hand.
+    unsentWords(entry) === null &&
     // #6539: a pin the operator chose to dismiss takes no recommendation.
     entry?.dismiss !== true &&
     pin.recommended !== undefined &&
@@ -781,12 +899,12 @@ export function clearSubmitted(
   mutate(sessionId, Object.keys(submitted), (entry, key) => {
     const sent = submitted[key];
     if (!entry || !sent || entry.updatedAt !== sent.updatedAt) return entry;
+    // #6994: the drafts no Submit sends, by the one test the hold uses.
+    const unsent = unsentWords(entry);
     const draft = {
-      ...(entry.writeIn?.trim() && entry.writeInChosen !== true
-        ? { writeIn: entry.writeIn }
-        : {}),
-      ...(entry.questionDraft?.trim()
-        ? { questionDraft: entry.questionDraft }
+      ...(unsent?.writeIn !== undefined ? { writeIn: unsent.writeIn } : {}),
+      ...(unsent?.questionDraft !== undefined
+        ? { questionDraft: unsent.questionDraft }
         : {}),
     };
     const ticks = entry.ticks ?? [];
@@ -835,21 +953,87 @@ export function clearWords(sessionId: string, key: string): void {
   });
 }
 
+/**
+ * #6994 (R3): Add as note. The pin's unsent words (all of them, or the sources
+ * named) move into its staged note, after any note already staged and a blank
+ * line, and those drafts are removed; a chosen write-in stays the answer. The
+ * entry keeps its revision, like a note (KD4). Nothing is cut: a note then over
+ * the session's limit is held at Submit as `note_too_long`.
+ */
+export function moveUnsentToNote(
+  sessionId: string,
+  key: string,
+  from?: readonly UnsentSource[]
+): void {
+  mutate(sessionId, [key], entry => {
+    const unsent = unsentWords(entry);
+    if (!entry || !unsent) return entry;
+    const take = (source: UnsentSource) =>
+      (from ?? unsent.from).includes(source);
+    const writeIn = take("own-answer") ? unsent.writeIn : undefined;
+    const draft = take("question") ? unsent.questionDraft : undefined;
+    if (writeIn === undefined && draft === undefined) return entry;
+    const { note, writeIn: _writeIn, questionDraft: _draft, ...rest } = entry;
+    const kept = note?.trim() ? note.trimEnd() : undefined;
+    return {
+      ...rest,
+      note: [kept, writeIn, draft].filter(Boolean).join("\n\n"),
+      ...(writeIn === undefined && entry.writeIn !== undefined
+        ? { writeIn: entry.writeIn }
+        : {}),
+      ...(draft === undefined && entry.questionDraft !== undefined
+        ? { questionDraft: entry.questionDraft }
+        : {}),
+    };
+  });
+}
+
+/**
+ * #6994 (R7, R8): forget only a pin's unsent words: write-in words not chosen,
+ * and a question draft. Its note, a chosen write-in, questions, a choice, ticks,
+ * a save and a dismissal stay staged, so a Clear named for the drafts loses
+ * nothing else (`clearWords` forgets the note too). `from` narrows it to one
+ * draft: the card's Clear beside "Something else" forgets the write-in and
+ * keeps a question typed in the Ask box, and the reverse (#6994 Task 8).
+ */
+export function clearUnsent(
+  sessionId: string,
+  key: string,
+  from: readonly UnsentSource[] = ["own-answer", "question"]
+): void {
+  mutate(sessionId, [key], entry => {
+    if (!entry || !unsentWords(entry)) return entry;
+    let rest: StagedPin = entry;
+    if (from.includes("question")) {
+      const { questionDraft: _draft, ...withoutQuestion } = rest;
+      rest = withoutQuestion;
+    }
+    if (from.includes("own-answer") && rest.writeInChosen !== true) {
+      const { writeIn: _writeIn, ...withoutDraft } = rest;
+      rest = withoutDraft;
+    }
+    return rest;
+  });
+}
+
 /** Forget pins entirely: dropped by a Submit, or gone from the session. */
 export function dropPins(sessionId: string, keys: readonly string[]): void {
   mutate(sessionId, keys, () => undefined);
 }
 
-/** Forget every session not in `validIds` (wired into `pruneOrphanedSessions`). */
+/**
+ * Forget every session not in `validIds` (wired into `pruneOrphanedSessions`):
+ * its staging, its pending Submit, and #6994 (SR16) its held-pick map.
+ */
 export function pruneStaging(validIds: ReadonlySet<string>): void {
   const store = storage();
   try {
     for (const key of Object.keys(store ?? {})) {
-      const prefix = key.startsWith(STAGING_KEY_PREFIX)
-        ? STAGING_KEY_PREFIX
-        : key.startsWith(PENDING_KEY_PREFIX)
-          ? PENDING_KEY_PREFIX
-          : null;
+      const prefix = [
+        STAGING_KEY_PREFIX,
+        PENDING_KEY_PREFIX,
+        PICK_HELD_KEY_PREFIX,
+      ].find(p => key.startsWith(p));
       if (!prefix) continue;
       const sessionId = key.slice(prefix.length);
       if (!validIds.has(sessionId)) store?.removeItem(key);
@@ -866,7 +1050,10 @@ export function pruneStaging(validIds: ReadonlySet<string>): void {
   }
 }
 
-/** Forget one removed session's staging, memory and storage. */
+/**
+ * Forget one removed session's staging, memory and storage, and #6994 (SR16)
+ * its held-pick map.
+ */
 export function removeSessionStaging(sessionId: string): void {
   const keys = Object.keys(sessions.get(sessionId) ?? EMPTY);
   sessions.delete(sessionId);
@@ -874,6 +1061,7 @@ export function removeSessionStaging(sessionId: string): void {
   try {
     storage()?.removeItem(STAGING_KEY_PREFIX + sessionId);
     storage()?.removeItem(PENDING_KEY_PREFIX + sessionId);
+    storage()?.removeItem(PICK_HELD_KEY_PREFIX + sessionId);
   } catch {
     // Storage disabled: nothing stored.
   }
@@ -956,6 +1144,28 @@ export function pendingStillStaged(
 
 export function getStagedPins(sessionId: string): StagedPins {
   return load(sessionId);
+}
+
+/**
+ * #6994 (SR1): every session whose staging holds the operator's own words on
+ * a pin ({@link hasOwnWords}), read from the stored staged keys and from this
+ * page's memory (edits not yet written), so the words guard's sweep reaches a
+ * session no Pins surface has opened since the page loaded.
+ */
+export function sessionsWithOwnWords(): string[] {
+  const ids = new Set(sessions.keys());
+  try {
+    for (const key of Object.keys(storage() ?? {})) {
+      if (key.startsWith(STAGING_KEY_PREFIX)) {
+        ids.add(key.slice(STAGING_KEY_PREFIX.length));
+      }
+    }
+  } catch {
+    // Storage disabled: this page's memory is all there is.
+  }
+  return [...ids].filter(sessionId =>
+    Object.values(load(sessionId)).some(entry => hasOwnWords(entry))
+  );
 }
 
 const sessionSubscribers = new Map<string, (l: () => void) => () => void>();
@@ -1074,6 +1284,7 @@ export function __resetStaging(): void {
   const loaded = [...sessions.entries()];
   sessions.clear();
   pruned = false;
+  pinsClient = null;
   failure = { failed: false, reported: false };
   for (const [sessionId, pins] of loaded) notify(sessionId, Object.keys(pins));
 }

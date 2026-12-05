@@ -156,6 +156,28 @@ export function PinIndicator(props: {
 }
 
 /**
+ * #6994 (R8; the Pins PM's Q2): a collapsed row's dot, beside its title, for a
+ * pin that needs a look: drafts kept on this device on a closed pin, and an
+ * automatic pick still on beside the operator's words on an open one. It is the
+ * dot the card's Note and Ask buttons show for words kept there, inside the
+ * title cell, so the row's grid and height are unchanged; a tap on it does not
+ * toggle the row.
+ */
+export function PinRowMarker(props: { armed: boolean; label: string }) {
+  return (
+    <span onClick={stopRowToggle} className="ml-1 flex shrink-0 items-center">
+      <PinIndicator
+        armed={props.armed}
+        label={props.label}
+        className="font-bold text-[var(--status-warn)]"
+      >
+        •
+      </PinIndicator>
+    </span>
+  );
+}
+
+/**
  * A button with its tooltip: `HoverTooltipButton` once armed, a `BareButton`
  * with the same `aria-label` before.
  */

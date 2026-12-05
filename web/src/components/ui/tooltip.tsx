@@ -301,6 +301,13 @@ export interface HoverTooltipButtonProps
   content: React.ReactNode;
   /** Bubble placement relative to the button. */
   side?: TooltipSide;
+  /**
+   * The bubble's alignment along the button, on both branches (#6162 F1, ruling
+   * F1-1; the prop `HoverTooltip` got in #6779 TIP-1). Absent leaves the
+   * underlying content's own default, so a caller that passes none renders as
+   * before; `end` keeps a bubble on an edge-hugging button inside its column.
+   */
+  align?: TooltipAlign;
   /** Hover-open delay in ms (tooltip branch only). Tests pass `0`. */
   delayDuration?: number;
   /** Extra classes merged onto the bubble surface (NOT the button). */
@@ -327,6 +334,7 @@ export const HoverTooltipButton = React.forwardRef<
     {
       content,
       side = "top",
+      align,
       delayDuration = 300,
       tooltipClassName,
       ignoreOpeningScroll,
@@ -341,6 +349,7 @@ export const HoverTooltipButton = React.forwardRef<
           ref={ref}
           content={content}
           side={side}
+          align={align}
           tooltipClassName={tooltipClassName}
           ignoreOpeningScroll={ignoreOpeningScroll}
           {...button}
@@ -351,7 +360,11 @@ export const HoverTooltipButton = React.forwardRef<
       <TooltipProvider delayDuration={delayDuration}>
         <TooltipRoot>
           <TooltipPrimitive.Trigger ref={ref} {...button} />
-          <TooltipContent side={side} className={tooltipClassName}>
+          <TooltipContent
+            side={side}
+            align={align}
+            className={tooltipClassName}
+          >
             {content}
           </TooltipContent>
         </TooltipRoot>
@@ -365,7 +378,7 @@ HoverTooltipButton.displayName = "HoverTooltipButton";
 const TapTooltipButton = React.forwardRef<
   HTMLButtonElement,
   Omit<HoverTooltipButtonProps, "delayDuration">
->(({ content, side = "top", tooltipClassName, ...props }, ref) => {
+>(({ content, side = "top", align, tooltipClassName, ...props }, ref) => {
   const { ignoreOpeningScroll, ...button } = props;
   const { open, setOpen, descriptionId } =
     useTapTooltipState(ignoreOpeningScroll);
@@ -393,6 +406,7 @@ const TapTooltipButton = React.forwardRef<
       />
       <TapTooltipContent
         side={side}
+        align={align}
         className={tooltipClassName}
         descriptionId={descriptionId}
       >

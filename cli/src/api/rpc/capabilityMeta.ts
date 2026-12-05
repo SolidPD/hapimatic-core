@@ -117,7 +117,7 @@ export const GET_CONTEXT_USAGE_META: CapabilityMeta = {
  */
 export const MCP_STATUS_META: CapabilityMeta = {
   description:
-    "Live MCP server status for this session — each configured server's connection state (connected/failed/needs_auth/hosted), read from `claude mcp list`. Readonly.",
+    "Live MCP server status for this session: each configured server's name, the scheme and host of its address (a stdio command shows as removed), and its connection state (connected/failed/needs_auth/hosted), read from the session or from `claude mcp list`. Readonly.",
   inputSchema: z.toJSONSchema(z.object({})),
   riskTier: "readonly",
   since: "2026-08-08",

@@ -8,9 +8,12 @@
  * the same one-line summary.
  *
  * Worst first: re-login, then due, then ending (fewest days first), then
- * quarantined, then running, then not read. `unread` is a member whose health
- * this page has not read (an offline node, or the read still loading): it is
- * never painted as running, because nothing says it runs.
+ * quarantined, then overdue, then running, then not read. `unread` is a member
+ * whose health this page has not read (an offline node, or the read still
+ * loading): it is never painted as running, because nothing says it runs.
+ * `overdue` (#6162 R4) is a copy that has read `refreshing` past the grace
+ * period (`classifyRefreshingState`): not an alarm, but never "running" either,
+ * because nothing has rotated it.
  *
  * Pure functions only, so the account card's node row (`AccountNodeRow`) and
  * the node card's account row (`NodeAccountRow`, #6884) share them: the
@@ -18,7 +21,9 @@
  * rows cannot disagree on a state.
  */
 import {
+  classifyRefreshingState,
   computeSignInEnding,
+  type AccountUsageStatus,
   type SignInAgeInput,
   type SignInEnding,
 } from "@hapi/protocol";
@@ -29,6 +34,7 @@ export type MemberHealthState =
   | "due"
   | "ending"
   | "quarantined"
+  | "overdue"
   | "running"
   | "unread";
 
@@ -38,8 +44,9 @@ export const MEMBER_HEALTH_SEVERITY: Record<MemberHealthState, number> = {
   due: 1,
   ending: 2,
   quarantined: 3,
-  running: 4,
-  unread: 5,
+  overdue: 4,
+  running: 5,
+  unread: 6,
 };
 
 /** The strip tone each state paints. */
@@ -51,6 +58,7 @@ export function memberHealthTone(state: MemberHealthState): HealthTone {
     case "ending":
       return "warn";
     case "quarantined":
+    case "overdue":
       return "held";
     case "running":
       return "ok";
@@ -69,12 +77,17 @@ export function isAttentionState(state: MemberHealthState): boolean {
   );
 }
 
+/** An `overdue` member's facts (#6162 R4): when its token expired, and how long ago. */
+export type OverdueFacts = { expiredAt: number; overdueMs: number };
+
 /** A read member's state (never `unread`), with its window facts. */
 export type SignInMemberState = {
   state: Exclude<MemberHealthState, "unread">;
   /** Whole days left, for a `due` or `ending` member. */
   daysLeft?: number;
   ending: SignInEnding | null;
+  /** For an `overdue` member only. */
+  overdue?: OverdueFacts;
   /** Its chip's tap and its tile's button may open the re-login. */
   canRelogin: boolean;
 };
@@ -83,11 +96,21 @@ export type SignInMemberState = {
  * One account's state on one node at `now` (#6161 NP-1; shared with #6884).
  * Order: a quarantined record is `quarantined` even though it also needs a
  * re-login (its re-login stays possible when `needsRelogin`); then re-login;
- * then the one warning-window rule (`computeSignInEnding`: `due` or `ending`);
- * else running. The caller decides `unread` first (a member it has not read).
+ * then the one warning-window rule (`computeSignInEnding`: `due` or `ending`),
+ * which wins over `overdue` because its consequence is bigger; then the
+ * `refreshing` time limit (`classifyRefreshingState`, #6162: past the grace
+ * period it is `overdue`, inside it still running); else running. The caller
+ * decides `unread` first (a member it has not read).
  */
 export function signInMemberState(
-  input: { signIn: SignInAgeInput | undefined; needsRelogin: boolean },
+  input: {
+    signIn: SignInAgeInput | undefined;
+    needsRelogin: boolean;
+    /** The copy's cached usage status (#6162). */
+    usageStatus?: AccountUsageStatus | null;
+    /** The copy's stored token expiry, epoch ms (#6162). */
+    expiresAt?: number | null;
+  },
   now: number
 ): SignInMemberState {
   const { signIn, needsRelogin } = input;
@@ -110,16 +133,108 @@ export function signInMemberState(
       canRelogin: true,
     };
   }
+  const refreshing = classifyRefreshingState(
+    { usageStatus: input.usageStatus, expiresAt: input.expiresAt },
+    now
+  );
+  if (refreshing?.state === "overdue") {
+    return {
+      state: "overdue",
+      ending: null,
+      overdue: {
+        expiredAt: refreshing.expiredAt,
+        overdueMs: refreshing.overdueMs,
+      },
+      canRelogin: false,
+    };
+  }
   return { state: "running", ending: null, canRelogin: false };
+}
+
+const MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+/**
+ * When an overdue token expired, in UTC (#6162): "04:40Z" on the same UTC day
+ * as `now`, else "Nov 3 04:40Z".
+ */
+export function formatExpiredClock(expiredAt: number, now: number): string {
+  const d = new Date(expiredAt);
+  const n = new Date(now);
+  const clock = `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}Z`;
+  const sameDay =
+    d.getUTCFullYear() === n.getUTCFullYear() &&
+    d.getUTCMonth() === n.getUTCMonth() &&
+    d.getUTCDate() === n.getUTCDate();
+  return sameDay
+    ? clock
+    : `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()} ${clock}`;
+}
+
+/** How long ago, compact (#6162): "45 min" under an hour, "18 h" under two days, else "23 d". */
+export function formatOverdueAge(ms: number): string {
+  const minutes = Math.max(0, Math.floor(ms / 60_000));
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return `${hours} h`;
+  return `${Math.floor(hours / 24)} d`;
+}
+
+/** The overdue tile's words (#6162): "not refreshed · 18 h". */
+export function overdueWords(overdue: OverdueFacts): string {
+  return `not refreshed · ${formatOverdueAge(overdue.overdueMs)}`;
+}
+
+/**
+ * Since when, for the overdue sentences (#6162): "since 04:40Z (18 h ago)".
+ * The facts carry their own clock (`expiredAt + overdueMs` is the `now` they
+ * were classified at).
+ */
+export function overduePhrase(overdue: OverdueFacts): string {
+  const now = overdue.expiredAt + overdue.overdueMs;
+  return `since ${formatExpiredClock(overdue.expiredAt, now)} (${formatOverdueAge(overdue.overdueMs)} ago)`;
+}
+
+/**
+ * The overdue sentence (#6162 R4), for a tile's tooltip and a pill's title:
+ * "Not refreshed on RP2 since 04:40Z (18 h ago)".
+ */
+export function overdueSentence(
+  overdue: OverdueFacts,
+  nodeLabel: string
+): string {
+  return `Not refreshed on ${nodeLabel} ${overduePhrase(overdue)}`;
 }
 
 /**
  * A tile's state words. For re-login, due and ending they repeat the token
  * ("died 30d", "due", "2d left") and the ring, so a phone hides them
  * (`phoneHidden`) to keep the tile's controls on the line; "quarantined"
- * always shows, because its token is only an age.
+ * always shows, because its token is only an age, and so does "not refreshed"
+ * (#6162), with how long ago when the member's `overdue` facts are passed.
+ * Every state has its own case: a state that fell through to "running" would
+ * paint a stale copy as healthy (the #6884 trap #6162 closes).
  */
-export function memberStateWords(state: MemberHealthState): {
+export function memberStateWords(
+  state: MemberHealthState,
+  overdue?: OverdueFacts
+): {
   text: string;
   className: string;
   phoneHidden: boolean;
@@ -149,13 +264,19 @@ export function memberStateWords(state: MemberHealthState): {
         className: "text-[var(--app-hint)]",
         phoneHidden: false,
       };
+    case "overdue":
+      return {
+        text: overdue ? overdueWords(overdue) : "not refreshed",
+        className: "text-[var(--app-hint)]",
+        phoneHidden: false,
+      };
     case "unread":
       return {
         text: "not read",
         className: "text-[var(--app-hint)]",
         phoneHidden: false,
       };
-    default:
+    case "running":
       return {
         text: "running",
         className: "text-[var(--app-hint)]",
@@ -192,6 +313,7 @@ export type MemberHealthBucketKey =
   | "relogin"
   | "ending"
   | "quarantined"
+  | "overdue"
   | "running"
   | "unread";
 
@@ -236,6 +358,14 @@ const BUCKETS: {
     title: "quarantined",
   },
   {
+    // #6162: never dropped and never counted as running (the #6884 trap).
+    key: "overdue",
+    states: ["overdue"],
+    one: "not refreshed",
+    many: "not refreshed",
+    title: "not refreshed",
+  },
+  {
     key: "running",
     states: ["running"],
     one: "running",
@@ -270,11 +400,16 @@ export const MEMBER_BUCKET_TEXT_CLASS: Record<MemberHealthBucketKey, string> = {
   relogin: "text-[var(--status-hot)]",
   ending: "text-[var(--status-warn)]",
   quarantined: "text-[var(--app-hint)]",
+  overdue: "text-[var(--app-hint)]",
   running: "text-[var(--app-hint)]",
   unread: "text-[var(--app-hint)]",
 };
 
-/** The buckets that need attention (re-login, ending, quarantined). */
+/**
+ * The buckets that need attention (re-login, ending, quarantined). `overdue`
+ * (#6162) is deliberately not one: a copy past the grace period is shown, not
+ * alarmed on (R9); PR 2 of #6162 alerts only on `stalled`.
+ */
 export function attentionBuckets<T extends HealthMember>(
   members: T[]
 ): MemberHealthBucket<T>[] {

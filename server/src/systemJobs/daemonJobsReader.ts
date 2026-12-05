@@ -112,13 +112,31 @@ const isUnhealthy = (s: JobHealthStatus | undefined): boolean =>
   s === "stalled" || s === "dead";
 
 /**
+ * The stall factor the daemon's central watchdog applies to a job's interval
+ * (`cli/src/daemon/run.ts`, `centralWatchdogStallFactor`), and the default of
+ * `SupervisedLoop`. A daemon row carries no threshold of its own, so the
+ * synthetic event derives one from the row's interval (#6245).
+ */
+const DAEMON_STALL_FACTOR = 3;
+
+/**
  * Periodically pulls the daemon job registry, caches the latest snapshot for the
- * System Jobs portal to read, and drives the server-side stall alert: on a
+ * System Jobs portal to read, and drives the server-side job alert: on a
  * transition INTO `stalled`/`dead` (from a healthy/unseen state) it emits a
  * synthetic {@link JobFailureEvent} to the injected sink (the server's
- * `JobAlertRouter` — push + notify-pm, deduped). This is the "server-side delta"
- * half of #1964 Option A: daemon loops alert from the server (which has the push
- * channel), not the daemon.
+ * `JobAlertRouter`), and on the transition back OUT of either, or on the first
+ * sight of a healthy row, it emits one with the row's status (#6245), so the
+ * router can tell an outage that ended from one that did not. This is the "server-side delta" half of #1964
+ * Option A: daemon loops alert from the server (which has the push channel), not
+ * the daemon.
+ *
+ * A failed read returns `[]`, which forgets every row. When the daemon answers
+ * again every row is seen for the first time, and each one's status goes out:
+ * an unhealthy row replays its event (the router's same-outage checks absorb
+ * that), and a healthy row says so. That second half matters: an outage that
+ * ended while the daemon could not be read (the operator restarted it) would
+ * otherwise never be reported as over, and the router would treat the job's
+ * NEXT outage as the one it had already alerted for.
  */
 export class DaemonJobsMonitor {
   private cache: JobStatus[] = [];
@@ -133,6 +151,15 @@ export class DaemonJobsMonitor {
   /** Latest daemon snapshot (the portal reads this; never a live fetch per view). */
   getCached(): JobStatus[] {
     return this.cache;
+  }
+
+  /**
+   * Did the last poll get rows from the daemon? `false` after a failed read
+   * (and before the first poll): a job missing from {@link getCached} then
+   * says nothing about that job. A running daemon always has rows.
+   */
+  hasSnapshot(): boolean {
+    return this.cache.length > 0;
   }
 
   /** One poll: refresh the cache + alert on new stalls. Never throws. */
@@ -152,6 +179,23 @@ export class DaemonJobsMonitor {
           node: row.node,
           status: row.status,
           error: row.lastError,
+          at: this.now(),
+          ...(row.status === "stalled"
+            ? { thresholdMs: DAEMON_STALL_FACTOR * row.intervalMs }
+            : {}),
+        });
+      } else if (
+        !isUnhealthy(row.status) &&
+        (prev === undefined || isUnhealthy(prev))
+      ) {
+        // #6245: the recovery edge, or a healthy row seen for the first time
+        // (the outage it may have recovered from ended unseen). The row's own
+        // status goes out (`ok`, or `stopped` for a loop that is not running).
+        this.onAlert({
+          name: row.name,
+          node: row.node,
+          status: row.status,
+          error: null,
           at: this.now(),
         });
       }

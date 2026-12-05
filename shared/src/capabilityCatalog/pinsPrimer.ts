@@ -23,8 +23,15 @@ import type { CatalogEntry } from "./types";
  * Upper bound on the block, in characters. The block is added to every session
  * whose gate is open, outside the Tier-0 budget the way the docs pointer is, so
  * it carries its own bound (PM-10). Raising it is a reviewed decision.
+ *
+ * RAISED to 1,300 by #6994 (the Pins PM's ruling D3, 2026-11-28; the raise is
+ * named in the PR description): the block gains the bullet that a choice picks
+ * only that option and accepts nothing else the pin showed (ER6). Measured
+ * block 1,084 characters before and 1,241 after. #6994 PR-B adds a 57-character
+ * `wordsNotSent` clause to that bullet, which leaves 2 characters (RM17), so
+ * the next gated pin tool's name raises it again, in review.
  */
-export const PINS_PRIMER_BUDGET_CHARS = 1100;
+export const PINS_PRIMER_BUDGET_CHARS = 1300;
 
 /**
  * The tool names the block lists: every catalog entry behind the Pins gate that
@@ -58,6 +65,9 @@ export function renderPinsPrimer(entries: readonly CatalogEntry[]): string {
     "- Every pin has an ID (`pin-` and ten characters) that `pin_get({id})` " +
       "reads from any session; name pins by ID when you report to a project " +
       "manager, because an ID finds a pin on any node.",
+    "- A choice picks only that option and accepts nothing else the pin " +
+      "showed (its wording, a draft, or a plan); like every pin answer, it " +
+      "is never an approval.",
     "- Put a pin's files in the folders `pin_folder` returns (the saved one " +
       "under `GeneratedFiles/pins/` for a file you keep building on), never " +
       "loose in `GeneratedFiles/`.",

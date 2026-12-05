@@ -76,6 +76,7 @@ import { resolveDbPath } from "@/ext/sqlite";
 import { listScanVerdicts } from "@/ext/supplyChainScan/verdictStore";
 import {
   type CredentialBase,
+  credentialFileNames,
   defaultXdgAccountConfigsDir,
   fixRootDirs,
 } from "./securityCredentialBases";
@@ -429,11 +430,13 @@ function modeTargets(
         kind: "dir",
         label: `${base.label}/${name}/`,
       });
-      targets.push({
-        path: join(dir, ".credentials.json"),
-        kind: "file",
-        label: `${base.label}/${name}/.credentials.json`,
-      });
+      for (const file of credentialFileNames(dir)) {
+        targets.push({
+          path: join(dir, file),
+          kind: "file",
+          label: `${base.label}/${name}/${file}`,
+        });
+      }
     }
   }
   return targets;

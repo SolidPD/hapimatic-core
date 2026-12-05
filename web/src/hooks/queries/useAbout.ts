@@ -11,9 +11,13 @@ import { queryKeys } from "@/lib/query-keys";
  * identity, the harness enumeration + versions, the build commit, and THIS
  * instance's process uptime.
  *
- * `staleTime: Infinity` — the payload is static for the server-process lifetime
- * (the `useVersion` idiom); this avoids re-triggering B3's up-to-4 `--version`
- * subprocess probes on every mount. `retry: false` plus a null-on-null-api
+ * `staleTime: 60_000` (#6549, XR-1 D4): the server caches each harness
+ * version per binary identity (a changed binary is re-probed, an unchanged one
+ * never), so a refetch is cheap; the browser keeps its snapshot for 60 s, and a
+ * successful harness update or rollback invalidates it
+ * (`useApplyHarnessUpdate.ts`). Focus refetch is off globally
+ * (`lib/query-client.ts`), so this refetches on mount after a minute, not on
+ * focus. `retry: false` plus a null-on-null-api
  * fallback means a missing / unreachable endpoint renders "—" rather than
  * crashing the page.
  *
@@ -33,7 +37,7 @@ export function useAbout(
       return await api.getAbout();
     },
     enabled: (options?.enabled ?? true) && Boolean(api),
-    staleTime: Infinity,
+    staleTime: 60_000,
     retry: false,
   });
 }

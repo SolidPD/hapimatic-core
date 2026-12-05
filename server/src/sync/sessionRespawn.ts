@@ -33,6 +33,12 @@ import {
 import type { SpawnSessionOptions } from "./syncEngine";
 import { inheritedSessionPins } from "./respawnBase";
 import type { SessionCache } from "./sessionCache";
+import {
+  ARCHIVE_REASON_CWD_GONE,
+  clearHubArchiveMark,
+  hubArchiveReason,
+  isHubArchiveHeld,
+} from "./archiveHold";
 import type { RpcGateway } from "./rpcGateway";
 import type { EventPublisher } from "./eventPublisher";
 import type { TurnLifecycle } from "./turnLifecycle";
@@ -135,6 +141,81 @@ export class SessionRespawn {
       );
     } catch {
       return false;
+    }
+  }
+
+  /**
+   * Issue #6121 (R5, ruling D1): the reconnect fast path for a session whose
+   * stored metadata carries the hub's archive mark. `none`: no mark (or its
+   * read threw), today's fast path. `cleared`: the CLI is connected and the
+   * mark is cleared, so the re-attach proceeds. `respawn`: the live wrapper
+   * has no connected socket, or the clear failed; the caller takes the respawn
+   * with killLivePane:true. Never throws.
+   */
+  private async releaseHubArchiveForReattach(
+    sessionId: string
+  ): Promise<"none" | "cleared" | "respawn"> {
+    let held = false;
+    try {
+      held = isHubArchiveHeld(
+        this.sessionCache.getSession(sessionId)?.metadata
+      );
+    } catch {
+      held = false;
+    }
+    if (!held) return "none";
+    let connected = false;
+    try {
+      connected = this.rpcGateway.hasConnectedCli(sessionId);
+    } catch {
+      connected = false;
+    }
+    if (!connected) {
+      this.errorLogger?.warn(
+        `Reconnect session ${sessionId}: archived by the hub, the wrapper is alive but has no socket; respawning it (issue #6121)`,
+        { category: "sync", sessionId }
+      );
+      return "respawn";
+    }
+    if (await clearHubArchiveMark(this.sessionCache, sessionId)) {
+      return "cleared";
+    }
+    this.errorLogger?.warn(
+      `Reconnect session ${sessionId}: clearing the hub archive mark failed; respawning instead of re-attaching (issue #6121)`,
+      { category: "sync", sessionId }
+    );
+    return "respawn";
+  }
+
+  /**
+   * Issue #6121: true when the stored metadata carries the hub's `cwd-gone`
+   * archive mark (#5655's persisted hold). Never throws.
+   */
+  private heldCwdGoneMark(sessionId: string): boolean {
+    try {
+      const metadata = this.sessionCache.getSession(sessionId)?.metadata;
+      return (
+        isHubArchiveHeld(metadata) &&
+        hubArchiveReason(metadata) === ARCHIVE_REASON_CWD_GONE
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Issue #6121: a reconnect released a `cwd-gone` mark. After a hub restart
+   * its kill re-send marked the session orphaned (`cwd-missing`), and once the
+   * mark is gone nothing else drops that (#5655's in-memory folder recheck did
+   * not survive the restart), so the live session would stay outside the
+   * watchdog. The reconnect's own folder check proved the folder is back, so
+   * drop the orphan mark, as the folder-back release does. Never throws.
+   */
+  private clearCwdGoneOrphan(sessionId: string): void {
+    try {
+      this.sessionCache.clearOrphaned(sessionId);
+    } catch {
+      // Best-effort: the orphan mark must never fail the reconnect.
     }
   }
 
@@ -335,6 +416,10 @@ export class SessionRespawn {
     // SDK-launcher sessions are unaffected: they never go through the tmux
     // reused-window respawn, and a live SDK session is not flagged inactive in
     // the first place. (R6)
+    // Issue #6121: whether this reconnect releases a `cwd-gone` hub mark, read
+    // before the respawn's attach can strip it. The prelude above proved the
+    // folder exists, so the orphan mark that mark's re-send set is stale.
+    const cwdGoneHeld = this.heldCwdGoneMark(sessionId);
     const aliveness = await this.rpcGateway.isSessionAlive(
       machineId,
       sessionTag
@@ -345,7 +430,20 @@ export class SessionRespawn {
     // to the respawn below with the dead-wrapper value killLivePane:true. Every
     // other session keeps this fast path (Fallback Preservation Rule).
     const cutOff = aliveness === true && this.cutOffWithNoSocket(sessionId);
-    if (aliveness === true && !cutOff) {
+    // Issue #6121 (R5, ruling D1): a session the hub archived carries the
+    // hub's archive mark, which holds its heartbeats. Re-attaching it clears
+    // the mark first (fresh metadata, read after the await above); if the
+    // clear fails, or its live wrapper has no socket (it sends no heartbeats,
+    // so a re-mark would flap), take the respawn below with killLivePane:true,
+    // as #6647's cutOff does. A row without the mark keeps this fast path.
+    const hubHold =
+      aliveness === true && !cutOff
+        ? await this.releaseHubArchiveForReattach(sessionId)
+        : "none";
+    if (aliveness === true && !cutOff && hubHold !== "respawn") {
+      if (hubHold === "cleared" && cwdGoneHeld) {
+        this.clearCwdGoneOrphan(sessionId);
+      }
       this.sessionCache.reactivate(sessionId);
       this.errorLogger?.debug(
         `Reconnect session ${sessionId}: daemon reports wrapper+pane ALIVE — re-attaching (no respawn) (issue #1661)`,
@@ -359,7 +457,7 @@ export class SessionRespawn {
     // alive===false → killLivePane:true (respawn the dead/bash-occupied pane);
     // alive===null → killLivePane:false (uncertain — the daemon adapter re-checks
     // liveness before any kill, re-attaching if the wrapper is in fact alive).
-    const killLivePane = aliveness === false || cutOff;
+    const killLivePane = aliveness === false || cutOff || hubHold === "respawn";
     if (cutOff) {
       this.errorLogger?.warn(
         `Reconnect session ${sessionId}: the wrapper is alive but was cut off by runner identity and has no socket — respawning it (issue #6647)`,
@@ -587,6 +685,31 @@ export class SessionRespawn {
     );
 
     if (result.type === "success") {
+      // Issue #6121 (R5, finding S4): clear the hub's archive mark when it is
+      // still there. Needed, not only belt and braces: when the liveness read
+      // was null the daemon re-attaches a live wrapper with no new
+      // registration, so the #6324 attach (which strips the mark) never runs.
+      // A failure here fails the reconnect (#6121 fix round 1, FR-1): the mark
+      // stays, so the wrapper's heartbeats are held and the hub sends the kill
+      // again, or, for a cwd-gone mark whose folder is back, retries the clear
+      // (resendHeldArchiveKill), and a success answer would report a session
+      // the hub still holds or is about to stop. A second Reconnect retries
+      // the clear.
+      if (!(await clearHubArchiveMark(this.sessionCache, sessionId))) {
+        this.errorLogger?.warn(
+          `Reconnect session ${sessionId}: clearing the hub archive mark after the respawn failed; its heartbeats stay held and the hub sends the kill again, or, for a cwd-gone mark whose folder is back, retries the clear, so the reconnect answers an error (issue #6121)`,
+          { category: "sync", sessionId }
+        );
+        return {
+          type: "error",
+          message:
+            "Reconnect did not finish: the hub could not clear the session's archive mark, so it keeps holding the session and may stop it again. Reconnect it again.",
+          code: "hub_archive_mark_not_cleared",
+        };
+      }
+      if (cwdGoneHeld) {
+        this.clearCwdGoneOrphan(sessionId);
+      }
       // On reconnect, we return the SAME session ID since we're reusing it
       // #2453 (Task 7): auto-resume this session's ledgered loops (post-spawn
       // reconnect success). branchSession returns result.sessionId (a NEW id)

@@ -19,7 +19,11 @@ import {
  *
  *   GET  /api/harness/status — the local node's harness detection state. Each
  *        descriptor is REDACTED (no `detect` / `install_flavors` command
- *        templates) and no `changelog_text` rides on the wire (R6). Read-only.
+ *        templates) and no `changelog_text` rides on the wire (R6). Read-only
+ *        capability; since #6549 the read re-detects a harness whose binary
+ *        changed or whose reading is past its bound before it answers (writing
+ *        the fresh reading through to the store), and falls back to the
+ *        stored row if that refresh throws.
  *   POST /api/harness/check — rate-limited "check now": re-runs detection on
  *        demand (reusing the poll's `detectNow` core) and returns the refreshed
  *        status. Works even when the daily poll is disabled (R7).
@@ -78,7 +82,8 @@ export function createHarnessRoutes(
         id: "harness-admin.status",
         domain: "harness-admin",
         surface: "rest",
-        description: "Return the harness poll service status.",
+        description:
+          "Return the harness detection status. The read re-detects a harness whose binary changed or whose reading is stale before it answers.",
         whenToUse: "When the operator inspects harness health.",
         invocation: {
           kind: "rest",
@@ -90,11 +95,31 @@ export function createHarnessRoutes(
         availability: { scope: "operator" },
       })
     ),
-    c => {
+    async c => {
       const svc = getHarnessPollService();
       if (!svc) return serviceUnavailable(c);
       try {
-        return c.json(svc.getStatus());
+        // #6549: the fresh read. Fallback Preservation: should it throw (it is
+        // built not to), log it and answer the stored snapshot with 200.
+        try {
+          return c.json(await svc.getFreshStatus());
+        } catch (freshError) {
+          const message =
+            freshError instanceof Error
+              ? freshError.message
+              : String(freshError);
+          if (errorLogger) {
+            errorLogger.error(
+              `[harness] fresh status read failed, answering the stored row: ${message}`,
+              { category: "harness" }
+            );
+          } else {
+            console.error(
+              `[harness] fresh status read failed, answering the stored row: ${message}`
+            );
+          }
+          return c.json(svc.getStatus());
+        }
       } catch (error) {
         return logAndJson(c, error, 500, {
           errorLogger,

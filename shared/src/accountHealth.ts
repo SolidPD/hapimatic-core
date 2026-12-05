@@ -3,10 +3,14 @@ import { z } from "zod";
 
 import { AccountMonogramSchema, type AccountMonogram } from "./accountMonogram";
 import {
+  CAPTURED_AT_ADOPTED,
   SignInDeathSchema,
   isNonDeathFlag,
   resolveSignInDeadline,
+  resolveSignInTime,
+  signInTimeAtDeath,
   type SignInDeath,
+  type SignInTimeSource,
 } from "./accounts";
 import { ProviderIdSchema, type ProviderId } from "./providerAuthState";
 import { AccountUsageStatusSchema, type AccountUsageStatus } from "./usage";
@@ -54,7 +58,8 @@ export type AccountHealthSinceSource = z.infer<
  * when the store holds the `0` sentinel (a fresh login, an env seed and a first
  * capture all write `0`). Both are ADVISORY caches (`shared/src/accounts.ts`); the
  * node's cached `usageStatus` is carried as the live confirmation. `unrefreshable`
- * is the authoritative store flag the spawn gate reads.
+ * is the authoritative store flag the spawn gate reads, and also true for a
+ * `native` record whose folder sign-in has ended (#5354 R10, computed per read).
  */
 export const AccountHealthEntrySchema = z.object({
   provider: ProviderIdSchema,
@@ -93,7 +98,8 @@ export const AccountHealthEntrySchema = z.object({
   // Issue #6161 (R8): the four sign-in deadline FACTS; consumers run the one rule
   // (`resolveEntryDeadline`), never the node. A node with #6161 always sends all
   // four (null where unknown, and null for any record that is not Anthropic
-  // `oauth`); an ABSENT key means an older node (`unreported`). Optional so an
+  // `oauth`, except a `native` record's `folderDeadlineAt`, #5354 R9); an ABSENT
+  // key means an older node (`unreported`). Optional so an
   // older peer's entry still parses; an older hub strips them. Epoch ms, finite
   // numbers only.
   /** This instance's store `refreshTokenExpiresAt` (a sign-in on a build with #6161). */
@@ -313,6 +319,11 @@ export type AccountHealthRecordInput = {
   folderSignInAt?: number | null;
   /** Issue #6895 (R5): the store record's `capturedAtSource` (`adopted`). */
   capturedAtSource?: string | null;
+  /**
+   * Issue #5354 (R10): a `native` record whose folder sign-in has ended, read
+   * live from its folder file by the node. Ignored for any other auth kind.
+   */
+  signInEnded?: boolean;
 };
 
 /** A fact the envelope may carry: a finite number, else null. */
@@ -342,9 +353,9 @@ function normalizeAuthKind(
  * R3 and D-A2 rules live, so no consumer recomputes them.
  *
  * - `needsRelogin` (R3): an Anthropic `oauth` record whose store flag
- *   `unrefreshable` is set. An `env-token` record never needs one (no refresh
- *   chain); neither does a `native` record (the binary owns its credential) nor an
- *   OpenAI or Google row.
+ *   `unrefreshable` is set, or (#5354 R10) a `native` record whose folder sign-in
+ *   has ended (`signInEnded`), which also reads `unrefreshable`. An `env-token`
+ *   record never needs one (no refresh chain); neither does an OpenAI or Google row.
  * - `since` (D-A2 = A): `lastRefreshedAt` when it is non-zero, else `capturedAt`,
  *   with `sinceSource` naming which — never a 1970 date.
  * - `unrefreshableAt` (#6801): ALWAYS emitted — the trusted death time while the
@@ -357,6 +368,9 @@ export function deriveAccountHealth(
 ): AccountHealthEntry {
   const authKind = normalizeAuthKind(record.provider, record.authKind);
   const refreshed = record.lastRefreshedAt > 0;
+  // Issue #5354 (R10, D5): an ended native sign-in reads as needing re-login and
+  // as unrefreshable, so every reader (the ending rule included) treats it alike.
+  const nativeEnded = authKind === "native" && record.signInEnded === true;
   return {
     provider: record.provider,
     accountUuid: record.accountUuid,
@@ -364,14 +378,15 @@ export function deriveAccountHealth(
     nickname: ctx.nickname ?? null,
     monogram: ctx.monogram ?? null,
     authKind,
-    unrefreshable: record.unrefreshable,
+    unrefreshable: record.unrefreshable || nativeEnded,
     lastRefreshedAt: refreshed ? record.lastRefreshedAt : null,
     capturedAt: record.capturedAt,
     expiresAt: record.expiresAt > 0 ? record.expiresAt : null,
     needsRelogin:
-      record.provider === "anthropic" &&
-      authKind === "oauth" &&
-      record.unrefreshable,
+      (record.provider === "anthropic" &&
+        authKind === "oauth" &&
+        record.unrefreshable) ||
+      nativeEnded,
     since: refreshed ? record.lastRefreshedAt : record.capturedAt,
     sinceSource: refreshed ? "lastRefreshedAt" : "capturedAt",
     usageStatus: ctx.usageStatus ?? null,
@@ -405,7 +420,11 @@ export function deriveAccountHealth(
       : {
           signInDeadlineAt: null,
           signInDeadlineSource: null,
-          folderDeadlineAt: null,
+          // Issue #5354 (R9): a native record's folder deadline, read live.
+          folderDeadlineAt:
+            authKind === "native"
+              ? finiteOrNull(record.folderDeadlineAt)
+              : null,
           folderSignInAt: null,
           capturedAtSource: null,
         }),
@@ -446,16 +465,23 @@ export type SignInAgeInput = Pick<
 export const SIGN_IN_WARNING_LEAD_MS = 3 * 86_400_000;
 
 /**
- * Issue #6161 (R7, R8): the entry's resolved deadline. Not Anthropic, or not
- * `oauth` (so a `native` or `env-token` entry never gets an estimate) →
- * `unknown`; a node that sent none of the four facts (an older build) →
- * `unreported`; else the one rule, `resolveSignInDeadline`, over the entry's
- * facts, with a null `lastRefreshedAt` or `expiresAt` read as 0.
+ * Issue #6161 (R7, R8): the entry's resolved deadline. A `native` entry (#5354
+ * R9) → its folder file's deadline as `folder` (never an estimate), else
+ * `unknown`; not Anthropic, or `env-token` → `unknown`; a node that sent none of
+ * the four facts (an older build) → `unreported`; else the one rule,
+ * `resolveSignInDeadline`, over the entry's facts, with a null `lastRefreshedAt`
+ * or `expiresAt` read as 0.
  */
 export function resolveEntryDeadline(
   entry: SignInAgeInput,
   nowMs: number
 ): { at: number | null; source: string } {
+  if (entry.provider === "anthropic" && entry.authKind === "native") {
+    const at = finiteOrNull(entry.folderDeadlineAt);
+    return at === null
+      ? { at: null, source: "unknown" }
+      : { at, source: "folder" };
+  }
   if (entry.provider !== "anthropic" || entry.authKind !== "oauth") {
     return { at: null, source: "unknown" };
   }
@@ -477,6 +503,29 @@ export function resolveEntryDeadline(
     // Issue #6895 (R5, R6): an absent key (an older node or hub) or null reads
     // as a sign-in, as today.
     capturedAtSource: entry.capturedAtSource ?? null,
+    nowMs,
+  });
+}
+
+/**
+ * Issue #6998 (R1, R9): the entry's sign-in time, the one rule
+ * (`resolveSignInTime`) over its facts. No `unreported` gate (that belongs to
+ * the deadline's four facts): an entry with no `capturedAtSource` key (an older
+ * node, or a newer node read through an older hub) or a `null` one is not
+ * adopted, so it gets today's `capturedAt` exactly. A null `lastRefreshedAt` or
+ * `expiresAt` reads as 0.
+ */
+export function resolveEntrySignInTime(
+  entry: SignInAgeInput,
+  nowMs: number
+): { at: number | null; source: SignInTimeSource } {
+  return resolveSignInTime({
+    capturedAt: entry.capturedAt,
+    capturedAtSource: entry.capturedAtSource ?? null,
+    lastRefreshedAt: entry.lastRefreshedAt ?? 0,
+    expiresAt: entry.expiresAt ?? 0,
+    folderSignInAt: entry.folderSignInAt ?? null,
+    folderDeadline: entry.folderDeadlineAt ?? null,
     nowMs,
   });
 }
@@ -515,9 +564,11 @@ export type SignInEnding = {
 /**
  * Issue #6161 (R9): the ONE place the warning window lives, used by the web, the
  * CLI and the alert service. `ending` from `deadline - SIGN_IN_WARNING_LEAD_MS`,
- * `due` from the deadline itself. Null for a non-`oauth` entry, a flagged or
- * quarantined one (#6801's states own those), an entry with no resolved
- * deadline, and one outside the window.
+ * `due` from the deadline itself. Null for an entry that is neither `oauth` nor
+ * `native` (#5354 R9: a native entry's deadline is its folder file's), a flagged
+ * or quarantined one (#6801's states own those; an ended native sign-in reads as
+ * flagged, so it never reaches `due`), an entry with no resolved deadline, and one
+ * outside the window.
  */
 export function computeSignInEnding(
   entry: SignInAgeInput,
@@ -544,13 +595,42 @@ export function computeSignInEnding(
  * - `quarantined`: #6800's non-death flag (R14), `days` since the sign-in.
  * - `flagged-unreported`: flagged on a node that sends no death time (an older
  *   build); not a death, and no age.
+ *
+ * Issue #6998 (R2): every state carries `signedInAtSource` (`resolveSignInTime`).
+ * `signedInAt` is null exactly when the source is `unknown` (an adopted record
+ * with no live marker), and then `days` is null too; a `marker` age is an
+ * estimate ("about", `~`).
  */
 export type SignInAge =
-  | { state: "running"; days: number; signedInAt: number }
-  | { state: "stopped"; days: number; signedInAt: number; diedAt: number }
-  | { state: "stopped-unknown"; signedInAt: number }
-  | { state: "quarantined"; days: number; signedInAt: number }
-  | { state: "flagged-unreported"; signedInAt: number };
+  | {
+      state: "running";
+      days: number | null;
+      signedInAt: number | null;
+      signedInAtSource: SignInTimeSource;
+    }
+  | {
+      state: "stopped";
+      days: number | null;
+      signedInAt: number | null;
+      signedInAtSource: SignInTimeSource;
+      diedAt: number;
+    }
+  | {
+      state: "stopped-unknown";
+      signedInAt: number | null;
+      signedInAtSource: SignInTimeSource;
+    }
+  | {
+      state: "quarantined";
+      days: number | null;
+      signedInAt: number | null;
+      signedInAtSource: SignInTimeSource;
+    }
+  | {
+      state: "flagged-unreported";
+      signedInAt: number | null;
+      signedInAtSource: SignInTimeSource;
+    };
 
 /**
  * True for the two death states, the one rule `hapi accounts sign-in-ages
@@ -581,40 +661,56 @@ export function wholeSignInDays(from: number, to: number): number {
  * OpenAI and Google rows, have no age). Only `unrefreshable` decides death; a
  * stray `unrefreshableAt` on an unflagged entry is ignored. Days are whole
  * elapsed 24-hour days, with clock skew clamped to 0.
+ *
+ * Issue #6998 (R2): days count from the sign-in time
+ * ({@link resolveEntrySignInTime}), not from `capturedAt`, which is the
+ * adoption time for an adopted record. Today's gates run first and unchanged
+ * (an adopted record's `capturedAt` is the adoption's `Date.now()`, so the
+ * `capturedAt > 0` gate never drops one), and the state is chosen exactly as
+ * before, so death, quarantine, `--dead` and coverage do not change; for an
+ * adopted record only the numbers become the marker's, or null.
  */
 export function computeSignInAge(
   entry: SignInAgeInput,
   nowMs: number
 ): SignInAge | null {
   if (entry.provider !== "anthropic" || entry.authKind !== "oauth") return null;
-  const signedInAt = entry.capturedAt;
-  if (!(signedInAt > 0)) return null;
+  if (!(entry.capturedAt > 0)) return null;
+  const signIn = resolveEntrySignInTime(entry, nowMs);
+  const signedInAt = signIn.at;
+  const signedInAtSource = signIn.source;
+  const daysTo = (to: number): number | null =>
+    signedInAt === null ? null : wholeSignInDays(signedInAt, to);
   if (entry.quarantined === true) {
     return {
       state: "quarantined",
-      days: wholeSignInDays(signedInAt, nowMs),
+      days: daysTo(nowMs),
       signedInAt,
+      signedInAtSource,
     };
   }
   if (entry.unrefreshable) {
     if (entry.unrefreshableAt === undefined) {
-      return { state: "flagged-unreported", signedInAt };
+      return { state: "flagged-unreported", signedInAt, signedInAtSource };
     }
     const diedAt = entry.unrefreshableAt;
     if (typeof diedAt === "number" && diedAt > 0) {
+      const atDeath = signInTimeAtDeath(signIn, diedAt);
       return {
         state: "stopped",
-        days: wholeSignInDays(signedInAt, diedAt),
-        signedInAt,
+        days: atDeath.at === null ? null : wholeSignInDays(atDeath.at, diedAt),
+        signedInAt: atDeath.at,
+        signedInAtSource: atDeath.source,
         diedAt,
       };
     }
-    return { state: "stopped-unknown", signedInAt };
+    return { state: "stopped-unknown", signedInAt, signedInAtSource };
   }
   return {
     state: "running",
-    days: wholeSignInDays(signedInAt, nowMs),
+    days: daysTo(nowMs),
     signedInAt,
+    signedInAtSource,
   };
 }
 
@@ -627,11 +723,13 @@ export type SignInAgeRow = {
   nickname: string | null;
   age: SignInAge;
   /**
-   * The last time the record was known alive: its last refresh, else its sign-in.
-   * The death time is when Hapimatic DETECTED the death, so the real death lies
-   * between this and `diedAt`.
+   * The last time the record was known alive: its last refresh, else its sign-in
+   * for a record signed in here; null for an adopted record that never refreshed
+   * here (#6998 R6: its `capturedAt` is the adoption, not a time it was seen
+   * alive). The death time is when Hapimatic DETECTED the death, so the real
+   * death lies between this and `diedAt`.
    */
-  lastAliveAt: number;
+  lastAliveAt: number | null;
   /**
    * Issue #6161 (R16): the resolved deadline and its source, kept on a flagged
    * row too (the evidence R18 reads); `null` with source `unknown`,
@@ -653,11 +751,15 @@ export type SignInDeathRow = {
   nodeLabel: string;
   accountUuid: string;
   emailAddress: string;
-  signedInAt: number;
+  /** Null when the sign-in time is unknown (#6998 R5: an `adopted` death). */
+  signedInAt: number | null;
   diedAt: number;
-  lastAliveAt: number;
-  /** Whole days from the sign-in to the death. */
-  days: number;
+  /** Null when an adopted or marker death holds no refresh (#6998 R5). */
+  lastAliveAt: number | null;
+  /** Whole days from the sign-in to the death; null when the sign-in is unknown. */
+  days: number | null;
+  /** Issue #6998 (R5): `sign-in`, `marker` (an estimate) or `unknown`. */
+  signedInAtSource: SignInTimeSource;
   /** Issue #6161 (R18): the deadline predicted for that login, or null. */
   predictedDeadlineAt: number | null;
 };
@@ -715,13 +817,25 @@ export function listSignInAges(
       const deadline = resolveEntryDeadline(entry, nowMs);
       const flagged = entry.unrefreshable || entry.quarantined === true;
       const ending = flagged ? null : computeSignInEnding(entry, nowMs);
+      // Issue #6998 (R6): an adopted record's capturedAt is the adoption.
+      // AD-6998: as a past death, a refresh no later than the marker holds
+      // no time this login was seen alive since.
+      const seenAlive =
+        entry.lastRefreshedAt ??
+        (age.signedInAtSource === "sign-in" ? entry.capturedAt : null);
       nodeRows.push({
         ...ident,
         accountUuid: entry.accountUuid,
         emailAddress: entry.emailAddress,
         nickname: entry.nickname,
         age,
-        lastAliveAt: entry.lastRefreshedAt ?? entry.capturedAt,
+        lastAliveAt:
+          age.signedInAtSource === "marker" &&
+          seenAlive !== null &&
+          age.signedInAt !== null &&
+          seenAlive <= age.signedInAt
+            ? null
+            : seenAlive,
         deadlineAt: deadline.at,
         deadlineSource: deadline.source,
         daysLeft:
@@ -735,14 +849,26 @@ export function listSignInAges(
         ),
       });
       for (const death of entry.signInDeaths ?? []) {
+        // Issue #6998 (R5): an `adopted` death's signedInAt is the adoption
+        // time, so its sign-in and days read unknown; a `marker` death is an
+        // estimate; any other value reads as a sign-in (forward compatible).
+        // Either kind with no refresh holds no time it was seen alive.
+        const adopted = death.signedInAtSource === CAPTURED_AT_ADOPTED;
+        const marker = death.signedInAtSource === "marker";
         nodePast.push({
           ...ident,
           accountUuid: entry.accountUuid,
           emailAddress: entry.emailAddress,
-          signedInAt: death.signedInAt,
+          signedInAt: adopted ? null : death.signedInAt,
           diedAt: death.diedAt,
-          lastAliveAt: death.lastAliveAt,
-          days: wholeSignInDays(death.signedInAt, death.diedAt),
+          lastAliveAt:
+            (adopted || marker) && death.lastAliveAt <= death.signedInAt
+              ? null
+              : death.lastAliveAt,
+          days: adopted
+            ? null
+            : wholeSignInDays(death.signedInAt, death.diedAt),
+          signedInAtSource: adopted ? "unknown" : marker ? "marker" : "sign-in",
           predictedDeadlineAt:
             typeof death.predictedDeadlineAt === "number"
               ? death.predictedDeadlineAt

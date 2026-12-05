@@ -32,6 +32,12 @@ export type WriteInRow = {
   empty: boolean;
   /** The hint's id, which the field names in `aria-describedby`. */
   hintId?: string;
+  /**
+   * #6994 (R7): set while the row is not chosen and its field holds words. The
+   * field then stays on screen, and this (the caption that the words are not
+   * the answer, and their Clear) shows under it.
+   */
+  kept?: ReactNode;
 };
 
 /**
@@ -366,10 +372,14 @@ function WriteInOption(props: {
           {WRITE_IN_LABEL}
         </span>
       </label>
-      {row.selected ? (
+      {/* #6994 (R7): words typed here stay on screen when another option is
+          chosen, so they never leave it unsent and unseen. */}
+      {row.selected || row.kept ? (
         <div className="pb-1.5">
           {row.field}
-          {row.empty ? (
+          {!row.selected ? (
+            row.kept
+          ) : row.empty ? (
             <span
               id={row.hintId}
               className="mt-1 block text-[length:var(--text-caption)] text-[var(--app-hint)]"
@@ -379,6 +389,26 @@ function WriteInOption(props: {
           ) : null}
         </div>
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * #6994 (R7, RM3): the words typed under "Something else" on a pin with a
+ * dismissal staged, whose options are read-only and have no write-in row: the
+ * row's label, the field, and the caption with its Clear (`kept`).
+ */
+export function WriteInKeptBlock(props: { field: ReactNode; kept: ReactNode }) {
+  return (
+    <div
+      data-write-in-kept=""
+      className="border-b border-[var(--app-divider)] pb-1.5"
+    >
+      <span className="block py-1.5 text-[length:var(--text-body)] font-semibold text-[var(--app-fg)]">
+        {WRITE_IN_LABEL}
+      </span>
+      {props.field}
+      {props.kept}
     </div>
   );
 }

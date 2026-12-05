@@ -21,6 +21,11 @@
  *    dead and nothing can restore it without a re-login. The account is marked
  *    `unrefreshable` (reason `native-cleared`, fingerprint of the store head) and
  *    one `error_logs` entry is written — instead of the silent loss before.
+ *    Issue #5058 (R6): not while a pending write-back exists for the account:
+ *    the cleared file is then the repair pass's to write back, and the flag
+ *    would carry the store head's fingerprint, which may be the parked pair.
+ *    The pending file expires and R5(b) deletes it when the repair conditions
+ *    fail, so this never hides a dead account for good.
  *  - REPORTS a malformed file to `error_logs` once per change, without flagging:
  *    spawn-time recovery can still repair it from a store head the lineage
  *    guard accepts.
@@ -40,16 +45,22 @@ import {
   isEnvTokenAccount,
 } from "@hapi/protocol/accounts";
 import {
+  pendingWriteBackBlocks,
   readIsolatedCredentialsState,
+  readPendingWriteBack,
   type IsolatedClaudeAiOauth,
   type IsolatedCredentialsState,
 } from "@/accounts/accountConfigDir";
 import {
+  CREDENTIAL_LOCK_BUDGETS,
+  ROTATE_LOCK_NAME,
   adoptPairIntoStore,
   refreshTokenFingerprint,
+  withAccountCredentialLock,
   withIsolatedLineage,
   withUnrefreshableFlag,
 } from "@/accounts/machineRotator";
+import { FileLockTimeoutError } from "@/utils/fileLock";
 import { logger } from "@/ui/logger";
 
 /** `unrefreshableReason` for a file native emptied. */
@@ -71,12 +82,14 @@ export type MirrorDecision =
  *    beyond the recorded lineage → advance the lineage only;
  *  - cleared → flag (once: an account already flagged `native-cleared` is left
  *    alone, and so is one quarantined `host-chain-shared` (#6800), so that
- *    reason is never rewritten under a file it kept);
+ *    reason is never rewritten under a file it kept); nothing while a pending
+ *    write-back exists (#5058 R6: the repair pass owns that state);
  *  - malformed → report.
  */
 export function decideMirror(
   account: StoredAccount,
-  state: IsolatedCredentialsState
+  state: IsolatedCredentialsState,
+  pendingWriteBack = false
 ): MirrorDecision {
   switch (state.kind) {
     case "absent":
@@ -91,6 +104,7 @@ export function decideMirror(
       return { action: "none" };
     }
     case "cleared":
+      if (pendingWriteBack) return { action: "none" };
       if (
         account.unrefreshable === true &&
         (account.unrefreshableReason === NATIVE_CLEARED_REASON ||
@@ -148,6 +162,10 @@ export interface IsolatedMirrorDeps {
   sharesHostChain: (refreshToken: string) => Promise<boolean>;
   /** Test seam; production reads the real file. */
   readState?: (uuid: string) => Promise<IsolatedCredentialsState>;
+  /** Issue #5058 (R6) test seam: a pending write-back names the account. */
+  hasPendingWriteBack?: (uuid: string) => Promise<boolean>;
+  /** Ruling R4M test seam for `.rotate.lock` around the native-cleared flag. */
+  withRotateLock?: <T>(uuid: string, fn: () => Promise<T>) => Promise<T>;
   /** Test seam; production writes to the server's `error_logs`. */
   report?: (report: MirrorReport) => void;
   /** Per-account file mtime last reported (one report per change). */
@@ -179,6 +197,42 @@ function fp8(fingerprint: string | null): string {
  * One mirror pass over this instance's Anthropic accounts. Never throws: a
  * failure on one account is logged and the pass moves on.
  */
+/** Ruling R4M: how long the mirror waits for `.rotate.lock` before a flag. */
+const MIRROR_ROTATE_LOCK_WAIT_MS = 2_000;
+
+/**
+ * Ruling R4M: write the native-cleared flag only if, under `.rotate.lock`, the
+ * file still reads cleared and no pending write-back blocks it. False when the
+ * lock is busy (the next tick decides) or the state moved on.
+ */
+async function flagClearedUnderLock(
+  deps: IsolatedMirrorDeps,
+  uuid: string,
+  write: () => Promise<void>
+): Promise<boolean> {
+  const locked = async (): Promise<boolean> => {
+    const now = await (deps.readState ?? readIsolatedCredentialsState)(uuid);
+    if (now.kind !== "cleared") return false;
+    const pending = deps.hasPendingWriteBack
+      ? await deps.hasPendingWriteBack(uuid)
+      : pendingWriteBackBlocks(await readPendingWriteBack(uuid));
+    if (pending) return false;
+    await write();
+    return true;
+  };
+  try {
+    return await (deps.withRotateLock
+      ? deps.withRotateLock(uuid, locked)
+      : withAccountCredentialLock(uuid, ROTATE_LOCK_NAME, locked, {
+          ...CREDENTIAL_LOCK_BUDGETS,
+          waitMs: MIRROR_ROTATE_LOCK_WAIT_MS,
+        }));
+  } catch (err) {
+    if (err instanceof FileLockTimeoutError) return false;
+    throw err;
+  }
+}
+
 export async function runIsolatedCredentialsMirror(
   deps: IsolatedMirrorDeps
 ): Promise<void> {
@@ -205,7 +259,12 @@ export async function runIsolatedCredentialsMirror(
       ) {
         continue;
       }
-      const decision = decideMirror(account, state);
+      const pending =
+        state.kind === "cleared" &&
+        (deps.hasPendingWriteBack
+          ? await deps.hasPendingWriteBack(uuid)
+          : pendingWriteBackBlocks(await readPendingWriteBack(uuid)));
+      const decision = decideMirror(account, state, pending);
       switch (decision.action) {
         case "none":
           break;
@@ -228,16 +287,23 @@ export async function runIsolatedCredentialsMirror(
           // #6801: the death time follows the first-flag-wins rule, evaluated
           // against the record read under the store lock.
           const flaggedAt = deps.now();
-          await deps.mergeStore(uuid, current =>
-            withUnrefreshableFlag(
-              current,
-              {
-                reason: NATIVE_CLEARED_REASON,
-                fingerprint: decision.fingerprint ?? undefined,
-              },
-              flaggedAt
+          // Ruling R4M (the R4M table's row for the pending read above): the
+          // flag is decided again and written under `.rotate.lock`, so a repair
+          // that wrote the pair back, or a pair parked since that read, is
+          // seen. A busy lock leaves it to the next tick.
+          const flagged = await flagClearedUnderLock(deps, uuid, () =>
+            deps.mergeStore(uuid, current =>
+              withUnrefreshableFlag(
+                current,
+                {
+                  reason: NATIVE_CLEARED_REASON,
+                  fingerprint: decision.fingerprint ?? undefined,
+                },
+                flaggedAt
+              )
             )
           );
+          if (!flagged) break;
           const mtimeMs = state.kind === "cleared" ? state.mtimeMs : 0;
           logger.warn(
             `[ISOLATED_MIRROR] isolated credentials for ${uuid} (${account.emailAddress}) were cleared by a native refresh failure; marked unrefreshable (store head ${fp8(decision.fingerprint)}) — re-login required`

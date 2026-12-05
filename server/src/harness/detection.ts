@@ -80,9 +80,41 @@ export function resolveDetectBinary(
 }
 
 /**
- * Run the detect command and extract the installed version via
- * `detect.version_regex`. Returns the first capture group (or the whole match
- * when the regex has none), or null on any failure.
+ * Run the detect command's argv tail against an already-resolved absolute
+ * `binaryPath` and extract the installed version via `detect.version_regex`.
+ * Returns the first capture group (or the whole match when the regex has
+ * none), or null on any failure (#6549).
+ *
+ * The subprocess is killed with SIGKILL at its timeout (R10): a CLI that
+ * ignores SIGTERM would otherwise never settle and would hold a detection (and
+ * the poll service's lane) open. `execFile` settles at its timeout even while a
+ * grandchild of the tool still holds stdout (measured, Bun 1.4.4). The killed
+ * tool's OWN children are not reaped: they survive as orphans. That is
+ * accepted; no caller waits on them.
+ */
+export async function runDetectCommand(
+  descriptor: HarnessDescriptor,
+  binaryPath: string,
+  opts: { timeoutMs?: number } = {}
+): Promise<string | null> {
+  try {
+    const args = descriptor.detect.cmd.trim().split(/\s+/).slice(1);
+    const { stdout } = await execFileAsync(binaryPath, args, {
+      timeout: opts.timeoutMs ?? DETECT_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+    });
+    const match = new RegExp(descriptor.detect.version_regex).exec(stdout);
+    if (!match) return null;
+    return match[1] ?? match[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the detect binary, then run the detect command against it
+ * (`resolveDetectBinary` + `runDetectCommand`). Returns the extracted version,
+ * or null on any failure.
  */
 export async function detectInstalledVersion(
   descriptor: HarnessDescriptor,
@@ -91,13 +123,9 @@ export async function detectInstalledVersion(
   try {
     const bin = resolveDetectBinary(descriptor, opts);
     if (!bin) return null;
-    const args = descriptor.detect.cmd.trim().split(/\s+/).slice(1);
-    const { stdout } = await execFileAsync(bin, args, {
-      timeout: opts.timeoutMs ?? DETECT_TIMEOUT_MS,
+    return await runDetectCommand(descriptor, bin, {
+      timeoutMs: opts.timeoutMs,
     });
-    const match = new RegExp(descriptor.detect.version_regex).exec(stdout);
-    if (!match) return null;
-    return match[1] ?? match[0] ?? null;
   } catch {
     return null;
   }

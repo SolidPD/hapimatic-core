@@ -25,7 +25,8 @@ import { ProviderIdSchema, type ProviderId } from "./providerAuthState";
 
 /**
  * Issue #6801 (R13): one past login death, carried across re-logins in
- * {@link StoredAccount.signInDeaths}. `signedInAt` is that login's `capturedAt`,
+ * {@link StoredAccount.signInDeaths}. `signedInAt` is that login's sign-in time
+ * ({@link resolveSignInTime}; see `signedInAtSource` for an adopted login),
  * `diedAt` the time Hapimatic first flagged it (a detection time, so the real
  * death lies between `lastAliveAt` — its last refresh — and `diedAt`). Epoch ms.
  */
@@ -39,6 +40,15 @@ export const SignInDeathSchema = z.object({
   // `.optional()` would let one element holding `null` fail the element, and
   // `signInDeaths`' own `.catch` would then drop the whole history.
   predictedDeadlineAt: z.number().optional().catch(undefined),
+  // Issue #6998 (R4): where `signedInAt` came from. Absent is the replaced
+  // record's own sign-in (its `capturedAt`); `marker` means `signedInAt` is the
+  // account folder's sign-in marker time (an estimate); `adopted`
+  // ({@link CAPTURED_AT_ADOPTED}) means the sign-in time is unknown and
+  // `signedInAt` holds the adoption time, kept a number so an older reader
+  // (whose plain `z.object` strips this key) still parses the death; its
+  // `lastAliveAt` then equals it unless the record refreshed. `.catch`, not a
+  // bare `.optional()`, for the reason `predictedDeadlineAt` gives.
+  signedInAtSource: z.string().optional().catch(undefined),
 });
 
 export type SignInDeath = z.infer<typeof SignInDeathSchema>;
@@ -286,26 +296,58 @@ export function trustedUnrefreshableAt(
  * Issue #6161 (R18): `predictedDeadlineAt` is the deadline the rule gave the
  * replaced login ({@link resolveSignInDeadline}); the appended death carries it
  * only when it is a finite number, and omits the key otherwise.
+ *
+ * Issue #6998 (R4): the death's sign-in time comes from
+ * {@link resolveSignInTime}, over the folder facts the sign-in read
+ * (`signInFacts`). A record that is not adopted is recorded exactly as before
+ * (its `capturedAt`, no `signedInAtSource`). An adopted record is recorded with
+ * its live folder marker (`signedInAtSource: "marker"`), else with its adoption
+ * time kept as a number and `signedInAtSource: "adopted"` (unknown). A marker
+ * later than `diedAt` cannot be this death's sign-in, so it reads as unknown.
+ * `lastAliveAt` is the last refresh, else that sign-in time, else the adoption
+ * time (only under `adopted`).
  */
 export function carrySignInDeaths(
   existing: StoredAccount | null,
-  predictedDeadlineAt?: number | null
+  predictedDeadlineAt?: number | null,
+  signInFacts?: {
+    folderSignInAt?: number | null;
+    folderDeadline?: number | null;
+    nowMs: number;
+  }
 ): StoredAccount["signInDeaths"] {
   if (!existing) return undefined;
   const deaths: SignInDeath[] = [...(existing.signInDeaths ?? [])];
   const diedAt = trustedUnrefreshableAt(existing);
   if (diedAt !== null) {
+    // Without facts there is no marker, so `nowMs` is never read.
+    const signIn = signInTimeAtDeath(
+      resolveSignInTime({
+        capturedAt: existing.capturedAt,
+        capturedAtSource: existing.capturedAtSource ?? null,
+        lastRefreshedAt: existing.lastRefreshedAt,
+        expiresAt: existing.expiresAt,
+        folderSignInAt: signInFacts?.folderSignInAt ?? null,
+        folderDeadline: signInFacts?.folderDeadline ?? null,
+        nowMs: signInFacts?.nowMs ?? 0,
+      }),
+      diedAt
+    );
+    const signedInAt = signIn.at ?? existing.capturedAt;
     deaths.push({
-      signedInAt: existing.capturedAt,
+      signedInAt,
       diedAt,
       lastAliveAt:
-        existing.lastRefreshedAt > 0
-          ? existing.lastRefreshedAt
-          : existing.capturedAt,
+        existing.lastRefreshedAt > 0 ? existing.lastRefreshedAt : signedInAt,
       ...(typeof predictedDeadlineAt === "number" &&
       Number.isFinite(predictedDeadlineAt)
         ? { predictedDeadlineAt }
         : {}),
+      ...(signIn.source === "marker"
+        ? { signedInAtSource: "marker" }
+        : signIn.source === "unknown"
+          ? { signedInAtSource: CAPTURED_AT_ADOPTED }
+          : {}),
     });
   }
   const kept = deaths.slice(-SIGN_IN_DEATHS_MAX);
@@ -503,13 +545,7 @@ export function resolveSignInDeadline(input: SignInDeadlineFacts): {
   const folder = isPlausibleDeadline(input.folderDeadline, nowMs)
     ? input.folderDeadline
     : null;
-  const marker =
-    typeof input.folderSignInAt === "number" &&
-    Number.isFinite(input.folderSignInAt) &&
-    input.folderSignInAt > 0 &&
-    input.folderSignInAt <= nowMs
-      ? input.folderSignInAt
-      : null;
+  const marker = plausibleSignInMarker(input.folderSignInAt, nowMs);
   const est = capturedAt + SIGN_IN_DEFAULT_LIFETIME_MS;
   const adopted = input.capturedAtSource === CAPTURED_AT_ADOPTED;
 
@@ -580,6 +616,122 @@ export function resolveSignInDeadline(input: SignInDeadlineFacts): {
     };
   }
   return { at: null, source: "disproved" };
+}
+
+/**
+ * The folder sign-in marker's time when it may name a sign-in: a finite number
+ * after 0 and not after `nowMs`; else null. The one marker test, shared by
+ * {@link resolveSignInDeadline} and {@link liveSignInMarker} (#6998).
+ */
+function plausibleSignInMarker(value: unknown, nowMs: number): number | null {
+  return typeof value === "number" &&
+    Number.isFinite(value) &&
+    value > 0 &&
+    value <= nowMs
+    ? value
+    : null;
+}
+
+/**
+ * Issue #6998 (R1): where a record's sign-in time came from. `sign-in` is the
+ * record's own `capturedAt` (a Provider Accounts sign-in wrote it); `marker` is
+ * the account folder's sign-in marker, an estimate; `unknown` is an adopted
+ * record with no live marker. A plain string union, never stored as an enum.
+ */
+export type SignInTimeSource = "sign-in" | "marker" | "unknown";
+
+/** The facts {@link resolveSignInTime} reads, all epoch ms. */
+export interface SignInTimeFacts {
+  /** The store record's `capturedAt`. */
+  capturedAt: number;
+  /** The store record's `capturedAtSource` (#6895); `adopted` is an adoption. */
+  capturedAtSource?: string | null;
+  /** The store record's last successful refresh (0 when never). */
+  lastRefreshedAt: number;
+  /** The store record's access-token expiry (0 when unknown). */
+  expiresAt: number;
+  /** The `writtenAt` of the account folder's sign-in marker, read live. */
+  folderSignInAt?: number | null;
+  /** The account folder file's `claudeAiOauth.refreshTokenExpiresAt`, read live. */
+  folderDeadline?: number | null;
+  nowMs: number;
+}
+
+/**
+ * Issue #6998 (R1): the folder marker's time when it can still be this chain's
+ * sign-in, else null. A login cannot outlive its sign-in by more than 30 days
+ * (the server returns 27.3 to 29.9 days, and a refresh never moves the end
+ * later), so a chain still alive past marker + 30 days, or a usable folder
+ * deadline later than that, comes from a later sign-in and the marker is not its
+ * own: the test #6895's D1 applies to the deadline. An adopted record's
+ * `lastRefreshedAt` stays 0 until Hapimatic refreshes it (the mirror never
+ * stamps it), so the folder-deadline arm is what catches a stale marker early.
+ */
+export function liveSignInMarker(facts: {
+  folderSignInAt?: number | null;
+  folderDeadline?: number | null;
+  lastRefreshedAt: number;
+  expiresAt: number;
+  nowMs: number;
+}): number | null {
+  const marker = plausibleSignInMarker(facts.folderSignInAt, facts.nowMs);
+  if (marker === null) return null;
+  const markerEst = marker + SIGN_IN_DEFAULT_LIFETIME_MS;
+  const disproved = (v: number): boolean =>
+    isDeadlineDisproved(v, facts.lastRefreshedAt, facts.expiresAt);
+  if (disproved(markerEst)) return null;
+  const folder = isPlausibleDeadline(facts.folderDeadline, facts.nowMs)
+    ? facts.folderDeadline
+    : null;
+  // Only a later sign-in can write a folder deadline past marker + 30 d.
+  if (folder !== null && !disproved(folder) && folder > markerEst) return null;
+  return marker;
+}
+
+/**
+ * Issue #6998 (R1): the ONE rule for a record's sign-in time, beside the
+ * deadline rule; the age, the rows, the death history and the notifier all
+ * read it, so they cannot disagree.
+ *
+ * - A record that is not adopted (`capturedAtSource` absent, `null` or any
+ *   value but {@link CAPTURED_AT_ADOPTED}) keeps `capturedAt`, the sign-in that
+ *   wrote it: exactly the value every reader used before #6998.
+ * - An adopted record's `capturedAt` is the adoption time (#6895), so its only
+ *   sign-in evidence is the folder's marker, written by a Provider Accounts
+ *   sign-in into the account's folder ({@link SIGN_IN_MARKER_FILE}): its time
+ *   while {@link liveSignInMarker} keeps it (`marker`), else `unknown`.
+ *
+ * Nothing rewrites a marker, so a later native sign-in leaves it older than the
+ * real one: an age from it can read too old (rarely too young, only when that
+ * sign-in's write-through failed), which is why it is shown as an estimate.
+ */
+export function resolveSignInTime(input: SignInTimeFacts): {
+  at: number | null;
+  source: SignInTimeSource;
+} {
+  if (input.capturedAtSource !== CAPTURED_AT_ADOPTED) {
+    return { at: input.capturedAt, source: "sign-in" };
+  }
+  const marker = liveSignInMarker(input);
+  return marker === null
+    ? { at: null, source: "unknown" }
+    : { at: marker, source: "marker" };
+}
+
+/**
+ * Issue #6998 (review F-14): the sign-in time of a login that died at
+ * `diedAt`, from its {@link resolveSignInTime} result. A marker written after
+ * the death names a later sign-in, so that death's sign-in time is unknown
+ * (never "died at ~0 d"); any other time stands. The one test the age
+ * (`computeSignInAge`) and the death history ({@link carrySignInDeaths}) share.
+ */
+export function signInTimeAtDeath(
+  signIn: { at: number | null; source: SignInTimeSource },
+  diedAt: number
+): { at: number | null; source: SignInTimeSource } {
+  return signIn.source === "marker" && (signIn.at ?? 0) > diedAt
+    ? { at: null, source: "unknown" }
+    : signIn;
 }
 
 /**
@@ -1003,11 +1155,15 @@ export function computePlanLabel(
  * `accountInfoFromStored` (`cli/src/claude/accountTokenInjection.ts`) but lives
  * in shared so the SERVER can build `claudeAccount` from the validated target
  * account during a mid-session account switch (issue #1517) without importing
- * from the cli package.
+ * from the cli package. #5354 (R6): a native record (signed in inside its VM)
+ * carries only its email and `authKind: "native"`, never a plan or tier claim.
  */
 export function claudeAccountInfoFromStored(
-  account: StoredAccount
+  account: StoredAccount | NativeAnthropicStoredAccount
 ): ClaudeAccountInfo {
+  if (isNativeAnthropicAccount(account)) {
+    return { email: account.emailAddress, authKind: "native" };
+  }
   return {
     subscriptionType: account.subscriptionType,
     rateLimitTier: account.rateLimitTier,

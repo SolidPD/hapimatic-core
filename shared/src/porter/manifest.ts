@@ -803,8 +803,16 @@ export const ARCHIVE_CREDENTIAL_NAMES = [
   ".zsh_history",
 ] as const;
 
-/** Name prefixes that also mark a credential file (`.env.local`, `.env.production`). */
-export const ARCHIVE_CREDENTIAL_PREFIXES = [".env."] as const;
+/**
+ * Name prefixes that also mark a credential file (`.env.local`,
+ * `.env.production`). Issue #5058: `.credentials.json.` covers the token-bearing
+ * siblings of `.credentials.json` in one rule: the pending write-back file, the
+ * temp files a write leaves, and the quarantined copies.
+ */
+export const ARCHIVE_CREDENTIAL_PREFIXES = [
+  ".env.",
+  ".credentials.json.",
+] as const;
 
 /**
  * The first part of `relPath` that is a credential-bearing name, as written, or

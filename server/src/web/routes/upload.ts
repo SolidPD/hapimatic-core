@@ -11,112 +11,25 @@ import { federationHeadersSignal } from "../../federation/proxyFetchSignal";
 import { proxyTransportFailure, readProxyBodyOr502 } from "./routeErrorHelper";
 import type { WebAppEnv } from "../middleware/auth";
 import { defineCapability } from "@hapi/protocol";
+import { UPLOAD_MAX_FILE_BYTES } from "@hapi/protocol/attachmentPolicy";
 import { requireSessionFromParam, requireSyncEngine } from "./guards";
 import { cataloged } from "../../capabilities/cataloged";
 
-// Maximum file size: 200MB (raised from 25MB for video uploads — issue #2030).
-// The transport-layer body limit is 220MB (socket/server.ts maxHttpBufferSize)
-// and MUST stay strictly greater than this value, so the friendly application
-// 400 ("Maximum size is 200MB") fires before the bare transport 413.
-// Exported so the federation upload route shares one source of truth (no drift).
-export const MAX_FILE_SIZE = 200 * 1024 * 1024;
+// Maximum file size: 200MB (issue #2030), defined once in
+// `@hapi/protocol/attachmentPolicy` so the web client checks the same value
+// before it uploads (issue #6497). The transport-layer body limit is 220MB
+// (socket/server.ts maxHttpBufferSize) and MUST stay strictly greater than this
+// value, so the friendly application 400 ("Maximum size is 200MB") fires before
+// the bare transport 413. Exported so the federation upload route shares one
+// source of truth (no drift).
+export const MAX_FILE_SIZE = UPLOAD_MAX_FILE_BYTES;
 
-// Allowed MIME types for upload
-export const ALLOWED_MIME_TYPES = new Set([
-  // Images
-  "image/jpeg",
-  "image/png",
-  "image/gif",
-  "image/webp",
-  "image/heic",
-  "image/heif",
-  // Documents
-  "application/pdf",
-  "text/plain",
-  "text/markdown",
-  // Code files
-  "text/javascript",
-  "text/typescript",
-  "application/json",
-  "text/html",
-  "text/css",
-  "text/xml",
-  "application/xml",
-  // Common code MIME types that browsers might send
-  "application/javascript",
-  "application/typescript",
-  "application/x-javascript",
-  // Data formats
-  "text/csv",
-  // Video (issue #2030). iOS Safari sends video/quicktime for .mov and
-  // video/mp4 for .mp4; keep in sync with the client allowlist.
-  "video/mp4",
-  "video/quicktime",
-  "video/webm",
-  "video/x-m4v",
-  // application/octet-stream is deliberately NOT listed: it is the generic label for
-  // "unknown type", so listing it accepted ANY file (e.g. a .exe) regardless of
-  // extension. Unlabeled uploads are decided by ALLOWED_EXTENSIONS below.
-]);
-
-// File extensions that are always allowed (even if MIME is octet-stream)
-export const ALLOWED_EXTENSIONS = new Set([
-  // Images
-  ".jpg",
-  ".jpeg",
-  ".png",
-  ".gif",
-  ".webp",
-  ".heic",
-  ".heif",
-  // Documents
-  ".pdf",
-  ".txt",
-  ".md",
-  ".markdown",
-  // Code
-  ".js",
-  ".jsx",
-  ".ts",
-  ".tsx",
-  ".json",
-  ".html",
-  ".css",
-  ".xml",
-  ".py",
-  ".rb",
-  ".go",
-  ".rs",
-  ".java",
-  ".c",
-  ".cpp",
-  ".h",
-  ".hpp",
-  ".sh",
-  ".bash",
-  ".zsh",
-  ".yaml",
-  ".yml",
-  ".toml",
-  ".ini",
-  ".cfg",
-  // Plain-text config / secrets files, e.g. a WireGuard .conf or a dotenv .env
-  ".conf",
-  ".env",
-  ".sql",
-  ".graphql",
-  ".vue",
-  ".svelte",
-  // Data / logs
-  ".csv",
-  ".log",
-  // Video (issue #2030) — matches the octet-stream extension-fallback path;
-  // keep in sync with the client allowed-file-types.ts.
-  ".mov",
-  ".mp4",
-  ".m4v",
-  ".webm",
-]);
+// Issue #6497 (operator decision U1a): chat and federation uploads accept a file
+// of ANY type. There is no allowlist here any more: safety lives in the stored
+// filename (`generateStoredFilename`), the filename check on every serve and
+// delete (`isSafeUploadFilename`), and the serving rule (`uploadServeHeaders`).
+// Nothing on the server unpacks an upload. Feedback attachments keep their own
+// narrow list in `@hapi/protocol/attachmentPolicy`.
 
 /**
  * Sanitize filename to be safe for filesystem
@@ -139,17 +52,49 @@ export function getExtension(filename: string): string {
   return filename.slice(lastDot).toLowerCase();
 }
 
+// A suffix is kept as the stored file's extension only in this shape; anything
+// else (a "/", a space, a backtick, an over-long suffix) makes the whole name
+// the base, which is then sanitized (issue #6497, R4).
+const STORED_EXTENSION_PATTERN = /^\.[a-z0-9_-]{1,24}$/;
+const STORED_BASE_MAX_CHARS = 120;
+
 /**
- * Generate a unique filename with date prefix and hash suffix
+ * Strip leading and trailing "." and "_" in linear time. The regex form
+ * `[._]+$` rescans from every position of a run, so a client name like
+ * "a" + "_." x 32000 + "a" blocked the server for seconds (#6497).
+ */
+function trimDotsAndUnderscores(name: string): string {
+  let start = 0;
+  let end = name.length;
+  while (start < end && (name[start] === "." || name[start] === "_")) start++;
+  while (end > start && (name[end - 1] === "." || name[end - 1] === "_")) end--;
+  return name.slice(start, end);
+}
+
+/**
+ * Generate a unique filename with date prefix and hash suffix.
+ *
+ * Issue #6497 (R4): for ANY client-supplied name the result holds only
+ * `[A-Za-z0-9._-]`, never `..`, and stays under 200 characters. Before #6497 the
+ * chat type check was the only thing that kept a "/", a space or a backtick out
+ * of the kept extension.
  */
 export function generateStoredFilename(
   originalName: string,
   buffer: Buffer
 ): string {
   const date = new Date().toISOString().split("T")[0]; // YYYY-MM-DD
-  const ext = getExtension(originalName);
-  const baseName = originalName.slice(0, originalName.length - ext.length);
-  const sanitizedBase = sanitizeFilename(baseName);
+  let ext = getExtension(originalName);
+  let baseName: string;
+  if (STORED_EXTENSION_PATTERN.test(ext)) {
+    baseName = originalName.slice(0, originalName.length - ext.length);
+  } else {
+    ext = "";
+    baseName = originalName;
+  }
+  const sanitizedBase = trimDotsAndUnderscores(
+    sanitizeFilename(baseName).replace(/\.{2,}/g, ".")
+  ).slice(0, STORED_BASE_MAX_CHARS);
 
   // Generate 6-char hash from file content
   const hash = createHash("md5").update(buffer).digest("hex").slice(0, 6);
@@ -158,18 +103,63 @@ export function generateStoredFilename(
 }
 
 /**
- * Check if file type is allowed based on MIME type and extension
+ * True when `name` may name a file inside a session's `UserFileUploads/`
+ * folder: not empty, not ".", and free of "/", "\\", ".." and NUL. One check for
+ * every serve and delete route, local, federation receiver and hub proxy
+ * (issue #6497). "." is refused because it names the uploads folder itself.
  */
-export function isFileTypeAllowed(mimeType: string, filename: string): boolean {
-  // A specific, allowlisted MIME type is accepted as-is.
-  if (ALLOWED_MIME_TYPES.has(mimeType)) {
-    return true;
-  }
+export function isSafeUploadFilename(name: string): boolean {
+  return (
+    name !== "" &&
+    name !== "." &&
+    !name.includes("/") &&
+    !name.includes("\\") &&
+    !name.includes("..") &&
+    !name.includes("\0")
+  );
+}
 
-  // Anything else — including the generic application/octet-stream label and an
-  // empty MIME, which browsers send for types they don't recognise (.conf, .env…) —
-  // is decided by the file extension alone.
-  return ALLOWED_EXTENSIONS.has(getExtension(filename));
+// Security: only images and PDFs may render inline (thumbnails and the PDF
+// viewer need it), each with its exact type.
+const INLINE_UPLOAD_TYPES: ReadonlyMap<string, string> = new Map([
+  [".jpg", "image/jpeg"],
+  [".jpeg", "image/jpeg"],
+  [".png", "image/png"],
+  [".gif", "image/gif"],
+  [".webp", "image/webp"],
+  [".heic", "image/heic"],
+  [".heif", "image/heif"],
+  [".pdf", "application/pdf"],
+]);
+
+/**
+ * The response headers for serving an uploaded file, decided by its filename
+ * alone (issue #6497, R3). Images and PDF are served inline with their exact
+ * type; every other file is forced to download as `application/octet-stream`
+ * with `Content-Disposition: attachment` and a sandbox CSP, so an uploaded HTML
+ * or SVG file can never run script on the app origin. Used by the local route,
+ * the federation receiver AND the hub's proxy, which never copies a peer's
+ * `Content-Type` or `Content-Disposition`.
+ */
+export function uploadServeHeaders(
+  filename: string,
+  byteLength: number | null
+): Record<string, string> {
+  const inlineType = INLINE_UPLOAD_TYPES.get(getExtension(filename));
+  const headers: Record<string, string> = {
+    "Content-Type": inlineType ?? "application/octet-stream",
+  };
+  if (byteLength !== null) {
+    headers["Content-Length"] = String(byteLength);
+  }
+  headers["Cache-Control"] = "private, max-age=3600, immutable";
+  headers["X-Content-Type-Options"] = "nosniff";
+  if (inlineType === undefined) {
+    headers["Content-Disposition"] =
+      `attachment; filename="${encodeURIComponent(filename)}"`;
+    headers["Content-Security-Policy"] = "sandbox; default-src 'none'";
+  }
+  return headers;
 }
 
 export type UploadedFile = {
@@ -184,42 +174,6 @@ export type UploadResponse = {
   success: boolean;
   file?: UploadedFile;
   error?: string;
-};
-
-/**
- * Map file extension to MIME type for serving uploaded files.
- */
-const EXTENSION_TO_MIME: Record<string, string> = {
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".png": "image/png",
-  ".gif": "image/gif",
-  ".webp": "image/webp",
-  ".heic": "image/heic",
-  ".heif": "image/heif",
-  ".pdf": "application/pdf",
-  ".txt": "text/plain",
-  ".md": "text/markdown",
-  ".json": "application/json",
-  ".js": "text/javascript",
-  ".ts": "text/typescript",
-  ".html": "text/html",
-  ".css": "text/css",
-  ".xml": "text/xml",
-  ".csv": "text/csv",
-  ".log": "text/plain",
-  ".yaml": "text/yaml",
-  ".yml": "text/yaml",
-  ".py": "text/x-python",
-  ".sh": "text/x-shellscript",
-  ".bash": "text/x-shellscript",
-  ".go": "text/x-go",
-  ".rs": "text/x-rustsrc",
-  ".java": "text/x-java",
-  ".c": "text/x-csrc",
-  ".cpp": "text/x-c++src",
-  ".sql": "text/x-sql",
-  ".toml": "text/x-toml",
 };
 
 /**
@@ -348,6 +302,10 @@ export function createUploadRoutes(
           const node = registry.findNodeForSession(sessionId);
           if (node) {
             const filename = c.req.param("filename");
+            // #6497: the hub refuses an unsafe name itself, before any fetch.
+            if (!isSafeUploadFilename(filename)) {
+              return c.json({ error: "Invalid filename" }, 400);
+            }
             const headers: Record<string, string> = {
               // #5411: the peer re-asserts the caller's namespace (#1097).
               "X-Hapi-Caller-Namespace": c.get("namespace"),
@@ -378,26 +336,19 @@ export function createUploadRoutes(
             if (resp.ok) {
               // Headers arrived: stream the binary body back unbounded.
               disarm();
+              // #6497 (R3): the hub decides the serving headers from the
+              // filename itself and never copies the peer's Content-Type,
+              // Content-Disposition or Cache-Control, so a wrong or hostile
+              // peer cannot make an upload render on this origin. Only a
+              // digits-only Content-Length is relayed.
+              const peerLength = resp.headers.get("Content-Length");
               return new Response(resp.body, {
-                headers: {
-                  "Content-Type":
-                    resp.headers.get("Content-Type") ??
-                    "application/octet-stream",
-                  ...(resp.headers.get("Content-Length")
-                    ? { "Content-Length": resp.headers.get("Content-Length")! }
-                    : {}),
-                  "Cache-Control":
-                    resp.headers.get("Cache-Control") ??
-                    "private, max-age=3600, immutable",
-                  "X-Content-Type-Options": "nosniff",
-                  ...(resp.headers.get("Content-Disposition")
-                    ? {
-                        "Content-Disposition": resp.headers.get(
-                          "Content-Disposition"
-                        )!,
-                      }
-                    : {}),
-                },
+                headers: uploadServeHeaders(
+                  filename,
+                  peerLength && /^\d+$/.test(peerLength)
+                    ? Number(peerLength)
+                    : null
+                ),
               });
             }
             // #5408: a cut body is a logged 502 (readProxyBodyOr502). The
@@ -427,13 +378,7 @@ export function createUploadRoutes(
       const filename = c.req.param("filename");
 
       // Security: reject path traversal and dangerous characters
-      if (
-        !filename ||
-        filename.includes("/") ||
-        filename.includes("\\") ||
-        filename.includes("..") ||
-        filename.includes("\0")
-      ) {
+      if (!isSafeUploadFilename(filename)) {
         return c.json({ error: "Invalid filename" }, 400);
       }
 
@@ -444,39 +389,13 @@ export function createUploadRoutes(
       }
 
       const data = await readFile(filePath);
-      const ext = getExtension(filename);
 
-      // Security: only images and PDFs may render inline (needed for
-      // thumbnails and the PDF viewer). All other types are forced to
-      // download as application/octet-stream to prevent stored XSS via
-      // uploaded HTML/JS files.
-      const INLINE_SAFE_EXTENSIONS = new Set([
-        ".jpg",
-        ".jpeg",
-        ".png",
-        ".gif",
-        ".webp",
-        ".heic",
-        ".heif",
-        ".pdf",
-      ]);
-      const isInlineSafe = INLINE_SAFE_EXTENSIONS.has(ext);
-      const mimeType = isInlineSafe
-        ? (EXTENSION_TO_MIME[ext] ?? "application/octet-stream")
-        : "application/octet-stream";
-
-      const headers: Record<string, string> = {
-        "Content-Type": mimeType,
-        "Content-Length": String(data.length),
-        "Cache-Control": "private, max-age=3600, immutable",
-        "X-Content-Type-Options": "nosniff",
-      };
-      if (!isInlineSafe) {
-        headers["Content-Disposition"] =
-          `attachment; filename="${encodeURIComponent(filename)}"`;
-      }
-
-      return new Response(data, { headers });
+      // Security (#6497, R3): only images and PDFs render inline; every other
+      // type downloads as application/octet-stream with a sandbox CSP, so an
+      // uploaded HTML or SVG file can never run script on this origin.
+      return new Response(data, {
+        headers: uploadServeHeaders(filename, data.length),
+      });
     }
   );
 
@@ -492,7 +411,7 @@ export function createUploadRoutes(
         domain: "files-git",
         surface: "rest",
         description:
-          "Upload a file (image, document, code, or video up to 200MB) into a session's upload directory.",
+          "Upload a file of any type (up to 200MB) into a session's upload directory; files are stored as-is, never unpacked, and anything other than an image or PDF is served back as a download.",
         whenToUse: "When attaching a file to a session.",
         invocation: {
           kind: "rest",
@@ -605,16 +524,8 @@ export function createUploadRoutes(
         );
       }
 
-      // Validate file type
-      if (!isFileTypeAllowed(file.type, file.name)) {
-        return c.json<UploadResponse>(
-          {
-            success: false,
-            error: `File type not allowed: ${file.type}`,
-          },
-          400
-        );
-      }
+      // Issue #6497 (U1a): no type check. Any file type is accepted; the
+      // stored name and the serving rule keep it safe.
 
       // Read file content
       const arrayBuffer = await file.arrayBuffer();
@@ -823,14 +734,7 @@ export function createUploadRoutes(
       let deleted = 0;
       for (const filename of filenames) {
         // Reject path traversal / dangerous chars — same checks as the serve route.
-        if (
-          typeof filename !== "string" ||
-          !filename ||
-          filename.includes("/") ||
-          filename.includes("\\") ||
-          filename.includes("..") ||
-          filename.includes("\0")
-        ) {
+        if (typeof filename !== "string" || !isSafeUploadFilename(filename)) {
           return c.json({ error: "Invalid filename" }, 400);
         }
         const filePath = join(cwd, "UserFileUploads", filename);

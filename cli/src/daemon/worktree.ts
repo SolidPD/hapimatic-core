@@ -52,6 +52,11 @@ import {
   type StatfsLike,
   type TrashEntry,
 } from "./worktreeTrashEviction";
+import {
+  applyWorktreeSparseProfile,
+  verifyWorktreeSparseCheckout,
+  type WorktreeSparseDeps,
+} from "./worktreeSparse";
 
 const execFileAsync = promisify(execFile);
 
@@ -301,6 +306,9 @@ export class RepoRootResolutionError extends Error {
 // getWorktreeAddTimeoutMs) and the #1435 GIT_* env scrub (buildScrubbedGitEnv)
 // live in ./worktreeMeta (#4058, decision D1 = B); they are imported above.
 
+/** The output cap for a read of a whole index (#5023): 64 MiB, as securitySeams.ts. */
+const GIT_WHOLE_INDEX_MAX_BUFFER = 64 * 1024 * 1024;
+
 export async function runGit(
   args: string[],
   cwd: string,
@@ -327,6 +335,13 @@ export async function runGit(
      * passes a temporary `GIT_INDEX_FILE` and a committer identity (#6158).
      */
     env?: Record<string, string>;
+    /**
+     * The stdout/stderr cap. execFile's default is 1 MiB, and a whole-index
+     * read of a large repository is bigger (`ls-files -t -z` is 2.25 MB on
+     * hapimatic-private), so those callers pass GIT_WHOLE_INDEX_MAX_BUFFER
+     * (#5023). Unset keeps execFile's default.
+     */
+    maxBuffer?: number;
   }
 ): Promise<{ stdout: string; stderr: string }> {
   const timeoutMs = options?.timeoutMs ?? getGitTimeoutMs();
@@ -344,6 +359,7 @@ export async function runGit(
     const result = await execFileAsync("git", args, {
       cwd,
       timeout: timeoutMs,
+      ...(options?.maxBuffer ? { maxBuffer: options.maxBuffer } : {}),
       // SIGKILL (not SIGTERM) because git can be in an uninterruptible syscall
       // (DNS resolution, TCP handshake) where SIGTERM is queued but not
       // delivered until the syscall returns. SIGKILL is kernel-delivered.
@@ -1528,11 +1544,28 @@ async function isRegisteredWorktree(
  */
 async function checkoutNewWorktree(worktreePath: string): Promise<void> {
   const gitDir = await readLinkedWorktreeGitDir(worktreePath);
+  const repo = { gitDir, workTree: worktreePath };
+  // #5023: leave the profile's media out of a new lane. Both calls are pinned
+  // to the lane's own repository, like phase 2; any failure gives a full lane,
+  // and a full lane that cannot be confirmed throws into the caller's rollback.
+  const sparseDeps: WorktreeSparseDeps = {
+    git: (args, options) =>
+      runGit(args, worktreePath, {
+        timeoutMs: options?.timeoutMs,
+        timeoutEnvHint: options?.timeoutEnvHint,
+        maxBuffer: options?.wholeIndex ? GIT_WHOLE_INDEX_MAX_BUFFER : undefined,
+        repo,
+      }),
+    checkoutTimeoutMs: getWorktreeAddTimeoutMs(),
+    checkoutTimeoutEnvHint: "HAPI_GIT_WORKTREE_ADD_TIMEOUT_MS",
+  };
+  const sparse = await applyWorktreeSparseProfile(worktreePath, sparseDeps);
   await runGit(["reset", "--hard", "--no-recurse-submodules"], worktreePath, {
     timeoutMs: getWorktreeAddTimeoutMs(),
     timeoutEnvHint: "HAPI_GIT_WORKTREE_ADD_TIMEOUT_MS",
-    repo: { gitDir, workTree: worktreePath },
+    repo,
   });
+  await verifyWorktreeSparseCheckout(worktreePath, sparse, sparseDeps);
 }
 
 /**
@@ -4342,7 +4375,7 @@ function trashEvictionLockPath(): string {
  * backup ref with a temporary index (never the worktree's own index, never
  * `git stash`, whose stack is shared). Null when anything fails.
  */
-async function snapshotTrashWip(
+export async function snapshotTrashWip(
   holdingPath: string,
   branch: string
 ): Promise<string | null> {
@@ -4363,6 +4396,48 @@ async function snapshotTrashWip(
       );
       return null;
     }
+    // #5023 ruling FR-2, the rule a snapshot of a lane with left-out files
+    // must meet: "The snapshot of a lane with left-out files holds, for every
+    // left-out path, exactly the entry of the lane's own index (mode and blob),
+    // and for every other path exactly what a full lane's snapshot holds. When
+    // that cannot be shown for every path, there is no snapshot and the lane
+    // is kept."
+    // FR-2, the exit (X1): the build that met it (commit 0ae7a5195) was
+    // defeated by a left-out name that is not valid UTF-8, read through a text
+    // decoding, so until a follow-up builds it with paths read and written as
+    // bytes, a lane with left-out files gets NO snapshot: no ref, no eviction,
+    // the lane is kept. Such a lane is one whose core.sparseCheckout is on, or
+    // whose index holds any skip-worktree entry (a lane whose sparse setting
+    // was switched off can still hold left-out files). The check reads only
+    // whether an entry is tagged `S`, never its path, so no file name can
+    // change its answer.
+    const sparseSetting = await runGit(
+      ["config", "--type=bool", "--get", "core.sparseCheckout"],
+      holdingPath,
+      { env: ceiling }
+    ).then(
+      out => out.stdout.trim(),
+      () => "" // unset (exit 1) or not a boolean: the index check below decides
+    );
+    let leftOutReason =
+      sparseSetting === "true" ? "core.sparseCheckout is on" : "";
+    if (!leftOutReason) {
+      const tags = (
+        await runGit(["ls-files", "-t", "-z"], holdingPath, {
+          env: ceiling,
+          maxBuffer: GIT_WHOLE_INDEX_MAX_BUFFER,
+        })
+      ).stdout;
+      if (tags.split("\0").some(entry => entry.startsWith("S "))) {
+        leftOutReason = "its index holds a skip-worktree entry";
+      }
+    }
+    if (leftOutReason) {
+      logger.debug(
+        `[worktree] #5023: not snapshotting ${holdingPath}: it is a lane with left-out files (${leftOutReason}), so it is kept (ruling FR-2, the exit)`
+      );
+      return null;
+    }
     indexDir = await mkdtemp(join(tmpdir(), "hapi-wip-index-"));
     const env = {
       ...ceiling,
@@ -4380,7 +4455,10 @@ async function snapshotTrashWip(
     // is never evicted. A gitlink path with no .git (an uninitialized submodule)
     // holds nothing to lose. -z: raw paths, never core.quotePath-quoted.
     const staged = (
-      await runGit(["ls-files", "-s", "-z"], holdingPath, { env })
+      await runGit(["ls-files", "-s", "-z"], holdingPath, {
+        env,
+        maxBuffer: GIT_WHOLE_INDEX_MAX_BUFFER,
+      })
     ).stdout;
     for (const entry of staged.split("\0")) {
       const m = /^160000 [0-9a-f]+ \d+\t(.+)$/s.exec(entry);

@@ -34,7 +34,11 @@ import {
 } from "@hapi/protocol";
 import { HoverTooltipButton } from "@/components/ui/tooltip";
 import { useMinuteNow } from "@/lib/pins/useMinuteNow";
-import { formatSignInAge, type SignInAgeSurface } from "@/lib/signInAge";
+import {
+  formatSignInAge,
+  formatSignInEnding,
+  type SignInAgeSurface,
+} from "@/lib/signInAge";
 
 export function SignInAgeToken(props: {
   entry: SignInAgeInput | undefined;
@@ -46,20 +50,24 @@ export function SignInAgeToken(props: {
   const now = useMinuteNow();
   if (!entry) return null;
   const age = computeSignInAge(entry, now);
-  if (!age) return null;
+  // #5354 (R9): no age (a native sign-in on a Cloud VM) shows only the countdown.
+  const endingOnly = age ? null : computeSignInEnding(entry, now);
+  if (!age && !endingOnly) return null;
   const resolved = resolveEntryDeadline(entry, now);
-  const label = formatSignInAge(age, nodeLabel, {
-    deadline: {
-      at: resolved.at,
-      estimated: isEstimatedDeadline(
-        resolved.source,
-        entry.signInDeadlineSource
-      ),
-      ending: computeSignInEnding(entry, now),
-    },
-    surface,
-    nowMs: now,
-  });
+  const label = !age
+    ? endingOnly && formatSignInEnding(endingOnly, nodeLabel, surface)
+    : formatSignInAge(age, nodeLabel, {
+        deadline: {
+          at: resolved.at,
+          estimated: isEstimatedDeadline(
+            resolved.source,
+            entry.signInDeadlineSource
+          ),
+          ending: computeSignInEnding(entry, now),
+        },
+        surface,
+        nowMs: now,
+      });
   if (!label) return null;
   const stop = (e: React.SyntheticEvent) => e.stopPropagation();
   const color =

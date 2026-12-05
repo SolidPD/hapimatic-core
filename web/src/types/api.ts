@@ -328,29 +328,58 @@ export type AccountLoginCompleteResponse =
  * inside the VM with Claude Code's own /login instead (the in-VM routes below).
  */
 export const IN_VM_SIGN_IN_REQUIRED = "in_vm_sign_in_required";
-/** Issue #4349: a started in-VM sign-in — the command to run in a terminal on the VM. */
+/** Issue #4349: a started in-VM sign-in. #5354 (M-SIGNIN): `command` stays in the answer for
+ *  operators and support only; the dialog never shows it to a user. */
 export type InVmLoginStartResponse = {
   loginToken: string;
   accountUuid: string;
   configDir: string;
   command: string;
   /** #6211: the sign-in page of the unmodified binary running for this sign-in. Absent when it
-   *  could not start (kill switch, binary missing, an older server): the terminal path remains. */
+   *  could not start (kill switch, binary missing, an older server): the dialog then shows a
+   *  plain error with Try again (#5354). */
   authorizeUrl?: string;
+  /** #5354: present on a re-sign (start with an account): that account, and its email for the
+   *  step's title. An older server omits both. */
+  reSignAccountUuid?: string;
+  emailAddress?: string;
+};
+/** #5354 (D3): a re-sign landed as another identity; the account now names the folder's one. */
+export type ReSignIdentityChange = {
+  from: string;
+  to: string;
+  /** Another account on this VM already holds the new identity. */
+  listedTwice: boolean;
 };
 /**
  * #6211: a cancel of a sign-in that had already finished registers it rather than abandon it, and
  * answers with the account, or with the message when that account was already connected.
+ * #5354: `reSignAccountUuid` names the connected account whose sign-in needs renewing.
  */
 export type InVmLoginCancelResponse = {
   ok: boolean;
   account?: RedactedAccount;
+  identityChanged?: ReSignIdentityChange;
   alreadyConnected?: string;
+  reSignAccountUuid?: string;
 };
-/** Issue #4349: `not_signed_in` (HTTP 202) means "keep waiting", not a failure. */
+/** Issue #4349: `not_signed_in` (HTTP 202) means "keep waiting", not a failure. #5354: an
+ *  `already_added` answer may name the account to sign in again (`reSignAccountUuid`). PR A
+ *  close, SF1: a `not_signed_in` carrying `stuck` is a landed re-sign this VM cannot finish
+ *  yet, and its `error` is the message to show; without `stuck` it is a plain wait. */
 export type InVmLoginCompleteResponse =
-  | { ok: true; account: RedactedAccount }
-  | { ok: false; error: string; code: string };
+  | {
+      ok: true;
+      account: RedactedAccount;
+      identityChanged?: ReSignIdentityChange;
+    }
+  | {
+      ok: false;
+      error: string;
+      code: string;
+      reSignAccountUuid?: string;
+      stuck?: "store" | "identity";
+    };
 /** #6211: this VM's tailnet state. Never the tailnet owner's identity. */
 export type TailscaleStatus = {
   state: "joined" | "not-joined" | "unavailable";
@@ -363,8 +392,12 @@ export type TailscaleStatus = {
 export type TailscaleJoinResponse = { ok: true; status: TailscaleStatus };
 /** #6211: `signing_in` (HTTP 202) means the exchange is still running; keep polling. */
 export type InVmCodeSubmitResponse =
-  | { ok: true; account: RedactedAccount }
-  | { ok: false; error: string; code: string };
+  | {
+      ok: true;
+      account: RedactedAccount;
+      identityChanged?: ReSignIdentityChange;
+    }
+  | { ok: false; error: string; code: string; reSignAccountUuid?: string };
 // Codex (OpenAI) in-app login (issue #3807, epic #3345). The API-key path
 // completes synchronously (`state: ok|disabled|failed`); the device-auth path
 // returns `state: pending` with a verification link + one-time code that the

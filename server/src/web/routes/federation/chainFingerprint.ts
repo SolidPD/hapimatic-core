@@ -35,8 +35,9 @@ import {
  * `layoutFingerprints` (every folder layout's fingerprint and, when the node's
  * `~/.claude` login is this account, that chain's), `deadlineAt` (the first
  * layout's sign-in deadline), `layouts` (each layout's fingerprint with ITS OWN
- * deadline) and `markers` (each sign-in marker's fingerprint and time). Hashes
- * and times only. The receivers read every layout with this node's data dir
+ * deadline) and `markers` (each sign-in marker's fingerprint and time). #6997
+ * PR 2 (S1) adds `unreadable`: a chain source exists here but could not be
+ * read, so the answer may miss a chain. Hashes and times only. The receivers read every layout with this node's data dir
  * (`chainFactsOptions`). A reply from an older peer lacks them and reads as no
  * layouts, no deadline and no markers. The aggregator now asks DEGRADED nodes
  * too (M6), so a holder on a degraded peer is compared rather than skipped.
@@ -193,6 +194,7 @@ type PeerChainReply = {
   deadlineAt?: unknown;
   layouts?: unknown;
   markers?: unknown;
+  unreadable?: unknown;
 };
 
 function stringOrNull(value: unknown): string | null {
@@ -216,7 +218,9 @@ function objects(value: unknown): Array<Record<string, unknown>> {
  * boundary, so each field is normalized: anything that is not a hash or a
  * finite time is dropped. A reply from an older peer (no layouts, deadline or
  * markers) reads as just its fingerprint, which the consumer treats as unknown
- * for the sign-in checks.
+ * for the sign-in checks. `unreadable` passes through only when the peer sent
+ * a boolean (#6997 PR 2, S1): a peer before PR 2 sends none, and the consumer
+ * reads its absence as "readability not reported".
  */
 function peerChainFacts(res: PeerChainReply): IsolatedChainFacts {
   const layouts: ChainLayoutFacts[] = objects(res.layouts).map(l => ({
@@ -238,5 +242,8 @@ function peerChainFacts(res: PeerChainReply): IsolatedChainFacts {
     deadlineAt: finiteOrNull(res.deadlineAt),
     layouts,
     markers,
+    ...(typeof res.unreadable === "boolean"
+      ? { unreadable: res.unreadable }
+      : {}),
   };
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {
   ACCOUNT_UNREFRESHABLE_MESSAGE,
+  formatReloginMessage,
   type NotifyInput,
   type TrackingLostCause,
 } from "@hapi/protocol";
@@ -312,6 +313,37 @@ export function accountUnrefreshableNotification(args: {
     title: ACCOUNT_UNREFRESHABLE_TITLE,
     sessionId: args.sessionId,
     context: { accountUuid: args.accountUuid, source: args.source },
+  };
+}
+
+/**
+ * Issue #6162 (R7): an account's login died on a node (its record turned
+ * `needsRelogin` with a trusted death time, #6801's `unrefreshableAt`). One row
+ * per (account, node, death), with no session: the per-session refusal rows
+ * above are separate and unchanged. Same kind as a refusal, because the user's
+ * action is the same (sign in again on that node), with
+ * `context.source: "sign-in-died"` so the web's "Sign in again" can tell it
+ * from a session refusal that also carries `context.nodeId`. The title names
+ * the node only (never an email); the caller passes `mirror: false`, so the
+ * death adds no second `error_logs` row.
+ */
+export function signInDiedNotification(args: {
+  accountUuid: string;
+  nodeId: string;
+  nodeLabel: string;
+  diedAt: number;
+}): ProducerNotification {
+  return {
+    kind: "account-unrefreshable",
+    title: formatReloginMessage({ nodeLabel: args.nodeLabel }),
+    body: `A login on ${args.nodeLabel} stopped refreshing at ${new Date(args.diedAt).toISOString()}. Sign in again on that node; sessions bound to it cannot start until then.`,
+    context: {
+      accountUuid: args.accountUuid,
+      nodeId: args.nodeId,
+      nodeLabel: args.nodeLabel,
+      source: "sign-in-died",
+      diedAt: args.diedAt,
+    },
   };
 }
 

@@ -21,14 +21,22 @@
  * is bounded too: at most {@link ALERT_TOOLTIP_MAX_LINES} lines, worst first
  * (re-login, then due, then the fewest days left), then "and N more". The
  * accessible name still names every node.
+ *
+ * Issue #6162 (R6): a re-login line names when the login died
+ * ("stopped refreshing 04:35Z, 18 h ago") when the node reported a trusted
+ * death time (#6801's `unrefreshableAt`), else the since-time as before. The
+ * page and the account switcher build their re-login entries with ONE builder,
+ * {@link reloginAlertsByUuid}, so the two cannot disagree.
  */
 import { CircleAlert } from "lucide-react";
 import {
   computeSignInEnding,
   type AccountHealthSinceSource,
+  type NodeAccountHealth,
   type SignInAgeInput,
 } from "@hapi/protocol";
 import { HoverTooltipButton } from "@/components/ui/tooltip";
+import { formatExpiredClock, formatOverdueAge } from "@/lib/memberHealth";
 import { daysLeftPhrase } from "@/lib/signInAge";
 import { useMinuteNow } from "@/lib/pins/useMinuteNow";
 import { formatSince } from "./addModalDone";
@@ -36,9 +44,16 @@ import { formatSince } from "./addModalDone";
 export type AlertNodeEntry = {
   /** The node's label; absent when the surface has no node in scope. */
   nodeLabel?: string;
+  /** Issue #6162: the node whose record holds the flag, when known. */
+  nodeId?: string;
   /** Epoch ms of the last refresh (or of the capture), from #4461's read. */
   since?: number;
   sinceSource?: AccountHealthSinceSource;
+  /**
+   * Issue #6162 (R6): epoch ms the node first flagged the record dead: #6801's
+   * `unrefreshableAt`, which a node sends only when the time is trusted.
+   */
+  diedAt?: number;
   /** Issue #6161: `ending` for a sign-in inside its warning window. */
   kind?: "relogin" | "ending";
   /** Issue #6161: whole days left (`kind: "ending"`). */
@@ -63,14 +78,53 @@ function endingLine(entry: AlertNodeEntry): string {
   return `${where} ends in ${daysLeftPhrase(entry.daysLeft ?? 0, entry.estimated === true)}`;
 }
 
-/** One tooltip line per node: "Re-login required on <node> (since …)". */
-export function alertLine(entry: AlertNodeEntry): string {
+/**
+ * One tooltip line per node: "Re-login required on <node> (stopped refreshing
+ * 04:35Z, 18 h ago)" when the entry has a trusted death time and `now` is
+ * given (#6162 R6), else "Re-login required on <node> (since …)".
+ */
+export function alertLine(entry: AlertNodeEntry, now?: number): string {
   if (entry.kind === "ending") return endingLine(entry);
   const where = entry.nodeLabel
     ? `Re-login required on ${entry.nodeLabel}`
     : "Re-login required";
+  if (entry.diedAt !== undefined && now !== undefined) {
+    return `${where} (stopped refreshing ${formatExpiredClock(entry.diedAt, now)}, ${formatOverdueAge(now - entry.diedAt)} ago)`;
+  }
   const since = formatSince(entry);
   return since ? `${where} (${since})` : where;
+}
+
+/**
+ * Issue #6162: every Anthropic account's re-login entries, one per node whose
+ * read is `ok` and whose record needs a re-login (only such a read carries a
+ * trustworthy flag, #4466 R6 amended). The one builder the Provider Accounts
+ * page and the account switcher share; each entry names its node and carries
+ * the since-time and, when trusted, the death time.
+ */
+export function reloginAlertsByUuid(
+  nodes: NodeAccountHealth[]
+): Map<string, AlertNodeEntry[]> {
+  const m = new Map<string, AlertNodeEntry[]>();
+  for (const row of nodes) {
+    if (row.status !== "ok") continue;
+    for (const e of row.accounts) {
+      if (e.provider !== "anthropic" || !e.needsRelogin) continue;
+      const list = m.get(e.accountUuid) ?? [];
+      const diedAt = e.unrefreshableAt;
+      list.push({
+        nodeId: row.nodeId,
+        nodeLabel: row.nodeLabel,
+        since: e.since,
+        sinceSource: e.sinceSource,
+        ...(typeof diedAt === "number" && Number.isFinite(diedAt) && diedAt > 0
+          ? { diedAt }
+          : {}),
+      });
+      m.set(e.accountUuid, list);
+    }
+  }
+  return m;
 }
 
 /** The accessible name: every node in one sentence. */
@@ -123,7 +177,10 @@ export const ALERT_TOOLTIP_MAX_LINES = 5;
  * The tooltip's lines: worst first (re-login, then due, then the fewest days
  * left), at most {@link ALERT_TOOLTIP_MAX_LINES}, then "and N more".
  */
-export function alertTooltipLines(entries: AlertNodeEntry[]): {
+export function alertTooltipLines(
+  entries: AlertNodeEntry[],
+  now?: number
+): {
   lines: string[];
   more: number;
 } {
@@ -139,7 +196,7 @@ export function alertTooltipLines(entries: AlertNodeEntry[]): {
     .map(x => x.e);
   const shown = sorted.slice(0, ALERT_TOOLTIP_MAX_LINES);
   return {
-    lines: shown.map(alertLine),
+    lines: shown.map(e => alertLine(e, now)),
     more: sorted.length - shown.length,
   };
 }
@@ -157,13 +214,17 @@ export function AccountAlertIcon(props: {
   if (nodes.length === 0) return null;
   const stop = (e: React.SyntheticEvent) => e.stopPropagation();
   const anyRelogin = nodes.some(n => n.kind !== "ending");
-  const tip = alertTooltipLines(nodes);
+  const tip = alertTooltipLines(nodes, now);
   return (
     <HoverTooltipButton
       type="button"
       data-testid="account-alert-icon"
       data-tone={anyRelogin ? "hot" : "warn"}
       aria-label={alertLabel(nodes)}
+      // #6162 F1 (ruling F1-1): the icon sits near the card's right edge and its
+      // line names the death time, so a centred bubble passed the content column
+      // at 2560 px. End alignment keeps the bubble on the icon's left side.
+      align="end"
       content={
         <div className="flex flex-col gap-0.5">
           {tip.lines.map((line, i) => (

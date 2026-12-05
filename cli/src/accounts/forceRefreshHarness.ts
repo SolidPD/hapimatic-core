@@ -285,6 +285,40 @@ export async function runForceRefreshHarness(
     };
   }
 
+  if (outcome.kind === "unsaved") {
+    // Issue #5058 (R4, KD6): OAuth succeeded but the credentials write did not
+    // land. The new pair is kept; `fail` keeps the exit code and the RP1
+    // keep-warm cron's log line unchanged.
+    steps.push({
+      name: "OAuth fetch",
+      status: "pass",
+      detail: "refresh succeeded",
+    });
+    steps.push({
+      name: "credentials write",
+      status: "fail",
+      detail: `${outcome.detail}; the new pair is kept and the next daemon pass writes it back`,
+    });
+    steps.push({
+      name: "store delta",
+      status: "skipped",
+      detail: "the credentials write failed — no delta to assert",
+    });
+    steps.push({
+      name: "restartBoundSessions",
+      status: "skipped",
+      detail: "the credentials write failed — bound sessions not restarted",
+    });
+    return {
+      accountUuid,
+      emailAddress,
+      overall: "fail",
+      durationMs: now() - start,
+      steps,
+      warnings,
+    };
+  }
+
   // --- outcome.kind === "success" ----------------------------------------------
   steps.push({
     name: "OAuth fetch",

@@ -93,7 +93,39 @@ export function pickChanged(
   return a?.label !== b?.label || a?.consequence !== b?.consequence;
 }
 
+/**
+ * #6994 round 9 (A; Matt's R9, 2026-11-29T01:08:22Z): `carryOff` says a pin
+ * this one's posts have named holds the operator's off (`replacesOperatorOff`
+ * over the pin's kept links), so every agent write, a create, an update, a
+ * re-raise or a reopen, gives the same result: an armed pick is turned off as
+ * the operator's (a pending report, so the next Submit says "Automatic pick:
+ * off"), and a pin with no pick gets the off with none to report. A state
+ * already off is kept as it is, with its own pending report.
+ */
 export function reconcileDeadline(input: {
+  prev: DeadlineState;
+  prevContent: PinContent | null;
+  next: PinContent;
+  transition: DeadlineTransition;
+  revision: number;
+  now: number;
+  newId: () => string;
+  carryOff?: boolean;
+}): DeadlineState {
+  const result = reconcileOwn(input);
+  if (!input.carryOff || result.by === "off") return result;
+  return result.at !== null
+    ? operatorDeadline(
+        result,
+        { off: true },
+        input.revision,
+        input.now,
+        input.newId
+      )
+    : operatorOffWithoutPick(result, input.revision);
+}
+
+function reconcileOwn(input: {
   prev: DeadlineState;
   prevContent: PinContent | null;
   next: PinContent;
@@ -171,6 +203,83 @@ export function operatorDeadline(
 }
 
 /**
+ * #6994 (Matt's BH1): the operator's off on a pin with no automatic pick yet,
+ * which the words guard sends as soon as words appear on it. It is kept like
+ * any off: an agent re-post that adds a pick finds `by: "off"` and stays off
+ * (`reconcileDeadline`'s `update` and `reraise-withdrawn`), so the pick can
+ * never arm beside the words. It sets no pending report (`changedAt` null),
+ * because the agent was never told a pick that did not exist, and a Submit must
+ * never say "Automatic pick: off" for a pin that had none.
+ */
+export function operatorOffWithoutPick(
+  prev: DeadlineState,
+  revision: number
+): DeadlineState {
+  return { ...prev, at: null, by: "off", revision, changedAt: null };
+}
+
+/**
+ * A new pin's deadline. #6994 (round 5, D1R; the board-26 PM's reading of
+ * Matt's BH1, 2026-11-28T18:14Z): a pin created with `repeats` starts off when
+ * any pin of the session it names holds the operator's off, open or closed
+ * (round 6, ilv-F3), because the operator's words may still stand on the old
+ * pin. A re-ask under a new key keeps the off as a re-post under the same key
+ * does (`update` above),
+ * and the pin shows "Automatic pick off" with its button. When the agent asked
+ * this pin for a pick, the off it now holds is a pending report, as an off on a
+ * running pick is (ER2; the Pins PM, round 5), so the next Submit says
+ * "Automatic pick: off"; a pin with no pick has none to report
+ * ({@link operatorOffWithoutPick}). Round 9 (A): the carry is
+ * `reconcileDeadline`'s, so an update, a re-raise and a reopen give the same.
+ */
+export function createDeadline(input: {
+  next: PinContent;
+  now: number;
+  newId: () => string;
+  replacesOff: boolean;
+}): DeadlineState {
+  return reconcileDeadline({
+    prev: NO_DEADLINE,
+    prevContent: null,
+    next: input.next,
+    transition: "create",
+    revision: 1,
+    now: input.now,
+    newId: input.newId,
+    carryOff: input.replacesOff,
+  });
+}
+
+/**
+ * #6994 (Matt's BH1): the operator's change to an open pin's pick. A move needs
+ * an eligible pick ("no_pick" otherwise); an off does not
+ * ({@link operatorOffWithoutPick}). An off names the running time it replaced,
+ * or null when none ran, so the words guard holds that time with no read.
+ */
+export function operatorChange(
+  prev: DeadlineState,
+  content: PinContent,
+  request: { at: number } | { off: true },
+  revision: number,
+  now: number,
+  newId: () => string
+): { next: DeadlineState; replacedAt?: number | null } | "no_pick" {
+  const eligible = isAutoPickEligible(content);
+  if (!("off" in request)) {
+    return eligible
+      ? { next: operatorDeadline(prev, request, revision, now, newId) }
+      : "no_pick";
+  }
+  return {
+    next: eligible
+      ? operatorDeadline(prev, request, revision, now, newId)
+      : operatorOffWithoutPick(prev, revision),
+    replacedAt:
+      eligible && prev.at !== null && prev.by !== "off" ? prev.at : null,
+  };
+}
+
+/**
  * An operator's question or note turns a running pick off (ruling D3): they are
  * engaged, so the default should not land while the agent answers them.
  */
@@ -210,4 +319,35 @@ export function isDeadlineReportPending(
   reportedAt: number | null
 ): boolean {
   return changedAt !== null && (reportedAt === null || reportedAt < changedAt);
+}
+
+// ── The stored form (`session_pins`), shared by pinStore.ts and pinClosures.ts ──
+
+/** A row's deadline columns; absent on a row read before the #6452 migration. */
+export type DeadlineColumns = {
+  deadline_at?: number | null;
+  deadline_by?: PinDeadlineBy | null;
+  deadline_revision?: number | null;
+  deadline_id?: string | null;
+  deadline_changed_at?: number | null;
+};
+
+/** The SQL assignments for a deadline state; bind them with `deadlineParams`. */
+export const DEADLINE_ASSIGN =
+  "deadline_at = ?, deadline_by = ?, deadline_revision = ?, deadline_id = ?, deadline_changed_at = ?";
+
+export function deadlineParams(
+  state: DeadlineState
+): [number | null, string | null, number | null, string | null, number | null] {
+  return [state.at, state.by, state.revision, state.id, state.changedAt];
+}
+
+export function deadlineOf(row: DeadlineColumns): DeadlineState {
+  return {
+    at: row.deadline_at ?? null,
+    by: row.deadline_by ?? null,
+    revision: row.deadline_revision ?? null,
+    id: row.deadline_id ?? null,
+    changedAt: row.deadline_changed_at ?? null,
+  };
 }

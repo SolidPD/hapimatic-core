@@ -258,9 +258,11 @@ export function buildExtractionPrompt(input: ExtractionPromptInput): string {
   const credentialNames = ARCHIVE_CREDENTIAL_NAMES.map(n => `\`${n}\``).join(
     ", "
   );
+  // #5058 (ruling FL2): each prefix reads "starts with `<p>`" on its own, so
+  // every credential prefix is named whatever the list holds.
   const credentialPrefixes = ARCHIVE_CREDENTIAL_PREFIXES.map(
-    p => `\`${p}\``
-  ).join(", ");
+    p => `starts with \`${p}\``
+  ).join(", or ");
   const credentialDirs = CREDENTIAL_DIRS.map(d => `\`~/.claude/${d}\``).join(
     ", "
   );
@@ -484,8 +486,8 @@ they are not configuration and bloat the archive: ${junkExclusions}. (A real
 \`~/.claude/hooks\` is mostly exactly this.)
 
 Inside ${credentialDirs}, at any depth, never collect a **credential-bearing**
-file or folder: one whose name, in any case, is ${credentialNames}, or starts
-with ${credentialPrefixes}. Do not open, print or copy it; append
+file or folder: one whose name, in any case, is ${credentialNames}, or
+${credentialPrefixes}. Do not open, print or copy it; append
 \`{ "surface": "<its archive path>", "reason": "${ARCHIVE_CREDENTIAL_OMISSION_REASON}" }\`
 (Step 10) instead. A secret that reaches the archive cannot be recalled, so
 Step 11 also leaves any you staged out of the archive (it deletes nothing you

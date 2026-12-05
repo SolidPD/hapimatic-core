@@ -24,11 +24,16 @@
  */
 
 import {
+  accountProviderOf,
   claudeAccountInfoFromStored,
+  isNativeAnthropicAccount,
   isQualifiedApiKeyRef,
   parseApiKeyRef,
+  type StoredAccount,
 } from "@hapi/protocol";
 import { sessionBusyReason } from "@hapi/protocol/sessionBusy";
+import { isTenantVm } from "@hapi/protocol/tenantMode";
+import { nativeSwitchRefusal } from "../services/nativeSignInState";
 import { buildRespawnBase } from "./respawnBase";
 import { gracefulTurnInterruptBeforeKill } from "./gracefulTurnInterrupt";
 import type {
@@ -458,14 +463,38 @@ export class AccountRestart {
           code: "unknown",
         };
       }
-      const account = accountService.getRaw(target.accountUuid);
-      if (!account) {
+      const raw = accountService.getRawAny
+        ? accountService.getRawAny(target.accountUuid)
+        : accountService.getRaw(target.accountUuid);
+      if (!raw || accountProviderOf(raw) !== "anthropic") {
         return {
           type: "error",
           message: "Account not found",
           code: "account_not_found",
         };
       }
+      // #5354 (R3): a native (in-VM) account, on a tenant VM only and only while its
+      // sign-in lasts; refused before anything is killed. Binds CLAUDE_CONFIG_DIR only.
+      // R-1: a sign-in that could not be read is refused too, with a line that
+      // claims no end.
+      if (isNativeAnthropicAccount(raw)) {
+        const refusal = nativeSwitchRefusal(
+          raw.emailAddress,
+          accountService.nativeSignInVerdict?.(raw.accountUuid) ??
+            (accountService.nativeSignInEnded?.(raw.accountUuid) === true
+              ? "ended"
+              : "live"),
+          isTenantVm()
+        );
+        if (refusal) return { type: "error", ...refusal };
+        return {
+          kind: "account",
+          accountUuid: target.accountUuid,
+          accountEmail: raw.emailAddress,
+          claudeAccount: claudeAccountInfoFromStored(raw),
+        };
+      }
+      const account = raw as StoredAccount;
       if (account.unrefreshable) {
         return {
           type: "error",

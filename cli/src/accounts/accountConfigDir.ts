@@ -31,10 +31,12 @@ import { logger } from "@/ui/logger";
 import { InvalidAccountUuidError, UUID_REGEX } from "@/accounts/accountStore";
 import {
   NATIVE_LOCK_BUDGETS,
+  postRefreshStorageWriteAttempt,
   withNativeRefreshLock,
   withNativeStorageWriteLock,
   type NativeLockBudgetSet,
 } from "@/accounts/nativeCredentialLock";
+import { FileLockTimeoutError } from "@/utils/fileLock";
 
 /**
  * Per-account isolated config dirs (issue #1551 — the #1546 Path A true-fix).
@@ -107,6 +109,18 @@ export function accountConfigDirFor(accountUuid: string): string {
 /** Path to the isolated `.credentials.json` for an account. */
 function isolatedCredentialsPath(accountUuid: string): string {
   return join(accountConfigDirFor(accountUuid), ".credentials.json");
+}
+
+/**
+ * Issue #5058 (ruling A1): the machine-global pending write-back file. A
+ * rotation parks its new pair here the moment OAuth succeeds, and deletes it
+ * once the credentials file holds the pair. Every Hapimatic presenter repairs
+ * the credentials file from it before presenting a refresh token.
+ */
+export const PENDING_WRITE_BACK_FILE = ".credentials.json.pending-writeback";
+
+function pendingWriteBackPath(accountUuid: string): string {
+  return join(accountConfigDirFor(accountUuid), PENDING_WRITE_BACK_FILE);
 }
 
 /**
@@ -275,12 +289,21 @@ export async function isolatedCredentialPathsAnywhere(
   return paths;
 }
 
-/** Atomic 0600 write (tmp + chmod + rename) — mirrors `accountStore.put`. */
+/**
+ * Atomic 0600 write (tmp + chmod + rename) — mirrors `accountStore.put`. A
+ * failed write or rename unlinks its temp file before rethrowing (#5058), so a
+ * retry loop never leaves token-bearing temp files behind.
+ */
 async function atomicWrite600(path: string, body: string): Promise<void> {
   const tmpPath = `${path}.tmp.${process.pid}.${randomUUID()}`;
-  await writeFile(tmpPath, body, { mode: 0o600 });
-  await chmod(tmpPath, 0o600).catch(() => {});
-  await rename(tmpPath, path);
+  try {
+    await writeFile(tmpPath, body, { mode: 0o600 });
+    await chmod(tmpPath, 0o600).catch(() => {});
+    await rename(tmpPath, path);
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {});
+    throw err;
+  }
 }
 
 /**
@@ -793,6 +816,18 @@ export type IsolatedCredentialsState =
 export async function readIsolatedCredentialsState(
   accountUuid: string
 ): Promise<IsolatedCredentialsState> {
+  return (await readCredentialsStateWithTop(accountUuid)).state;
+}
+
+/**
+ * {@link readIsolatedCredentialsState} plus the parsed top-level object (null
+ * when the file is absent, unreadable, not JSON, or not a JSON object), so a
+ * write can keep every other top-level key native keeps in the file (#5058).
+ */
+async function readCredentialsStateWithTop(accountUuid: string): Promise<{
+  state: IsolatedCredentialsState;
+  top: Record<string, unknown> | null;
+}> {
   const path = isolatedCredentialsPath(accountUuid);
   let raw: string;
   let mtimeMs: number;
@@ -801,35 +836,54 @@ export async function readIsolatedCredentialsState(
     raw = await readFile(path, "utf-8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      return { kind: "absent" };
+      return { state: { kind: "absent" }, top: null };
     }
+    const code = (err as NodeJS.ErrnoException).code ?? "error";
     return {
-      kind: "malformed",
-      mtimeMs: 0,
-      detail: `unreadable: ${(err as NodeJS.ErrnoException).code ?? "error"}`,
+      state: { kind: "malformed", mtimeMs: 0, detail: `unreadable: ${code}` },
+      top: null,
     };
   }
-  let oauth: Partial<IsolatedClaudeAiOauth> | undefined;
+  let parsed: unknown;
   try {
-    oauth = (JSON.parse(raw) as IsolatedCredentialsFile).claudeAiOauth;
+    parsed = JSON.parse(raw);
   } catch {
-    return { kind: "malformed", mtimeMs, detail: "not valid JSON" };
+    return {
+      state: { kind: "malformed", mtimeMs, detail: "not valid JSON" },
+      top: null,
+    };
   }
+  const top =
+    parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  const oauth = (top as IsolatedCredentialsFile | null)?.claudeAiOauth as
+    | Partial<IsolatedClaudeAiOauth>
+    | undefined;
   if (!oauth || typeof oauth !== "object") {
-    return { kind: "malformed", mtimeMs, detail: "no claudeAiOauth" };
+    return {
+      state: { kind: "malformed", mtimeMs, detail: "no claudeAiOauth" },
+      top,
+    };
   }
   const access = oauth.accessToken;
   const refresh = oauth.refreshToken;
-  if (!access && !refresh) return { kind: "cleared", mtimeMs };
+  if (!access && !refresh) return { state: { kind: "cleared", mtimeMs }, top };
   if (
     typeof access !== "string" ||
     typeof refresh !== "string" ||
     !access ||
     !refresh
   ) {
-    return { kind: "malformed", mtimeMs, detail: "one token missing" };
+    return {
+      state: { kind: "malformed", mtimeMs, detail: "one token missing" },
+      top,
+    };
   }
-  return { kind: "readable", oauth: oauth as IsolatedClaudeAiOauth, mtimeMs };
+  return {
+    state: { kind: "readable", oauth: oauth as IsolatedClaudeAiOauth, mtimeMs },
+    top,
+  };
 }
 
 /**
@@ -868,4 +922,426 @@ export async function writeIsolatedCredentials(
     oauth.refreshToken,
     oauth.expiresAt
   );
+}
+
+// --- Issue #5058: the post-refresh write and the pending write-back file -------
+
+/** What {@link writeRotatedCredentials} decides on the read taken under the lock. */
+export type RotatedWriteDecision =
+  | { kind: "write"; oauth: IsolatedClaudeAiOauth }
+  | { kind: "late-writer"; onDisk: IsolatedClaudeAiOauth }
+  | { kind: "skip"; reason: string };
+
+/** The read a decision sees: the file's state and a cleared object's marker. */
+export interface UnderLockRead {
+  state: IsolatedCredentialsState;
+  /** `claudeAiOauth.loginEnded` of a `cleared` file (native's dead-login marker). */
+  clearedLoginEnded?: string;
+}
+
+export type RotatedWriteResult =
+  | { kind: "written"; oauth: IsolatedClaudeAiOauth }
+  | { kind: "late-writer"; onDisk: IsolatedClaudeAiOauth }
+  | { kind: "skipped"; reason: string }
+  | { kind: "failed"; error: Error; attempts: number };
+
+export interface RotatedWriteOptions {
+  /** Default decision: a readable file this returns true for is a late writer. */
+  isLateWriter?: (onDisk: IsolatedClaudeAiOauth) => boolean;
+  /** Overrides the default decision (the pending write-back repair, R5). */
+  decide?: (read: UnderLockRead) => RotatedWriteDecision;
+  /** One deadline for every attempt, on {@link RotatedWriteOptions.clock}. */
+  deadlineMs: number;
+  /** The deadline's clock: the real clock, never a rotation's injected `now`. */
+  clock?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  nativeLockBudgets?: NativeLockBudgetSet;
+  writer?: string;
+  /** Test seam for the file write (ENOSPC rows); production: atomic 0600. */
+  atomicWrite?: (path: string, body: string) => Promise<void>;
+}
+
+/**
+ * The rotation's write: the new pair rebuilt on the object read under the lock,
+ * so a field another writer added while the rotation waited is kept, with
+ * native's dead-login marker dropped (the pair is live).
+ */
+function rebaseOnto(
+  onDisk: IsolatedClaudeAiOauth,
+  next: IsolatedClaudeAiOauth
+): IsolatedClaudeAiOauth {
+  const { loginEnded: _ended, ...rest } = onDisk;
+  const rebased: IsolatedClaudeAiOauth = {
+    ...rest,
+    accessToken: next.accessToken,
+    refreshToken: next.refreshToken,
+    expiresAt: next.expiresAt,
+  };
+  // The deadline is the one `next` carries (Claude Code's refresh rule, #6161),
+  // removed when it has none, so an implausible on-disk value is never kept.
+  if (next.refreshTokenExpiresAt !== undefined) {
+    rebased.refreshTokenExpiresAt = next.refreshTokenExpiresAt;
+  } else {
+    delete rebased.refreshTokenExpiresAt;
+  }
+  return rebased;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function folderExists(dir: string): Promise<boolean> {
+  try {
+    return (await stat(dir)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Issue #5058 (R1, R2): the credentials write that follows a successful OAuth
+ * refresh. It retries native's storage-write lock until one deadline, each
+ * attempt waiting past the lock's stale time, and makes the late-writer
+ * decision on a read taken under that lock, so a pair another writer saved
+ * during the wait is never overwritten. Every write keeps the file's other
+ * top-level keys. The deadline is checked before each attempt, so the bound is
+ * `deadlineMs` plus at most one attempt's wait. A lock timeout loops at once;
+ * any other error backs off (1 s; ENOSPC doubles on each consecutive one)
+ * because a full disk or EIO may clear. A folder that is gone fails at once and
+ * creates nothing. Never throws.
+ */
+export async function writeRotatedCredentials(
+  accountUuid: string,
+  next: IsolatedClaudeAiOauth,
+  opts: RotatedWriteOptions
+): Promise<RotatedWriteResult> {
+  let dir: string;
+  try {
+    dir = accountConfigDirFor(accountUuid);
+  } catch (err) {
+    return { kind: "failed", error: toError(err), attempts: 0 };
+  }
+  const clock = opts.clock ?? Date.now;
+  const sleep = opts.sleep ?? sleepMs;
+  const write = opts.atomicWrite ?? atomicWrite600;
+  const budgets = postRefreshStorageWriteAttempt(
+    (opts.nativeLockBudgets ?? NATIVE_LOCK_BUDGETS).storageWrite
+  );
+  const decide =
+    opts.decide ??
+    ((read: UnderLockRead): RotatedWriteDecision =>
+      read.state.kind === "readable"
+        ? opts.isLateWriter?.(read.state.oauth)
+          ? { kind: "late-writer", onDisk: read.state.oauth }
+          : { kind: "write", oauth: rebaseOnto(read.state.oauth, next) }
+        : { kind: "write", oauth: next });
+  const deadline = clock() + opts.deadlineMs;
+  let attempts = 0;
+  let lastError: Error = new Error(
+    "the write deadline passed before any attempt"
+  );
+  let enospcBackoffMs = 1_000;
+  while (clock() < deadline) {
+    attempts++;
+    if (!(await folderExists(dir))) {
+      return {
+        kind: "failed",
+        error: new Error("the account folder is gone"),
+        attempts,
+      };
+    }
+    try {
+      return await withNativeStorageWriteLock(
+        dir,
+        async (): Promise<RotatedWriteResult> => {
+          const { state, top } = await readCredentialsStateWithTop(accountUuid);
+          const cleared =
+            state.kind === "cleared"
+              ? (top?.claudeAiOauth as { loginEnded?: unknown } | undefined)
+                  ?.loginEnded
+              : undefined;
+          const decision = decide({
+            state,
+            clearedLoginEnded:
+              typeof cleared === "string" ? cleared : undefined,
+          });
+          if (decision.kind === "late-writer") return decision;
+          if (decision.kind === "skip") {
+            return { kind: "skipped", reason: decision.reason };
+          }
+          const body = { ...(top ?? {}), claudeAiOauth: decision.oauth };
+          await write(
+            isolatedCredentialsPath(accountUuid),
+            JSON.stringify(body, null, 2)
+          );
+          logIsolatedWrite(
+            opts.writer ?? "rotation",
+            accountUuid,
+            decision.oauth.refreshToken,
+            decision.oauth.expiresAt
+          );
+          return { kind: "written", oauth: decision.oauth };
+        },
+        budgets
+      );
+    } catch (err) {
+      lastError = toError(err);
+      if (err instanceof FileLockTimeoutError) {
+        enospcBackoffMs = 1_000;
+        continue;
+      }
+      const enospc = (err as NodeJS.ErrnoException).code === "ENOSPC";
+      const backoff = enospc ? enospcBackoffMs : 1_000;
+      enospcBackoffMs = enospc ? enospcBackoffMs * 2 : 1_000;
+      const remaining = deadline - clock();
+      if (remaining <= 0) break;
+      await sleep(Math.min(backoff, remaining));
+    }
+  }
+  return { kind: "failed", error: lastError, attempts };
+}
+
+function toError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+/**
+ * A parked object with no sign-in deadline expires this long after it was
+ * written (the epic #6799 PM's PM-AGE ruling). The longest sign-in measured on
+ * the fleet lived 29.7 days (#5354 row P5-AN1), so a parked pair older than
+ * this cannot refresh and removing it loses nothing.
+ */
+export const PENDING_WRITE_BACK_NO_DEADLINE_MAX_AGE_MS = 30 * 24 * 60 * 60_000;
+
+/**
+ * The pending write-back file's body (#5058 R3, R13): the complete
+ * `claudeAiOauth` object the rotation would write (never `loginEnded`), the
+ * SHA-256 fingerprints of the consumed refresh token (`fromFingerprint`) and of
+ * the new one, and the time it was parked.
+ */
+export interface PendingWriteBackEntry {
+  version: 1;
+  accountUuid: string;
+  fromFingerprint: string;
+  toFingerprint: string;
+  writtenAt: number;
+  claudeAiOauth: IsolatedClaudeAiOauth;
+  refreshTokenExpiresIn?: number | null;
+  refreshTokenExpiresInTag?: string;
+}
+
+export type PendingWriteBackRead =
+  | { kind: "none" }
+  | { kind: "entry"; entry: PendingWriteBackEntry }
+  | { kind: "malformed"; detail: string }
+  /**
+   * The file exists but could not be read (EIO, EACCES, EMFILE...): it may name
+   * the on-disk token as consumed, so it is kept and it blocks every presenter
+   * until it can be read (the review's F1). Never deleted for this reason.
+   */
+  | { kind: "unreadable"; detail: string };
+
+/**
+ * Issue #5058 (review F1): true when the pending file may name a token no
+ * presenter may present: an entry, or a file that exists but cannot be read.
+ */
+export function pendingWriteBackBlocks(read: PendingWriteBackRead): boolean {
+  return read.kind === "entry" || read.kind === "unreadable";
+}
+
+/**
+ * True once the parked pair can no longer refresh (R5, R13, PM-AGE). The
+ * sign-in deadline is compared with `nowMs` (the clock that set it); the age of
+ * an entry with no deadline with `wallNowMs`, the clock `writtenAt` was read on.
+ */
+export function pendingWriteBackExpired(
+  entry: PendingWriteBackEntry,
+  nowMs: number,
+  wallNowMs: number = nowMs
+): boolean {
+  const deadline = entry.claudeAiOauth.refreshTokenExpiresAt;
+  if (
+    typeof deadline === "number" &&
+    Number.isFinite(deadline) &&
+    deadline > 0
+  ) {
+    return nowMs >= deadline;
+  }
+  return (
+    wallNowMs >= entry.writtenAt + PENDING_WRITE_BACK_NO_DEADLINE_MAX_AGE_MS
+  );
+}
+
+/**
+ * Park a rotated pair (0600, temp file and rename). Uses the account folder
+ * only if it exists (#6756): it never creates one. Throws on failure; the
+ * caller holds the pair in memory instead (R7).
+ */
+export async function writePendingWriteBack(
+  accountUuid: string,
+  entry: PendingWriteBackEntry
+): Promise<void> {
+  if (!(await folderExists(accountConfigDirFor(accountUuid)))) {
+    throw new Error("the account folder is gone");
+  }
+  await atomicWrite600(
+    pendingWriteBackPath(accountUuid),
+    JSON.stringify(entry, null, 2)
+  );
+}
+
+function isParkedObject(v: unknown): v is IsolatedClaudeAiOauth {
+  const o = v as Partial<IsolatedClaudeAiOauth> | null;
+  return (
+    !!o &&
+    typeof o === "object" &&
+    typeof o.accessToken === "string" &&
+    o.accessToken.length > 0 &&
+    typeof o.refreshToken === "string" &&
+    o.refreshToken.length > 0 &&
+    typeof o.expiresAt === "number"
+  );
+}
+
+/**
+ * Read the pending write-back file. A file that exists but cannot be read is
+ * `unreadable`, never `malformed` (the review's F1). Never throws; never logs a
+ * token.
+ */
+export async function readPendingWriteBack(
+  accountUuid: string
+): Promise<PendingWriteBackRead> {
+  let raw: string;
+  try {
+    raw = await readFile(pendingWriteBackPath(accountUuid), "utf-8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT")
+      return { kind: "none" };
+    const code = (err as NodeJS.ErrnoException).code ?? "error";
+    return { kind: "unreadable", detail: `unreadable: ${code}` };
+  }
+  let e: Partial<PendingWriteBackEntry>;
+  try {
+    e = JSON.parse(raw) as Partial<PendingWriteBackEntry>;
+  } catch {
+    return { kind: "malformed", detail: "not valid JSON" };
+  }
+  if (
+    !e ||
+    typeof e !== "object" ||
+    e.version !== 1 ||
+    e.accountUuid !== accountUuid ||
+    typeof e.fromFingerprint !== "string" ||
+    !e.fromFingerprint ||
+    typeof e.toFingerprint !== "string" ||
+    typeof e.writtenAt !== "number" ||
+    !Number.isFinite(e.writtenAt) ||
+    !isParkedObject(e.claudeAiOauth)
+  ) {
+    return {
+      kind: "malformed",
+      detail: "not a version-1 entry for this account",
+    };
+  }
+  return { kind: "entry", entry: e as PendingWriteBackEntry };
+}
+
+/** Delete the pending write-back file; a missing file is fine. Never throws. */
+export async function deletePendingWriteBack(
+  accountUuid: string
+): Promise<boolean> {
+  try {
+    await unlink(pendingWriteBackPath(accountUuid));
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return true;
+    logger.warn(
+      `[ACCOUNT_CONFIG_DIR] could not delete the pending write-back of ${accountUuid}: ${(err as NodeJS.ErrnoException).code ?? "error"}`
+    );
+    return false;
+  }
+}
+
+/** The last "cannot list the account folders" warning, per base folder (F6). */
+const pendingListWarnedAt = new Map<string, number>();
+
+/**
+ * The uuid folders under the account-configs base that hold a pending
+ * write-back file (stat only; no credentials file is opened), so a file whose
+ * store record was removed is still found (R13). Never throws.
+ */
+export async function listPendingWriteBackUuids(): Promise<string[]> {
+  const base = configuration.accountConfigsDir;
+  let names: string[];
+  try {
+    names = await readdir(base);
+  } catch (err) {
+    // The review's F6: a listing that fails for any reason but a missing base
+    // folder skips the whole pass, so say it (once an hour per base folder).
+    const code = (err as NodeJS.ErrnoException).code ?? "error";
+    const last = pendingListWarnedAt.get(base);
+    if (
+      code !== "ENOENT" &&
+      (last === undefined || Date.now() - last >= 60 * 60_000)
+    ) {
+      pendingListWarnedAt.set(base, Date.now());
+      logger.warn(
+        `[ACCOUNT_CONFIG_DIR] cannot list the account folders for pending write-backs (${code}); the repair pass finds none until it can (#5058)`
+      );
+    }
+    return [];
+  }
+  const found: string[] = [];
+  for (const name of names) {
+    if (!UUID_REGEX.test(name)) continue;
+    try {
+      await stat(
+        join(configuration.accountConfigsDir, name, PENDING_WRITE_BACK_FILE)
+      );
+      found.push(name);
+    } catch (err) {
+      // No pending file (ENOENT), or no folder (ENOTDIR). The review's delta
+      // D2: any other error (EACCES, EIO, ELOOP) may hide a pending file, so
+      // the pass visits the account and its read reports `unreadable`.
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") found.push(name);
+    }
+  }
+  return found;
+}
+
+/**
+ * Remove `.credentials.json*.tmp.*` files older than `olderThanMs` from an
+ * account folder (R13): a writer that died between its temp write and its
+ * rename leaves one. Stat and unlink only. Returns how many it removed; never
+ * throws.
+ */
+export async function removeStaleCredentialTempFiles(
+  accountUuid: string,
+  olderThanMs: number,
+  nowMs: number = Date.now()
+): Promise<number> {
+  let dir: string;
+  let names: string[];
+  try {
+    dir = accountConfigDirFor(accountUuid);
+    names = await readdir(dir);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const name of names) {
+    if (!name.startsWith(".credentials.json") || !name.includes(".tmp."))
+      continue;
+    try {
+      const path = join(dir, name);
+      if (nowMs - (await stat(path)).mtimeMs < olderThanMs) continue;
+      await unlink(path);
+      removed++;
+    } catch {
+      // gone meanwhile, or not removable: the next pass tries again
+    }
+  }
+  return removed;
 }

@@ -4,17 +4,18 @@ import type { Session } from "@/claude/session";
 import type { SessionModelMode } from "@/api/types";
 import type { ClaudeAccountInfo } from "@hapi/protocol/schemas";
 import type {
+  NativeAnthropicStoredAccount,
   StoredAccount,
   ValidateAccountResult,
 } from "@hapi/protocol/accounts";
 import {
+  claudeAccountInfoFromStored,
   isEnvTokenAccount,
   isMaxClassSubscription,
 } from "@hapi/protocol/accounts";
 import { isQualifiedApiKeyRef } from "@hapi/protocol/apiKeyRef";
 import { accountStore } from "@/accounts/accountStore";
 import { TokenRefreshService } from "@/accounts/tokenRefreshService";
-import { computePlanLabel } from "@/utils/claudeCredentials";
 import {
   accountConfigDirFor,
   hasIsolatedConfigDir,
@@ -22,8 +23,16 @@ import {
   provisionUserScopeConfigDir,
   type ProvisionResult,
   readIsolatedCredentials,
+  readPendingWriteBack,
   seedAccountConfigDir,
 } from "@/accounts/accountConfigDir";
+import {
+  CREDENTIAL_LOCK_BUDGETS,
+  ROTATE_LOCK_NAME,
+  refreshTokenFingerprint,
+  withAccountCredentialLock,
+} from "@/accounts/machineRotator";
+import { FileLockTimeoutError } from "@/utils/fileLock";
 import { validateAndRecoverIsolatedSnapshot } from "@/accounts/isolatedSnapshotRecovery";
 import { readSettings } from "@/persistence";
 import { resolveSharedApiKey } from "@/apiKeys/sharedKeyClient";
@@ -82,22 +91,16 @@ export function readBoundAccountUuid(): string | null {
 }
 
 /**
- * Map a `StoredAccount` (AccountStore record) to the `ClaudeAccountInfo` shape
- * used for the UI plan badge. Used by `sessionFactory` to stamp the BOUND
- * account's identity instead of the host's on-disk default (R4, KD-5).
+ * Map an Anthropic AccountStore record to the `ClaudeAccountInfo` shape used
+ * for the UI plan badge. Used by `sessionFactory` to stamp the BOUND account's
+ * identity instead of the host's on-disk default (R4, KD-5). Delegates to the
+ * shared builder (one source, #5354 R6), so a native record stamps only its
+ * email and `authKind: "native"`.
  */
 export function accountInfoFromStored(
-  account: StoredAccount
+  account: StoredAccount | NativeAnthropicStoredAccount
 ): ClaudeAccountInfo {
-  return {
-    subscriptionType: account.subscriptionType,
-    rateLimitTier: account.rateLimitTier,
-    planLabel: computePlanLabel(
-      account.subscriptionType,
-      account.rateLimitTier
-    ),
-    email: account.emailAddress,
-  };
+  return claudeAccountInfoFromStored(account);
 }
 
 /**
@@ -737,6 +740,9 @@ export function reportProvisionOutcome(report: ProvisionReport): void {
  * if a future caller needs `session.metadata`; the binding itself comes from the
  * process env (KD-3).
  */
+/** Ruling R4M: how long the spawn copy waits for `.rotate.lock` before keeping the store record. */
+const SPAWN_COPY_ROTATE_LOCK_WAIT_MS = 2_000;
+
 export async function resolveAccountTokenForSession(
   session: Session,
   deps: ResolveAccountTokenDeps = {}
@@ -824,30 +830,92 @@ export async function resolveAccountTokenForSession(
   // reached on the isolation kill-switch, provisioning-conflict fallback, and
   // snapshot-recovery fallback. All R3 throws above/below stay byte-identical.
   if (await hasIsolatedConfigDir(accountUuid)) {
-    const oauth = await readIsolatedCredentials(accountUuid);
-    // Issue #6800 (invariant I1): a folder that holds the ~/.claude chain is
-    // neither injected nor copied into the store; the independent store token
-    // below is used instead.
-    if (
-      oauth &&
-      oauth.accessToken !== account.accessToken &&
-      !(await sharesHost(oauth.refreshToken))
-    ) {
-      account = {
-        ...account,
-        accessToken: oauth.accessToken,
-        refreshToken: oauth.refreshToken,
-        expiresAt: oauth.expiresAt,
-      };
-      const maybePut = (
-        store as AccountReader & {
-          put?: (a: StoredAccount) => Promise<void>;
-        }
-      ).put;
-      if (typeof maybePut === "function") {
-        await maybePut.call(store, account).catch(() => {
-          // best-effort mirror — never fail the spawn over a store write
-        });
+    // Ruling R4M (the R4M table's row for this read): the folder pair and the
+    // pending file are read, and the copy decided and made, under
+    // `.rotate.lock`, so a rotation that is consuming the folder token and
+    // parking its pair is never missed. A busy lock (a rotation or a repair in
+    // progress) keeps the store record for this spawn, as a pending entry does.
+    try {
+      await withAccountCredentialLock(
+        accountUuid,
+        ROTATE_LOCK_NAME,
+        async () => {
+          const oauth = await readIsolatedCredentials(accountUuid);
+          // Issue #6800 (invariant I1): a folder that holds the ~/.claude chain is
+          // neither injected nor copied into the store; the independent store token
+          // below is used instead.
+          // Issue #5058 (R11): copy only a folder pair that is newer than the store
+          // pair and not named consumed by a pending write-back. After an `unsaved`
+          // the store holds the new pair and the folder the consumed one: the store
+          // pair is injected instead. The copy merges under the store lock.
+          const pending = oauth
+            ? await readPendingWriteBack(accountUuid)
+            : null;
+          // A pending file that cannot be read may name the folder pair: treat it as
+          // consumed (the review's F1).
+          const consumed =
+            pending?.kind === "unreadable" ||
+            (pending?.kind === "entry" &&
+              !!oauth &&
+              pending.entry.fromFingerprint ===
+                refreshTokenFingerprint(oauth.refreshToken));
+          if (
+            oauth &&
+            oauth.accessToken !== account.accessToken &&
+            oauth.expiresAt > account.expiresAt &&
+            !consumed &&
+            !(await sharesHost(oauth.refreshToken))
+          ) {
+            const pair = {
+              accessToken: oauth.accessToken,
+              refreshToken: oauth.refreshToken,
+              expiresAt: oauth.expiresAt,
+            };
+            account = { ...account, ...pair };
+            const maybeUpdate = (
+              store as AccountReader & {
+                update?: (
+                  uuid: string,
+                  fn: (current: StoredAccount) => StoredAccount
+                ) => Promise<boolean>;
+              }
+            ).update;
+            if (typeof maybeUpdate === "function") {
+              // The review's F4: "newer" is decided again on the record read under
+              // the store lock, so a pair written after the read above is kept.
+              await maybeUpdate
+                .call(store, accountUuid, current =>
+                  pair.expiresAt > current.expiresAt
+                    ? { ...current, ...pair }
+                    : current
+                )
+                .catch((err: unknown) => {
+                  // Best effort: never fail the spawn over a store write, but say so.
+                  logger.warn(
+                    `[TOKEN_REFRESH] could not copy the folder pair of ${accountUuid} into the store: ${err instanceof Error ? err.message : String(err)} (#5058)`
+                  );
+                });
+            }
+          }
+        },
+        { ...CREDENTIAL_LOCK_BUDGETS, waitMs: SPAWN_COPY_ROTATE_LOCK_WAIT_MS }
+      );
+    } catch (err) {
+      if (err instanceof FileLockTimeoutError) {
+        logger.info(
+          `[TOKEN_REFRESH] spawn for ${accountUuid}: a rotation or repair holds the account; the store record is used (#5058)`
+        );
+      } else {
+        // Ruling RW1-A: any other lock error (EROFS, EACCES, EMFILE, a full
+        // disk) is treated as busy too, so the env-token path below carries the
+        // spawn as it did before round 4 (the Fallback Preservation Rule). The
+        // line names the error class only: an fs error's message holds a path.
+        const errorClass =
+          (err as NodeJS.ErrnoException | null)?.code ??
+          (err instanceof Error ? err.name : typeof err);
+        logger.warn(
+          `[TOKEN_REFRESH] spawn for ${accountUuid}: .rotate.lock failed (${errorClass}); treated as busy, the spawn goes on (#5058)`
+        );
       }
     }
   }
@@ -855,6 +923,8 @@ export async function resolveAccountTokenForSession(
   // R1/R7 near-expiry safety net. The daemon scheduler keeps tokens fresh in
   // steady state (KD-6); this covers the just-bound / no-scheduler edge cases.
   if (account.expiresAt - now() <= EXPIRY_BUFFER_MS) {
+    // #5058 (review F7, named limit L6): this per-call service is never
+    // started, so a pair it holds after a failed save ends with this call.
     const refresher =
       deps.tokenRefreshService ?? new TokenRefreshService({ accountStore });
     const { refreshed, accessToken } =

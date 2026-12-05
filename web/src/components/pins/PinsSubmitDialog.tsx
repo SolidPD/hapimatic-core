@@ -31,21 +31,25 @@ import {
   type BuiltSubmission,
 } from "@/lib/pins/submission";
 import { flushNoteDrafts } from "@/lib/pins/noteDrafts";
+import { mayRestorePick, settleHeldPicks } from "@/lib/pins/wordsGuard";
 import {
   clearPendingSubmission,
   clearSubmitted,
-  clearWords,
   dropPins,
   getStagedPins,
   hasOwnWords,
   loadPendingSubmission,
   pendingStillStaged,
+  pinsClientId,
   savePendingSubmission,
   type StagedPin,
   type StagedPins,
 } from "@/lib/pins/staging";
 import {
+  applyHeldAct,
   carriesAny,
+  clearOutdatedPending,
+  type HeldAct,
   keepsStaged,
   provesUndelivered,
   refusalOf,
@@ -53,6 +57,7 @@ import {
   refusedNoteMaxOf,
   refusedWordKeys,
   type RefusableField,
+  sentKeepUnsent,
   stagingMovedSince,
   STAGING_MOVED_TEXT,
   STALE_DISMISS,
@@ -64,7 +69,7 @@ import {
   withoutDismissals,
   withoutFields,
 } from "./pinsSubmitRecovery";
-import { DroppedRows, SentDraftQuestion, UnsentNote } from "./PinsSubmitNotes";
+import { DroppedRows, SentDraftWords, UnsentNote } from "./PinsSubmitNotes";
 import {
   dialogAnswer,
   DISMISSALS_STAY,
@@ -203,7 +208,13 @@ export function PinsSubmitDialog(props: {
   ) => {
     for (const key of keys) {
       const pickAt = held[key]?.dismiss ? held[key]?.pickAt : undefined;
-      if (pickAt === undefined) continue;
+      // #6994 (RM1): never over the pin's words; the words guard keeps the
+      // time, with the revision the dismissal was staged at (round 6, sfh-F3).
+      if (
+        pickAt === undefined ||
+        !mayRestorePick(sessionId, key, pickAt, held[key]?.rev)
+      )
+        continue;
       const at = new Date(restoredPickAt(pickAt, Date.now())).toISOString();
       void setDeadline(key, { at }).catch(() => undefined);
     }
@@ -261,6 +272,12 @@ export function PinsSubmitDialog(props: {
   // #6969 (R-4): the limit the session's note counter shows, null when unread.
   const noteMaxChars =
     pinsQuery.data?.kind === "ready" ? pinsQuery.data.noteMaxChars : null;
+  // Every build of this dialog; #6994 (R13): each carries this copy's id.
+  const build = (staged: StagedPins, submissionId: string, frozen?: true) =>
+    buildSubmissionRequest({
+      ...{ staged, pins, noteMaxChars, submissionId, frozen },
+      pinsClient: pinsClientId(),
+    });
 
   // One request per opening, built once the list has answered; every retry in
   // this opening reuses it and its id.
@@ -291,12 +308,7 @@ export function PinsSubmitDialog(props: {
     // A staged set that is not a pending Submit's frozen request goes under a
     // new id (#6521 S2/S3): one id belongs to one request.
     const asNewSubmit = (set: StagedPins): BuiltSubmission =>
-      buildSubmissionRequest({
-        staged: set,
-        pins,
-        noteMaxChars,
-        submissionId: makeSubmissionId(),
-      });
+      build(set, makeSubmissionId());
     if (pending && !pendingStillStaged(pending, staged)) {
       // #6521 S2/S3 (ER-D2): one id belongs to one frozen request. The staged
       // entries changed since this Submit went out, so first ask the server
@@ -318,13 +330,7 @@ export function PinsSubmitDialog(props: {
             setTarget(firstTarget);
             settleStaging(sessionId, frozen, sentAs, pending.stamps);
             setBuilt({
-              ...buildSubmissionRequest({
-                staged: subsetOf(current, pending),
-                pins,
-                noteMaxChars,
-                submissionId: pending.submissionId,
-                frozen: true,
-              }),
+              ...build(subsetOf(current, pending), pending.submissionId, true),
               request: pending.request,
             });
             setPhase({ kind: "result", result: frozen });
@@ -386,13 +392,7 @@ export function PinsSubmitDialog(props: {
         Object.keys(pending.stamps).map(key => [key, staged[key] as StagedPin])
       );
       next = {
-        ...buildSubmissionRequest({
-          staged: subset,
-          pins,
-          noteMaxChars,
-          submissionId: pending.submissionId,
-          frozen: true,
-        }),
+        ...build(subset, pending.submissionId, true),
         request: pending.request,
       };
     } else {
@@ -451,6 +451,15 @@ export function PinsSubmitDialog(props: {
           void refusedRef.current(error, undefined, next.request);
           return;
         }
+        // #6994 (R13): a pending Submit an older copy saved never arrived, so
+        // the staging goes again under a new id, where the hold applies.
+        if (clearOutdatedPending(error, sessionId)) {
+          uncertainRef.current = false;
+          setPinnedTarget(undefined);
+          setTarget(null);
+          previewFresh(build(getStagedPins(sessionId), makeSubmissionId()));
+          return;
+        }
         // A pending Submit whose response was lost may have arrived: its
         // outcome stays unknown, as on the changed-staging path (#6458 round 6).
         setPhase({
@@ -468,20 +477,12 @@ export function PinsSubmitDialog(props: {
    * own check: only while nothing is pending, because a saved id keeps its
    * frozen request (#6521), and never while sending.
    */
-  const clearHeld = (key: string) => {
-    clearWords(sessionId, key);
+  const clearHeld = (key: string, act: HeldAct = "words") => {
+    applyHeldAct(sessionId, key, act);
     if (busy.current || pinnedTarget !== undefined) return;
     if (uncertainRef.current) return;
     setPhase({ kind: "checking" });
-    previewFresh(
-      buildSubmissionRequest({
-        staged: getStagedPins(sessionId),
-        pins,
-        noteMaxChars,
-        submissionId: makeSubmissionId(),
-      }),
-      target
-    );
+    previewFresh(build(getStagedPins(sessionId), makeSubmissionId()), target);
   };
 
   const preview =
@@ -608,8 +609,10 @@ export function PinsSubmitDialog(props: {
     }
     setPhase({ kind: "preview", preview: nextPreview });
     // #6539 R2: what this dry run drops is shown, with its reason, before
-    // anything is sent; the operator then presses Send.
+    // anything is sent; the operator then presses Send. #6994 (R9): so are
+    // words typed on a pin it sends that it does not carry.
     if (nextPreview.entries.some(e => e.outcome === "dropped")) return;
+    if (sentKeepUnsent(nextPreview, getStagedPins(sessionId))) return;
     await send(target, { built: next, preview: nextPreview });
   };
 
@@ -633,15 +636,7 @@ export function PinsSubmitDialog(props: {
       if (stagingMovedSince(built, now)) {
         setMoved(true);
         setPhase({ kind: "checking" });
-        previewFresh(
-          buildSubmissionRequest({
-            staged: now,
-            pins,
-            noteMaxChars,
-            submissionId: makeSubmissionId(),
-          }),
-          to
-        );
+        previewFresh(build(now, makeSubmissionId()), to);
         return;
       }
     }
@@ -988,9 +983,10 @@ export function PinsSubmitDialog(props: {
                           {answer.caption}
                         </span>
                       ) : null}
-                      <SentDraftQuestion
+                      <SentDraftWords
                         sessionId={sessionId}
                         pinKey={entry.key}
+                        held={built?.held}
                       />
                     </li>
                   );
@@ -1003,6 +999,7 @@ export function PinsSubmitDialog(props: {
                 titleOf={titleOf}
                 onClear={clearOne}
                 onClearHeld={clearHeld}
+                heldLocked={pinnedTarget !== undefined || uncertainRef.current}
               />
               <details className="mt-2">
                 <summary className="cursor-pointer text-[var(--app-hint)]">
@@ -1304,6 +1301,7 @@ function settleStaging(
       done[entry.key] = staged;
     }
   }
+  settleHeldPicks(sessionId, done); // #6994 (RM1): words sent keep the pick off
   clearSubmitted(sessionId, done);
   dropPins(
     sessionId,

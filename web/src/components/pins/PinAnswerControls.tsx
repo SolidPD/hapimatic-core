@@ -7,8 +7,15 @@ import {
   useState,
   type CSSProperties,
   type ReactNode,
+  type RefObject,
 } from "react";
-import { Check, MessageCircleQuestion, StickyNote, X } from "lucide-react";
+import {
+  Check,
+  MessageCircleQuestion,
+  RotateCw,
+  StickyNote,
+  X,
+} from "lucide-react";
 import type { Pin } from "@hapi/protocol";
 import { Textarea } from "@/components/ui/Textarea";
 import {
@@ -18,6 +25,8 @@ import {
 import { usePinsContext } from "@/components/pins/pinsShared";
 import { OptionIdText } from "@/components/pins/optionId";
 import { TextLimitCounter } from "@/components/pins/TextLimitCounter";
+import { pinDeadlineErrorMessage } from "@/hooks/queries/usePins";
+import { NetworkError } from "@/lib/nodeAvailability";
 import {
   ACTION_COLLAPSE_RANK,
   ACTION_ICON_ONLY_PADDING_PX,
@@ -36,6 +45,7 @@ import {
   addQuestion,
   ANSWERABLE_KINDS,
   clearChoice,
+  clearUnsent,
   isReservedKey,
   removeQuestion,
   setNote,
@@ -49,6 +59,12 @@ import {
   useStagedPin,
   type StagedVia,
 } from "@/lib/pins/staging";
+import {
+  retryPickOff,
+  useFieldWords,
+  usePickOffFailure,
+  type PickOffWords,
+} from "@/lib/pins/wordsGuard";
 
 const ICON: CSSProperties = { width: "12px", height: "12px" };
 export const PIN_ACTION_CLASS =
@@ -282,6 +298,8 @@ export function PinAnswerButtons(props: {
  * invalid and Submit holds the pin until the text fits.
  */
 export function StagedTextField(props: {
+  /** #6994 (R14): the session, so the words guard hears of text not yet staged. */
+  sessionId: string;
   pin: Pin;
   /** The staged text now; it changes when a Submit clears it, or another copy edits it. */
   staged: string;
@@ -295,8 +313,14 @@ export function StagedTextField(props: {
   className?: string;
   /** An element that describes the field, such as a hint under it. */
   describedBy?: string;
+  /**
+   * #6994 (RM4): filled with a function that forgets the field's own text,
+   * staged or not, so a Clear that empties staging is not undone by the
+   * field's timer or its flush when it closes.
+   */
+  discardRef?: RefObject<(() => void) | null>;
 }) {
-  const { staged } = props;
+  const { staged, discardRef } = props;
   const [text, setText] = useState(staged);
   const counterId = useId();
   const limit = textLimitState(text.length, props.limit);
@@ -312,6 +336,9 @@ export function StagedTextField(props: {
   target.current = { pin: props.pin, save: props.save };
   /** #6803 (R4): the pin on screen at the last keystroke. */
   const typedPin = useRef<Pin | null>(null);
+  // #6994 (R14, RM1): text here not yet staged turns a running automatic pick
+  // off at once, through the words guard; dictation engages it on its start.
+  const holdWords = useFieldWords(props.sessionId, props.pin.key);
 
   const commit = useCallback(() => {
     if (pending.current) clearTimeout(pending.current);
@@ -319,7 +346,8 @@ export function StagedTextField(props: {
     dirty.current = false;
     const t = target.current;
     t.save(typedPin.current ?? t.pin, latest.current);
-  }, []);
+    holdWords(false);
+  }, [holdWords]);
 
   // Follow staging while the operator is not typing: a Submit that sent the text
   // clears it, and a stale field would stage the old text again on its next blur.
@@ -329,7 +357,8 @@ export function StagedTextField(props: {
     latest.current = staged;
     dirty.current = false;
     setText(staged);
-  }, [staged]);
+    holdWords(false);
+  }, [staged, holdWords]);
 
   // Closing the field, collapsing the pin, opening Submit or hiding the page
   // must not lose the last words, a composition's included (#6768).
@@ -343,6 +372,21 @@ export function StagedTextField(props: {
       flush();
     };
   }, [commit]);
+
+  useEffect(() => {
+    if (!discardRef) return;
+    discardRef.current = () => {
+      if (pending.current) clearTimeout(pending.current);
+      pending.current = null;
+      dirty.current = false;
+      latest.current = "";
+      setText("");
+      holdWords(false);
+    };
+    return () => {
+      discardRef.current = null;
+    };
+  }, [discardRef, holdWords]);
 
   const describedBy =
     [props.describedBy, limit.show ? counterId : undefined]
@@ -363,12 +407,14 @@ export function StagedTextField(props: {
           latest.current = event.target.value;
           typedPin.current = target.current.pin;
           dirty.current = true;
+          holdWords(composing.current || event.target.value.trim() !== "");
           if (composing.current) return;
           if (pending.current) clearTimeout(pending.current);
           pending.current = setTimeout(commit, NOTE_COMMIT_MS);
         }}
         onCompositionStart={() => {
           composing.current = true;
+          holdWords(true);
         }}
         onCompositionEnd={event => {
           composing.current = false;
@@ -400,6 +446,7 @@ function NoteField(props: {
   const { sessionId, pin, via, staged } = props;
   return (
     <StagedTextField
+      sessionId={sessionId}
       pin={pin}
       staged={staged}
       save={(typed, text) => setNote(sessionId, typed, text, via)}
@@ -423,10 +470,12 @@ export function WriteInField(props: {
   /** The staged write-in now. */
   staged: string;
   describedBy?: string;
+  discardRef?: RefObject<(() => void) | null>;
 }) {
   const { sessionId, pin, via, staged } = props;
   return (
     <StagedTextField
+      sessionId={sessionId}
       pin={pin}
       staged={staged}
       save={(typed, text) => setWriteIn(sessionId, typed, text, via)}
@@ -435,9 +484,47 @@ export function WriteInField(props: {
       limit={STAGED_WRITE_IN_MAX_CHARS}
       what="answer"
       describedBy={props.describedBy}
+      discardRef={props.discardRef}
     />
   );
 }
+
+/** #6994 (R7): under "Something else" while another option, or none, is chosen. */
+export const WRITE_IN_KEPT_TEXT =
+  "Not part of your answer: choose Something else to send these words, or add them as a note at Submit";
+export const WRITE_IN_KEPT_CLEAR_TOOLTIP =
+  "Forget the words typed under Something else";
+
+/**
+ * #6994 (R7): the caption under "Something else" words that are not the answer,
+ * beside a "Clear words" that forgets only them (#6994 Task 12, F1: named apart
+ * from the action row's Clear, which clears the whole pin).
+ */
+export function WriteInKeptCaption(props: { onClear: () => void }) {
+  return (
+    <div className="mt-1 flex items-start gap-1.5">
+      <span className="min-w-0 flex-1 pt-1 text-[length:var(--text-caption)] text-[var(--app-hint)]">
+        {WRITE_IN_KEPT_TEXT}
+      </span>
+      <PinActionButton
+        rank={ACTION_COLLAPSE_RANK.clear}
+        content={WRITE_IN_KEPT_CLEAR_TOOLTIP}
+        aria-label={WRITE_IN_KEPT_CLEAR_TOOLTIP}
+        onClick={props.onClear}
+        icon={<X style={ICON} aria-hidden />}
+        label="Clear words"
+      />
+    </div>
+  );
+}
+
+/** #6994 (RM3): a question typed but not added, while the Ask box is closed. */
+export const QUESTION_KEPT_TEXT =
+  "Question not added, so not sent: open Ask to add it";
+/** The same, beside a staged dismissal, which hides Ask. */
+export const QUESTION_KEPT_DISMISSED_TEXT =
+  "Question not added, so not sent: Submit asks what to do with it";
+export const QUESTION_KEPT_CLEAR_TOOLTIP = "Forget this question";
 
 /**
  * The question field. #6969 (D7): its draft is staged as the pin's
@@ -466,6 +553,9 @@ function QuestionField(props: {
   const target = useRef({ sessionId, pin, via });
   target.current = { sessionId, pin, via };
   const counterId = useId();
+  // #6994 (R14, SR2): a question typed here and not yet staged turns a running
+  // automatic pick off at once, as the note's field does, dictation included.
+  const holdWords = useFieldWords(sessionId, pin.key);
 
   const commit = useCallback(() => {
     if (pending.current) clearTimeout(pending.current);
@@ -473,7 +563,8 @@ function QuestionField(props: {
     dirty.current = false;
     const t = target.current;
     setQuestionDraft(t.sessionId, t.pin, latest.current, t.via);
-  }, []);
+    holdWords(false);
+  }, [holdWords]);
 
   // Follow staging while the operator is not typing: another copy of the pin
   // edited the draft, or added it.
@@ -483,7 +574,8 @@ function QuestionField(props: {
     latest.current = staged;
     dirty.current = false;
     setDraft(staged);
-  }, [staged]);
+    holdWords(false);
+  }, [staged, holdWords]);
 
   useEffect(() => {
     const flush = () => {
@@ -508,6 +600,7 @@ function QuestionField(props: {
       latest.current = "";
       dirty.current = false;
       setDraft("");
+      holdWords(false);
     } else {
       // Refused (five already, or a dismissal): the words stay, staged.
       commit();
@@ -532,12 +625,14 @@ function QuestionField(props: {
           setDraft(event.target.value);
           latest.current = event.target.value;
           dirty.current = true;
+          holdWords(composing.current || event.target.value.trim() !== "");
           if (composing.current) return;
           if (pending.current) clearTimeout(pending.current);
           pending.current = setTimeout(commit, NOTE_COMMIT_MS);
         }}
         onCompositionStart={() => {
           composing.current = true;
+          holdWords(true);
         }}
         onCompositionEnd={event => {
           composing.current = false;
@@ -546,6 +641,7 @@ function QuestionField(props: {
         }}
         onBlur={() => {
           if (dirty.current) commit();
+          else holdWords(false);
         }}
         onKeyDown={event => {
           if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
@@ -580,6 +676,90 @@ function QuestionField(props: {
   );
 }
 
+/** #6994 (R14, RM1): the words guard's off call failed, so the pick may still fire. */
+export const PICK_STILL_ON_TEXT =
+  "Automatic pick still on: your words have not stopped it";
+export const PICK_RETRY_TOOLTIP = "Try again to turn the automatic pick off";
+/** #6994 Task 12 (F2): a failed off call that never reached the node, in plain words. */
+export const PICK_OFF_NETWORK_TEXT = "Could not reach Hapimatic";
+/** The Pins PM's Q2: the same, on the collapsed row, so it is seen unexpanded. */
+export const PICK_STILL_ON_ROW_TOOLTIP = `${PICK_STILL_ON_TEXT}; open the pin to try again`;
+/**
+ * #6994 round 4 (BH1, the Pins PM's ruling): the guard sends the off to a pin
+ * with no running pick too, so a pick added later stays off; when that call
+ * fails and the node's own answer just showed no pick running, one could still
+ * be added.
+ */
+export const PICK_MAY_BE_ADDED_TEXT =
+  "An automatic pick could still be added: Hapimatic could not reach this pin";
+export const PICK_MAY_BE_ADDED_ROW_TOOLTIP = `${PICK_MAY_BE_ADDED_TEXT}; open the pin to try again`;
+/**
+ * #6994 round 5 (sfh-F3, the Pins PM's words): the off failed and the node has
+ * not told the guard whether a pick runs, so the line cannot say which.
+ */
+export const PICK_MAY_NOT_BE_OFF_TEXT =
+  "Automatic pick may not be off: Hapimatic could not reach this pin";
+export const PICK_MAY_NOT_BE_OFF_ROW_TOOLTIP = `${PICK_MAY_NOT_BE_OFF_TEXT}; open the pin to try again`;
+
+/**
+ * Round 5 (sfh-F3): a failed off's line and its row tooltip, chosen by what the
+ * node last told the words guard about the pick, never by the page's copy.
+ */
+export const PICK_OFF_LINES: Record<
+  PickOffWords,
+  { text: string; tooltip: string }
+> = {
+  running: { text: PICK_STILL_ON_TEXT, tooltip: PICK_STILL_ON_ROW_TOOLTIP },
+  stopped: {
+    text: PICK_MAY_BE_ADDED_TEXT,
+    tooltip: PICK_MAY_BE_ADDED_ROW_TOOLTIP,
+  },
+  unknown: {
+    text: PICK_MAY_NOT_BE_OFF_TEXT,
+    tooltip: PICK_MAY_NOT_BE_OFF_ROW_TOOLTIP,
+  },
+};
+
+/**
+ * #6994 (R14, RM1): on the pin, while the words guard's call to turn its
+ * automatic pick off has failed: the line for what the node last told the
+ * guard about the pick (round 5, sfh-F3), the error, and Retry.
+ */
+function PickStillOnLine(props: { sessionId: string; pin: Pin }) {
+  const { sessionId, pin } = props;
+  const pinKey = pin.key;
+  const failure = usePickOffFailure(sessionId, pinKey);
+  if (!failure) return null;
+  return (
+    <div
+      role="alert"
+      data-pick-still-on=""
+      className="mt-1.5 flex min-w-0 items-start gap-1.5"
+    >
+      <span className="min-w-0 flex-1">
+        <span className="block text-[length:var(--text-body-dense)] text-[var(--status-warn)]">
+          {PICK_OFF_LINES[failure.pick].text}
+        </span>
+        <span className="block text-[length:var(--text-caption)] text-[var(--app-hint)]">
+          {failure.error instanceof NetworkError
+            ? PICK_OFF_NETWORK_TEXT
+            : pinDeadlineErrorMessage(failure.error)}
+        </span>
+      </span>
+      <PinActionButton
+        rank={ACTION_COLLAPSE_RANK.clear}
+        content={PICK_RETRY_TOOLTIP}
+        aria-busy={failure.retrying}
+        disabled={failure.retrying}
+        onClick={() => retryPickOff(sessionId, pinKey)}
+        className={`${PIN_ACTION_CLASS} disabled:opacity-50`}
+        icon={<RotateCw style={ICON} aria-hidden />}
+        label="Retry"
+      />
+    </div>
+  );
+}
+
 /** The open fields and the staged questions, below the action row. */
 export function PinAnswerFields(props: {
   model: PinViewModel;
@@ -593,8 +773,11 @@ export function PinAnswerFields(props: {
   // #6539: no question beside a dismissal, so its field is closed while one is
   // staged (`PinDetail` also closes the panel, so Undo does not re-open it).
   const asking = panels.asking && staged?.dismiss !== true;
+  // #6994 (RM3): a question typed but not added stays in sight with Ask closed.
+  const draft = asking ? undefined : staged?.questionDraft?.trim() || undefined;
   return (
     <>
+      <PickStillOnLine sessionId={sessionId} pin={pin} />
       {panels.noting ? (
         <NoteField
           sessionId={sessionId}
@@ -612,6 +795,33 @@ export function PinAnswerFields(props: {
           count={questions.length}
           staged={staged?.questionDraft ?? ""}
         />
+      ) : null}
+      {draft !== undefined ? (
+        <div
+          data-question-kept=""
+          className="mt-1.5 grid items-start gap-x-1.5 rounded-md border border-dashed border-[var(--app-divider)] px-2 py-1"
+          style={{ gridTemplateColumns: "minmax(0, 1fr) 24px" }}
+        >
+          <span className="min-w-0">
+            <span className="block truncate text-[length:var(--text-body)] text-[var(--app-fg)]">
+              {draft}
+            </span>
+            <span className="block text-[length:var(--text-caption)] text-[var(--app-hint)]">
+              {staged?.dismiss === true
+                ? QUESTION_KEPT_DISMISSED_TEXT
+                : QUESTION_KEPT_TEXT}
+            </span>
+          </span>
+          <HoverTooltipButton
+            type="button"
+            content={QUESTION_KEPT_CLEAR_TOOLTIP}
+            aria-label={QUESTION_KEPT_CLEAR_TOOLTIP}
+            onClick={() => clearUnsent(sessionId, pin.key, ["question"])}
+            className="grid size-6 place-items-center rounded-md text-[var(--app-hint)] hover:bg-[var(--app-hover)] hover:text-[var(--app-fg)]"
+          >
+            <X style={ICON} aria-hidden />
+          </HoverTooltipButton>
+        </div>
       ) : null}
       {questions.length > 0 ? (
         <ul className="mt-1.5 grid gap-1">

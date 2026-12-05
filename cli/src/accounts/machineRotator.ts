@@ -50,18 +50,32 @@ import {
 } from "@hapi/protocol/accounts";
 import {
   accountConfigDirFor,
+  deletePendingWriteBack,
   readIsolatedCredentials,
-  writeIsolatedCredentials,
+  readPendingWriteBack,
+  writePendingWriteBack,
+  writeRotatedCredentials,
   type IsolatedClaudeAiOauth,
+  type PendingWriteBackEntry,
+  type PendingWriteBackRead,
+  type RotatedWriteOptions,
+  type RotatedWriteResult,
 } from "@/accounts/accountConfigDir";
 import { UUID_REGEX } from "@/accounts/accountStore";
 import {
   NATIVE_LOCK_BUDGETS,
+  POST_REFRESH_WRITE_DEADLINE_MS,
   withNativeRefreshLock,
   type NativeLockBudgetSet,
 } from "@/accounts/nativeCredentialLock";
 import { normalizeHapiHome } from "@/daemon/orphanMcpReaper";
-import { withFileLock } from "@/utils/fileLock";
+import {
+  heldFateOf,
+  mergeParkedPair,
+  parkedPairOf,
+  repairPendingLocked,
+} from "@/accounts/pendingWriteBackRepair";
+import { FileLockTimeoutError, withFileLock } from "@/utils/fileLock";
 import { logger } from "@/ui/logger";
 
 // --- Per-account credential lock ------------------------------------------------
@@ -102,13 +116,21 @@ export interface CredentialLockBudgets {
  * and the first holder's release (by path) would then delete the second
  * holder's lock.
  *
- * The hold has no hard ceiling: 15 s to response headers, an untimed body read,
- * the credentials write, then a store-lock wait of up to ~5 s — about 20 s for
- * the bounded part. So: the holder refreshes its mtime every 5 s, which makes
- * "stale" mean "the holder died" however long the hold lasts; the stale timeout
- * is 30 s (six missed heartbeats); a waiter waits up to 30 s, above the ~20 s
- * bounded hold. Cost: after a holder is killed mid-rotation the account is
- * locked for up to 30 s instead of 10 s.
+ * The hold (#5058): up to 30 s waiting for native's refresh lock, the OAuth
+ * call (one 15 s timer, response and body), the pending write-back file, then
+ * the post-refresh credentials write, which retries until one 60 s deadline
+ * plus at most one 20 s attempt, then the store merge: the worst hold is about
+ * 130 s. The holder refreshes its mtime every 5 s, which makes "stale" mean
+ * "the holder died" however long the hold lasts; the stale timeout is 30 s (six
+ * missed heartbeats). The wait stays 30 s, so a waiter can now time out during
+ * a contended write: it makes no OAuth call and returns `transient`, and native
+ * refreshes on the account give up meanwhile without presenting the consumed
+ * token. A time-out is not always benign: another instance's spawn recovery
+ * waits 30 s on `.recovery.lock`, times out during the longer hold and falls
+ * back to the env-token spawn, which injects the store's access token (#5058
+ * Task 5b makes the spawn path's folder-to-store copy never overwrite a newer
+ * store pair), so the session starts on the newest pair Hapimatic holds. After
+ * a holder is killed mid-rotation the account is locked for up to 30 s.
  */
 export const CREDENTIAL_LOCK_BUDGETS: CredentialLockBudgets = {
   heartbeatMs: 5_000,
@@ -612,7 +634,11 @@ export function adoptPairIntoStore(
 // --- Compare-and-swap decisions (pure) -----------------------------------------
 
 /** True when `expiresAt` lies beyond the expiry buffer. */
-function isFresh(expiresAt: number, now: number, bufferMs: number): boolean {
+export function isFresh(
+  expiresAt: number,
+  now: number,
+  bufferMs: number
+): boolean {
   return expiresAt - now > bufferMs;
 }
 
@@ -732,11 +758,73 @@ export interface RotatedPair {
   refreshTokenExpiresInTag: string;
 }
 
-export type IsolatedRotationOutcome =
+/**
+ * Issue #5058 (R7): a rotated pair this process holds in memory because the
+ * pending write-back file could not be written either. Consumed in-process by
+ * `TokenRefreshService`; it never enters a log line or a mapped outcome.
+ */
+export type HeldPair = PendingWriteBackEntry;
+
+/**
+ * Issue #5058 (ruling R3M): what became of a pair the caller held, decided by
+ * that pair's own repair: `kept` (untouched, or its repair kept it), `written`
+ * (the credentials file holds it now) or `given-up` (its repair dropped it).
+ */
+export type HeldPairFate =
+  | { pair: HeldPair; fate: "kept" | "written" }
+  | { pair: HeldPair; fate: "given-up"; why: string };
+
+/**
+ * Issue #5058 (ruling R3M): a rotation's report on held pairs, attached to
+ * every outcome (a thrown one included) whenever a held pair is involved, so
+ * the caller changes its hold from this and nothing else. `prior`: the fate of
+ * `deps.held`. `next`: a pair this rotation refreshed and could neither write
+ * nor park, to hold in place of any earlier one.
+ */
+export interface HeldPairReport {
+  prior?: HeldPairFate;
+  next?: HeldPair;
+}
+
+export type IsolatedRotationOutcome = (
   | { status: "success"; accessToken: string }
   | { status: "permanent"; detail: string; rejectedTokenFingerprint: string }
   | { status: "transient"; detail: string }
-  | { status: "not-found" };
+  | { status: "not-found" }
+  /**
+   * Issue #5058 (R4): OAuth consumed the presented token but the credentials
+   * write did not land. The new pair is parked in the pending write-back file
+   * (or held in memory: `held.next`); the next pass writes it back.
+   */
+  | { status: "unsaved"; detail: string }
+) & { held?: HeldPairReport };
+
+/** The store merge for a pair the credentials file now holds (a rotation's write). */
+function rotatedPairMerge(
+  current: StoredAccount,
+  pair: Pick<
+    IsolatedClaudeAiOauth,
+    "accessToken" | "refreshToken" | "expiresAt"
+  >,
+  nowMs: number,
+  expiresIn: number | null
+): StoredAccount {
+  return withRefreshDeadline(
+    withIsolatedLineage(
+      {
+        ...withoutFailedTokenFingerprint(current),
+        accessToken: pair.accessToken,
+        refreshToken: pair.refreshToken,
+        expiresAt: pair.expiresAt,
+        lastRefreshedAt: nowMs,
+        unrefreshable: false,
+      },
+      pair.expiresAt
+    ),
+    nowMs,
+    expiresIn
+  );
+}
 
 export interface IsolatedRotationDeps {
   accountUuid: string;
@@ -745,10 +833,14 @@ export interface IsolatedRotationDeps {
   refreshFn: (refreshToken: string) => Promise<RotatedPair>;
   /** Classifies a `refreshFn` rejection as a permanent (`invalid_grant`-class) failure. */
   isPermanentError: (err: unknown) => boolean;
-  /** Read-merge-write onto THIS instance's store record for the account. */
+  /**
+   * Read-merge-write onto THIS instance's store record for the account.
+   * Issue #5058: resolves `false` when no record was written (a missing or
+   * malformed record); `true` or nothing when it was.
+   */
   mergeStore: (
     mergeFn: (current: StoredAccount) => StoredAccount
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   now: () => number;
   expiryBufferMs: number;
   /**
@@ -775,55 +867,269 @@ export interface IsolatedRotationDeps {
     accountUuid: string,
     oauth: IsolatedClaudeAiOauth
   ) => Promise<void>;
+  /**
+   * Issue #5058 (Task 6b): "begin" once the OAuth refresh has succeeded, "end"
+   * once the credentials write and its store merge have settled, so the
+   * daemon's shutdown can wait out a rotation that is past OAuth.
+   */
+  onPostOAuthWrite?: (phase: "begin" | "end") => void;
+  /** Issue #5058 (R7): a pair this process holds in memory; repaired first. */
+  held?: HeldPair;
+  /**
+   * Ruling R4M (RV1): the pair this process holds, read once the locks are
+   * held; it takes the place of `held`, a copy taken before the wait.
+   */
+  heldNow?: () => HeldPair | undefined;
+  /** Issue #5058 test seams for the post-refresh write and the pending file. */
+  writeDeadlineMs?: number;
+  writeClock?: () => number;
+  writeSleep?: (ms: number) => Promise<void>;
+  writeRotated?: (
+    accountUuid: string,
+    next: IsolatedClaudeAiOauth,
+    opts: RotatedWriteOptions
+  ) => Promise<RotatedWriteResult>;
+  readPending?: (accountUuid: string) => Promise<PendingWriteBackRead>;
+  writePending?: (
+    accountUuid: string,
+    entry: PendingWriteBackEntry
+  ) => Promise<void>;
+}
+
+/** What a pending write-back repair did (#5058 R5). */
+export type RepairResult = "repaired" | "dropped-moved-on" | "kept" | "none";
+
+/** What one locked repair did, and why it dropped the pair (ruling R3M). */
+export interface LockedRepair {
+  result: RepairResult;
+  why?: string;
+}
+
+/** What {@link repairPendingWriteBack} needs: a subset of the rotation's deps. */
+export type RepairPendingDeps = Pick<
+  IsolatedRotationDeps,
+  | "accountUuid"
+  | "sharesHostChain"
+  | "mergeStore"
+  | "now"
+  | "expiryBufferMs"
+  | "budgets"
+  | "nativeLockBudgets"
+  | "held"
+  | "heldNow"
+  | "readCredentials"
+  | "writeDeadlineMs"
+  | "writeClock"
+  | "writeSleep"
+  | "writeRotated"
+  | "readPending"
+> & {
+  /** Ruling R4M (RV6): delete a pending file still malformed under the locks. */
+  deleteMalformed?: boolean;
+  /** Test seam for `.rotate.lock` in the repair entry (ruling R4M, RV3's row). */
+  withRotateLock?: <T>(fn: () => Promise<T>) => Promise<T>;
+};
+
+/**
+ * Issue #6997 PR 2 (RR1): an error that already names the rotation step it came
+ * from, so a `transient` outcome says why.
+ */
+class RotationStepError extends Error {}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Run one step of the locked rotation; a throw names the step (RR1). */
+async function rotationStep<T>(
+  step: string,
+  run: () => Promise<T>
+): Promise<T> {
+  try {
+    return await run();
+  } catch (err) {
+    if (err instanceof RotationStepError) throw err;
+    throw new RotationStepError(`${step}: ${errorText(err)}`);
+  }
 }
 
 /**
  * One rotation of an account's shared credentials file, compare-and-swap under
  * {@link ROTATE_LOCK_NAME} (R4) and, inside it, native Claude Code's refresh lock
- * (#5020 R1): the read → decide → refresh → re-read → write body runs while no
- * native session of the account can refresh, so the two never present the same
+ * (#5020 R1): the read → decide → refresh → write body runs while no native
+ * session of the account can refresh, so the two never present the same
  * refresh token, and a head native saved before the lock is adopted, not
- * rotated again. Never throws: a lock timeout (ours or native's), a credentials
- * write failure or a store-mirror failure maps to `transient` (the last two are
- * pre-existing hazards, unchanged here).
+ * rotated again. Never throws: a lock timeout (ours or native's) or a store
+ * failure before the OAuth call maps to `transient`. #6997 PR 2 (RR1): that
+ * outcome's detail names the step (`lock timeout`, `OAuth refresh`,
+ * `store flag write`, `store adopt`) and is logged at warn here.
+ * Issue #5058: once OAuth has succeeded, both locks are held until the file
+ * holds the new pair (one deadline, {@link writeRotatedCredentials}); a write
+ * that never lands returns `unsaved` with the pair parked in the pending
+ * write-back file, and a store-mirror failure after a written file is a
+ * `success` with a warning. A store-mirror failure beside a late writer's
+ * ~/.claude chain is `unsaved` (the review's F2). A parked pair is written
+ * back before anything presents a refresh token. Ruling R3M: every outcome
+ * carries the held pair's own fate (`held`), a thrown one included.
  */
 export async function rotateIsolatedCredentials(
   deps: IsolatedRotationDeps
 ): Promise<IsolatedRotationOutcome> {
   const uuid = deps.accountUuid;
+  // Filled under the locks (ruling R4M): a call that never got them touched
+  // no held pair.
+  const heldReport: HeldPairReport = {};
   try {
-    return await withAccountCredentialLock(
+    const outcome = await withAccountCredentialLock(
       uuid,
       ROTATE_LOCK_NAME,
       () =>
         withNativeRefreshLock(
           accountConfigDirFor(uuid),
-          () => rotateLocked(deps),
+          () => rotateLocked(deps, heldReport),
           (deps.nativeLockBudgets ?? NATIVE_LOCK_BUDGETS).refresh
         ),
       deps.budgets
     );
+    return withHeldReport(outcome, heldReport);
   } catch (err) {
-    return {
-      status: "transient",
-      detail: err instanceof Error ? err.message : String(err),
-    };
+    const detail =
+      err instanceof FileLockTimeoutError
+        ? `lock timeout: ${err.message}`
+        : errorText(err);
+    logger.warn(
+      `[TOKEN_REFRESH] isolated rotation for ${uuid} → transient: ${detail}`
+    );
+    return withHeldReport({ status: "transient", detail }, heldReport);
   }
 }
 
-/** The locked body of {@link rotateIsolatedCredentials}. */
-async function rotateLocked(
+/** Issue #5058 (ruling R3M): attach the held-pair report when it says anything. */
+function withHeldReport(
+  outcome: IsolatedRotationOutcome,
+  heldReport: HeldPairReport
+): IsolatedRotationOutcome {
+  return heldReport.prior || heldReport.next
+    ? { ...outcome, held: heldReport }
+    : outcome;
+}
+
+/** The post-refresh write's deadline options, from the deps' seams. */
+export function writeOptsFor(
+  deps: RepairPendingDeps
+): Pick<
+  RotatedWriteOptions,
+  "deadlineMs" | "clock" | "sleep" | "nativeLockBudgets"
+> {
+  return {
+    deadlineMs: deps.writeDeadlineMs ?? POST_REFRESH_WRITE_DEADLINE_MS,
+    clock: deps.writeClock,
+    sleep: deps.writeSleep,
+    nativeLockBudgets: deps.nativeLockBudgets,
+  };
+}
+
+/**
+ * The rotation's writer. The pre-#5058 `writeCredentials` test seam still works:
+ * one late-writer read, then one plain write.
+ */
+function rotationWriter(
   deps: IsolatedRotationDeps
+): NonNullable<IsolatedRotationDeps["writeRotated"]> {
+  if (deps.writeRotated) return deps.writeRotated;
+  const legacy = deps.writeCredentials;
+  if (!legacy) return writeRotatedCredentials;
+  const read = deps.readCredentials ?? readIsolatedCredentials;
+  return async (accountUuid, next, opts) => {
+    const onDisk = await read(accountUuid);
+    if (onDisk && opts.isLateWriter?.(onDisk)) {
+      return { kind: "late-writer", onDisk };
+    }
+    try {
+      await legacy(accountUuid, next);
+      return { kind: "written", oauth: next };
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      return { kind: "failed", error, attempts: 1 };
+    }
+  };
+}
+
+/**
+ * The locked body of {@link rotateIsolatedCredentials}. Ruling R3M: it records
+ * the held pair's fate in `heldReport` the moment that pair's own repair
+ * decides it, and a pair to hold in its place, so a later throw keeps both.
+ */
+async function rotateLocked(
+  deps: IsolatedRotationDeps,
+  heldReport: HeldPairReport
 ): Promise<IsolatedRotationOutcome> {
   const uuid = deps.accountUuid;
   const read = deps.readCredentials ?? readIsolatedCredentials;
-  const write =
-    deps.writeCredentials ??
-    ((accountUuid: string, oauth: IsolatedClaudeAiOauth) =>
-      writeIsolatedCredentials(accountUuid, oauth, {
-        writer: "rotation",
-        nativeLockBudgets: deps.nativeLockBudgets,
-      }));
+  const readPending = deps.readPending ?? readPendingWriteBack;
+
+  // Issue #5058 (R5, R11): a parked pair is written back before anything here
+  // can present a refresh token, and before the not-found return below (a file
+  // native cleared reads as null).
+  // Ruling R4M (RV1): the held pair is read now, under the locks; it stays
+  // held until its own repair says otherwise.
+  const heldPair = deps.heldNow ? deps.heldNow() : deps.held;
+  if (heldPair) heldReport.prior = { pair: heldPair, fate: "kept" };
+  const pending = await readPending(uuid);
+  // The review's delta D1: while the pending file cannot be read, nothing is
+  // written back, a pair held in memory neither. The file may name the on-disk
+  // token; a held pair written now could be consumed by native and then written
+  // back again later over a file native cleared.
+  const parked =
+    pending.kind === "entry"
+      ? pending.entry
+      : pending.kind === "unreadable"
+        ? undefined
+        : heldPair;
+  let latest = pending;
+  if (parked) {
+    const repair = await repairPendingLocked(
+      deps,
+      parked,
+      pending.kind === "entry"
+    );
+    if (heldPair && parked === heldPair) {
+      heldReport.prior = heldFateOf(heldPair, repair);
+    }
+    const after = await readPending(uuid);
+    latest = after;
+    // A pending entry, or a held pair its repair kept or never touched.
+    const still =
+      after.kind === "entry"
+        ? after.entry
+        : heldReport.prior?.fate === "kept"
+          ? heldReport.prior.pair
+          : undefined;
+    const onDiskAfter = await read(uuid);
+    if (
+      still &&
+      onDiskAfter &&
+      refreshTokenFingerprint(onDiskAfter.refreshToken) ===
+        still.fromFingerprint
+    ) {
+      // The file still holds the consumed token: presenting it would be
+      // rejected and flag the account (the review's HIGH finding F1).
+      const detail = `pending write-back not yet repaired (${repair.result})`;
+      logger.warn(
+        `[TOKEN_REFRESH] isolated rotation for ${uuid} → unsaved: ${detail}; no OAuth call (#5058)`
+      );
+      return { status: "unsaved", detail };
+    }
+  }
+  // The review's F1: a pending file that cannot be read may name the on-disk
+  // token as consumed. It blocks until it can be read; the daemon pass reports it.
+  if (latest.kind === "unreadable") {
+    const detail = `pending write-back unreadable (${latest.detail})`;
+    logger.warn(
+      `[TOKEN_REFRESH] isolated rotation for ${uuid} → unsaved: ${detail}; no OAuth call (#5058)`
+    );
+    return { status: "unsaved", detail };
+  }
 
   const onDisk = await read(uuid);
   const decision = decideRotation(
@@ -874,7 +1180,9 @@ async function rotateLocked(
   try {
     rotated = await deps.refreshFn(presented);
   } catch (err) {
-    if (!deps.isPermanentError(err)) throw err;
+    if (!deps.isPermanentError(err)) {
+      throw new RotationStepError(`OAuth refresh: ${errorText(err)}`);
+    }
     const detail = err instanceof Error ? err.message : String(err);
     const onDiskNow = await read(uuid);
     if (!rejectedTokenStillOnDisk(presented, onDiskNow)) {
@@ -889,8 +1197,10 @@ async function rotateLocked(
     const fingerprint = refreshTokenFingerprint(presented);
     // #6801: first flag wins — the death time is evaluated against the record
     // read under the store lock.
-    await deps.mergeStore(current =>
-      withUnrefreshableFlag(current, { fingerprint }, deps.now())
+    await rotationStep(`store flag write (rejected: ${detail})`, () =>
+      deps.mergeStore(current =>
+        withUnrefreshableFlag(current, { fingerprint }, deps.now())
+      )
     );
     logger.warn(
       `[TOKEN_REFRESH] isolated rotation for ${uuid} permanently rejected (${detail}); marked unrefreshable (failed token ${fingerprint.slice(0, 8)})`
@@ -902,34 +1212,101 @@ async function rotateLocked(
     };
   }
 
-  // Re-read before writing: a late writer's fresh head must not be lost.
-  const onDiskNow = await read(uuid);
-  if (
-    onDiskNow &&
-    lateWriterWins(presented, onDiskNow, deps.now(), deps.expiryBufferMs)
-  ) {
-    if (await deps.sharesHostChain(onDiskNow.refreshToken)) {
+  // Issue #5058 (R3): the server has consumed `presented`; park the new pair at
+  // once. The parked object is the exact object to write: the locked read's
+  // fields (scopes, subscriptionType, rateLimitTier, native's own) with the new
+  // pair and the deadline by Claude Code's refresh rule, never `loginEnded`.
+  deps.onPostOAuthWrite?.("begin");
+  try {
+    const { loginEnded: _ended, ...kept } = onDisk;
+    const entry: PendingWriteBackEntry = {
+      version: 1,
+      accountUuid: uuid,
+      fromFingerprint: refreshTokenFingerprint(presented),
+      toFingerprint: refreshTokenFingerprint(rotated.refreshToken),
+      writtenAt: (deps.writeClock ?? Date.now)(),
+      claudeAiOauth: withRefreshDeadline(
+        {
+          ...kept,
+          accessToken: rotated.accessToken,
+          refreshToken: rotated.refreshToken,
+          expiresAt: rotated.expiresAt,
+        },
+        deps.now(),
+        rotated.refreshTokenExpiresIn
+      ),
+      refreshTokenExpiresIn: rotated.refreshTokenExpiresIn,
+      refreshTokenExpiresInTag: rotated.refreshTokenExpiresInTag,
+    };
+    let held: HeldPair | undefined;
+    try {
+      await (deps.writePending ?? writePendingWriteBack)(uuid, entry);
+    } catch (err) {
+      held = entry;
+      logger.warn(
+        `[TOKEN_REFRESH] isolated rotation for ${uuid}: could not park the new pair (${errorText(err)}); holding it in memory (#5058)`
+      );
+    }
+    const outcome = await writeAfterOAuth(
+      deps,
+      presented,
+      rotated,
+      entry,
+      held
+    );
+    // Ruling R3M: a pair that is neither written nor parked is held instead.
+    if (outcome.status === "unsaved" && held) heldReport.next = held;
+    return outcome;
+  } finally {
+    deps.onPostOAuthWrite?.("end");
+  }
+}
+
+/**
+ * Issue #5058 (R1, R2, R4, R9): the credentials write after a successful OAuth
+ * call, the late-writer decision made under native's storage-write lock, and
+ * what each result does with the pending write-back file.
+ */
+async function writeAfterOAuth(
+  deps: IsolatedRotationDeps,
+  presented: string,
+  rotated: RotatedPair,
+  entry: PendingWriteBackEntry,
+  held: HeldPair | undefined
+): Promise<IsolatedRotationOutcome> {
+  const uuid = deps.accountUuid;
+  const result = await rotationWriter(deps)(uuid, entry.claudeAiOauth, {
+    ...writeOptsFor(deps),
+    writer: "rotation",
+    isLateWriter: onDisk =>
+      lateWriterWins(presented, onDisk, deps.now(), deps.expiryBufferMs),
+  });
+  if (result.kind === "late-writer") {
+    if (await deps.sharesHostChain(result.onDisk.refreshToken)) {
       // Issue #6800 (Task 1b): the late writer put the ~/.claude chain in the
       // file. Never adopt it. The pair just rotated is this account's own,
       // independent chain, so keep it in the store (the file is left for the
       // detector to move aside; the next spawn re-seeds it from the store).
-      await deps.mergeStore(current =>
-        withRefreshDeadline(
-          withIsolatedLineage(
-            {
-              ...withoutFailedTokenFingerprint(current),
-              accessToken: rotated.accessToken,
-              refreshToken: rotated.refreshToken,
-              expiresAt: rotated.expiresAt,
-              lastRefreshedAt: deps.now(),
-              unrefreshable: false,
-            },
-            rotated.expiresAt
-          ),
-          deps.now(),
-          rotated.refreshTokenExpiresIn
-        )
-      );
+      // #5058 (R13): the pending file goes only once that merge applied.
+      let failure: string | undefined;
+      try {
+        const wrote = await deps.mergeStore(current =>
+          rotatedPairMerge(
+            current,
+            rotated,
+            deps.now(),
+            rotated.refreshTokenExpiresIn
+          )
+        );
+        if (wrote === false) failure = "the store merge wrote no record";
+      } catch (err) {
+        failure = errorText(err);
+      }
+      if (failure !== undefined) {
+        // The review's F2: the pair is in neither the file nor the store.
+        return unsavedBesideHostChain(deps, entry, held, failure);
+      }
+      await deletePendingWriteBack(uuid);
       logRotationValue(uuid, rotated.refreshTokenExpiresInTag, deps.now());
       logger.warn(
         `[TOKEN_REFRESH] isolated rotation for ${uuid}: a late writer put the ~/.claude login chain in the file (#6800); kept the rotated pair in the store only`
@@ -939,50 +1316,127 @@ async function rotateLocked(
         detail: "a late writer put the ~/.claude login chain in the file",
       };
     }
-    return await adoptOnDisk(deps, onDiskNow);
+    const adopted = await adoptOnDisk(deps, result.onDisk);
+    await deletePendingWriteBack(uuid);
+    return adopted;
   }
-  // Write the rotated pair back FIRST (the source of truth native re-reads);
-  // preserve subscriptionType / rateLimitTier / scopes.
-  // Issue #6161 (R5): the folder's deadline follows Claude Code's refresh rule
-  // over the file's own value; it never moves later.
-  await write(
+  if (result.kind === "written") {
+    await deletePendingWriteBack(uuid);
+    // Mirror into the store and clear the flag (this token demonstrably
+    // works). #5058 (R9): the file holds the pair, so a failure here is a
+    // warning; the daemon mirror catches the store up.
+    try {
+      const wrote = await rotationStep("store mirror", () =>
+        deps.mergeStore(current =>
+          rotatedPairMerge(
+            current,
+            rotated,
+            deps.now(),
+            rotated.refreshTokenExpiresIn
+          )
+        )
+      );
+      if (wrote === false) {
+        logger.warn(
+          `[TOKEN_REFRESH] isolated rotation for ${uuid}: the credentials file holds the new pair, but the store merge wrote no record; the mirror catches the store up (#5058)`
+        );
+      }
+    } catch (err) {
+      logger.warn(
+        `[TOKEN_REFRESH] isolated rotation for ${uuid}: the credentials file holds the new pair, but ${errorText(err)}; the mirror catches the store up (#5058)`
+      );
+    }
+    logRotationValue(uuid, rotated.refreshTokenExpiresInTag, deps.now());
+    // Byte-stable: this line means a real OAuth rotation that is on disk — the
+    // #4423 soak attributes every one of them.
+    logger.info(
+      `[TOKEN_REFRESH] forceRefreshIsolated: rotated isolated token for ${uuid}`
+    );
+    return { status: "success", accessToken: rotated.accessToken };
+  }
+  const error =
+    result.kind === "failed" ? result.error : new Error(result.reason);
+  return await unsavedAfterOAuth(deps, entry, held, error);
+}
+
+/**
+ * Issue #5058 (review F2): a late writer put the ~/.claude chain in the file and
+ * the store merge of the rotated pair failed, so the pair is only parked (or
+ * held). Keep it, log at error with fingerprints only, report it, and return
+ * `unsaved`; the caller holds a held pair (ruling R3M), so it is never dropped
+ * silently.
+ */
+function unsavedBesideHostChain(
+  deps: IsolatedRotationDeps,
+  entry: PendingWriteBackEntry,
+  held: HeldPair | undefined,
+  failure: string
+): IsolatedRotationOutcome {
+  const uuid = deps.accountUuid;
+  const to8 = entry.toFingerprint.slice(0, 8);
+  const where = held ? "this process's memory" : "the pending file";
+  const message = `[TOKEN_REFRESH] isolated rotation for ${uuid} → unsaved: a late writer put the ~/.claude login chain in the file (#6800) and the store merge failed (${failure}); new pair refresh=${to8} kept in ${where} (#5058)`;
+  logger.error(message);
+  logger.reportError({
+    message,
+    category: "accounts",
+    severity: "error",
+    context: JSON.stringify({ accountUuid: uuid, to: to8, where }),
+  });
+  return { status: "unsaved", detail: `store mirror: ${failure}` };
+}
+
+/**
+ * Issue #5058 (R4): the write never landed. Keep the pending file, copy the
+ * pair into this instance's store (best effort, no lineage advance, only over
+ * the consumed token: RR1), log at error with fingerprints only, report it, and
+ * return `unsaved`.
+ */
+async function unsavedAfterOAuth(
+  deps: IsolatedRotationDeps,
+  entry: PendingWriteBackEntry,
+  held: HeldPair | undefined,
+  error: Error
+): Promise<IsolatedRotationOutcome> {
+  const uuid = deps.accountUuid;
+  let inStore = false;
+  try {
+    inStore =
+      (await rotationStep("store fallback", () =>
+        mergeParkedPair(deps.mergeStore, parkedPairOf(entry), deps.now(), {
+          lineage: false,
+        })
+      )) === "applied";
+  } catch (err) {
+    logger.warn(
+      `[TOKEN_REFRESH] isolated rotation for ${uuid}: ${errorText(err)} (#5058)`
+    );
+  }
+  logRotationValue(
     uuid,
-    withRefreshDeadline(
-      {
-        ...(onDiskNow ?? onDisk),
-        accessToken: rotated.accessToken,
-        refreshToken: rotated.refreshToken,
-        expiresAt: rotated.expiresAt,
-      },
-      deps.now(),
-      rotated.refreshTokenExpiresIn
-    )
+    entry.refreshTokenExpiresInTag ?? "absent",
+    deps.now()
   );
-  // Mirror into the store and clear the flag (this token demonstrably works).
-  await deps.mergeStore(current =>
-    withRefreshDeadline(
-      withIsolatedLineage(
-        {
-          ...withoutFailedTokenFingerprint(current),
-          accessToken: rotated.accessToken,
-          refreshToken: rotated.refreshToken,
-          expiresAt: rotated.expiresAt,
-          lastRefreshedAt: deps.now(),
-          unrefreshable: false,
-        },
-        rotated.expiresAt
-      ),
-      deps.now(),
-      rotated.refreshTokenExpiresIn
-    )
-  );
-  logRotationValue(uuid, rotated.refreshTokenExpiresInTag, deps.now());
-  // Byte-stable: this line means a real OAuth rotation — the #4423 soak
-  // attributes every one of them.
-  logger.info(
-    `[TOKEN_REFRESH] forceRefreshIsolated: rotated isolated token for ${uuid}`
-  );
-  return { status: "success", accessToken: rotated.accessToken };
+  const from8 = entry.fromFingerprint.slice(0, 8);
+  const to8 = entry.toFingerprint.slice(0, 8);
+  const where = [held ? "this process's memory" : "the pending file"]
+    .concat(inStore ? ["the store"] : [])
+    .join(" and ");
+  // The review's F7: a pair held in memory dies with this process (a session
+  // wrapper's service ends with its call), so only a parked pair is promised
+  // to the next pass.
+  const next = held
+    ? "lost if this process ends before a write lands"
+    : "next pass writes it back";
+  const message = `[TOKEN_REFRESH] isolated rotation for ${uuid} → unsaved: the credentials write failed after OAuth consumed refresh=${from8}; new pair refresh=${to8} kept in ${where}; ${next} (#5058)`;
+  logger.error(message);
+  logger.reportError({
+    message,
+    category: "accounts",
+    severity: "error",
+    context: JSON.stringify({ accountUuid: uuid, from: from8, to: to8, where }),
+  });
+  return { status: "unsaved", detail: `credentials write: ${error.message}` };
 }
 
 /**
@@ -995,7 +1449,9 @@ async function adoptOnDisk(
   deps: IsolatedRotationDeps,
   onDisk: IsolatedClaudeAiOauth
 ): Promise<IsolatedRotationOutcome> {
-  await deps.mergeStore(current => adoptPairIntoStore(current, onDisk));
+  await rotationStep("store adopt", () =>
+    deps.mergeStore(current => adoptPairIntoStore(current, onDisk))
+  );
   logger.info(
     `[TOKEN_REFRESH] forceRefreshIsolated: adopted the on-disk credentials for ${deps.accountUuid} — another writer already rotated (no OAuth call)`
   );

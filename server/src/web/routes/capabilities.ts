@@ -14,7 +14,11 @@ import type { ErrorLogger } from "../../logging/errorLogger";
 import { proxyTransportFailure } from "./routeErrorHelper";
 import { createRateLimiter } from "../middleware/rateLimit";
 import { cataloged } from "../../capabilities/cataloged";
-import { auditInvoke, runCapabilityInvoke } from "./capabilityPolicy";
+import {
+  auditInvoke,
+  runCapabilityInvoke,
+  scrubCapabilityReply,
+} from "./capabilityPolicy";
 import {
   clampWaitTimeout,
   isWaitState,
@@ -296,7 +300,29 @@ export function createCapabilitiesRoutes(
             // empty or unparseable error body keeps SESSION_NOT_FOUND.
             const relayed = ((await readProxyJson(resp)) ??
               SESSION_NOT_FOUND) as Record<string, unknown>;
-            return c.json(relayed, resp.status as ContentfulStatusCode);
+            // #5545: nodes upgrade at different times, so an older peer can
+            // answer mcp-status with raw server URLs. A successful reply's
+            // `data` passes the same scrubber as the local path; every other
+            // method (and every other envelope byte) is relayed verbatim.
+            // #7011 F4: a 2xx that is not an object, or has no `data` key, is
+            // scrubbed as unreadable too, so mcp-status answers the handler's
+            // fixed refusal in a fresh envelope (a spread would keep a raw
+            // top-level key); a method with no reply scrubber is unchanged.
+            const isEnvelope =
+              typeof relayed === "object" &&
+              relayed !== null &&
+              !Array.isArray(relayed);
+            const hasData = isEnvelope && "data" in relayed;
+            const scrubbed = resp.ok
+              ? scrubCapabilityReply(method, hasData ? relayed.data : undefined)
+              : undefined;
+            const out =
+              scrubbed === undefined || (hasData && scrubbed === relayed.data)
+                ? relayed
+                : hasData
+                  ? { ...relayed, data: scrubbed }
+                  : { ok: true, data: scrubbed };
+            return c.json(out, resp.status as ContentfulStatusCode);
           } catch (error) {
             // #5375/#5404: a transport failure is a 502 the remote-session
             // availability guard labels — never the 404 session_not_found it

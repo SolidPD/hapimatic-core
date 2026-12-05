@@ -40,7 +40,11 @@ import { getProjectPath } from "@/claude/utils/path";
 import { buildSystemPrompt } from "@/claude/utils/systemPrompt";
 import { getDefaultClaudeCodePath } from "@/claude/sdk/utils";
 import { MAX_RETRY_BUDGET } from "@/claude/claudeTmuxRemoteLauncher";
-import { buildTmuxEnvFileCommand } from "@/claude/launcherShared";
+import {
+  buildTmuxEnvFileCommand,
+  UNKNOWN_MODEL_WINDOW_BACKSTOP_ENV,
+  UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV,
+} from "@/claude/launcherShared";
 import { buildPaneEnvFilter } from "@/tmux/TmuxManager";
 import {
   buildSessionScopeSnippet,
@@ -405,6 +409,34 @@ export function buildPermissionNarrowingEnv(
   return {
     HAPI_PERMISSION_NARROWING_HOLDS: env.HAPI_PERMISSION_NARROWING_HOLDS ?? "1",
   };
+}
+
+/**
+ * Issue #6547 (R4): forward the unknown-model window switch, and the operator's
+ * own value of the Claude variable, into the tmux-persisted worker, which
+ * inherits the tmux server's frozen environment, not the daemon's (#1575). The
+ * switch ({@link UNKNOWN_MODEL_WINDOW_BACKSTOP_ENV}) ALWAYS carries a value, `"1"`
+ * when the daemon has none, for the reason {@link buildPermissionNarrowingEnv}
+ * gives (finding S-5): a `=0` frozen in the tmux server would otherwise outlive
+ * the operator's removal of the line. The Claude variable
+ * ({@link UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV}) is forwarded verbatim, the empty
+ * string included, only when the daemon's own environment holds it; the pane's
+ * `unset` (the `extraUnsetNames` of the env-file call) removes a copy frozen in
+ * the tmux server, so the wrapper never treats that copy as an operator value.
+ * The switch also reaches the Claude child env as an ordinary `HAPI_*` key, like
+ * `HAPI_PERMISSION_NARROWING_HOLDS`; the wrapper's builders own the parse
+ * (`unknownModelWindowBackstopOn`).
+ */
+export function buildUnknownModelWindowEnv(
+  env: NodeJS.ProcessEnv = process.env
+): Record<string, string> {
+  const out: Record<string, string> = {
+    [UNKNOWN_MODEL_WINDOW_BACKSTOP_ENV]:
+      env[UNKNOWN_MODEL_WINDOW_BACKSTOP_ENV] ?? "1",
+  };
+  const value = env[UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV];
+  if (value !== undefined) out[UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV] = value;
+  return out;
 }
 
 /**
@@ -1302,6 +1334,11 @@ export async function spawnSessionInTmux(
     // over the tmux server's frozen one.
     Object.assign(envVars, buildPermissionNarrowingEnv());
 
+    // Issue #6547 (R4): the unknown-model window switch, ALWAYS with a value, and
+    // the daemon's own value of the Claude variable when it has one; after the
+    // extraEnv merge for the same reason as the narrowing switch above.
+    Object.assign(envVars, buildUnknownModelWindowEnv());
+
     // #1734 (OmniBox Phase 0a — in-path security fix, UNGATED): deliver the
     // spawn env — including CLI_API_TOKEN and CLAUDE_CODE_OAUTH_TOKEN —
     // OUT-OF-BAND via a 0600 env file that the launch shell sources + `rm -f`s
@@ -1364,6 +1401,10 @@ export async function spawnSessionInTmux(
       cwd: directory,
       spawnCommand,
       envFilePath,
+      // Issue #6547 (R4): the unset runs before the env file is sourced, so a copy
+      // of the Claude variable frozen in the tmux server never reaches the wrapper;
+      // the daemon's own value, when it has one, is re-exported by the env file.
+      extraUnsetNames: [UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV],
     });
     // `flag: "wx"` (O_EXCL) refuses to follow a pre-existing symlink — a
     // symlink-redirect attack fails closed; `0o600` is owner read/write only.

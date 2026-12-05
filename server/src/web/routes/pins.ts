@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { deriveCallerOrigin, readRequestFacts } from "../../sync/callerOrigin";
-import { Hono, type Context } from "hono";
+import { Hono, type Context, type MiddlewareHandler } from "hono";
 import {
   defineCapability,
   describePinIssues,
+  PIN_DEADLINE_WORDS_GUARD_OFF_WRITER,
+  PIN_DEADLINE_WORDS_GUARD_WRITER,
+  PIN_DEADLINE_WRITER_PARAM,
   PinGetResponseSchema,
   PinListQuerySchema,
   PinListResponseSchema,
@@ -15,6 +18,8 @@ import {
   PIN_SUBMISSION_REQUEST_MAX_BYTES,
   PinSubmissionRequestSchema,
   PinSubmissionResponseSchema,
+  PINS_CLIENT_OUTDATED_CODE,
+  PINS_CLIENT_OUTDATED_TEXT,
   type PinSubmissionRequest,
 } from "@hapi/protocol";
 
@@ -27,6 +32,7 @@ import { hubNoteMax } from "../../sync/pinById";
 import {
   browserOrHostTimeZone,
   submitPinAnswers,
+  type PinSubmissionOutcome,
 } from "../../sync/pinSubmission";
 import { isPromptPinLive, withRequestLive } from "../../sync/pinPromptMirror";
 import type { Session, SyncEngine } from "../../sync/syncEngine";
@@ -55,6 +61,9 @@ import {
   refuseSelfPinAction,
   withPinErrors,
 } from "./pinRouteHelpers";
+
+/** What a proxied pin request answers. */
+type ProxyResult = Awaited<ReturnType<SessionService["proxyPinRequest"]>>;
 
 /**
  * The Submit request's fields a peer may predate, each added as its own
@@ -162,6 +171,56 @@ function refusedFieldsBody(fields: readonly PeerRefusal[]): {
 }
 
 /**
+ * #6994 (R13, ER1, SR4): a Submit with no `pinsClient` comes from a copy of the
+ * app that predates the unsent-words hold, which can send a bare pick while
+ * words typed on the pin stay unsent (the 2026-11-27 incident). It is asked
+ * about first, stripped and as a dry run, through the path it would take:
+ * - its id was delivered: null, so it goes on as today, a replay that delivers
+ *   nothing new and records what is not yet on record;
+ * - a 5xx or a transport fault: passed through as it is, because nothing then
+ *   says whether the id was delivered;
+ * - anything else (undelivered, a refusal, a peer without the route, a peer's
+ *   field refusal, a missing session): 426 `pins_client_outdated` with the
+ *   reload line. Never 401, 429, 501 or a 5xx, which the old dialog reads as a
+ *   lost login, a retry, "Send as a message" (a bare pick by another route), or
+ *   an unknown outcome; v1.5.0 shows any other refusal's text as it is.
+ */
+async function refuseOutdatedCopy(
+  c: Context<WebAppEnv>,
+  request: PinSubmissionRequest,
+  path:
+    | { local: (probe: PinSubmissionRequest) => Promise<PinSubmissionOutcome> }
+    | { remote: (probe: PinSubmissionRequest) => Promise<ProxyResult> }
+): Promise<Response | null> {
+  const probe = { ...request, dryRun: true };
+  if ("local" in path) {
+    const outcome = await path.local(probe);
+    if (outcome.ok && outcome.response.delivered) return null;
+  } else {
+    const result = await path.remote(probe);
+    if (result.type === "success" && result.data.delivered === true) {
+      return null;
+    }
+    if (result.type === "error" && result.status >= 500) {
+      return proxiedPinResponse(c, result, PinSubmissionResponseSchema);
+    }
+  }
+  return c.json(
+    { error: PINS_CLIENT_OUTDATED_TEXT, code: PINS_CLIENT_OUTDATED_CODE },
+    426
+  );
+}
+
+/**
+ * #6994 (PR-A2, step4-F1): the words guard's own counted deadline writes per
+ * session per minute. Sized at PR-A2 for 200 worded pin and tab pairs (50 pins
+ * in 4 tabs) at 3 offs a minute, where the shared 120 filled at about 60.
+ * Since PR-A3 (step4-F2) the guard's offs are uncounted, so this counts its
+ * restores, and offs from a page built before PR-A3.
+ */
+export const PIN_WORDS_GUARD_WRITE_LIMIT = 600;
+
+/**
  * Session-scoped pin routes for the web client (issue #6447, epic #6446).
  *
  * ## 🔴 Auth comes from the MOUNT POSITION
@@ -237,6 +296,27 @@ export function createPinsRoutes(
     limit: 20,
     keyFn: c => `${c.get("namespace")}:${c.req.param("id")}`,
   });
+  // #6994 (PR-A2, step4-F1): the words guard's restores have their own bucket,
+  // so its sweeps never refuse the operator's star, seen, dismiss, reopen or
+  // the deadline dialog's Save in the shared one. The query only chooses the
+  // bucket: a marked write is still counted and refused at its own limit, and
+  // no other route reads it.
+  const wordsGuardLimiter = createRateLimiter({
+    name: "pins-words-guard",
+    limit: PIN_WORDS_GUARD_WRITE_LIMIT,
+    keyFn: c => `${c.get("namespace")}:${c.req.param("id")}`,
+  });
+  // #6994 (PR-A3, step4-F2): the guard's off goes through uncounted, so no
+  // limit can keep a pick on beside the operator's typed words. The handler
+  // answers 400 to such a write whose body is not the off body, so this can
+  // only ever turn a pick off.
+  const deadlineLimiter: MiddlewareHandler<WebAppEnv> = (c, next) => {
+    const writer = c.req.query(PIN_DEADLINE_WRITER_PARAM);
+    if (writer === PIN_DEADLINE_WORDS_GUARD_OFF_WRITER) return next();
+    return writer === PIN_DEADLINE_WORDS_GUARD_WRITER
+      ? wordsGuardLimiter(c, next)
+      : writeLimiter(c, next);
+  };
   const getTimeZone =
     options.getTimeZone ??
     (async (browserZone?: string) => browserOrHostTimeZone(browserZone));
@@ -502,7 +582,7 @@ export function createPinsRoutes(
         domain: "session-introspection",
         surface: "rest",
         description:
-          "Move, stop, or restart the automatic pick on one of a session's open pins: an instant at least a minute and at most a year away, or off. Refuses an agent caller.",
+          "Move, stop, or restart the automatic pick on one of a session's open pins (one minute to a year away), or keep it off, also on a closed pin and the pins re-asking it. Refuses an agent caller.",
         whenToUse:
           "When the user changes or turns off a pin's automatic pick in the deadline dialog.",
         invocation: {
@@ -516,7 +596,7 @@ export function createPinsRoutes(
       })
     ),
     gate,
-    writeLimiter,
+    deadlineLimiter,
     c =>
       withPinErrors(c, errorLogger, "pins-deadline", async () => {
         const agent = refuseAgentPinDeadline(c);
@@ -526,6 +606,20 @@ export function createPinsRoutes(
         const body = PinDeadlineRequestSchema.safeParse(read.body);
         if (!body.success) {
           return c.json({ error: describePinIssues(body.error) }, 400);
+        }
+        // #6994 (PR-A3, step4-F2): the uncounted off marker carries only an off.
+        if (
+          c.req.query(PIN_DEADLINE_WRITER_PARAM) ===
+            PIN_DEADLINE_WORDS_GUARD_OFF_WRITER &&
+          !("off" in body.data)
+        ) {
+          return c.json(
+            {
+              error: "This write can only turn the automatic pick off",
+              code: "pin_deadline_off_only",
+            },
+            400
+          );
         }
         const range = pinDeadlineRangeError(body.data, clock());
         if (range) {
@@ -789,25 +883,50 @@ export function createPinsRoutes(
           readRequestFacts(name => c.req.header(name), c.get("userId")),
           { door: "pins-submit" }
         );
+        // #6994 (R13, ER1): the copy marker is the hub's alone. It is stripped
+        // before the session's node sees the request, because a peer's strict
+        // schema (an older one's included) refuses it.
+        const { pinsClient, ...request } = body.data;
+        const sessionId = c.req.param("id");
+        // #6715 (R3): the forwarded origin carries the hub's verdict and its
+        // node id; the owning node keeps them as `via`.
+        const forward = (
+          service: Pick<SessionService, "proxyPinRequest">,
+          r: PinSubmissionRequest
+        ) =>
+          service.proxyPinRequest(
+            sessionId,
+            "/pin-answers",
+            "POST",
+            c.get("namespace"),
+            { ...r, origin: { ...origin, ...forwarderNodeOf() } }
+          );
+        if (pinsClient === undefined) {
+          const outdated = await refuseOutdatedCopy(
+            c,
+            request,
+            target.kind === "local"
+              ? {
+                  local: async probe =>
+                    submitPinAnswers(target.engine, target.record, probe, {
+                      origin,
+                      timeZone: await getTimeZone(probe.timeZone),
+                    }),
+                }
+              : { remote: probe => forward(target.service, probe) }
+          );
+          if (outdated) return outdated;
+        }
         if (target.kind === "local") {
           return pinSubmissionResponse(
             c,
-            await submitPinAnswers(target.engine, target.record, body.data, {
+            await submitPinAnswers(target.engine, target.record, request, {
               origin,
-              timeZone: await getTimeZone(body.data.timeZone),
+              timeZone: await getTimeZone(request.timeZone),
             })
           );
         }
-        const sessionId = c.req.param("id");
-        const result = await target.service.proxyPinRequest(
-          sessionId,
-          "/pin-answers",
-          "POST",
-          c.get("namespace"),
-          // #6715 (R3): the forwarded origin carries the hub's verdict and its
-          // node id; the owning node keeps them as `via`.
-          { ...body.data, origin: { ...origin, ...forwarderNodeOf() } }
-        );
+        const result = await forward(target.service, request);
         // A peer running A to C serves pins but not this route, so "does not
         // support pins" would be false; nothing was sent.
         if (result.type === "error" && isPeerWithoutPins(result)) {

@@ -54,6 +54,8 @@
     "./riskTier": "./src/riskTier.ts",
     "./schemas": "./src/schemas.ts",
     "./feedbackSink": "./src/feedbackSink.ts",
+    "./siteRecord": "./src/siteRecord.ts",
+    "./attachmentPolicy": "./src/attachmentPolicy.ts",
     "./sentryScrub": "./src/sentryScrub.ts",
     "./sessionInfoText": "./src/sessionInfoText.ts",
     "./systemJobs": "./src/systemJobs.ts",

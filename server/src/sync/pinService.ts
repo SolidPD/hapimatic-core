@@ -4,6 +4,7 @@ import type {
   PinChange,
   PinClosure,
   PinContent,
+  PinDeadlineReAsk,
   PinNotSavedFile,
   PinStatus,
   SyncEvent,
@@ -208,6 +209,14 @@ export class PinService {
     let openPinCount = result.openPinCount;
     for (const pin of superseded) {
       openPinCount = this.publish(session, pin, "withdrawn");
+    }
+    // #6994 round 10 (P1): an update's carried off turned off the open pins
+    // re-asking it, down the whole chain; each it changed gets its frame, as an
+    // operator's off does (`setDeadline`), so every tab sees it.
+    for (const reAsk of outcome.reAsks ?? []) {
+      if (reAsk.changed) {
+        openPinCount = this.publish(session, reAsk.pin, "rescheduled");
+      }
     }
     // #6456 (R4): an agent's create or revise may link the session's open
     // Detected pins. A link closes nothing now; the follow service closes a
@@ -541,16 +550,56 @@ export class PinService {
 
   // ── Automatic picks (#6452) ───────────────────────────────────────────────
 
-  /** The operator moves, stops or restarts a pick. Publishes `rescheduled`. */
+  /**
+   * The operator moves, stops or restarts a pick. Publishes `rescheduled`. An
+   * off answer carries `replacedDeadlineAt` (#6994): the running time it turned
+   * off, or null when none was running, as on a closed pin (round 7, A1).
+   */
   setDeadline(
     session: PinSessionRef,
     key: string,
     request: { at: number } | { off: true },
     now?: number
-  ): PinWriteResult | { refused: PinDeadlineRefusal } | null {
+  ):
+    | (PinWriteResult & {
+        replacedDeadlineAt?: string | null;
+        reAsks?: PinDeadlineReAsk[];
+      })
+    | { refused: PinDeadlineRefusal }
+    | null {
     const outcome = this.store.setDeadline(session.id, key, request, now);
+    // #6994 round 10 (F1): an off for a gone key still turned off the pins it
+    // reached; each it changed gets its frame, and the route answers 404.
+    if (outcome && "gone" in outcome) {
+      for (const reAsk of outcome.reAsks) {
+        if (reAsk.changed) this.publish(session, reAsk.pin, "rescheduled");
+      }
+      return null;
+    }
     if (!outcome || "refused" in outcome) return outcome;
-    return this.settle(session, outcome, "rescheduled");
+    // #6994 round 7 (A1), round 8 (P-A): an off also turned off the open pins
+    // re-asking its pin; each it changed gets its frame, so every tab sees it.
+    for (const reAsk of outcome.reAsks ?? []) {
+      if (reAsk.changed) this.publish(session, reAsk.pin, "rescheduled");
+    }
+    const result = this.settle(session, outcome, "rescheduled");
+    if (!result || outcome.replacedAt === undefined) return result;
+    const iso = (at: number | null) =>
+      at === null ? null : new Date(at).toISOString();
+    return {
+      ...result,
+      replacedDeadlineAt: iso(outcome.replacedAt),
+      // W1: the words guard links each to the closed pin's words.
+      ...(outcome.reAsks
+        ? {
+            reAsks: outcome.reAsks.map(reAsk => ({
+              key: reAsk.pin.key,
+              revision: reAsk.pin.revision,
+              replacedDeadlineAt: iso(reAsk.replacedAt),
+            })),
+          }
+        : {}),
+    };
   }
 
   getDeadlineRow(sessionId: string, key: string): PinDeadlineRow | null {

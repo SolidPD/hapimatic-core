@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState, type ReactNode } from "react";
+import { useState, type CSSProperties, type ReactNode } from "react";
+import { StickyNote, X } from "lucide-react";
 import {
   PIN_DEADLINE_MAX_AHEAD_MS,
   PIN_DEADLINE_MIN_LEAD_MS,
   pinDeadlineAfterMs,
 } from "@hapi/protocol";
 import type { ApiClient } from "@/api/client";
+import { PinActionButton } from "@/components/pins/PinAnswerControls";
 import { useToast } from "@/components/Toast";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/Input";
@@ -20,9 +22,21 @@ import {
   pinDeadlineErrorMessage,
   useSetPinDeadline,
 } from "@/hooks/queries/usePins";
+import { ACTION_COLLAPSE_RANK } from "@/lib/pins/actionRowFit";
 import { formatCountdown, type AutomaticPickState } from "@/lib/pins/deadline";
 import type { PinViewModel } from "@/lib/pins/ledger";
+import {
+  clearWords,
+  moveUnsentToNote,
+  unsentWords,
+  useStagedPin,
+} from "@/lib/pins/staging";
 import { useMinuteNow } from "@/lib/pins/useMinuteNow";
+import {
+  mayRestorePick,
+  releaseHeldPick,
+  replacedPinWords,
+} from "@/lib/pins/wordsGuard";
 import { cn } from "@/lib/utils";
 import {
   formatZonedWhen,
@@ -61,6 +75,33 @@ export function deadlineRangeProblem(at: number, now: number): string | null {
 }
 
 type Draft = { off: boolean; at: number };
+
+const ICON: CSSProperties = { width: "12px", height: "12px" };
+
+/**
+ * #6994 (R14, RM1, H2r): why a pick cannot be turned on while the pin holds
+ * the operator's words, with a draft to add as a note, and without one.
+ */
+export const PICK_WORDS_KEEP_OFF_TEXT =
+  "The automatic pick stays off while this pin holds your words: add them as a note so your next Submit sends them, or clear them";
+export const PICK_WORDS_KEEP_OFF_SENT_TEXT =
+  "The automatic pick stays off while this pin holds your words: your next Submit sends them, or clear them";
+export const PICK_WORDS_SAVE_TOOLTIP =
+  "Your words on this pin keep the automatic pick off";
+export const PICK_WORDS_NOTE_TOOLTIP =
+  "Move the words not yet sent into this pin's note, so your next Submit sends them";
+export const PICK_WORDS_CLEAR_TOOLTIP =
+  "Forget every word typed on this pin, so its automatic pick can turn on";
+/**
+ * #6994 round 7 (W1; the Pins PM's words): the same refusal on a pin that
+ * re-asks one holding the operator's words, whose Clear forgets those words.
+ */
+export const PICK_WORDS_REPLACED_KEEP_OFF_TEXT =
+  "The automatic pick stays off while your words on the pin this one replaced remain";
+export const PICK_WORDS_REPLACED_SAVE_TOOLTIP =
+  "Your words on the pin this one replaced keep the automatic pick off";
+export const PICK_WORDS_REPLACED_CLEAR_TOOLTIP =
+  "Forget every word typed on the pin this one replaced, so this pin's automatic pick can turn on";
 
 export type PinDeadlineDialogProps = {
   open: boolean;
@@ -109,6 +150,16 @@ function DeadlineForm(props: PinDeadlineDialogProps) {
     props.sessionId
   );
   const { showToast } = useToast();
+  const { sessionId } = props;
+  const key = model.pin.key;
+  // #6994 (R14, RM1, H2r): a pick turned on, or moved, is a restore: refused
+  // while the pin holds the operator's words. Turning it off never is.
+  const drafts = unsentWords(useStagedPin(sessionId, key));
+  const wordsKeepOff = !draft.off && !mayRestorePick(sessionId, key);
+  // Round 7 (W1): words on the pin this one re-asks keep it off; the second
+  // read re-renders the dialog when that pin's words change (its Clear).
+  const replaced = wordsKeepOff ? replacedPinWords(sessionId, key) : undefined;
+  useStagedPin(sessionId, replaced ?? key);
 
   const target =
     state.label === state.option
@@ -124,6 +175,7 @@ function DeadlineForm(props: PinDeadlineDialogProps) {
 
   const save = async () => {
     if (isPending || !changed) return;
+    if (!draft.off && !mayRestorePick(sessionId, key)) return;
     if (!draft.off) {
       // Checked again at Save: the dialog may have stayed open a while.
       const problem = deadlineRangeProblem(draft.at, clock());
@@ -134,9 +186,11 @@ function DeadlineForm(props: PinDeadlineDialogProps) {
     }
     try {
       await setDeadline(
-        model.pin.key,
+        key,
         draft.off ? { off: true } : { at: new Date(draft.at).toISOString() }
       );
+      // The operator's own choice now rules: the guard restores no time of its own.
+      releaseHeldPick(sessionId, key);
       showToast(
         draft.off
           ? "Automatic pick off: the pin waits for you"
@@ -163,6 +217,50 @@ function DeadlineForm(props: PinDeadlineDialogProps) {
           in {formatCountdown(draft.at, now)}
         </p>
       )}
+      {wordsKeepOff && replaced !== undefined ? (
+        <div
+          role="status"
+          data-pick-words-keep-off="replaced"
+          className="mt-2 flex min-w-0 items-start gap-1.5"
+        >
+          <span className="min-w-0 flex-1 text-[length:var(--text-body-dense)] text-[var(--status-warn)]">
+            {PICK_WORDS_REPLACED_KEEP_OFF_TEXT}
+          </span>
+          <PinActionButton
+            rank={ACTION_COLLAPSE_RANK.clear}
+            content={PICK_WORDS_REPLACED_CLEAR_TOOLTIP}
+            onClick={() => clearWords(sessionId, replaced)}
+            icon={<X style={ICON} aria-hidden />}
+            label="Clear"
+          />
+        </div>
+      ) : wordsKeepOff ? (
+        <div
+          role="status"
+          data-pick-words-keep-off=""
+          className="mt-2 flex min-w-0 items-start gap-1.5"
+        >
+          <span className="min-w-0 flex-1 text-[length:var(--text-body-dense)] text-[var(--status-warn)]">
+            {drafts ? PICK_WORDS_KEEP_OFF_TEXT : PICK_WORDS_KEEP_OFF_SENT_TEXT}
+          </span>
+          {drafts ? (
+            <PinActionButton
+              rank={ACTION_COLLAPSE_RANK.note}
+              content={PICK_WORDS_NOTE_TOOLTIP}
+              onClick={() => moveUnsentToNote(sessionId, key)}
+              icon={<StickyNote style={ICON} aria-hidden />}
+              label="Add as note"
+            />
+          ) : null}
+          <PinActionButton
+            rank={ACTION_COLLAPSE_RANK.clear}
+            content={PICK_WORDS_CLEAR_TOOLTIP}
+            onClick={() => clearWords(sessionId, key)}
+            icon={<X style={ICON} aria-hidden />}
+            label="Clear"
+          />
+        </div>
+      ) : null}
 
       <Label>Move it by</Label>
       <div className="flex flex-wrap gap-1.5">
@@ -244,9 +342,17 @@ function DeadlineForm(props: PinDeadlineDialogProps) {
         <Button
           type="button"
           onClick={() => void save()}
-          disabled={!changed || isPending}
+          disabled={!changed || isPending || wordsKeepOff}
           tooltipOnDisabled
-          title={changed ? undefined : "Nothing has changed"}
+          title={
+            wordsKeepOff
+              ? replaced !== undefined
+                ? PICK_WORDS_REPLACED_SAVE_TOOLTIP
+                : PICK_WORDS_SAVE_TOOLTIP
+              : changed
+                ? undefined
+                : "Nothing has changed"
+          }
         >
           {isPending ? "Saving…" : "Save"}
         </Button>

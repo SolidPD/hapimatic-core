@@ -119,7 +119,9 @@ export function NotificationDetail({ row }: { row: StoredNotification }) {
     })),
   ];
   // #6161 (DEC-4): a sign-in-ending row offers the re-login it warns of, here
-  // as well as on the pop-up, which lasts 5 s.
+  // as well as on the pop-up, which lasts 5 s. #6162 (R7): so does a
+  // login-death row (`context.source: "sign-in-died"`), which has no session;
+  // a session's refusal row keeps its toast's "Log in" and gets no button here.
   const signInTarget = signInAgainTarget(row);
 
   return (

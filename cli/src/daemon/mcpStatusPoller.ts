@@ -14,7 +14,9 @@ import {
 import { processInstanceKind } from "@/utils/testInstanceProcess";
 import {
   parseMcpList,
+  parseMcpListCommands,
   classifyHostedServers,
+  fieldMcpServerStatuses,
   type McpStatusUpdate,
   type McpServerStatus,
 } from "@hapi/protocol";
@@ -240,7 +242,7 @@ function buildMcpStatus(
   disabledServers: string[];
   unparsedLineCount: number;
 } {
-  const { servers: parsed, unparsedLines } = parseMcpList(stdout);
+  const { servers: parsed, unparsedLineCount } = parseMcpList(stdout);
   let servers = classifyHostedServers(parsed);
 
   const { configPath, cachePath } = resolveMcpConfigPaths();
@@ -261,7 +263,13 @@ function buildMcpStatus(
   );
   pruneAuthNeedsCache(cachePath, connectedNames);
 
-  return { servers, disabledServers, unparsedLineCount: unparsedLines.length };
+  // #7011 R15: the field pass ends the pipeline, after the auth-cache override
+  // and the disabled filter, so `statusText` matches the final `status`.
+  return {
+    servers: fieldMcpServerStatuses(servers),
+    disabledServers,
+    unparsedLineCount,
+  };
 }
 
 /** The part of an instance-kind reading the poll needs; a daemon passes `ctx.instanceKind`. */
@@ -302,7 +310,20 @@ function logOffOnTestInstance(
  */
 export async function pollMcpStatus(
   cwd?: string,
-  opts: { instanceKind?: PollInstanceKind } = {}
+  opts: {
+    instanceKind?: PollInstanceKind;
+    /**
+     * #7011 R17 (DW-1): receives the raw stdio command list parsed from the
+     * same stdout (`parseMcpListCommands`), for the daemon's RAM sampler ONLY.
+     * It holds raw command lines, so it is never attached to the returned
+     * update, sent, stored or logged. Called once per completed poll (with
+     * `[]` when there are no servers), and on a partial (timed-out) poll only
+     * when it gave rows.
+     */
+    onCommands?: (
+      commands: ReadonlyArray<{ name: string; command: string }>
+    ) => void;
+  } = {}
 ): Promise<McpStatusUpdate | null> {
   const reading = opts.instanceKind ?? processInstanceKind();
   if (reading.kind === "test") {
@@ -333,6 +354,20 @@ export async function pollMcpStatus(
 
   const start = Date.now();
 
+  // A throw inside the execFile callback would leave this promise unresolved
+  // (and the daemon's poll flag stuck), so the callback runs guarded, and the
+  // log line carries no text from it.
+  const handOverCommands = (stdout: string): void => {
+    if (!opts.onCommands) return;
+    try {
+      opts.onCommands(parseMcpListCommands(stdout));
+    } catch {
+      logger.debug(
+        "[MCP STATUS] the RAM sampler's command callback threw; the poll goes on"
+      );
+    }
+  };
+
   return new Promise(resolve => {
     let resolved = false;
     const safeResolve = (value: McpStatusUpdate | null) => {
@@ -355,6 +390,7 @@ export async function pollMcpStatus(
             const { servers, disabledServers, unparsedLineCount } =
               buildMcpStatus(stdout, cwd);
             if (servers.length > 0) {
+              handOverCommands(stdout);
               logger.debug(
                 `[MCP STATUS] Poll timed out after ${elapsed}ms but got ${servers.length} servers (partial); ${unparsedLineCount} unparsed line(s)`
               );
@@ -374,6 +410,8 @@ export async function pollMcpStatus(
           safeResolve(null);
           return;
         }
+
+        handOverCommands(stdout);
 
         const { servers, disabledServers, unparsedLineCount } = buildMcpStatus(
           stdout,

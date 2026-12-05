@@ -52,7 +52,9 @@ export const queryKeys = {
   nodeMaxConcurrency: (nodeId: string) =>
     ["node-max-concurrency", nodeId] as const,
   // About page host-info + harness enumeration (issue #1983 B2 — consumer of
-  // B3's /api/about; static per server-process lifetime, staleTime Infinity)
+  // B3's /api/about). #6549: the server caches harness versions per binary
+  // identity; the browser keeps the snapshot 60 s, and a harness update or
+  // rollback invalidates it.
   about: ["about"] as const,
   // API Keys vault (issue #1955, epic #1954)
   apiKeys: ["api-keys"] as const,

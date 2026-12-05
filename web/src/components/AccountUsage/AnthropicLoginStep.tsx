@@ -1,17 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle } from "lucide-react";
+import {
+  type CSSProperties,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import { AlertTriangle, RotateCcw } from "lucide-react";
 import type { ApiClient } from "@/api/client";
 import { Button } from "@/components/ui/button";
+import { HoverTooltipButton } from "@/components/ui/tooltip";
 import {
+  reSignOfferFrom,
   useAccountLogin,
   useInVmAccountLogin,
+  type InVmSignedIn,
 } from "@/hooks/mutations/useAccountActions";
 import { errorReporter } from "@/lib/error-reporter";
+import { computeSignInEnding } from "@hapi/protocol";
 import {
   IN_VM_SIGN_IN_REQUIRED,
   type InVmLoginStartResponse,
   type InVmLoginCancelResponse,
+  type ReSignIdentityChange,
 } from "@/types/api";
 import type { LoginNode } from "./NodeLoginList";
 import {
@@ -43,6 +54,71 @@ export const NOT_AN_AUTHORIZATION_CODE_HINT =
   "click Authorize, then copy the long authorization code shown on the " +
   "platform.claude.com page and paste that here (the whole thing, including " +
   "the part after #).";
+
+/**
+ * #5354 (M-SIGNIN): an in-VM start answered with no sign-in page. The user gets
+ * this and Try again, never terminal steps.
+ */
+export const IN_VM_SIGN_IN_PAGE_UNAVAILABLE =
+  "The Claude sign-in page could not open on this VM.";
+
+/** #5354 (D3): the line a re-sign that landed as another identity shows. */
+function identityChangeLine(c: ReSignIdentityChange): string {
+  const twice = c.listedTwice ? ` ${c.to} is now listed twice on this VM.` : "";
+  return `This account now signs in as ${c.to} (was ${c.from}).${twice}`;
+}
+
+/**
+ * #5354 (PRB-A): how many of the name's first characters a cut address keeps.
+ * Measured at 393 px: 6 left two same-domain names that differ after their sixth
+ * character reading the same; 12 kept both kinds of pair apart.
+ */
+const RESIGN_NAME_MIN_CHARS = 12;
+
+/**
+ * #5354 (O1): "Sign in again to <email>" whose address names its account on a
+ * 393 px phone, where no hover tooltip shows the whole address. The local part
+ * gives way first; the domain never shrinks, so two accounts that differ only by
+ * domain never read the same. A shrinking domain, even at a far lower rate, took
+ * a sub-pixel share of the overflow and showed an ellipsis (measured in a browser,
+ * fix round FR1). The text stays the whole sentence.
+ * PRB-A: below sm an address that does not fit beside "Sign in again to" takes its own line, and a cut keeps the name's first RESIGN_NAME_MIN_CHARS characters and the domain the rest, replacing FR1's "only a domain wider than the whole row is cut"; from sm up the label stays on one line.
+ */
+function SignInAgainLabel(props: { email: string }) {
+  const at = props.email.lastIndexOf("@");
+  const local = at > 0 ? props.email.slice(0, at) : props.email;
+  const domain = at > 0 ? props.email.slice(at) : "";
+  // The domain's maximum is the line less the name's first characters (in `ch`),
+  // which is the name's floor: a long domain stops there and the name takes the
+  // rest. The name has no min-width, because one pads a name narrower than its
+  // floor and shows a gap before the @ (measured at 393 and 2560 px, PRB-A round 3).
+  const keep = Math.min(Array.from(local).length, RESIGN_NAME_MIN_CHARS);
+  return (
+    <span className="flex min-w-0 flex-wrap overflow-hidden whitespace-nowrap sm:flex-nowrap">
+      <span className="shrink-0 whitespace-pre">{"Sign in again to "}</span>
+      <span
+        className="flex min-w-0 max-w-full"
+        data-testid="resign-email"
+        style={{ "--resign-name-min": `${keep}ch` } as CSSProperties}
+      >
+        <span
+          className="min-w-0 shrink-[100] truncate"
+          data-testid="resign-email-local"
+        >
+          {local}
+        </span>
+        {domain && (
+          <span
+            className="max-w-[calc(100%_-_var(--resign-name-min))] shrink-0 truncate"
+            data-testid="resign-email-domain"
+          >
+            {domain}
+          </span>
+        )}
+      </span>
+    </span>
+  );
+}
 
 /** #6054 SINK-1: Done's failure line for a code exchange whose node the user
  *  left while it ran. The node change discarded the link, so no line asks for
@@ -83,8 +159,9 @@ function olderSiblingNames(value: unknown): string[] {
  * discards a started login (its PKCE state belongs to that node). On a tenant VM
  * (#4349) the UI host's start answers `in_vm_sign_in_required` and the step
  * switches to the in-VM sign-in: the same link and code paste, driven by the
- * unmodified binary on the VM (#6211), with its terminal `/login` always offered
- * and shown alone when no link could start.
+ * unmodified binary on the VM (#6211). #5354 (M-SIGNIN, Matt's requirement): the
+ * link is the only user path; when no link could start, the step shows a plain
+ * error with Try again, never terminal steps (those stay in operator runbooks).
  */
 export function useAnthropicLoginStep(
   api: ApiClient | null,
@@ -93,9 +170,11 @@ export function useAnthropicLoginStep(
     isOpen: boolean;
     /** Fired once per account the step adds (the in-VM sign-in included). */
     onAdded: () => void;
+    /** #5354 (R1, R9): a re-login link's account; the step offers its re-sign. */
+    reSignAccountUuid?: string;
   }
 ) {
-  const { node, isOpen, onAdded } = opts;
+  const { node, isOpen, onAdded, reSignAccountUuid } = opts;
   const nodeId = node && !node.isUiHost ? node.nodeId : undefined;
   const { start, complete, isStarting, isCompleting } = useAccountLogin(
     api,
@@ -116,16 +195,34 @@ export function useAnthropicLoginStep(
   const [error, setError] = useState<string | null>(null);
   const [hint, setHint] = useState<string | null>(null);
   const [inVm, setInVm] = useState<InVmLoginStartResponse | null>(null);
-  const [inVmChecking, setInVmChecking] = useState(false);
   // #6211: an in-VM start waits for the binary to print its link.
   const [inVmStarting, setInVmStarting] = useState(false);
-  // #6211: the user chose the terminal for an in-VM sign-in that also has a link.
-  const [inVmTerminal, setInVmTerminal] = useState(false);
   const [inVmSubmitting, setInVmSubmitting] = useState(false);
   // #6211: the exchange outlasted the server's wait; the poll reports its end.
   const [signingIn, setSigningIn] = useState(false);
+  // PR A close, SF1: the server's message for a landed re-sign this VM cannot finish yet.
+  const [savePending, setSavePending] = useState<string | null>(null);
+  // Review (1): the first-check effect reads the last check's save note here.
+  const savePendingRef = useRef<string | null>(null);
+  savePendingRef.current = savePending;
   // #6211 R20: this identity is already on the node, which is not a failure.
   const [alreadyConnected, setAlreadyConnected] = useState<string | null>(null);
+  // #5354 (R15): with `alreadyConnected`, the existing account whose sign-in needs
+  // renewing; the line then offers "Sign in again" for it.
+  const [reSignOffer, setReSignOffer] = useState<string | null>(null);
+  // #5354 (D3): a re-sign landed as another identity.
+  const [identityNote, setIdentityNote] = useState<string | null>(null);
+  // #5354 RF1 (f): a re-sign that finished here renewed this email; nothing was added.
+  const [renewed, setRenewed] = useState<string | null>(null);
+  // #5354 RF1 (g): the last re-sign started, kept after a refused or expired code
+  // ends it, so the main button renews that account again instead of starting an add.
+  const [retryReSign, setRetryReSign] = useState<{
+    accountUuid: string;
+    emailAddress?: string;
+  } | null>(null);
+  // #5354 RF1 (i): a start with no link waits for one check before it says the
+  // sign-in page could not open: a rejoined sign-in may have landed already.
+  const [inVmChecking, setInVmChecking] = useState<string | null>(null);
   const [saved, setSaved] = useState(0);
   // #6054 SINK-1: `saved` counts every add, for the footer's "N saved"; the
   // "Account added" line counts only adds on the node selected now, made since
@@ -145,6 +242,8 @@ export function useAnthropicLoginStep(
   const inVmRegisteredRef = useRef(false);
   const inVmStoppedRef = useRef(false);
   const countedInVmRef = useRef(new Set<string>());
+  // #5354 RF1 (f): login tokens of re-signs (renewals), with the account's email.
+  const reSignTokensRef = useRef(new Map<string, string | undefined>());
   const inVmInFlightRef = useRef(false);
   const inVmSubmittingRef = useRef(false);
   const onAddedRef = useRef(onAdded);
@@ -158,14 +257,24 @@ export function useAnthropicLoginStep(
     setCode("");
     setHint(null);
     setSigningIn(false);
+    setSavePending(null);
   }, []);
 
-  // #6211: a start's answer. A link means the paste view; none means the terminal
-  // view, which on a tenant is a degraded sign-in worth a row (kill switch, binary
-  // drift, an older server).
+  // #6211: a start's answer. A link means the paste view; none means the sign-in
+  // page could not open, a degraded sign-in worth a row (kill switch, binary
+  // drift, an older server). #5354 (M-SIGNIN): the step then shows a plain error
+  // with Try again, which cancels this sign-in and starts the same one again.
   const applyInVmStart = useCallback((res: InVmLoginStartResponse) => {
     setInVm(res);
-    setInVmTerminal(false);
+    if (res.reSignAccountUuid) {
+      reSignTokensRef.current.set(res.loginToken, res.emailAddress);
+      setRetryReSign({
+        accountUuid: res.reSignAccountUuid,
+        ...(res.emailAddress ? { emailAddress: res.emailAddress } : {}),
+      });
+    } else {
+      setRetryReSign(null);
+    }
     if (res.authorizeUrl) {
       setAuthorizeUrl(res.authorizeUrl);
       writePendingSignIn({
@@ -174,15 +283,14 @@ export function useAnthropicLoginStep(
         loginToken: res.loginToken,
         authorizeUrl: res.authorizeUrl,
         expiresAt: Date.now() + IN_VM_PENDING_TTL_MS,
+        ...(res.reSignAccountUuid
+          ? { reSignAccountUuid: res.reSignAccountUuid }
+          : {}),
       });
       return;
     }
     clearPendingSignIn();
-    errorReporter.report({
-      message: "In-VM sign-in started with no link; showing the terminal path",
-      category: "accounts",
-      severity: "warn",
-    });
+    setInVmChecking(res.loginToken);
   }, []);
 
   // #6211: the in-VM sign-in has ended, whichever call found out.
@@ -190,7 +298,6 @@ export function useAnthropicLoginStep(
     inVmStoppedRef.current = true;
     clearLink();
     setInVm(null);
-    setInVmTerminal(false);
     clearPendingSignIn();
   }, [clearLink]);
 
@@ -200,13 +307,24 @@ export function useAnthropicLoginStep(
   // #6054: the node picked now, read after an await to place a success line.
   const nodeKeyRef = useRef(nodeKey);
   nodeKeyRef.current = nodeKey;
+  // #5354 (R1, R9): the re-login link's account the step has already armed, once
+  // per link (the effect below the restore sets it).
+  const linkedReSignRef = useRef<string | null>(null);
   useEffect(() => {
     attemptRef.current += 1;
+    // Review (3), R-2: a node change clears the armed link, so coming back offers
+    // it again. Cleared here, in the effect declared first, so in the commit that
+    // picks the node the link's effect runs after it and keeps its mark.
+    linkedReSignRef.current = null;
     clearLink();
     setError(null);
     setInVm(null);
-    setInVmTerminal(false);
     setAlreadyConnected(null);
+    setReSignOffer(null);
+    setIdentityNote(null);
+    setRenewed(null);
+    setRetryReSign(null);
+    setInVmChecking(null);
     setSavedHere(0);
     setLeftNodeError(null);
     inVmRegisteredRef.current = false;
@@ -232,8 +350,13 @@ export function useAnthropicLoginStep(
     }
     const attempt = ++attemptRef.current;
     setInVmStarting(true);
+    // #5354: a re-sign resumes as the re-sign of that account, never as an add.
     inVmLoginRef.current
-      .start()
+      .start(
+        pending.reSignAccountUuid
+          ? { accountUuid: pending.reSignAccountUuid }
+          : {}
+      )
       .then(
         res => {
           if (attempt === attemptRef.current) applyInVmStart(res);
@@ -249,6 +372,23 @@ export function useAnthropicLoginStep(
     if (isOpen) return;
     attemptRef.current += 1;
   }, [isOpen]);
+
+  // #5354 (R1, R9, ER item 15): a re-login link that names a native account on the
+  // UI host makes the step its re-sign: titled for it, the main button renews it.
+  // Once per link; another account kind keeps the ordinary step.
+  useEffect(() => {
+    if (!isOpen || !isUiHost || !reSignAccountUuid || inVm) return;
+    if (linkedReSignRef.current === reSignAccountUuid) return;
+    const target = node?.accounts.find(
+      a => a.accountUuid === reSignAccountUuid && a.authKind === "native"
+    );
+    if (!target) return;
+    linkedReSignRef.current = reSignAccountUuid;
+    setRetryReSign({
+      accountUuid: target.accountUuid,
+      emailAddress: target.emailAddress,
+    });
+  }, [isOpen, isUiHost, reSignAccountUuid, node, inVm]);
 
   // The body unmounts when the modal closes, so the effect above does not see that.
   // A start still running must not then write the cancelled sign-in back (R9). The
@@ -266,115 +406,151 @@ export function useAnthropicLoginStep(
   const countInVmAccount = useCallback((token: string, here: boolean) => {
     if (countedInVmRef.current.has(token)) return;
     countedInVmRef.current.add(token);
+    // #5354 RF1 (f): a renewal adds no account; it refreshes the page and says so.
+    if (reSignTokensRef.current.has(token)) {
+      if (here) {
+        setRenewed(reSignTokensRef.current.get(token) ?? "this account");
+        setRetryReSign(null);
+      }
+      onAddedRef.current();
+      return;
+    }
     setSaved(s => s + 1);
     if (here) setSavedHere(s => s + 1);
     onAddedRef.current();
   }, []);
 
-  const begin = useCallback(async () => {
-    const attempt = ++attemptRef.current;
-    setError(null);
-    setAlreadyConnected(null);
-    setLeftNodeError(prev =>
-      prev && prev.nodeId === nodeKeyRef.current ? null : prev
-    );
-    clearLink();
-    clearPendingSignIn();
-    // #4349: Start over forgets the previous in-VM sign-in. Await the cancel: the
-    // server resumes an unfinished sign-in, so a start sent first would resume
-    // the one being cancelled. #6028: for the same reason a FAILED cancel must
-    // not fall through to a start — stop and say so, keeping the old sign-in.
-    if (inVm && !inVmRegisteredRef.current) {
-      // The server forgets this sign-in partway through the await, and a poll firing
-      // then would read that as the new sign-in having expired.
-      inVmStoppedRef.current = true;
-      const sentTo = nodeKeyRef.current;
-      let finished: InVmLoginCancelResponse | null;
-      try {
-        finished = await inVmLoginRef.current.cancel(inVm.loginToken);
-      } catch (err) {
-        if (attempt !== attemptRef.current) return;
-        inVmStoppedRef.current = false;
-        setError(
-          `The previous sign-in could not be cancelled, so a new one was not started (${errMessage(err, "unknown error")}). Try Start over again.`
-        );
-        return;
-      }
-      // #6211: that sign-in had already finished, so the server kept it rather than
-      // abandon it. There is nothing to start over; a discarded attempt still counts it.
-      if (finished?.account) {
-        countInVmAccount(inVm.loginToken, nodeKeyRef.current === sentTo);
-      }
-      if (attempt !== attemptRef.current) return;
-      if (finished?.account) {
-        inVmRegisteredRef.current = true;
-        endInVm();
-        return;
-      }
-      if (finished?.alreadyConnected) {
-        endInVm();
-        setAlreadyConnected(finished.alreadyConnected);
-        return;
-      }
-    }
-    if (attempt !== attemptRef.current) return;
-    setInVm(null);
-    inVmRegisteredRef.current = false;
-    inVmStoppedRef.current = false;
-    try {
-      const res = await start();
-      if (attempt !== attemptRef.current) return;
-      const older = olderSiblingNames(res.olderSiblingDaemons);
-      setLoginToken(res.loginToken);
-      setAuthorizeUrl(res.authorizeUrl);
-      setOlderSiblings(older);
-      // A remote node's login is not stored: the modal reopens on the UI host.
-      if (node?.isUiHost) {
-        writePendingSignIn({
-          provider: "anthropic",
-          flow: "oauth",
-          loginToken: res.loginToken,
-          authorizeUrl: res.authorizeUrl,
-          expiresAt: Date.now() + OAUTH_PENDING_TTL_MS,
-          ...(older.length > 0 ? { olderSiblingDaemons: older } : {}),
-        });
-      }
-    } catch (err) {
-      if (attempt !== attemptRef.current) return;
-      if (errCode(err) === IN_VM_SIGN_IN_REQUIRED) {
-        if (!node?.isUiHost) {
-          // The in-VM directory must be created on the node that owns the VM;
-          // the remote start was proxied before the local tenant check.
+  /** #5354: `reSignAccountUuid` signs that native account in again, in its own folder. */
+  const begin = useCallback(
+    async (opts: { reSignAccountUuid?: string } = {}) => {
+      const attempt = ++attemptRef.current;
+      setError(null);
+      setAlreadyConnected(null);
+      setReSignOffer(null);
+      setIdentityNote(null);
+      setRenewed(null);
+      setInVmChecking(null);
+      setLeftNodeError(prev =>
+        prev && prev.nodeId === nodeKeyRef.current ? null : prev
+      );
+      clearLink();
+      clearPendingSignIn();
+      // #4349: Start over forgets the previous in-VM sign-in. Await the cancel: the
+      // server resumes an unfinished sign-in, so a start sent first would resume
+      // the one being cancelled. #6028: for the same reason a FAILED cancel must
+      // not fall through to a start — stop and say so, keeping the old sign-in.
+      if (inVm && !inVmRegisteredRef.current) {
+        // The server forgets this sign-in partway through the await, and a poll firing
+        // then would read that as the new sign-in having expired.
+        inVmStoppedRef.current = true;
+        const sentTo = nodeKeyRef.current;
+        let finished: InVmLoginCancelResponse | null;
+        try {
+          finished = await inVmLoginRef.current.cancel(inVm.loginToken);
+        } catch (err) {
+          if (attempt !== attemptRef.current) return;
+          inVmStoppedRef.current = false;
+          // #5354 (M-SIGNIN): the Start over button left with the terminal view;
+          // the line names no control, because the button beside it (Try again,
+          // or Open a new sign-in link) already says what to do.
           setError(
-            `${nodeName} signs in inside its VM · open ${nodeName}'s own Hapimatic to add the account`
+            `The previous sign-in could not be cancelled, so a new one was not started (${errMessage(err, "unknown error")}).`
           );
           return;
         }
-        setInVmStarting(true);
-        try {
-          const res = await inVmLoginRef.current.start();
-          if (attempt !== attemptRef.current) return;
-          applyInVmStart(res);
-        } catch (inner) {
-          if (attempt !== attemptRef.current) return;
-          setError(errMessage(inner, "Failed to start sign-in."));
-        } finally {
-          setInVmStarting(false);
+        // #6211: that sign-in had already finished, so the server kept it rather than
+        // abandon it. There is nothing to start over; a discarded attempt still counts it.
+        if (finished?.account) {
+          countInVmAccount(inVm.loginToken, nodeKeyRef.current === sentTo);
         }
-        return;
+        if (attempt !== attemptRef.current) return;
+        if (finished?.account) {
+          inVmRegisteredRef.current = true;
+          // #5354 (D3): a re-sign that landed as another identity says so here too.
+          if (finished.identityChanged) {
+            setIdentityNote(identityChangeLine(finished.identityChanged));
+          }
+          endInVm();
+          return;
+        }
+        if (finished?.alreadyConnected) {
+          endInVm();
+          setAlreadyConnected(finished.alreadyConnected);
+          setReSignOffer(finished.reSignAccountUuid ?? null);
+          return;
+        }
       }
-      setError(errMessage(err, "Failed to start login."));
+      if (attempt !== attemptRef.current) return;
+      setInVm(null);
+      inVmRegisteredRef.current = false;
+      inVmStoppedRef.current = false;
+      try {
+        const res = await start();
+        if (attempt !== attemptRef.current) return;
+        const older = olderSiblingNames(res.olderSiblingDaemons);
+        setLoginToken(res.loginToken);
+        setAuthorizeUrl(res.authorizeUrl);
+        setOlderSiblings(older);
+        // A remote node's login is not stored: the modal reopens on the UI host.
+        if (node?.isUiHost) {
+          writePendingSignIn({
+            provider: "anthropic",
+            flow: "oauth",
+            loginToken: res.loginToken,
+            authorizeUrl: res.authorizeUrl,
+            expiresAt: Date.now() + OAUTH_PENDING_TTL_MS,
+            ...(older.length > 0 ? { olderSiblingDaemons: older } : {}),
+          });
+        }
+      } catch (err) {
+        if (attempt !== attemptRef.current) return;
+        if (errCode(err) === IN_VM_SIGN_IN_REQUIRED) {
+          if (!node?.isUiHost) {
+            // The in-VM directory must be created on the node that owns the VM;
+            // the remote start was proxied before the local tenant check.
+            setError(
+              `${nodeName} signs in inside its VM · open ${nodeName}'s own Hapimatic to add the account`
+            );
+            return;
+          }
+          setInVmStarting(true);
+          try {
+            const res = await inVmLoginRef.current.start(
+              opts.reSignAccountUuid
+                ? { accountUuid: opts.reSignAccountUuid }
+                : {}
+            );
+            if (attempt !== attemptRef.current) return;
+            applyInVmStart(res);
+          } catch (inner) {
+            if (attempt !== attemptRef.current) return;
+            setError(errMessage(inner, "Failed to start sign-in."));
+          } finally {
+            setInVmStarting(false);
+          }
+          return;
+        }
+        setError(errMessage(err, "Failed to start login."));
+      }
+    },
+    [
+      applyInVmStart,
+      clearLink,
+      countInVmAccount,
+      endInVm,
+      inVm,
+      node?.isUiHost,
+      nodeName,
+      start,
+    ]
+  );
+
+  /** #5354 (D3): the line a re-sign that landed as another identity shows. */
+  const noteIdentity = useCallback((done: InVmSignedIn) => {
+    if (done.identityChanged) {
+      setIdentityNote(identityChangeLine(done.identityChanged));
     }
-  }, [
-    applyInVmStart,
-    clearLink,
-    countInVmAccount,
-    endInVm,
-    inVm,
-    node?.isUiHost,
-    nodeName,
-    start,
-  ]);
+  }, []);
 
   // #4349: ask whether /login has finished in the VM. One check at a time
   // (TR1-e): the poll and the button must not overlap, or an `already_added`
@@ -395,9 +571,11 @@ export function useAnthropicLoginStep(
       const attempt = attemptRef.current;
       const sentTo = nodeKeyRef.current;
       inVmInFlightRef.current = true;
-      setInVmChecking(true);
       try {
-        const account = await inVmLoginRef.current.check(token);
+        const answer = await inVmLoginRef.current.check(token);
+        const stuck = answer && "savePending" in answer ? answer : null;
+        const done = answer && "savePending" in answer ? null : answer;
+        const account = done?.account ?? null;
         if (attempt !== attemptRef.current) {
           // #5467 S8: the answer belongs to a discarded attempt, so it must not
           // land on the new one — but an account it found WAS added, so count it
@@ -408,6 +586,15 @@ export function useAnthropicLoginStep(
           }
           return;
         }
+        // PR A close, SF1: a landed re-sign this VM cannot finish yet shows the server's
+        // message; a plain wait stays quiet.
+        if (!account) {
+          const note = stuck?.savePending ?? null;
+          // #5354 R-3: the first check's settle step reads the ref before the render
+          // that would set it, so the check sets it here too.
+          savePendingRef.current = note;
+          setSavePending(note);
+        }
         if (account && !inVmRegisteredRef.current) {
           inVmRegisteredRef.current = true;
           // A Done pressed before /login finished left "not finished" on screen.
@@ -415,6 +602,7 @@ export function useAnthropicLoginStep(
           clearLink();
           setInVm(null);
           clearPendingSignIn();
+          if (done) noteIdentity(done);
           countInVmAccount(token, true);
         }
       } catch (err) {
@@ -424,6 +612,7 @@ export function useAnthropicLoginStep(
         if (errCode(err) === "already_added") {
           endInVm();
           setAlreadyConnected(errMessage(err, "Already connected."));
+          setReSignOffer(reSignOfferFrom(err) ?? null);
         } else if (errCode(err) === "exchange_failed") {
           endInVm();
           // #6275 S12: show the server's own message, which names the cause when it can read one.
@@ -432,14 +621,15 @@ export function useAnthropicLoginStep(
           );
         } else if (!isTransientCheckError(err)) {
           inVmStoppedRef.current = true;
+          // #5354 RF1 (l): the save note belongs to a sign-in still running; this one ended.
+          setSavePending(null);
           setError(errMessage(err, "Sign-in failed."));
         }
       } finally {
         inVmInFlightRef.current = false;
-        setInVmChecking(false);
       }
     },
-    [clearLink, countInVmAccount, endInVm]
+    [clearLink, countInVmAccount, endInVm, noteIdentity]
   );
 
   useEffect(() => {
@@ -450,6 +640,35 @@ export function useAnthropicLoginStep(
     );
     return () => clearInterval(timer);
   }, [isOpen, inVm, checkInVm]);
+
+  // #5354 RF1 (i): a start with no link checks once first. A sign-in that already
+  // landed (a rejoin after a reload) finishes here; only one that did not shows
+  // the page error, and only then is the degraded start reported.
+  useEffect(() => {
+    const token = inVmChecking;
+    if (!token || inVm?.loginToken !== token) return;
+    let live = true;
+    void checkInVm(token).finally(() => {
+      // Still on this sign-in, not registered, not ended by its answer and not a
+      // landed sign-in waiting to be saved: the page really could not open.
+      if (
+        live &&
+        !inVmRegisteredRef.current &&
+        !inVmStoppedRef.current &&
+        !savePendingRef.current
+      ) {
+        errorReporter.report({
+          message: "In-VM sign-in started with no link; showing Try again",
+          category: "accounts",
+          severity: "warn",
+        });
+      }
+      setInVmChecking(cur => (cur === token ? null : cur));
+    });
+    return () => {
+      live = false;
+    };
+  }, [inVmChecking, inVm, checkInVm]);
 
   /**
    * #6211: pass a pasted code to the binary on the VM. The flow is one-shot, so
@@ -464,8 +683,10 @@ export function useAnthropicLoginStep(
       setError(null);
       setHint(null);
       setSigningIn(false);
+      setSavePending(null);
       try {
-        const account = await inVmLoginRef.current.submit(token, pasted);
+        const done = await inVmLoginRef.current.submit(token, pasted);
+        const account = done?.account ?? null;
         if (attempt !== attemptRef.current) {
           // The account WAS added, on a sign-in the user has since left.
           if (account) countInVmAccount(token, false);
@@ -478,6 +699,7 @@ export function useAnthropicLoginStep(
         // A poll that was already in flight may have registered it first.
         if (!inVmRegisteredRef.current) {
           inVmRegisteredRef.current = true;
+          if (done) noteIdentity(done);
           countInVmAccount(token, true);
         }
         clearLink();
@@ -496,6 +718,7 @@ export function useAnthropicLoginStep(
         if (c === "already_added") {
           endInVm();
           setAlreadyConnected(errMessage(err, "Already connected."));
+          setReSignOffer(reSignOfferFrom(err) ?? null);
           // Not a problem, but Done must not close over the line that says so.
           return 1;
         }
@@ -518,7 +741,7 @@ export function useAnthropicLoginStep(
         setInVmSubmitting(false);
       }
     },
-    [clearLink, countInVmAccount, endInVm]
+    [clearLink, countInVmAccount, endInVm, noteIdentity]
   );
 
   /**
@@ -529,8 +752,10 @@ export function useAnthropicLoginStep(
   const runDone = useCallback(async (): Promise<number> => {
     const trimmed = code.trim();
     if (inVm && !inVmRegisteredRef.current) {
-      if (!inVm.authorizeUrl || inVmTerminal) {
-        if (!error) setError("Claude sign-in not finished");
+      if (!inVm.authorizeUrl) {
+        // #5354 (M-SIGNIN): no sign-in page, so nothing to finish here; the step
+        // already shows this line with Try again.
+        if (!error) setError(IN_VM_SIGN_IN_PAGE_UNAVAILABLE);
         return 1;
       }
       if (!trimmed) {
@@ -624,7 +849,6 @@ export function useAnthropicLoginStep(
     complete,
     error,
     inVm,
-    inVmTerminal,
     loginToken,
     nodeName,
     submitInVmCode,
@@ -648,13 +872,19 @@ export function useAnthropicLoginStep(
     leftNodeError,
     problemCount,
     inVm,
-    inVmChecking,
-    /** #6211: this in-VM sign-in shows its link and code field, not the terminal steps. */
-    inVmPaste: Boolean(inVm?.authorizeUrl) && !inVmTerminal,
-    setInVmTerminal,
+    /** #6211: this in-VM sign-in shows its link and code field. #5354 (M-SIGNIN):
+     *  without a link it shows the plain error and Try again instead. */
+    inVmPaste: Boolean(inVm?.authorizeUrl),
+    /** #5354 RF1 (i): the first check of a start that brought no link is running. */
+    inVmChecking: inVmChecking !== null,
     signingIn,
+    savePending,
     alreadyConnected,
-    isStarting: isStarting || inVmStarting,
+    reSignOffer,
+    identityNote,
+    renewed,
+    retryReSign,
+    isStarting: isStarting || inVmStarting || inVmChecking !== null,
     isCompleting: isCompleting || inVmSubmitting,
     begin,
     checkInVm,
@@ -675,14 +905,45 @@ export function AnthropicStepView(props: {
   const { step, node, locked } = props;
   const canStart = Boolean(node && node.disabledReason === null);
   const nodeName = node?.nodeLabel ?? "this node";
+  // #5354: a running re-sign restarts as the re-sign of the same account, and
+  // (RF1 g) so does one a refused or expired code just ended: never an add.
+  // A running sign-in's own kind wins: a running add is never retitled (review 3).
+  const reSigning = step.inVm
+    ? step.inVm.reSignAccountUuid
+    : step.retryReSign?.accountUuid;
+  const restart = () =>
+    void step.begin(reSigning ? { reSignAccountUuid: reSigning } : {});
+  const reSignTitle = reSigning ? (
+    <p className="min-w-0 font-medium" data-testid="anthropic-resign-title">
+      <SignInAgainLabel
+        email={
+          step.inVm?.emailAddress ??
+          step.retryReSign?.emailAddress ??
+          "this account"
+        }
+      />
+    </p>
+  ) : null;
+  const now = Date.now();
+  // #5354 (R16): each native account on the UI host can be signed in again, in
+  // its own folder. Shown while no sign-in is running.
+  const reSignTargets =
+    node?.isUiHost && !step.inVm && !step.authorizeUrl
+      ? node.accounts.filter(a => a.authKind === "native")
+      : [];
   // On a phone these lines land below the dialog's fold, under a banner that only
   // counts them, so the reason for a refused Done would be off screen.
   const messageRef = useRef<HTMLDivElement>(null);
+  // #5354 (M-SIGNIN): the no-link view's line shows before any error is set.
+  // RF1 (i): not while the first check of a linkless start runs.
+  const pageUnavailable = Boolean(
+    step.inVm && !step.inVmPaste && !step.inVmChecking && !step.savePending
+  );
   useEffect(() => {
-    if (step.hint || step.error) {
+    if (step.hint || step.error || pageUnavailable) {
       messageRef.current?.scrollIntoView?.({ block: "nearest" });
     }
-  }, [step.hint, step.error]);
+  }, [step.hint, step.error, pageUnavailable]);
   // #6054 SINK-1: in both views, because Done counts it as a problem and the
   // in-VM sign-in can open on the UI host while it is still shown.
   const leftNodeLine = step.leftNodeError && (
@@ -694,84 +955,41 @@ export function AnthropicStepView(props: {
       {step.leftNodeError.text}
     </div>
   );
-  if (step.inVm && !step.inVmPaste) {
+  if (pageUnavailable) {
+    // #5354 (M-SIGNIN, Matt's requirement): no sign-in page means no in-app
+    // sign-in, so the user gets a plain error and Try again, which cancels this
+    // sign-in and starts the same one (a re-sign keeps its folder, R12). The
+    // start answer's command stays in the API for operators and support only.
     return (
-      <div className="flex flex-col gap-3" data-testid="in-vm-sign-in">
-        <ol className="list-decimal space-y-2 pl-5 text-[var(--app-hint)]">
-          <li>
-            Open a terminal on this VM: open a session, or start one, and choose
-            its Terminal tab
-          </li>
-          <li>
-            Run this command:
-            <pre className="mt-1 whitespace-pre-wrap break-all rounded-md border border-[var(--app-border)] bg-[var(--app-bg)] p-2 font-mono text-xs text-[var(--app-fg)]">
-              {step.inVm.command}
-            </pre>
-            <div className="mt-1">
-              <CopyButton text={step.inVm.command} label="Copy command" />
-            </div>
-          </li>
-          <li>
-            Type <code>/login</code> in Claude Code and follow its prompts in
-            your browser
-          </li>
-          <li>
-            Come back to Add account. This sign-in is kept while you are away,
-            and the account is added once Claude Code finishes
-          </li>
-        </ol>
-        <p className="text-[var(--app-hint)]">
-          You can close this dialog to reach the terminal. Each account&apos;s
-          own limits apply.
-        </p>
-        {step.error ? (
-          <div
-            ref={messageRef}
-            className="rounded-md bg-red-900/20 p-2 text-red-400"
-            role="alert"
-          >
-            {step.error}{" "}
-            <Button
-              type="button"
-              variant="ghostStatic"
-              onClick={() => void step.begin()}
-              disabled={locked}
-              className="h-auto p-0 font-normal text-red-400 underline hover:text-red-400"
-            >
-              Start over
-            </Button>
-          </div>
-        ) : (
-          <p role="status" className="text-[var(--app-hint)]">
-            Waiting for sign-in…
-          </p>
-        )}
-        <Button
-          type="button"
-          variant="outline"
-          className="self-start"
-          onClick={() => step.inVm && void step.checkInVm(step.inVm.loginToken)}
-          disabled={step.inVmChecking}
+      <div
+        className="flex flex-col gap-3"
+        data-testid="in-vm-sign-in-unavailable"
+      >
+        {reSignTitle}
+        <div
+          ref={messageRef}
+          className="rounded-md bg-red-900/20 p-2 text-red-400"
+          role="alert"
         >
-          {step.inVmChecking ? "Checking…" : "I've signed in"}
-        </Button>
-        {step.inVm.authorizeUrl && (
+          {step.error ?? IN_VM_SIGN_IN_PAGE_UNAVAILABLE}{" "}
           <Button
             type="button"
             variant="ghostStatic"
-            onClick={() => step.setInVmTerminal(false)}
-            className="h-auto self-start p-0 font-normal text-[var(--app-link)] underline hover:text-[var(--app-link)]"
-            data-testid="use-sign-in-link"
+            onClick={restart}
+            disabled={locked || step.isStarting}
+            className="h-auto p-0 font-normal text-red-400 underline hover:text-red-400"
+            data-testid="in-vm-try-again"
           >
-            Use the sign-in link instead
+            Try again
           </Button>
-        )}
+        </div>
         {leftNodeLine}
       </div>
     );
   }
   return (
     <div className="flex flex-col gap-3" data-testid="anthropic-login-step">
+      {reSignTitle}
       {step.savedHere > 0 && (
         <p className="text-[var(--status-ok)]" role="status">
           {step.savedHere === 1
@@ -779,27 +997,126 @@ export function AnthropicStepView(props: {
             : `${step.savedHere} accounts added`}
         </p>
       )}
-      {step.alreadyConnected && (
+      {step.renewed && (
         <p
           className="text-[var(--status-ok)]"
           role="status"
-          data-testid="anthropic-already-connected"
+          data-testid="anthropic-renewed"
         >
-          {step.alreadyConnected}
+          {`Signed in again to ${step.renewed}`}
         </p>
+      )}
+      {step.identityNote && (
+        <p
+          className="text-[var(--status-warn)]"
+          role="status"
+          data-testid="anthropic-identity-changed"
+        >
+          {step.identityNote}
+        </p>
+      )}
+      {step.alreadyConnected && step.reSignOffer ? (
+        // #5354 (R15): connected, but its sign-in needs renewing.
+        <div className="flex flex-col items-start gap-1">
+          <p
+            className="text-[var(--status-warn)]"
+            role="status"
+            data-testid="anthropic-already-connected"
+          >
+            {step.alreadyConnected}
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={!canStart || step.isStarting || locked}
+            onClick={() =>
+              step.reSignOffer &&
+              void step.begin({ reSignAccountUuid: step.reSignOffer })
+            }
+            data-testid="anthropic-resign-offer"
+          >
+            Sign in again
+          </Button>
+        </div>
+      ) : (
+        step.alreadyConnected && (
+          <p
+            className="text-[var(--status-ok)]"
+            role="status"
+            data-testid="anthropic-already-connected"
+          >
+            {step.alreadyConnected}
+          </p>
+        )
+      )}
+      {reSignTargets.length > 0 && (
+        <ul className="flex flex-col gap-1" data-testid="anthropic-resign-rows">
+          {reSignTargets.map(a => {
+            // #5354 RF1 (a): the row carries the account's health (R10, R9).
+            const ending = a.needsRelogin ? null : computeSignInEnding(a, now);
+            return (
+              <li key={a.accountUuid}>
+                <HoverTooltipButton
+                  type="button"
+                  // RF1 (b): the whole sentence, since the label splits the
+                  // address; review (4): with the row's marker (WCAG 2.5.3).
+                  aria-label={`Sign in again to ${a.emailAddress}${
+                    a.needsRelogin
+                      ? ", re-login"
+                      : ending
+                        ? `, ${ending.state === "due" ? "due" : `${ending.daysLeft}d left`}`
+                        : ""
+                  }`}
+                  content={`Run Claude Code's sign-in again for ${a.emailAddress}, in its own folder on this VM`}
+                  disabled={!canStart || step.isStarting || locked}
+                  onClick={() =>
+                    void step.begin({ reSignAccountUuid: a.accountUuid })
+                  }
+                  className="flex w-full min-w-0 items-center gap-2 rounded-md border border-[var(--app-border)] px-2 py-[var(--row-padding-y)] text-left hover:bg-[var(--app-secondary-bg)] disabled:opacity-50"
+                  data-testid="anthropic-resign-row"
+                >
+                  <RotateCcw
+                    aria-hidden="true"
+                    className="h-3.5 w-3.5 shrink-0 text-[var(--app-hint)]"
+                  />
+                  <SignInAgainLabel email={a.emailAddress} />
+                  {a.needsRelogin ? (
+                    <span
+                      className="ml-auto shrink-0 font-mono text-[length:var(--text-caption)] text-[var(--accent-rose-400)]"
+                      data-testid="anthropic-resign-relogin"
+                    >
+                      re-login
+                    </span>
+                  ) : ending ? (
+                    <span
+                      className="ml-auto shrink-0 font-mono text-[length:var(--text-caption)] text-[var(--status-warn)]"
+                      data-testid="anthropic-resign-ending"
+                    >
+                      {ending.state === "due"
+                        ? "due"
+                        : `${ending.daysLeft}d left`}
+                    </span>
+                  ) : null}
+                </HoverTooltipButton>
+              </li>
+            );
+          })}
+        </ul>
       )}
       <Button
         type="button"
         className="w-full"
         disabled={!canStart || step.isStarting || locked}
-        onClick={() => void step.begin()}
+        onClick={restart}
         data-testid="open-sign-in-link"
       >
         {step.isStarting
           ? "Preparing sign-in…"
           : step.authorizeUrl
             ? "Open a new sign-in link"
-            : "Sign in to Claude Code"}
+            : reSigning
+              ? "Sign in again"
+              : "Sign in to Claude Code"}
       </Button>
       {step.authorizeUrl && (
         <>
@@ -868,27 +1185,15 @@ export function AnthropicStepView(props: {
               style={{ fontSize: "16px" }}
             />
           </div>
-          {step.inVm && (
-            <Button
-              type="button"
-              variant="ghostStatic"
-              onClick={() => step.setInVmTerminal(true)}
-              disabled={locked}
-              className="h-auto self-start p-0 font-normal text-[var(--app-link)] underline hover:text-[var(--app-link)]"
-              data-testid="use-terminal-instead"
-            >
-              Use a terminal instead
-            </Button>
-          )}
         </>
       )}
-      {step.signingIn && (
+      {(step.signingIn || step.savePending) && (
         <p
           role="status"
           className="text-[var(--app-hint)]"
           data-testid="anthropic-signing-in"
         >
-          Still signing in… this finishes on its own
+          {step.savePending ?? "Still signing in… this finishes on its own"}
         </p>
       )}
       {(step.hint || step.error) && (

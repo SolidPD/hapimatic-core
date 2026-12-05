@@ -1811,9 +1811,10 @@ const accountUsageRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/settings/account-usage",
   component: AccountUsagePage,
-  // Issue #4461 (R9): the re-login deep link `?relogin=anthropic&node=<id>`. Both
-  // keys are OPTIONAL (a normal visit carries neither); an unknown provider or a
-  // malformed node is dropped, so a hand-edited URL never opens a flow.
+  // Issue #4461 (R9): the re-login deep link `?relogin=anthropic&node=<id>`, with
+  // #5354's optional `&account=<uuid>`. Every key is OPTIONAL (a normal visit
+  // carries none); an unknown provider, a malformed node or a non-uuid account is
+  // dropped, so a hand-edited URL never opens a flow.
   validateSearch: (search: Record<string, unknown>): ReloginSearch =>
     parseReloginSearch(search),
 });

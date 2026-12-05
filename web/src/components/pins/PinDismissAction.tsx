@@ -6,11 +6,7 @@ import {
   type ReactNode,
 } from "react";
 import { Undo2, X } from "lucide-react";
-import {
-  PIN_DEADLINE_LATE_NOTICE_MS,
-  PIN_DEADLINE_MIN_LEAD_MS,
-  type Pin,
-} from "@hapi/protocol";
+import type { Pin } from "@hapi/protocol";
 import { ApiError } from "@/api/client";
 import {
   isAnswerablePin,
@@ -23,10 +19,15 @@ import { ACTION_COLLAPSE_RANK } from "@/lib/pins/actionRowFit";
 import { pinDeadlineOf } from "@/lib/pins/deadline";
 import {
   hasChosenWriteIn,
+  hasOwnWords,
   stageDismiss,
   unstageDismiss,
   useStagedPin,
 } from "@/lib/pins/staging";
+import { mayRestorePick, restoredPickAt } from "@/lib/pins/wordsGuard";
+
+// #6994 (RM1): the restore time is the words guard's too, so it lives there.
+export { restoredPickAt, UNDO_RESTORE_MARGIN_MS } from "@/lib/pins/wordsGuard";
 
 /**
  * #6539: Dismiss for a pin the operator will not answer (rulings X1, M1, Q1, Q4).
@@ -49,8 +50,14 @@ export const DISMISS_CONFIRM_TEXT =
   "It stays here marked Will dismiss until you Submit. Submit closes it and tells the agent you dismissed it.";
 export const DISMISS_CONFIRM_DISCARDS =
   "Your staged answer to it is discarded.";
+/** #6994 (SR9): a dismissal keeps typed words as drafts, and Submit holds them. */
+export const DISMISS_CONFIRM_KEEPS =
+  "The words you typed on it stay on this device, and Submit asks what to do with them.";
 export const DISMISS_CONFIRM_PICK =
   "Its automatic pick is turned off now; Undo turns it back on.";
+/** #6994 (RM1): Undo restores no pick while the pin holds words you typed. */
+export const DISMISS_CONFIRM_PICK_WORDS =
+  "Its automatic pick is turned off now, and stays off while your words on it remain.";
 export const DISMISS_NOT_MARKED = "This pin was not marked. Try again.";
 export const UNDO_NOT_RESTORED =
   "The automatic pick was not restored. Try again.";
@@ -113,20 +120,6 @@ export type DismissStaging = {
 };
 
 /**
- * Headroom over the server's one-minute minimum: the server checks the lead on
- * its own clock after the request arrives, so a time that clears the minimum by
- * less than this on the client's clock would be refused.
- */
-export const UNDO_RESTORE_MARGIN_MS = 10_000;
-
-/** The pick time Undo restores: the original when it is still far enough ahead. */
-export function restoredPickAt(pickAt: number, now: number): number {
-  return pickAt - now >= PIN_DEADLINE_MIN_LEAD_MS + UNDO_RESTORE_MARGIN_MS
-    ? pickAt
-    : now + PIN_DEADLINE_LATE_NOTICE_MS;
-}
-
-/**
  * The confirm-and-stage flow, shared by an ordinary pin's action row and the
  * Detected pin's body and row pill (ruling Q1: one behaviour for every dismiss).
  */
@@ -147,6 +140,10 @@ export function useDismissStaging(pin: Pin): DismissStaging {
     hasChosenWriteIn(staged) ||
     (staged?.questions?.length ?? 0) > 0 ||
     (staged?.ticks?.length ?? 0) > 0;
+  // #6994 (SR9): what the dismissal leaves as drafts: a write-in, chosen or
+  // not, and a question typed but not added. `discards` stays as it was.
+  const keeps =
+    Boolean(staged?.writeIn?.trim()) || Boolean(staged?.questionDraft?.trim());
 
   const confirm = useCallback(async () => {
     setFailed(null);
@@ -171,7 +168,15 @@ export function useDismissStaging(pin: Pin): DismissStaging {
   const undo = useCallback(() => {
     if (undoing) return;
     setFailed(null);
-    if (pickAt === undefined) {
+    // #6994 (R14, RM1, H2r): Undo never turns the pick back on over words typed
+    // on the pin (a write-in is an unchosen draft after Undo); the words guard
+    // keeps the time and restores it once they go.
+    // Round 6 (sfh-F3): the hold carries the pin's revision, so a late closed
+    // frame of an older revision leaves it.
+    if (
+      pickAt === undefined ||
+      !mayRestorePick(sessionId, pin.key, pickAt, pin.revision)
+    ) {
       unstageDismiss(sessionId, pin.key);
       return;
     }
@@ -198,12 +203,17 @@ export function useDismissStaging(pin: Pin): DismissStaging {
         }
       }
     );
-  }, [pickAt, pin.key, sessionId, setDeadline, undoing]);
+  }, [pickAt, pin.key, pin.revision, sessionId, setDeadline, undoing]);
 
   const description = [
     DISMISS_CONFIRM_TEXT,
     discards ? DISMISS_CONFIRM_DISCARDS : null,
-    armedAt !== undefined ? DISMISS_CONFIRM_PICK : null,
+    keeps ? DISMISS_CONFIRM_KEEPS : null,
+    armedAt === undefined
+      ? null
+      : hasOwnWords(staged)
+        ? DISMISS_CONFIRM_PICK_WORDS
+        : DISMISS_CONFIRM_PICK,
   ]
     .filter(Boolean)
     .join(" ");

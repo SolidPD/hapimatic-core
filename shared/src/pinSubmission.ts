@@ -219,8 +219,36 @@ export const PinSubmissionRequestSchema = z.strictObject({
    * sent to the wrong place.
    */
   deliverTo: z.string().min(1).max(200).optional(),
+  /**
+   * #6994 (R13, ER1): the submitting copy of the app's id, one per origin
+   * store. Every Submit a copy with the unsent-words hold builds carries it;
+   * the hub's `/api` route answers 426 `pins_client_outdated` to an
+   * undelivered request without it, so a copy that predates the hold cannot
+   * send a bare pick. The hub strips it before it calls the session's node,
+   * whose own schema (an older peer's included) never sees it.
+   */
+  pinsClient: z
+    .string()
+    .regex(
+      /^[A-Za-z0-9_-]{8,80}$/,
+      "must be 8 to 80 letters, digits, '-' or '_'"
+    )
+    .optional(),
 });
 export type PinSubmissionRequest = z.infer<typeof PinSubmissionRequestSchema>;
+
+/** #6994 (R13): the hub's refusal of a Submit from a copy of the app without `pinsClient`. */
+export const PINS_CLIENT_OUTDATED_CODE = "pins_client_outdated";
+/**
+ * #6994 (R13): its text, which an older copy of the dialog shows as it is
+ * (`PinsSubmitDialog`'s error phase), so it names the one way out. PR-A2
+ * (errors-F1): Refresh in the title bar, then the update banner in Settings.
+ * Refresh reloads and then looks for the new version, which puts the banner
+ * there; a reload alone under the old service worker serves the old page
+ * again, and the banner's tap is what moves the page to the new one.
+ */
+export const PINS_CLIENT_OUTDATED_TEXT =
+  "Nothing was sent. This page is out of date: tap Refresh in the title bar, then the update banner in Settings, and send again";
 
 /** One entry's outcome. A `moot` entry was recorded but changed nothing. */
 export const PinSubmissionResultSchema = z

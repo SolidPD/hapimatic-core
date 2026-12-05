@@ -22,6 +22,12 @@ export type PendingSignIn = {
    * wrote has none, and still reads.
    */
   olderSiblingDaemons?: string[];
+  /**
+   * #5354: an `in-vm` sign-in that renews this existing account in its own folder.
+   * A restore resumes the re-sign, never an add. Optional: an add, or an entry an
+   * earlier build wrote, has none.
+   */
+  reSignAccountUuid?: string;
 };
 
 /** The server's hard limit on a sign-in child (`NATIVE_SIGN_IN_MAX_LIFETIME_MS`). */
@@ -70,6 +76,16 @@ export function readPendingSignIn(now = Date.now()): PendingSignIn | null {
     return null;
   }
   if (!isPendingSignIn(parsed) || parsed.expiresAt <= now) {
+    clearPendingSignIn();
+    return null;
+  }
+  // #5354: a malformed re-sign target drops the entry, so a restore never turns
+  // a re-sign into an add.
+  const reSign = parsed.reSignAccountUuid;
+  if (
+    reSign !== undefined &&
+    (typeof reSign !== "string" || reSign.length === 0)
+  ) {
     clearPendingSignIn();
     return null;
   }

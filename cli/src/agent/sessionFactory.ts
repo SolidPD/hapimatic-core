@@ -17,7 +17,13 @@ import type {
 import { notifyDaemonSessionStarted } from "@/daemon/controlClient";
 import { readSettings } from "@/persistence";
 import type { AuthBinding } from "@hapi/protocol";
-import { GIT_REMOTE_TIMEOUT_MS, parseGitRemoteUrl } from "@hapi/protocol";
+import {
+  GIT_REMOTE_TIMEOUT_MS,
+  accountProviderOf,
+  parseGitRemoteUrl,
+  type NativeAnthropicStoredAccount,
+  type StoredAccount,
+} from "@hapi/protocol";
 import { AuthBindingSchema } from "@hapi/protocol/schemas";
 import { configuration } from "@/configuration";
 import { logger } from "@/ui/logger";
@@ -214,9 +220,13 @@ export async function buildSessionMetadata(options: {
       ? await readClaudeAccountInfo()
       : undefined;
   if (isClaudeFlavor && boundAccountUuid) {
-    const bound = await accountStore.get(boundAccountUuid);
-    if (bound?.ok) {
-      claudeAccount = accountInfoFromStored(bound.account);
+    // #5354 (R6): `getAny`, because `get` rejects a native (in-VM) record; any
+    // Anthropic record (oauth or native) is stamped, any other provider is not.
+    const bound = await accountStore.getAny(boundAccountUuid);
+    if (bound?.ok && accountProviderOf(bound.account) === "anthropic") {
+      claudeAccount = accountInfoFromStored(
+        bound.account as StoredAccount | NativeAnthropicStoredAccount
+      );
     }
   }
 

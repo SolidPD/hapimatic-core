@@ -7,7 +7,11 @@ import type { ErrorLogger } from "../../logging/errorLogger";
 // specifier only (`cataloged.ts` import-hygiene note — this file is typechecked by
 // both typecheck:server AND typecheck:cli).
 import type { CatalogEntry, AvailabilityContext } from "@hapi/protocol";
-import { PROMOTED_ENTRY_IDS, evaluateAvailability } from "@hapi/protocol";
+import {
+  PROMOTED_ENTRY_IDS,
+  evaluateAvailability,
+  fieldMcpStatusResponse,
+} from "@hapi/protocol";
 
 /**
  * Capability-invoke policy gate (issue #2419, epic #2416 Sub-Issue C —
@@ -220,6 +224,35 @@ const NOT_INVOCABLE: InvokeResult = {
 };
 
 /**
+ * Per-method reply scrubbers (issue #5545). A capability reply is built in the
+ * session's wrapper process, which keeps running its old binary across a
+ * server deploy (tmux sessions survive; the atomic-mv deploy leaves running
+ * processes on the old inode). So a fix at the reply's source reaches a running
+ * session only when it restarts, and the server scrubs here as well: an
+ * `mcp-status` reply carries every MCP server URL, and a URL can carry a key.
+ * Shared by the invoke core below and the hub relay in `capabilities.ts`.
+ *
+ * #7011 (Matt's M-RX1): the `mcp-status` scrubber REBUILDS the reply from
+ * separate fields (`fieldMcpStatusResponse`): each row is the server's name,
+ * its address's scheme and host, its status and a fixed word, so an older
+ * wrapper's raw row, extra key or raw status is never relayed. A reply it
+ * cannot read, an `ok: false` refusal and the RPC error envelope included,
+ * becomes the handler's fixed refusal.
+ */
+const REPLY_SCRUBBERS: Readonly<Record<string, (data: unknown) => unknown>> = {
+  "mcp-status": fieldMcpStatusResponse,
+};
+
+/** Scrub one capability reply's `data` for `method`. A method with no scrubber
+ *  gets `data` back as the same value, so its reply stays byte-identical. */
+export function scrubCapabilityReply(method: string, data: unknown): unknown {
+  const scrub = Object.hasOwn(REPLY_SCRUBBERS, method)
+    ? REPLY_SCRUBBERS[method]
+    : undefined;
+  return scrub ? scrub(data) : data;
+}
+
+/**
  * The invoke pipeline, framework-agnostic (returns `{status, body}` so both the
  * Hono hub route and the federation receiver map it with `c.json`). Runs, in
  * strict order: method hygiene → fail-closed tier gate → input validation →
@@ -270,16 +303,23 @@ export async function runCapabilityInvoke(params: {
   }
 
   // 4. Dispatch (R1). The gateway resolves the socket and round-trips the RPC.
+  //    The reply passes its method's scrubber (#5545: a pre-fix session
+  //    wrapper answers `mcp-status` with raw server URLs).
   try {
     const data = await engine.invokeCapability(sessionId, method, body);
     auditInvoke(logger, { method, sessionId, caller, outcome: "allowed" });
-    return { status: 200, body: { ok: true, data } };
+    return {
+      status: 200,
+      body: { ok: true, data: scrubCapabilityReply(method, data) },
+    };
   } catch (err) {
     // [1B-14] Both gateway throws (`RPC handler not registered:` /
     // `RPC socket disconnected:`) map to `transport_failed`. A live session's
-    // own `{ok:false, code}` response rides through verbatim inside `data`
-    // above and is NEVER re-mapped here (e.g. `no_active_query` is a CLI-side
-    // response code, not a transport error).
+    // own `{ok:false, code}` response rides through inside `data` above and is
+    // NEVER re-mapped here (e.g. `no_active_query` is a CLI-side response
+    // code, not a transport error), except an `mcp-status` reply, which its
+    // scrubber rebuilds from fields (#7011 R16: anything it cannot read
+    // becomes that handler's own fixed refusal).
     auditInvoke(logger, {
       method,
       sessionId,

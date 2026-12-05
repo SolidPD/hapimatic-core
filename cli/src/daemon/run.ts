@@ -96,11 +96,14 @@ import { buildPermissionNarrowingEnv } from "./tmuxSpawnAdapter";
 import { configuration } from "@/configuration";
 import {
   TokenRefreshService,
+  extendShutdownFallback,
   type LiveAccountKeys,
+  type ShutdownFallback,
 } from "@/accounts/tokenRefreshService";
 import { rotationLeaseManager } from "@/accounts/rotationLeaseManager";
 import {
   assessChainIndependenceDetailed,
+  crossNodeRotationStartupLine,
   defaultLocalChainFingerprint,
   makeRemoteChainFingerprintsFetcher,
   mintLocalServerJwt,
@@ -209,7 +212,16 @@ export async function startDaemon(
   // daemon.state.json again — see writeOwnState below and healthScheduler.
   let shutdownRequested = false;
   // #4755: armed once (first request); cleared before both terminal exits below.
-  let shutdownFallbackTimer: ReturnType<typeof setTimeout> | undefined;
+  const shutdownFallback: ShutdownFallback = {
+    timer: undefined,
+    fire: async () => {
+      logger.debug(
+        "[DAEMON RUN] Startup malfunctioned, forcing exit with code 1"
+      );
+      await new Promise(resolve => setTimeout(resolve, 100)); // flush logs
+      process.exit(1);
+    },
+  };
   let requestShutdown: (
     source: "hapi-app" | "hapi-cli" | "os-signal" | "exception",
     errorMessage?: string
@@ -225,16 +237,7 @@ export async function startDaemon(
       );
 
       // Fallback - in case startup malfunctions - we will force exit the process with code 1
-      shutdownFallbackTimer ??= setTimeout(async () => {
-        logger.debug(
-          "[DAEMON RUN] Startup malfunctioned, forcing exit with code 1"
-        );
-
-        // Give time for logs to be flushed
-        await new Promise(resolve => setTimeout(resolve, 100));
-
-        process.exit(1);
-      }, 1_000);
+      shutdownFallback.timer ??= setTimeout(shutdownFallback.fire, 1_000);
 
       // Start graceful shutdown
       resolve({ source, errorMessage });
@@ -1120,9 +1123,8 @@ export async function startDaemon(
       }
     };
 
-    // Issue #3784: cross-node chain-independence probe (fetcher in
-    // remoteChainIndependence.ts; fails SAFE so the default-OFF gate can only
-    // ever ADD a proven-safe rotation, never a blind one).
+    // Issue #3784: cross-node chain-independence probe (in remoteChainIndependence.ts;
+    // fails SAFE, so the gate only ever adds a proven-safe rotation, never a blind one).
     const getRemoteChainFingerprints = makeRemoteChainFingerprintsFetcher({
       serverUrl: configuration.serverUrl,
       cliApiToken: configuration.cliApiToken,
@@ -1178,9 +1180,8 @@ export async function startDaemon(
         (await readLocalBindings())?.busyUuids ?? null,
       getLocalBoundAccounts: async () =>
         (await readLocalBindings())?.uuids ?? null,
-      // Issue #3784 + #6997: the rotate-when-independent gate for the mixed AND
-      // remote-only cases (default OFF; HAPI_IDLE_ROTATE_REMOTE_INDEPENDENT=1).
-      // The verdict composes this node's chain facts with the remote probe above.
+      // Issue #3784 + #6997: the rotate-when-independent gate for the mixed AND remote-only cases (default ON;
+      // HAPI_IDLE_ROTATE_REMOTE_INDEPENDENT=0 is off); the verdict composes this node's chain facts with the probe above.
       rotateWhenRemoteIndependent:
         configuration.idleRotateWhenRemoteIndependentEnabled,
       assessRemoteChainIndependenceDetailed: (uuid, context) =>
@@ -1276,9 +1277,6 @@ export async function startDaemon(
     logger.info(
       `[IDLE_REFRESH] backstop ${configuration.idleRefreshEnabled ? "enabled" : "disabled"}`
     );
-    logger.info(
-      `[IDLE_REFRESH] cross-node independent-chain rotation: ${configuration.idleRotateWhenRemoteIndependentEnabled ? "on" : "off"} (mixed + remote-only, #6997)`
-    );
     // Issue #4423: the machine-rotator role, evaluated once (soak S1 reads it).
     const role = resolveMachineRotatorRole({
       selfIsWorktreeDaemonUnit: instanceKind.kind === "test", // #6756
@@ -1287,6 +1285,8 @@ export async function startDaemon(
     });
     ctx.machineRotator = role.rotator;
     logger.info(machineRotatorRoleLine(role, configuration.idleRefreshEnabled));
+    const crossNode = configuration.idleRotateWhenRemoteIndependentEnabled;
+    logger.info(crossNodeRotationStartupLine(crossNode, role, tenantVm));
 
     // Issue #1734 (OmniBox Phase 0b): start ONE daemon-owned egress broker when
     // the sandbox kill-switch is ON. Loopback + ephemeral port; the resolved
@@ -1397,9 +1397,10 @@ export async function startDaemon(
       logger.debug("[DAEMON RUN] Worktree collector loop stopped");
 
       sliceWatchdog.stop(); // #6156: also gives up the node lease
-      // Stop the OAuth token-refresh service (issue #1448) — clears its timer
-      // and awaits any in-flight refresh within a bounded timeout so daemon
-      // shutdown can't hang.
+      // Stop the OAuth token-refresh service (issue #1448), bounded so shutdown
+      // can't hang. #5058 (FL3): only while a rotation is past OAuth, first move
+      // the fallback exit from about 1.1 s to the RR2 cap plus 5 s (85 s).
+      extendShutdownFallback(tokenRefreshService, shutdownFallback);
       await tokenRefreshService.stop();
       tenantSampler?.stop(); // #4349: the tenant's re-hosted utilization sampler
       // Issue #4679: cancel scheduled post-rotation restart retries.
@@ -1444,7 +1445,7 @@ export async function startDaemon(
       logger.debug(
         `[DAEMON RUN] Cleanup completed, exiting process with code ${exitCode} (source: ${source})`
       );
-      clearTimeout(shutdownFallbackTimer);
+      clearTimeout(shutdownFallback.timer);
       process.exit(exitCode);
     };
 
@@ -1492,7 +1493,7 @@ export async function startDaemon(
       category: "daemon-fatal",
       severity: "fatal",
     });
-    clearTimeout(shutdownFallbackTimer);
+    clearTimeout(shutdownFallback.timer);
     process.exit(1);
   }
 }

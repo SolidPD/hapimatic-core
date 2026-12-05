@@ -20,6 +20,7 @@ import {
   ModelRoutingSchema,
   NativeModelSelectionSchema,
   RedactedApiKeySchema,
+  RedactedApiKeyOrganizationSchema,
   ManagerStampReasonSchema,
   SessionRoleSchema,
   type RedactedApiKey,
@@ -510,6 +511,11 @@ export type FederationApiKeyRefusal = z.infer<
  * `creditUnavailable` (the picker reads "No estimate"). Every other field,
  * `id`, `provider` and `maskedKey` included, stays strict. Used by this schema
  * only: `RedactedApiKeySchema` stays strict everywhere else.
+ *
+ * #6790: the key's `organization` view is read leniently too, and on its own:
+ * an unreadable value drops that field alone, the key stays, and its credit is
+ * untouched (it never sets {@link CREDIT_UNREADABLE}). It is checked before the
+ * credit branch, so an unchecked value can never pass through either branch.
  */
 /**
  * #6789 (closer, adjacent): marks a parsed key whose credit this build could
@@ -525,8 +531,22 @@ const FederationSharedApiKeySchema = RedactedApiKeySchema.extend({
   budgetStatus: z.unknown().optional(),
   outOfCredit: z.unknown().optional(),
   creditUnavailable: z.unknown().optional(),
+  organization: z.unknown().optional(),
 }).transform((raw): RedactedApiKey => {
-  const { budgetStatus, outOfCredit, creditUnavailable, ...rest } = raw;
+  const {
+    budgetStatus,
+    outOfCredit,
+    creditUnavailable,
+    organization,
+    ...base
+  } = raw;
+  const org =
+    organization === undefined
+      ? undefined
+      : RedactedApiKeyOrganizationSchema.safeParse(organization);
+  const rest: RedactedApiKey = org?.success
+    ? { ...base, organization: org.data }
+    : base;
   const status =
     budgetStatus === undefined
       ? undefined
@@ -556,11 +576,12 @@ export const FederationSharedApiKeysSchema = z.object({
   keys: z.array(FederationSharedApiKeySchema),
   /**
    * #6789: what this home's build reports on each key beyond the redacted view:
-   * `"credit"` from #6789 on. Absent or without `"credit"` ⇒ the requester
-   * treats every budgeted key as `creditUnavailable`. Free strings, so an older
-   * requester parses a newer home's list (#6790 can add its own entry). Read
-   * tolerantly: non-string entries are dropped, a non-array reads as absent,
-   * and nothing here can fail the list.
+   * `"credit"` from #6789 on, and `"organization"` from #6790 on (each key may
+   * carry its `organization` view). Absent or without `"credit"` ⇒ the
+   * requester treats every budgeted key as `creditUnavailable`. Free strings,
+   * so an older requester parses a newer home's list. Read tolerantly:
+   * non-string entries are dropped, a non-array reads as absent, and nothing
+   * here can fail the list.
    */
   includes: z
     .unknown()
@@ -601,8 +622,10 @@ export type FederationApiKeySecret = z.infer<
 /**
  * #6978: body of `POST /federation/api-keys/out-of-credit`, a requester's report
  * that a session there was refused by the provider for lack of credit on this
- * home's key. `expectedMasked` is required: a key rewritten under the same id
- * since the session picked it is refused (a consistency check, not a defence).
+ * home's key. `expectedMasked` is required: a key whose stored secret no longer
+ * matches the mask the session picked is refused (a consistency check, not a
+ * defence). A replace through the vault writes a new id, so a match by id with
+ * another mask means the stored secret was edited outside the vault's writers.
  * The body carries no time: the home stamps with its own clock.
  */
 export const FederationApiKeyOutOfCreditRequestSchema =

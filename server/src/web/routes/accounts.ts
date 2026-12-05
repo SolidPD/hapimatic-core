@@ -39,8 +39,10 @@ import {
 import type { AccountService } from "../../services/accountService";
 import {
   IN_VM_SIGN_IN_REQUIRED,
+  InVmReSignRefusal,
   type AccountLoginService,
 } from "../../services/accountLoginService";
+
 import type { CodexLoginService } from "../../services/codexLoginService";
 import type { NodeRegistry } from "../../federation/nodeRegistry";
 import type { UsageService } from "../../accounts/usageService";
@@ -52,6 +54,11 @@ import { buildHistoryResponse } from "../../accounts/usageHistory";
 import type { ErrorLogger } from "../../logging/errorLogger";
 import { readOnboardingSeedState } from "../../utils/daemonControlClient";
 import { listOlderLiveSiblingDaemons } from "../../services/siblingDaemonVersions";
+
+/** #5354 (Task 9): `native-login/start`'s optional body. */
+const nativeLoginStartBody = z.object({
+  accountUuid: z.string().uuid().optional(),
+});
 
 /**
  * Account management HTTP routes (issue #1451, Sub-Issue E of epic #1446).
@@ -282,12 +289,6 @@ export function createAccountsRoutes(opts: {
   const loginLimiter = createRateLimiter({
     name: "accounts-login",
     limit: 10,
-  });
-  // #4349: the in-VM sign-in dialog polls native-login/complete every 4 s while the user
-  // runs /login, so it needs its own bucket; 60/min still bounds a misbehaving client.
-  const nativeLoginPollLimiter = createRateLimiter({
-    name: "accounts-native-login-poll",
-    limit: 60,
   });
   // Nickname set/clear (epic #1855 follow-up). Mutating → rate-limited; 30/min
   // is generous for human edits.
@@ -1328,9 +1329,11 @@ export function createAccountsRoutes(opts: {
   // ── In-VM sign-in (issue #4349, Task 5) ───────────────────────────────────
   // On a TENANT VM the customer signs in with the unmodified binary's own /login, in a new
   // per-account CLAUDE_CONFIG_DIR, in a terminal on the VM itself. `start` creates the empty dir
-  // and returns the command; `complete` registers the account from the identity the binary writes
-  // (`.claude.json`, never `.credentials.json`); `cancel` forgets it. No token ever reaches these
-  // routes or their responses.
+  // and returns the command. #5354: with `{ accountUuid }` it signs that native account in again
+  // in its own folder instead. `complete` and `cancel` live in `accountsNativeLoginCode.ts` (this
+  // file sits at its max-lines ceiling). The identity comes from `.claude.json`; a re-sign reads
+  // three facts from `.credentials.json` and never a token. No token ever reaches these routes or
+  // their responses.
 
   app.post(
     "/accounts/native-login/start",
@@ -1340,7 +1343,7 @@ export function createAccountsRoutes(opts: {
         domain: "accounts",
         surface: "rest",
         description:
-          "On a tenant VM, start or resume a Claude sign-in: create a per-account config dir, start the unmodified binary there, and return its sign-in page plus a terminal command.",
+          "On a tenant VM, start or resume a Claude sign-in in a new config dir, or in a given native account's own folder to sign it in again; returns the binary's sign-in page and a terminal command.",
         whenToUse:
           "When a user adds a Claude account on a tenant VM (the web OAuth login answers in_vm_sign_in_required).",
         invocation: {
@@ -1371,127 +1374,37 @@ export function createAccountsRoutes(opts: {
           409
         );
       }
+      // #5354 (R1): an optional body names the native account to sign in again.
+      const body = nativeLoginStartBody.safeParse(
+        (await c.req.json().catch(() => null)) ?? {}
+      );
+      if (!body.success) {
+        return c.json(
+          { error: "accountUuid must be a uuid", code: "invalid_request" },
+          400
+        );
+      }
+      const { accountUuid } = body.data;
       try {
-        return c.json(await login.startInVm(c.get("namespace") ?? ""));
+        return c.json(
+          await login.startInVm(
+            c.get("namespace") ?? "",
+            accountUuid ? { accountUuid } : {}
+          )
+        );
       } catch (error) {
+        if (error instanceof InVmReSignRefusal) {
+          return c.json(
+            { error: error.message, code: error.code },
+            error.code === "not_found" ? 404 : 409
+          );
+        }
         return logAndJson(c, error, 500, {
           errorLogger,
           category: "accounts",
           fallbackMessage: "Failed to start in-VM sign-in",
         });
       }
-    }
-  );
-
-  app.post(
-    "/accounts/native-login/complete",
-    cataloged(
-      defineCapability({
-        id: "accounts.native-login-complete",
-        domain: "accounts",
-        surface: "rest",
-        description:
-          "Register an in-VM sign-in once the claude binary has written the account identity into its config dir; returns only the redacted account, or not_signed_in while the identity is absent.",
-        whenToUse:
-          "After the user runs the in-VM sign-in command and finishes /login on a tenant VM.",
-        invocation: {
-          kind: "rest",
-          method: "POST",
-          path: "/api/accounts/native-login/complete",
-        },
-        auth: "jwt",
-        riskTier: "mutating",
-        availability: { scope: "user" },
-        probe: "skip",
-      })
-    ),
-    nativeLoginPollLimiter,
-    async c => {
-      const login = opts.getLoginService?.();
-      if (!login) {
-        return c.json({ error: "Account login service unavailable" }, 503);
-      }
-      let body: { loginToken?: string };
-      try {
-        body = await c.req.json();
-      } catch {
-        return c.json(
-          { ok: false, error: "Invalid JSON body", code: "invalid_request" },
-          400
-        );
-      }
-      const result = login.completeInVm(
-        body?.loginToken ?? "",
-        c.get("namespace") ?? ""
-      );
-      if (result.ok) {
-        void opts
-          .getUsageService?.()
-          ?.refresh()
-          .catch(() => undefined);
-        return c.json({ ok: true, account: result.account });
-      }
-      // not_signed_in is the normal "keep waiting" answer, not a failure.
-      const status =
-        result.code === "not_signed_in"
-          ? 202
-          : result.code === "already_added"
-            ? 409
-            : result.code === "exchange_failed"
-              ? 422
-              : 400;
-      return c.json(
-        { ok: false, error: result.error, code: result.code },
-        status
-      );
-    }
-  );
-
-  app.post(
-    "/accounts/native-login/cancel",
-    cataloged(
-      defineCapability({
-        id: "accounts.native-login-cancel",
-        domain: "accounts",
-        surface: "rest",
-        description:
-          "Abandon a started in-VM sign-in; ends its claude child and removes its config dir, or registers the account when the sign-in had already finished and answers with it.",
-        whenToUse:
-          "When the user starts the in-VM sign-in over; closing the dialog keeps the sign-in so a reopened dialog resumes it.",
-        invocation: {
-          kind: "rest",
-          method: "POST",
-          path: "/api/accounts/native-login/cancel",
-        },
-        auth: "jwt",
-        riskTier: "mutating",
-        availability: { scope: "user" },
-        probe: "skip",
-      })
-    ),
-    async c => {
-      const login = opts.getLoginService?.();
-      if (!login) {
-        return c.json({ error: "Account login service unavailable" }, 503);
-      }
-      const body = (await c.req.json().catch(() => null)) as {
-        loginToken?: unknown;
-      } | null;
-      const finished =
-        typeof body?.loginToken === "string"
-          ? await login.cancelInVm(body.loginToken, c.get("namespace") ?? "")
-          : null;
-      if (finished?.ok) {
-        void opts
-          .getUsageService?.()
-          ?.refresh()
-          .catch(() => undefined);
-        return c.json({ ok: true, account: finished.account });
-      }
-      if (finished?.code === "already_added") {
-        return c.json({ ok: true, alreadyConnected: finished.error });
-      }
-      return c.json({ ok: true });
     }
   );
 

@@ -991,7 +991,7 @@ export function HappyComposer(props: {
   );
 
   const handleSubmit = useCallback(() => {
-    // Block send if any attached files have unsupported types
+    // Block send if any attached file is invalid (over 200 MB)
     if (hasInvalidFiles) {
       setShowInvalidFilesDialog(true);
       haptic("error");

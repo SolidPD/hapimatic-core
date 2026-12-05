@@ -34,6 +34,10 @@ import { neutralizePinText, type PinByIdOutcome } from "../../sync/pinById";
 import { capPinText, cleanPinText } from "../../sync/pinText";
 import type { PinSubmissionOutcome } from "../../sync/pinSubmission";
 import { isOperatorUserMessage, type MessageOrigin } from "../../sync/sentFrom";
+import type {
+  ArchiveOutcome,
+  ArchiveStop,
+} from "../../sync/sessionLifecycleOps";
 import type { Session, SyncEngine } from "../../sync/syncEngine";
 import { limitRequestBody } from "../../utils/limitRequestBody";
 import type { WebAppEnv } from "../middleware/auth";
@@ -56,24 +60,69 @@ import type { ProxyResult } from "./sessionMutationHandlers";
  */
 
 /**
+ * Issue #5655: what an archive of a session whose working folder was gone did,
+ * so a caller can tell "stopped" from "marked orphaned only". Present only on
+ * that path; every other archive answer is unchanged.
+ */
+export type ArchiveStopFields = { cwdMissing?: true; stop?: ArchiveStop };
+
+export type ArchiveAnswer = {
+  ok: true;
+  openPinCount?: number;
+} & ArchiveStopFields;
+
+const ARCHIVE_STOPS: readonly ArchiveStop[] = [
+  "acked",
+  "already-gone",
+  "failed",
+  "not-connected",
+];
+
+/** #5655: the answer fields for an archive outcome (none unless the folder was gone). */
+export function archiveStopFields(
+  outcome: ArchiveOutcome | undefined
+): ArchiveStopFields {
+  return outcome?.cwdMissing === true
+    ? { cwdMissing: true, stop: outcome.stop }
+    : {};
+}
+
+/**
  * The archive response (#6454): `{ ok: true }`, plus `openPinCount` when the
  * Pins gate is open and the session has open pins it asked, which stay
  * answerable after the archive. The server's mirrored `prompt:` and `detected:`
  * pins are not counted: a prompt pin is withdrawn when its session stops.
+ * #5655: plus `cwdMissing` and `stop` when the archive found the folder gone.
  */
 export function archiveResponseBody(
   pins: { countOpenAgentPins(sessionId: string): number },
   sessionId: string,
-  pinsEnabled: boolean
-): { ok: true; openPinCount?: number } {
-  if (!pinsEnabled) return { ok: true };
+  pinsEnabled: boolean,
+  outcome?: ArchiveOutcome
+): ArchiveAnswer {
+  const stopFields = archiveStopFields(outcome);
+  if (!pinsEnabled) return { ok: true, ...stopFields };
   try {
     const openPinCount = pins.countOpenAgentPins(sessionId);
-    return openPinCount > 0 ? { ok: true, openPinCount } : { ok: true };
+    return openPinCount > 0
+      ? { ok: true, openPinCount, ...stopFields }
+      : { ok: true, ...stopFields };
   } catch {
     // The archive already happened; a count the store cannot read is left out.
-    return { ok: true };
+    return { ok: true, ...stopFields };
   }
+}
+
+/**
+ * #5655: the `cwdMissing` / `stop` a peer's archive answer carries, relayed
+ * only when both are well formed (a peer is never trusted for their shape).
+ */
+export function peerArchiveStopFields(body: unknown): ArchiveStopFields {
+  if (body === null || typeof body !== "object") return {};
+  const { cwdMissing, stop } = body as { cwdMissing?: unknown; stop?: unknown };
+  return cwdMissing === true && ARCHIVE_STOPS.includes(stop as ArchiveStop)
+    ? { cwdMissing: true, stop: stop as ArchiveStop }
+    : {};
 }
 
 const PEER_ARCHIVE_BODY_TIMEOUT_MS = 2_000;

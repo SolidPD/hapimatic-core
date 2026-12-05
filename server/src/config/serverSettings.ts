@@ -307,7 +307,8 @@ const LOOPBACK_HOSTNAMES: ReadonlySet<string> = new Set([
 /**
  * Check `FEEDBACK_INBOX_URL` (already trimmed) and return the gateway origin with
  * trailing slashes dropped, or why it is refused. The one URL rule the sink
- * (#2911) and the inbox (#2912) share:
+ * (#2911) and the inbox (#2912) share, and the record keeper's `HAPI_RECORD_PUBLISH_URL`
+ * (#5975) too:
  *  - https, or plain http to a loopback host only (#5858 D10): both bearers
  *    travel to this URL, so neither may cross the network unencrypted;
  *  - the ORIGIN only — no path, query, fragment or credentials (#5858 PM
@@ -315,7 +316,7 @@ const LOOPBACK_HOSTNAMES: ReadonlySet<string> = new Set([
  *    `/api/api/...` and get 404s.
  * The reason never quotes the value.
  */
-function parseFeedbackGatewayUrl(
+export function parseFeedbackGatewayUrl(
   raw: string
 ): { baseUrl: string } | { invalid: string } {
   let baseUrl = raw;

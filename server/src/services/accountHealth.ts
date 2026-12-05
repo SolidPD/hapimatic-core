@@ -6,9 +6,11 @@ import {
   isNativeAnthropicAccount,
   trustedUnrefreshableAt,
   type AccountHealthEntry,
+  type NativeAnthropicStoredAccount,
   type NodeAccountHealthFacts,
   type StoredAccount,
 } from "@hapi/protocol";
+import { nativeSignInEnded, type NativeSignInState } from "./nativeSignInState";
 import type { AccountService } from "./accountService";
 import type { NicknameStore } from "../accounts/nicknameStore";
 import type { MonogramStore } from "../accounts/monogramStore";
@@ -31,7 +33,10 @@ import type { UsageService } from "../accounts/usageService";
  * `unrefreshableReason` and its `signInDeaths`. The time reaches the entry only
  * through `trustedUnrefreshableAt`, the reason only as the `quarantined` boolean,
  * and the history only as the schema-validated `{signedInAt, diedAt, lastAliveAt}`
- * triples. Every entry is built field by field from the redacted
+ * triples. #5354 (R9, R10): a `native` record's own folder file is read ONCE per pass through
+ * `readNativeSignInState`, which returns only a finite deadline and two booleans (never a token,
+ * R13); its deadline reaches the entry as `folderDeadlineAt`, its end as `signInEnded`, which
+ * sets `needsRelogin` and `unrefreshable`. Every entry is built field by field from the redacted
  * row by `deriveAccountHealth` and parsed through the whitelist
  * `AccountHealthEntrySchema`, so no token value can reach the result (R4).
  */
@@ -49,6 +54,14 @@ export interface AccountHealthReaderDeps {
    */
   readFolderDeadline?: (accountUuid: string) => number | null;
   readFolderSignInAt?: (accountUuid: string) => number | null;
+  /**
+   * Issue #5354 (R9, R10): a native record's sign-in state, read from its own folder file
+   * (`readNativeSignInState` bound to the in-VM account-configs base). Absent ⇒ null facts and
+   * `signInEnded` false, today's behavior.
+   */
+  readNativeSignInState?: (
+    record: NativeAnthropicStoredAccount
+  ) => NativeSignInState;
 }
 
 /** A fact the envelope may carry: a finite number, else null. */
@@ -61,7 +74,8 @@ export function readNodeAccountHealth(
 ): NodeAccountHealthFacts {
   const usage = deps.usageService?.getLatest() ?? null;
   const accounts: AccountHealthEntry[] = [];
-  for (const row of deps.accountService.list()) {
+  // #5354: this pass reads each native folder once below, so the list does not read it too.
+  for (const row of deps.accountService.list({ skipNativeSignIn: true })) {
     // `authKind` lives on the stored record only. `getRawAny` (not `getRaw`)
     // because a token-less native record (#4349) fails the Anthropic-only
     // `StoredAccountSchema` that `getRaw` validates with. Read once per
@@ -81,6 +95,11 @@ export function readNodeAccountHealth(
       accountProviderOf(raw) === "anthropic" &&
       !isNativeAnthropicAccount(raw)
         ? (raw as StoredAccount)
+        : null;
+    // #5354 (R9, R10, D5): ONE folder read per native record per pass; a fail-soft reader.
+    const nativeState =
+      raw && isNativeAnthropicAccount(raw)
+        ? (deps.readNativeSignInState?.(raw) ?? null)
         : null;
     // Issue #6161 (R8): the deadline facts, for an Anthropic `oauth` record only
     // (`stored` also admits an env-token record). Facts, never the resolved
@@ -109,7 +128,8 @@ export function readNodeAccountHealth(
       : {
           signInDeadlineAt: null,
           signInDeadlineSource: null,
-          folderDeadlineAt: null,
+          // #5354 (R9): a native record's folder deadline; null for every other kind.
+          folderDeadlineAt: finiteOrNull(nativeState?.deadlineAt),
           folderSignInAt: null,
           capturedAtSource: null,
         };
@@ -136,6 +156,10 @@ export function readNodeAccountHealth(
         // so the hub never drops the entry for it on ingress.
         signInDeaths: stored?.signInDeaths,
         ...deadlineFacts,
+        // #5354 (R10): the same read decides the end (`deriveAccountHealth` ignores it unless native).
+        signInEnded: nativeState
+          ? nativeSignInEnded(nativeState, deps.now())
+          : false,
       },
       {
         nickname: deps.nicknameStore?.get(row.accountUuid) ?? null,

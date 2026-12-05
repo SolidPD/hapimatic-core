@@ -81,6 +81,10 @@ import { useVisualViewportHeight } from "@/hooks/useVisualViewportHeight";
 import { useAccounts } from "@/hooks/queries/useAccounts";
 import { useAccountHealth } from "@/hooks/queries/useAccountHealth";
 import { SignInAgeToken } from "@/components/AccountUsage/SignInAgeToken";
+import {
+  reloginAlertsByUuid,
+  type AlertNodeEntry,
+} from "@/components/AccountUsage/AccountAlertIcon";
 import { useAccountActions } from "@/hooks/mutations/useAccountActions";
 import {
   useAccountUsage,
@@ -729,7 +733,7 @@ export function AccountSelectorModal({
 
   // #4466 R13: an unrefreshable record shows the row-1 re-login alert, naming
   // the scope node when one is in scope (the per-node scope). The picker's
-  // records carry no `since`, so the alert line has no timestamp.
+  // records carry no `since`, so the fallback line has no timestamp.
   const scopeNodeLabel =
     scope === "per-node" && nodeId
       ? nodeId === LOCAL_NODE_ID ||
@@ -737,6 +741,26 @@ export function AccountSelectorModal({
         ? federationNodes?.localNode?.nodeLabel
         : federationNodes?.nodes.find(n => n.config.id === nodeId)?.config.label
       : undefined;
+
+  // #6162 (R6, M-13): the picker's `unrefreshable` is the UI host's own record
+  // (`GET /api/accounts`), so its alert line comes from the UI host's
+  // account-health entry, built by the page's builder (`reloginAlertsByUuid`),
+  // with its since-time and death time. Without that entry (a read not loaded,
+  // or not ok) it keeps the line above.
+  const localAlertsByUuid = useMemo(() => {
+    const local = signInHealth.nodes.find(
+      n => n.isLocal || n.nodeId === signInHealth.localNodeId
+    );
+    return local ? reloginAlertsByUuid([local]) : new Map();
+  }, [signInHealth.nodes, signInHealth.localNodeId]);
+  const pickerAlertNodes = (
+    accountUuid: string
+  ): AlertNodeEntry[] | undefined => {
+    const fromHealth = localAlertsByUuid.get(accountUuid);
+    return fromHealth && fromHealth.length > 0
+      ? fromHealth
+      : [{ nodeLabel: scopeNodeLabel }];
+  };
 
   // Master expand/collapse-all for the account cards — mirrors the
   // account-usage page's header chevron. Each card owns its expanded state
@@ -995,7 +1019,7 @@ export function AccountSelectorModal({
                   disableSetActive
                   alertNodes={
                     account.unrefreshable === true
-                      ? [{ nodeLabel: scopeNodeLabel }]
+                      ? pickerAlertNodes(account.accountUuid)
                       : undefined
                   }
                   currentMarker={

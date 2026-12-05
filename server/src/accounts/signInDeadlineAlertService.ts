@@ -2,6 +2,7 @@
 import {
   SIGN_IN_WARNING_LEAD_MS,
   computeSignInEnding,
+  resolveEntrySignInTime,
   type AccountHealthEntry,
   type NotifyInput,
   type StoredNotification,
@@ -47,9 +48,20 @@ export interface SignInDeadlineAlertDeps {
   grouping?: "tick" | "account";
 }
 
-/** The re-login deep link for one node. */
-export function reloginUrl(nodeId: string): string {
-  return `/settings/account-usage?relogin=anthropic&node=${encodeURIComponent(nodeId)}`;
+/** #5354 R-4: the account ids the web's re-login link accepts (reloginLink.ts). */
+const ACCOUNT_UUID_RE =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+/**
+ * The re-login deep link for one node. #5354 R-4: with a canonical account
+ * uuid it also names the account, so a native account's link opens its re-sign
+ * rather than a plain add, which would answer already_added.
+ */
+export function reloginUrl(nodeId: string, accountUuid?: string): string {
+  const url = `/settings/account-usage?relogin=anthropic&node=${encodeURIComponent(nodeId)}`;
+  return accountUuid && ACCOUNT_UUID_RE.test(accountUuid)
+    ? `${url}&account=${encodeURIComponent(accountUuid)}`
+    : url;
 }
 
 /**
@@ -57,9 +69,12 @@ export function reloginUrl(nodeId: string): string {
  * its warning window it creates ONE `sign-in-ending` notification per login,
  * de-duplicated by one store row per account holding the last alerted deadline:
  * it alerts when there is no row, when the deadline moved more than the warning
- * lead later (a new login), or when the login was signed in after the alert. So
- * a restart, a repeated tick, a rotation that shortens the deadline or a change
- * of the resolved source never creates a second notification.
+ * lead later (a new login), or when the login was signed in through Hapimatic
+ * after the alert (an adoption, and an adopted record's folder marker, are not a
+ * new sign-in here, #6998: the deadline rule does not move for a marker, so it
+ * would repeat the same warning). So a restart, a repeated tick, a rotation that
+ * shortens the deadline or a change of the resolved source never creates a
+ * second notification.
  *
  * Order: notify, then record, and record only when the returned row persisted.
  * When its store write fails, `notify()` returns an `ephemeral` row: it is still
@@ -130,10 +145,16 @@ export class SignInDeadlineAlertService {
       memo !== null && (row === null || memo.alertedAt > row.alertedAt)
         ? memo
         : row;
+    // Issue #6998 (R7, PM ruling DR-1 option 1): only a `sign-in`-source time
+    // (a Provider Accounts sign-in, whose `at` is always `capturedAt`) counts
+    // as a new sign-in; an adoption and an adopted record's marker never do.
+    const signIn = resolveEntrySignInTime(entry, nowMs);
     const due =
       last === null ||
       ending.deadlineAt > last.deadlineAt + SIGN_IN_WARNING_LEAD_MS ||
-      entry.capturedAt > last.alertedAt;
+      (signIn.source === "sign-in" &&
+        signIn.at !== null &&
+        signIn.at > last.alertedAt);
     if (!due) {
       if (last === memo && memo !== null) {
         // Only this process's record holds the alert: the store did not keep it.
@@ -194,7 +215,10 @@ export class SignInDeadlineAlertService {
             title: r.title,
             body: "Tap to sign in again on that node.",
             tag: `sign-in-ending-${r.input.entry.accountUuid}`,
-            data: { type: "sign-in-ending", url: reloginUrl(r.input.nodeId) },
+            data: {
+              type: "sign-in-ending",
+              url: reloginUrl(r.input.nodeId, r.input.entry.accountUuid),
+            },
           }))
         : [
             rows.length === 1
@@ -204,7 +228,10 @@ export class SignInDeadlineAlertService {
                   tag: `sign-in-ending-${rows[0]!.input.nodeId}-${nowMs}`,
                   data: {
                     type: "sign-in-ending",
-                    url: reloginUrl(rows[0]!.input.nodeId),
+                    url: reloginUrl(
+                      rows[0]!.input.nodeId,
+                      rows[0]!.input.entry.accountUuid
+                    ),
                   },
                 }
               : {

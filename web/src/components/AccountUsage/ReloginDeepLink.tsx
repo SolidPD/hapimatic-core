@@ -7,6 +7,12 @@ import { AddToProviderModal } from "@/components/AccountUsage/AddToProviderModal
 import { useRefreshAccountUsage } from "@/hooks/queries/useAccountUsage";
 import type { ReloginSearch } from "@/lib/reloginLink";
 
+/** #5354 OOS-8 (O1): the link's re-sign dialog is on screen (detail true) or gone; onboarding waits. */
+export const RELOGIN_DIALOG_EVENT = "hapi:relogin-dialog";
+export function announceReloginDialog(open: boolean): void {
+  window.dispatchEvent(new CustomEvent(RELOGIN_DIALOG_EVENT, { detail: open }));
+}
+
 /**
  * The re-login deep link (issue #4461, R9; D-A1 = A; made node-aware by #4462,
  * D-B1 = A; re-pointed to the "+ Add" modal by #4464).
@@ -45,23 +51,33 @@ export function ReloginDeepLink({
   const [target, setTarget] = useState<{
     nodeId: string;
     isUiHost: boolean;
+    reSignAccountUuid?: string;
   } | null>(null);
 
   const requestedNode =
     search.relogin === "anthropic" ? search.node : undefined;
+  // #5354: the account the request names, re-signed in place when it is native.
+  const requestedAccount = requestedNode ? search.account : undefined;
   useEffect(() => {
     if (!requestedNode || !localNodeSettled) return;
     setTarget({
       nodeId: requestedNode,
       isUiHost:
         requestedNode === LOCAL_NODE_ID || requestedNode === localNode?.nodeId,
+      ...(requestedAccount ? { reSignAccountUuid: requestedAccount } : {}),
     });
+    announceReloginDialog(true); // OOS-8: before the query that held onboarding goes
     void navigate({
       to: "/settings/account-usage",
       search: {},
       replace: true,
     });
-  }, [requestedNode, localNodeSettled, localNode, navigate]);
+  }, [requestedNode, requestedAccount, localNodeSettled, localNode, navigate]);
+  useEffect(() => {
+    if (!target) return;
+    announceReloginDialog(true);
+    return () => announceReloginDialog(false);
+  }, [target]);
 
   if (!target) return null;
   return (
@@ -71,6 +87,7 @@ export function ReloginDeepLink({
       api={api}
       provider="anthropic"
       initialNodeId={target.isUiHost ? undefined : target.nodeId}
+      reSignAccountUuid={target.reSignAccountUuid}
       onAdded={() => {
         void refreshUsage();
       }}

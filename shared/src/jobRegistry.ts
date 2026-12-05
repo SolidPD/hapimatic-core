@@ -80,9 +80,12 @@ export const JobStatusSchema = z
 export type JobStatus = z.infer<typeof JobStatusSchema>;
 
 /**
- * Structured failure event emitted on stall/death. Routed by the server to
- * `ErrorLogger.warn` (and by Sub-Issue D #1964 to a durable, non-Toast alert
- * channel). The PRODUCER emits these; the durable alert routing is Sub-D's.
+ * Structured health event emitted on stall, on death, and when either ends
+ * (issue #6245: `status: "ok"` once, when a stalled or dead loop completes a
+ * run, or `status: "stopped"` once, when one is stopped while still unhealthy).
+ * The server writes stalls and deaths to `ErrorLogger.warn` and hands
+ * every event to its job alert router, which decides whether anyone is
+ * notified. The PRODUCER emits these; the routing is the server's.
  */
 export interface JobFailureEvent {
   /** The job's stable name. */
@@ -90,14 +93,21 @@ export interface JobFailureEvent {
   /** The federation nodeId. */
   node: string;
   /**
-   * The status that triggered the event: `"stalled"` for a hung tick, or
-   * `"dead"` for a crash loop (N consecutive caught throws — issue #2035).
+   * The status that triggered the event: `"stalled"` for a run that did not
+   * complete in time, `"dead"` for a crash loop (N consecutive caught throws,
+   * issue #2035), `"ok"` for the recovery from either, or `"stopped"` for a
+   * loop stopped while in either (issue #6245).
    */
   status: JobHealthStatus;
   /** Human-readable error/cause, or `null`. */
   error: string | null;
   /** Wall-clock ms when the event fired. */
   at: number;
+  /**
+   * The stall threshold (ms) in force when a `"stalled"` event fired. Absent
+   * on other statuses and from older producers (issue #6245).
+   */
+  thresholdMs?: number;
 }
 
 /**

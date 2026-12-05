@@ -6,7 +6,11 @@ import { randomUUID } from "node:crypto";
 import { defineCapability } from "@hapi/protocol";
 import type { SSEManager } from "../../sse/sseManager";
 import type { SyncEngine } from "../../sync/syncEngine";
-import type { NodeRegistry } from "../../federation/nodeRegistry";
+import type { SyncEvent } from "@hapi/protocol/types";
+import {
+  fieldBridgedMcpStatusEvent,
+  type NodeRegistry,
+} from "../../federation/nodeRegistry";
 import { resolvePinsEnabled } from "../../config/pinsConfig";
 import type { WebAppEnv } from "../middleware/auth";
 import { cataloged } from "../../capabilities/cataloged";
@@ -166,6 +170,26 @@ function isPinChangedFrame(data: string): boolean {
   }
 }
 
+// #7011: this stream copies peer frames, so the bridge's mcp-status-updated
+// rebuild never sees them; rebuild here, and an unreadable one gets no data.
+function fieldMcpStatusFrame(data: string): string {
+  if (!data.includes('"mcp-status-updated"')) return data;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(data);
+  } catch {
+    return JSON.stringify({ type: "mcp-status-updated" });
+  }
+  if (
+    typeof parsed !== "object" ||
+    parsed === null ||
+    (parsed as { type?: unknown }).type !== "mcp-status-updated"
+  ) {
+    return data;
+  }
+  return JSON.stringify(fieldBridgedMcpStatusEvent(parsed as SyncEvent));
+}
+
 /**
  * Bridge SSE events from a remote node to the web client.
  * Opens an HTTP SSE connection to the remote node's federation endpoint
@@ -231,7 +255,7 @@ function streamRemoteSSE(
             // stream copies frames, so the bridge's filter never sees them.
             if (!resolvePinsEnabled() && isPinChangedFrame(data)) continue;
             // Re-emit the data line as an SSE event
-            await stream.writeSSE({ data });
+            await stream.writeSSE({ data: fieldMcpStatusFrame(data) });
           } else if (line.startsWith(": heartbeat")) {
             // Forward heartbeat comments
             await stream.write(": heartbeat\n\n");

@@ -168,6 +168,13 @@ export const AGENT_FORBIDDEN_ENV_VARS: ReadonlySet<string> = new Set([
   // from its own env at start (daemon/run.ts). Kept out of SECRET_ENV_VARS for the same
   // #5847 reason as FEEDBACK_INBOX_TOKEN.
   "FEEDBACK_INBOX_NODE_TOKEN",
+  // #5975 (M4): the live record keeper's bearer for the gateway's /api/site-record. Only the
+  // server reads it (server/src/recordKeeper/config.ts readRecordPublishEnv); it lives only in
+  // the keeper node's production server unit env file, the daemon deletes it from its own env at
+  // start (daemon/run.ts), and worktree instances blank it unless HAPI_WT_RECORD_PUBLISH_URL names
+  // a loopback test gateway (scripts/hapi-worktree.sh). Kept out
+  // of SECRET_ENV_VARS for the same #5847 reason as FEEDBACK_INBOX_TOKEN.
+  "HAPI_RECORD_PUBLISH_TOKEN",
   // #5781 (D7): a cloud VM's per-VM bearer for the gateway feedback relay (#2667), which
   // also redeems backup restore grants (#2509). Only the server reads it
   // (serverSettings.ts, buildWebApp.ts). VMs provisioned before #5926 also carry its
@@ -215,6 +222,9 @@ export const AGENT_FORBIDDEN_ENV_VARS: ReadonlySet<string> = new Set([
  * - `FEDERATION_API_TOKEN` (#5764): server/src/config/federationConfig.ts.
  * - `FEEDBACK_INBOX_TOKEN` (#5781) and `FEEDBACK_INBOX_NODE_TOKEN` (#5858 R1): the
  *   feedback sink and inbox bearers (serverSettings.ts).
+ * - `HAPI_RECORD_PUBLISH_TOKEN` (#5975 M4): the live record keeper's publish bearer
+ *   (server/src/recordKeeper/config.ts); the token of a pair misplaced on the daemon unit stops
+ *   here (the URL is no secret).
  * - `FEEDBACK_RELAY_TOKEN` (#5781 D7): VMs provisioned before #5926 still carry
  *   21-feedback.conf on the daemon unit.
  * - `HAPI_GOOGLE_HANDOFF_SECRET` (#5304): VMs provisioned before #5304 carry it in
@@ -231,6 +241,7 @@ export const DAEMON_DELETE_AT_START_ENV_VARS: ReadonlySet<string> = new Set([
   "FEEDBACK_INBOX_NODE_TOKEN",
   "FEEDBACK_RELAY_TOKEN",
   "HAPI_GOOGLE_HANDOFF_SECRET",
+  "HAPI_RECORD_PUBLISH_TOKEN",
 ]);
 
 /**

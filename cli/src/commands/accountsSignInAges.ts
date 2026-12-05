@@ -10,6 +10,7 @@ import {
   type SignInAgeList,
   type SignInAgeRow,
   type SignInDeathRow,
+  type SignInTimeSource,
 } from "@hapi/protocol";
 import { authenticateCli } from "@/commands/cliAuth";
 import { configuration } from "@/configuration";
@@ -46,18 +47,35 @@ export function filterSignInAges(
     : list;
 }
 
-/** The AGE cell for one row. */
+/**
+ * The AGE cell for one row. Issue #6998 (R3, R8): an age from the folder's
+ * marker is an estimate (`~`); an unknown sign-in time (an adopted record with
+ * no live marker, `days: null`) says so. A null never reaches
+ * `wholeSignInDays` (a null reads as 0 in JS: "alive at 20000 d"), and "alive
+ * at" is shown only when both its times are known.
+ */
 export function formatAgeCell(row: SignInAgeRow): string {
   const { age } = row;
+  const about = age.signedInAtSource === "marker" ? "~" : "";
   switch (age.state) {
     case "running":
-      return `${age.days} d`;
-    case "stopped":
-      return `died at ${age.days} d (alive at ${wholeSignInDays(age.signedInAt, row.lastAliveAt)} d)`;
+      return age.days === null
+        ? "sign-in time unknown"
+        : `${about}${age.days} d`;
+    case "stopped": {
+      if (age.days === null) return "died (sign-in time unknown)";
+      const alive =
+        age.signedInAt !== null && row.lastAliveAt !== null
+          ? ` (alive at ${about}${wholeSignInDays(age.signedInAt, row.lastAliveAt)} d)`
+          : "";
+      return `died at ${about}${age.days} d${alive}`;
+    }
     case "stopped-unknown":
       return "died, time not recorded";
     case "quarantined":
-      return `${age.days} d, quarantined (login shared with ~/.claude)`;
+      return age.days === null
+        ? "sign-in time unknown, quarantined (login shared with ~/.claude)"
+        : `${about}${age.days} d, quarantined (login shared with ~/.claude)`;
     case "flagged-unreported":
       return "flagged; this node's build does not report deaths";
   }
@@ -99,14 +117,30 @@ export function formatEndsCell(row: SignInAgeRow): string {
   return row.ending === "due" ? `${about}due` : `${about}in ${row.daysLeft} d`;
 }
 
-/** Issue #6161 (R18): a past death's text, with its prediction when recorded. */
+/**
+ * Issue #6161 (R18): a past death's text, with its prediction when recorded.
+ * Issue #6998 (R5): an adopted death with no known sign-in time has no days at
+ * all; a marker death's days are estimates (`~`), with "alive at" only when it
+ * holds a refresh.
+ */
 function formatPastDeath(p: SignInDeathRow): string {
-  const alive = `alive at ${wholeSignInDays(p.signedInAt, p.lastAliveAt)} d`;
-  const predicted =
-    p.predictedDeadlineAt === null
-      ? ""
-      : `; predicted ${wholeSignInDays(p.signedInAt, p.predictedDeadlineAt)} d`;
-  return `died at ${p.days} d (${alive}${predicted})`;
+  if (p.signedInAt === null || p.days === null) {
+    return "died (sign-in time unknown)";
+  }
+  const about = p.signedInAtSource === "marker" ? "~" : "";
+  const parts: string[] = [];
+  if (p.lastAliveAt !== null) {
+    parts.push(
+      `alive at ${about}${wholeSignInDays(p.signedInAt, p.lastAliveAt)} d`
+    );
+  }
+  if (p.predictedDeadlineAt !== null) {
+    parts.push(
+      `predicted ${about}${wholeSignInDays(p.signedInAt, p.predictedDeadlineAt)} d`
+    );
+  }
+  const detail = parts.length > 0 ? ` (${parts.join("; ")})` : "";
+  return `died at ${about}${p.days} d${detail}`;
 }
 
 /**
@@ -162,11 +196,13 @@ export type JsonAgeRow = {
   emailAddress: string;
   state: SignInAge["state"];
   days: number | null;
-  signedInAt: number;
+  signedInAt: number | null;
   signedInAtIso: string | null;
+  /** Issue #6998: `sign-in`, `marker` (an estimate) or `unknown`. */
+  signedInAtSource: SignInTimeSource;
   diedAt: number | null;
   diedAtIso: string | null;
-  lastAliveAt: number;
+  lastAliveAt: number | null;
   lastAliveAtIso: string | null;
   /**
    * Issue #6161 (R16): the resolved deadline and its source (null source on a
@@ -199,6 +235,7 @@ function jsonRow(row: SignInAgeRow): JsonAgeRow {
     days,
     signedInAt: age.signedInAt,
     signedInAtIso: iso(age.signedInAt),
+    signedInAtSource: age.signedInAtSource,
     diedAt,
     diedAtIso: iso(diedAt),
     lastAliveAt: row.lastAliveAt,
@@ -222,6 +259,7 @@ function jsonPast(p: SignInDeathRow): JsonAgeRow {
     days: p.days,
     signedInAt: p.signedInAt,
     signedInAtIso: iso(p.signedInAt),
+    signedInAtSource: p.signedInAtSource,
     diedAt: p.diedAt,
     diedAtIso: iso(p.diedAt),
     lastAliveAt: p.lastAliveAt,
@@ -245,6 +283,11 @@ function jsonPast(p: SignInDeathRow): JsonAgeRow {
  * unresolved; a flagged row keeps both and has `daysLeft: null`);
  * `predictedDeadlineAt` (with its `*Iso`) is a past death's prediction.
  * `past` rows use the same keys.
+ * Issue #6998: `signedInAtSource` (`sign-in`, `marker` or `unknown`) says
+ * where `signedInAt` came from; `signedInAt`, `days` and `lastAliveAt` are
+ * `null` for an adopted record whose sign-in time is unknown, and
+ * `lastAliveAt` is `null` for an adopted record that never refreshed on that
+ * node. Additive otherwise.
  */
 export type SignInAgesJson = {
   generatedAt: number;

@@ -11,6 +11,7 @@ import {
   detectInstallFlavor,
   resolveHarnessBinary,
 } from "./binaryResolver";
+import { ALLOWLIST_LATEST_MAX_AGE_MS } from "../harness/freshnessBounds";
 
 /**
  * Self-update orchestrator (issue #1774, Sub E of epic #1769, Tasks 3/4/5).
@@ -21,11 +22,14 @@ import {
  * orchestration over injected deps (no globals) — the sibling `impactOrchestrator`
  * shape.
  *
- * Sequence (runUpdate): acquire in-flight lock → validate (descriptor, version
- * allowlist) → resolve binary + install flavor + select the per-flavor template
- * → capture prior version (R2, the escape hatch, BEFORE exec) → [pause spawning]
- * → execFile → detectNow (R4) → archive the #1772 companion (R7) → audit + resume
- * + release in `finally` (R6/R9). The command NEVER comes from the request — it
+ * Sequence (runUpdate): acquire in-flight lock → descriptor → pre-read pass: a
+ * scoped `detectNow` so the row is fresh before it is read (#6549 R11, both
+ * update and rollback) → validate (version allowlist, plus a latest reading
+ * no older than `ALLOWLIST_LATEST_MAX_AGE_MS`) → resolve binary + install
+ * flavor + select the per-flavor template → capture prior version from that
+ * fresh row (R2, the escape hatch, BEFORE exec) → [pause spawning] → execFile
+ * → detectNow (R4) → archive the #1772 companion (R7) → audit + resume +
+ * release in `finally` (R6/R9). The command NEVER comes from the request — it
  * is resolved from the code-defined registry (R11).
  */
 
@@ -304,7 +308,22 @@ export class UpdateOrchestrator {
         return { ok: false, code: errorCode, detail };
       }
 
+      // 2b. Pre-read pass (#6549 R11, XR-1 D1): a scoped detection, run after
+      //     anything already in this harness's lane, so step 3 reads the
+      //     version on disk now and the rollback point (step 5) is captured
+      //     from it. A throw is recorded in `detail` and the run continues with
+      //     the stored row (the latest-age check below still applies).
+      try {
+        await this.detectNowFn(harnessId);
+      } catch (err) {
+        detail = appendDetail(
+          detail,
+          `pre-read detectNow failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+
       // 3. Read current state + resolve the target version for this action.
+      //    This one row feeds both the allowlist and the rollback capture.
       const state = this.store.harness.getDetectionState(nodeId, harnessId);
       installedBefore = state?.installed_version ?? null;
 
@@ -316,6 +335,19 @@ export class UpdateOrchestrator {
           detail = `requested ${params.targetVersion ?? "null"} != detected latest ${
             state?.latest_version ?? "unknown"
           }`;
+          return { ok: false, code: errorCode, detail };
+        }
+        // #6549 R11: a latest reading that is missing or older than the bound
+        // is refused (the status read keeps an old latest on a failed fetch,
+        // so without this an outage could keep a target alive without limit).
+        // Same code as the version check, so the route's codes do not change.
+        const latestAt = state.latest_checked_at ?? null;
+        if (
+          latestAt === null ||
+          this.now() - latestAt > ALLOWLIST_LATEST_MAX_AGE_MS
+        ) {
+          errorCode = "version_mismatch";
+          detail = "latest reading is missing or older than 24 h";
           return { ok: false, code: errorCode, detail };
         }
         toVersion = params.targetVersion;

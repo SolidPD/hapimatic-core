@@ -30,6 +30,7 @@ import {
   sessionCreateResponse,
 } from "./cliMessageDelivery";
 import { logAndJson } from "./routeErrorHelper";
+import { stampOAuthDeathNode, type LocalNodeRef } from "./cliErrorNodeStamp";
 import {
   attachOrRefuse,
   registerCliRunnerIdentityRoute,
@@ -218,6 +219,8 @@ export function createCliRoutes(
     sharedApiKeyService?: SharedApiKeyService;
     /** #5127 test seam: the TCP peer of a request (Bun's getConnInfo). */
     getPeerAddress?: (c: Context) => string | undefined;
+    /** #6162 (M-6): this node, named in an OAuth-death row. */
+    getLocalNode?: () => LocalNodeRef;
   }
 ): Hono<CliEnv> {
   const {
@@ -226,6 +229,7 @@ export function createCliRoutes(
     rotationLeaseService,
     sharedApiKeyService,
     getPeerAddress,
+    getLocalNode,
   } = options ?? {};
   const app = new Hono<CliEnv>();
 
@@ -920,16 +924,20 @@ export function createCliRoutes(
 
         const namespace = c.get("namespace");
         const data = parsed.data;
+        const stamped = stampOAuthDeathNode(
+          { message: data.message, context: data.context ?? null },
+          getLocalNode?.() ?? null
+        );
 
         const entry = store.errorLogs.createEntry({
           severity: data.severity,
           category: data.category,
           source: "cli",
-          message: data.message,
+          message: stamped.message,
           stack: data.stack ?? null,
           sessionId: data.sessionId ?? null,
           namespace,
-          context: data.context ?? null,
+          context: stamped.context,
         });
 
         // Issue #1078 (extended in #1107, #4914): a notification category

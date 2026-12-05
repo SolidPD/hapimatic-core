@@ -16,8 +16,8 @@ type InvalidFilesDialogProps = {
 };
 
 /**
- * The "Message not sent" dialog listing unsupported attachments that block a
- * send. Extracted verbatim from HappyComposer (#3517) so that file stays under
+ * The "Message not sent" dialog listing attachments over the size limit that
+ * block a send. Extracted verbatim from HappyComposer (#3517) so that file stays under
  * its max-lines cap once the prompt pop-out was added — pure presentational.
  */
 export function InvalidFilesDialog({
@@ -32,7 +32,7 @@ export function InvalidFilesDialog({
           <DialogTitle className="text-red-500">Message not sent</DialogTitle>
         </DialogHeader>
         <DialogDescription className="mt-2 text-sm text-[var(--app-fg)]/80">
-          Remove or replace unsupported files before sending.
+          Remove files over 200 MB before sending.
         </DialogDescription>
         <ul className="mt-2 space-y-1">
           {attachments

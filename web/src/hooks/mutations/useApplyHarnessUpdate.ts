@@ -13,7 +13,8 @@ import type { HarnessApplyResponse } from "@/types/harnessUpdates";
  * registry and never travels on the wire (R11). On success the server has
  * already re-run detection (R4), so both invalidate the `harnessUpdates` status
  * query: the panel then shows the new installed version and the now-populated
- * rollback slot. Errors surface as thrown `ApiError` (the caller maps
+ * rollback slot. #6549 (XR-1 D4): both also invalidate the About query, whose
+ * harness versions the server re-probes for the changed binary. Errors surface as thrown `ApiError` (the caller maps
  * `update_in_flight` / `version_mismatch` / `no_prior_version` / `exec_failed`
  * to a message); this hook does NOT swallow them.
  */
@@ -34,6 +35,7 @@ export function useUpdateHarness(api: ApiClient | null): {
       void queryClient.invalidateQueries({
         queryKey: queryKeys.harnessUpdates,
       });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.about });
     },
   });
   return { updateHarness: mutation.mutateAsync, isPending: mutation.isPending };
@@ -55,6 +57,7 @@ export function useRollbackHarness(api: ApiClient | null): {
       void queryClient.invalidateQueries({
         queryKey: queryKeys.harnessUpdates,
       });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.about });
     },
   });
   return {

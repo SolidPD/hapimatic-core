@@ -44,6 +44,17 @@ const SIGN_IN_TAP_HINT: Record<SignInAgeSurface, string> = {
   switcher: "",
 };
 
+/**
+ * Issue #6998 (R8, decision D1): when neither the sign-in time nor the end is
+ * known (an adopted sign-in with no folder note), the sentence asks for a new
+ * sign-in, which makes both known.
+ */
+const UNKNOWN_END_HINT: Record<SignInAgeSurface, string> = {
+  "node-row": " · tap the node to sign in again so it is known",
+  "node-card": " · tap the account to sign in again so it is known",
+  switcher: " · sign in again under Provider Accounts so it is known",
+};
+
 /** Issue #6161: the entry's resolved deadline, as the token reads it. */
 export type SignInDeadlineView = {
   /** The resolved deadline, or null (`unknown`, `disproved`, `unreported`). */
@@ -57,6 +68,41 @@ export type SignInDeadlineView = {
 function daysPhrase(days: number): string {
   if (days <= 0) return "less than a day";
   return days === 1 ? "1 day" : `${days} days`;
+}
+
+/**
+ * Issue #6998 (R3): the age phrase, "about" when the sign-in time is the
+ * folder's marker (an estimate: nothing rewrites a marker, so a later native
+ * sign-in leaves it older than the real one). Under a day reads "less than a
+ * day" either way, already a bound rather than a count.
+ */
+function agePhrase(
+  days: number,
+  source: SignInAge["signedInAtSource"]
+): string {
+  const phrase = daysPhrase(days);
+  return source === "marker" && days > 0 ? `about ${phrase}` : phrase;
+}
+
+/**
+ * Issue #6998 (R3, R8): a running or quarantined login's compact age and its
+ * sentence, one wording for both states: "?d" and "its age is unknown" for an
+ * unknown sign-in time (`days: null`), else "Nd" and the age phrase.
+ */
+function signedInWording(
+  days: number | null,
+  source: SignInAge["signedInAtSource"],
+  nodeLabel: string
+): { text: string; sentence: string } {
+  return days === null
+    ? {
+        text: "?d",
+        sentence: `Sign-in on ${nodeLabel} was found in its folder, so its age is unknown`,
+      }
+    : {
+        text: `${days}d`,
+        sentence: `Signed in to ${nodeLabel} ${agePhrase(days, source)} ago`,
+      };
 }
 
 /**
@@ -75,6 +121,31 @@ function daysUntil(at: number, nowMs: number): number {
 }
 
 /**
+ * #6161's countdown inside the warning window ("2d left", or "due"), with its
+ * sentence and tap hint. #5354 (R9, Task 13): also the whole token for an entry
+ * with no sign-in age (a native sign-in on a Cloud VM), which has an end date but
+ * no age.
+ */
+export function formatSignInEnding(
+  ending: SignInEnding,
+  nodeLabel: string,
+  surface: SignInAgeSurface = "switcher"
+): SignInAgeLabel {
+  const tapHint = SIGN_IN_TAP_HINT[surface];
+  return ending.state === "due"
+    ? {
+        text: "due",
+        tooltip: `Sign-in on ${nodeLabel} reached its end date${tapHint}`,
+        state: "due",
+      }
+    : {
+        text: `${ending.daysLeft}d left`,
+        tooltip: `Sign-in on ${nodeLabel} ends in ${daysLeftPhrase(ending.daysLeft, ending.estimated)}${tapHint}`,
+        state: "ending",
+      };
+}
+
+/**
  * The token's text, tooltip and state, or null when the age shows no token
  * (`flagged-unreported`: a node whose build does not report death times; the
  * pill's red ring and the alert icon still show the dead login).
@@ -86,6 +157,12 @@ function daysUntil(at: number, nowMs: number): number {
  * sentence adds "; ends in about N days". An end the rule cannot resolve adds
  * "; end date unknown", so it never reads like a healthy sign-in. A flagged or
  * quarantined entry is exactly #6801's token.
+ *
+ * Issue #6998 (R3, R8): an age from the folder marker reads "about"; an unknown
+ * age (an adopted sign-in with no folder note, `days: null`) shows `?d` (`died`
+ * when it stopped) and a sentence saying its sign-in time is unknown, and, when
+ * the end is unknown too, asking for a new sign-in. `days` is narrowed before
+ * every template, so no text ever reads "null".
  */
 export function formatSignInAge(
   age: SignInAge,
@@ -100,29 +177,23 @@ export function formatSignInAge(
   switch (age.state) {
     case "running": {
       const deadline = opts.deadline;
-      const tapHint = SIGN_IN_TAP_HINT[opts.surface ?? "switcher"];
       const ending = deadline?.ending ?? null;
-      if (ending) {
-        return ending.state === "due"
-          ? {
-              text: "due",
-              tooltip: `Sign-in on ${nodeLabel} reached its end date${tapHint}`,
-              state: "due",
-            }
-          : {
-              text: `${ending.daysLeft}d left`,
-              tooltip: `Sign-in on ${nodeLabel} ends in ${daysLeftPhrase(ending.daysLeft, ending.estimated)}${tapHint}`,
-              state: "ending",
-            };
-      }
-      const signedIn = `Signed in to ${nodeLabel} ${daysPhrase(age.days)} ago`;
+      if (ending) return formatSignInEnding(ending, nodeLabel, opts.surface);
+      const days = age.days;
+      const { text: ageText, sentence: signedIn } = signedInWording(
+        days,
+        age.signedInAtSource,
+        nodeLabel
+      );
       if (!deadline) {
-        return { text: `${age.days}d`, tooltip: signedIn, state: age.state };
+        return { text: ageText, tooltip: signedIn, state: age.state };
       }
       if (deadline.at === null) {
+        const hint =
+          days === null ? UNKNOWN_END_HINT[opts.surface ?? "switcher"] : "";
         return {
-          text: `${age.days}d`,
-          tooltip: `${signedIn}; end date unknown`,
+          text: ageText,
+          tooltip: `${signedIn}; end date unknown${hint}`,
           state: age.state,
         };
       }
@@ -131,29 +202,41 @@ export function formatSignInAge(
         text:
           (opts.mode ?? SIGN_IN_COUNTDOWN_MODE) === "always"
             ? `${left}d left`
-            : `${age.days}d`,
+            : ageText,
         tooltip: `${signedIn}; ends in ${daysLeftPhrase(left, true)}`,
         state: age.state,
       };
     }
     case "stopped":
-      return {
-        text: `died ${age.days}d`,
-        tooltip: `Stopped refreshing on ${nodeLabel} ${daysPhrase(age.days)} after its sign-in`,
-        state: age.state,
-      };
+      return age.days === null
+        ? {
+            text: "died",
+            tooltip: `Stopped refreshing on ${nodeLabel}; its sign-in time is unknown`,
+            state: age.state,
+          }
+        : {
+            text: `died ${age.days}d`,
+            tooltip: `Stopped refreshing on ${nodeLabel} ${agePhrase(age.days, age.signedInAtSource)} after its sign-in`,
+            state: age.state,
+          };
     case "stopped-unknown":
       return {
         text: "died",
         tooltip: `Stopped refreshing on ${nodeLabel}; this build did not record when`,
         state: age.state,
       };
-    case "quarantined":
+    case "quarantined": {
+      const signedIn = signedInWording(
+        age.days,
+        age.signedInAtSource,
+        nodeLabel
+      );
       return {
-        text: `${age.days}d`,
-        tooltip: `Signed in to ${nodeLabel} ${daysPhrase(age.days)} ago; held until a new sign-in because its login was shared with ~/.claude`,
+        text: signedIn.text,
+        tooltip: `${signedIn.sentence}; held until a new sign-in because its login was shared with ~/.claude`,
         state: age.state,
       };
+    }
     case "flagged-unreported":
       return null;
   }

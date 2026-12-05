@@ -2,11 +2,34 @@
 import { RefreshCw, ArrowRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { HoverTooltip } from "@/components/ui/tooltip";
 import { formatRelativeTime } from "@/lib/sessionHelpers";
+import {
+  HARNESS_INSTALLED_MAX_AGE_MS,
+  HARNESS_LATEST_MAX_AGE_MS,
+} from "@hapi/protocol";
 import type {
   RedactedHarnessDescriptor,
   HarnessDetectionState,
 } from "@/types/harnessUpdates";
+
+/** Whether a reading of `version` taken at `checkedAt` is past `maxAgeMs`. */
+function readingIsStale(
+  version: string | null | undefined,
+  checkedAt: number | null | undefined,
+  maxAgeMs: number,
+  now: number
+): boolean {
+  if (version == null) return false;
+  return checkedAt == null || now - checkedAt > maxAgeMs;
+}
+
+/** The age of a reading, or `never` when it has none (#6549). */
+function readingAge(checkedAt: number | null | undefined): string {
+  return checkedAt == null
+    ? "never"
+    : (formatRelativeTime(checkedAt) ?? "never");
+}
 
 /**
  * One harness row (epic #1769 Sub-Issue D, issue #1773 — R1/R5/R9): display name,
@@ -47,6 +70,27 @@ export function HarnessUpdateCard({
     state?.last_checked_at != null
       ? formatRelativeTime(state.last_checked_at)
       : null;
+  // #6549 (XR-1 D3): the ages of the last successful installed and latest
+  // readings, shown on the version row only when something is off (an error,
+  // or a reading past the bound the server re-reads at).
+  const now = Date.now();
+  const showReadingAges =
+    state != null &&
+    (Boolean(state.last_error) ||
+      readingIsStale(
+        state.installed_version,
+        state.installed_checked_at,
+        HARNESS_INSTALLED_MAX_AGE_MS,
+        now
+      ) ||
+      readingIsStale(
+        state.latest_version,
+        state.latest_checked_at,
+        HARNESS_LATEST_MAX_AGE_MS,
+        now
+      ));
+  const installedAge = readingAge(state?.installed_checked_at);
+  const latestAge = readingAge(state?.latest_checked_at);
 
   return (
     <section
@@ -91,6 +135,21 @@ export function HarnessUpdateCard({
         )}
         <span aria-hidden="true">·</span>
         <span>{lastChecked ? `checked ${lastChecked}` : "never checked"}</span>
+        {showReadingAges && (
+          // flex-1 + min-w-0: the span keeps to this row and truncates instead
+          // of wrapping onto a new line at 393 px.
+          <HoverTooltip
+            content={`Last good readings: installed ${installedAge}, latest ${latestAge}`}
+          >
+            <span
+              data-testid={`harness-reading-ages-${descriptor.id}`}
+              className="min-w-0 flex-1 truncate"
+            >
+              <span aria-hidden="true">· </span>
+              read: installed {installedAge} · latest {latestAge}
+            </span>
+          </HoverTooltip>
+        )}
       </div>
 
       {state?.last_error && (

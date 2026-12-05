@@ -25,10 +25,14 @@ import {
   shortenStoredNote,
 } from "@hapi/protocol";
 import {
+  createDeadline,
+  DEADLINE_ASSIGN,
+  deadlineOf,
   deadlineOffForQuestion,
+  deadlineParams,
   isDeadlineReportPending,
   NO_DEADLINE,
-  operatorDeadline,
+  operatorChange,
   reconcileDeadline,
   reconcileForeignEdit,
   type DeadlineState,
@@ -38,10 +42,14 @@ import {
   detectedJsonFor,
   parseClosure,
   PinClosureStore,
+  pinLinks,
+  pinLinksJson,
+  type PinReAskOff,
   repeatsJson,
   rowClosure,
 } from "./pinClosures";
 import { mintPinId } from "./pinIds";
+import { isSaveReportPending, parseNotSaved } from "./pinSaveRows";
 
 /** Raw `session_pins` row as stored (epoch-ms timestamps, JSON text columns). */
 export type PinRow = {
@@ -81,6 +89,8 @@ export type PinRow = {
   // #6456, added by `migrateAddColumn` (store/index.ts); null until used.
   closure_json?: string | null;
   repeats_json?: string | null;
+  /** #6994 round 9 (A, F): every pin ID its posts have named (`pinLinks`). */
+  off_links_json?: string | null;
   reopened_at?: number | null;
   detected_json?: string | null;
 };
@@ -106,28 +116,15 @@ export type DueDeadlineCursor = { at: number; key: string; sessionId: string };
 export type PinDeadlineRefusal = "not_open" | "no_pick";
 
 export type PinDeadlineOutcome =
-  | { pin: Pin; changed: boolean }
-  | { refused: PinDeadlineRefusal };
-
-/** The SQL assignments for a deadline state; bind them with `deadlineParams`. */
-const DEADLINE_ASSIGN =
-  "deadline_at = ?, deadline_by = ?, deadline_revision = ?, deadline_id = ?, deadline_changed_at = ?";
-
-function deadlineParams(
-  state: DeadlineState
-): [number | null, string | null, number | null, string | null, number | null] {
-  return [state.at, state.by, state.revision, state.id, state.changedAt];
-}
-
-function deadlineOf(row: PinRow): DeadlineState {
-  return {
-    at: row.deadline_at ?? null,
-    by: row.deadline_by ?? null,
-    revision: row.deadline_revision ?? null,
-    id: row.deadline_id ?? null,
-    changedAt: row.deadline_changed_at ?? null,
-  };
-}
+  | {
+      pin: Pin;
+      changed: boolean;
+      replacedAt?: number | null;
+      reAsks?: PinReAskOff[];
+    }
+  | { refused: PinDeadlineRefusal }
+  /** #6994 round 10 (F1): no pin has the key; the off reached these from its evicted pins (the route answers 404). */
+  | { gone: true; reAsks: PinReAskOff[] };
 
 const newDeadlineId = (): string => randomUUID();
 
@@ -145,8 +142,17 @@ export type PinUpsertOptions = {
 };
 
 export type PinUpsertOutcome =
-  /** `superseded` (#6456, R9): the session's open pins this create replaced. */
-  | { pin: Pin; change: "created" | "updated" | null; superseded?: Pin[] }
+  /**
+   * `superseded` (#6456, R9): the session's open pins this create replaced.
+   * `reAsks` (#6994 round 10, P1): the open pins an update's carried off
+   * reached, down the whole chain, each with whether it changed.
+   */
+  | {
+      pin: Pin;
+      change: "created" | "updated" | null;
+      superseded?: Pin[];
+      reAsks?: PinReAskOff[];
+    }
   /** Changed content on an answered or dismissed pin, with no `reopen` (or #6456). */
   | { closed: Pin }
   | { missing: true }
@@ -292,49 +298,6 @@ function isActive(status: PinStatus): boolean {
 
 function iso(ms: number): string {
   return new Date(ms).toISOString();
-}
-
-/** A Save the agent has not yet been told about (#6453). */
-function isSaveReportPending(
-  row: Pick<PinRow, "saved_at" | "save_reported_at">
-): boolean {
-  const savedAt = row.saved_at ?? null;
-  if (savedAt === null) return false;
-  const reportedAt = row.save_reported_at ?? null;
-  return reportedAt === null || reportedAt < savedAt;
-}
-
-/**
- * #6540 S-4: the not-saved list, read only for the Save that wrote it (its
- * `savedAt` equals `saved_at`), so a later Save by an older binary never reports
- * an earlier Save's files. Never throws: a bad row reads as no list.
- */
-function parseNotSaved(
-  json: string | null | undefined,
-  savedAt: number | null | undefined
-): PinNotSavedFile[] | null {
-  try {
-    if (typeof json !== "string" || !json || typeof savedAt !== "number") {
-      return null;
-    }
-    const parsed: unknown = JSON.parse(json);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return null;
-    }
-    const { savedAt: at, files } = parsed as Record<string, unknown>;
-    if (at !== savedAt || !Array.isArray(files) || files.length === 0) {
-      return null;
-    }
-    const kept: PinNotSavedFile[] = [];
-    for (const file of files as unknown[]) {
-      const { path, reason } = (file ?? {}) as Record<string, unknown>;
-      if (typeof path !== "string" || typeof reason !== "string") return null;
-      if (kept.length < PIN_SAVE_NOT_SAVED_MAX) kept.push({ path, reason });
-    }
-    return kept;
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -561,16 +524,16 @@ export class PinStore {
     ) {
       return { capped: "open" };
     }
-    if (!this.makeRoomFor(sessionId)) return { capped: "total" };
+    // #6994 (D1R; A3: read before `makeRoomFor`, which may evict the named pin).
+    const named = content.repeats ?? [];
+    const replacesOff = this.closures.replacesOperatorOff(sessionId, named);
+    if (!this.makeRoomFor(sessionId, named, now)) return { capped: "total" };
     // #6452: the deadline is computed once, here, from the duration.
-    const deadline = reconcileDeadline({
-      prev: NO_DEADLINE,
-      prevContent: null,
+    const deadline = createDeadline({
       next: content,
-      transition: "create",
-      revision: 1,
       now,
       newId: newDeadlineId,
+      replacesOff,
     });
     // #6574: minted only now, past both caps and the deadline: a capped return
     // still commits the transaction, so an earlier mint would leave an issued ID
@@ -582,8 +545,8 @@ export class PinStore {
            (session_id, key, status, revision, posted_seq, anchor_json,
             content_json, created_at, updated_at,
             deadline_at, deadline_by, deadline_revision, deadline_id, deadline_changed_at,
-            pin_id, repeats_json, detected_json)
-         VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            pin_id, repeats_json, detected_json, off_links_json)
+         VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         sessionId,
@@ -597,7 +560,8 @@ export class PinStore {
         ...deadlineParams(deadline),
         pinId,
         repeatsJson(content),
-        detectedJsonFor(content.key, options.detectedCodes, null)
+        detectedJsonFor(content.key, options.detectedCodes, null),
+        repeatsJson(content)
       );
     // #6456 (R9): past the caps and insert, so a capped create replaces none.
     const superseded = this.closures.replace(sessionId, content, pinId, now);
@@ -637,6 +601,9 @@ export class PinStore {
         : STICKY_STATUSES.has(row.status)
           ? "reopen-settled"
           : "update";
+    // #6994 round 9 (A, F): the off carries over the pin's kept links, as on a create.
+    const links = pinLinks(row, content);
+    const carryOff = this.closures.replacesOperatorOff(row.session_id, links);
     const deadline = reconcileDeadline({
       prev: deadlineOf(row),
       prevContent: JSON.parse(row.content_json) as PinContent,
@@ -645,6 +612,7 @@ export class PinStore {
       revision,
       now,
       newId: newDeadlineId,
+      carryOff,
     });
     // #6456: a re-raise clears the closure (R2); `reopened_at` stays (R8).
     this.db
@@ -652,7 +620,7 @@ export class PinStore {
         `UPDATE session_pins
          SET ${seen}status = ?, revision = ?, content_json = ?, updated_at = ?,
              ${DEADLINE_ASSIGN},
-             closure_json = NULL, repeats_json = ?, detected_json = ?
+             closure_json = NULL, repeats_json = ?, detected_json = ?, off_links_json = ?
          WHERE session_id = ? AND key = ?`
       )
       .run(
@@ -663,48 +631,39 @@ export class PinStore {
         ...deadlineParams(deadline),
         repeatsJson(content),
         detectedJsonFor(row.key, options.detectedCodes, row.detected_json),
+        pinLinksJson(row, content),
         row.session_id,
         row.key
       );
+    const written = this.getRow(row.session_id, row.key) as PinRow;
+    // Unlike a new pin, an updated one may already be named: the off walks on, as the operator's.
+    // Round 10 (P1): the re-asks it reached go back, so each one changed gets its frame.
+    const reAsks = carryOff
+      ? this.closures.carryReAsks(written, now, newDeadlineId)
+      : [];
     return {
-      pin: this.rowToPin(this.getRow(row.session_id, row.key) as PinRow),
+      pin: this.rowToPin(written),
       change: "updated",
+      ...(reAsks.length > 0 ? { reAsks } : {}),
     };
   }
 
   /**
-   * At the total cap, evict the oldest closed, unstarred pin, because a new key
-   * per tick must not stop a long-lived session from pinning. False when every pin
-   * is still active or starred.
+   * At the total cap, evict one closed, unstarred pin, because a new key per
+   * tick must not stop a long-lived session from pinning; `named` is the new
+   * pin's `repeats`. The order and the eviction row are `PinClosureStore.makeRoom`'s
+   * (#6994 round 9, C and D). False when every pin is active or starred.
    */
-  private makeRoomFor(sessionId: string): boolean {
+  private makeRoomFor(
+    sessionId: string,
+    named: readonly string[],
+    now: number
+  ): boolean {
     const { n } = this.db
       .prepare("SELECT COUNT(*) AS n FROM session_pins WHERE session_id = ?")
       .get(sessionId) as { n: number };
     if (n < PIN_MAX_PER_SESSION) return true;
-    // #6455: a closed pin the server raised (a mirrored prompt, a detected ask) goes
-    // first, so a permission-heavy session never evicts the operator's answers.
-    const reserved = this.db
-      .prepare(
-        `DELETE FROM session_pins WHERE rowid = (
-           SELECT rowid FROM session_pins
-           WHERE session_id = ? AND status NOT IN ('open', 'live') AND starred = 0
-             AND ${RESERVED_KEY_RANGES}
-           ORDER BY updated_at ASC, key ASC LIMIT 1
-         )`
-      )
-      .run(sessionId);
-    if (reserved.changes > 0) return true;
-    const evicted = this.db
-      .prepare(
-        `DELETE FROM session_pins WHERE rowid = (
-           SELECT rowid FROM session_pins
-           WHERE session_id = ? AND status NOT IN ('open', 'live') AND starred = 0
-           ORDER BY updated_at ASC, key ASC LIMIT 1
-         )`
-      )
-      .run(sessionId);
-    return evicted.changes > 0;
+    return this.closures.makeRoom(sessionId, named, now, RESERVED_KEY_RANGES);
   }
 
   /** The agent takes its question back. Null for an absent key; no-op once closed. */
@@ -1086,10 +1045,11 @@ export class PinStore {
   }
 
   /**
-   * The operator moves the pick to an instant, turns a stopped pick back on (a
-   * move), or turns it off. Refused unless the pin is open and carries an
-   * eligible pick. Leaves `updated_at` and the revision alone: it is not a
-   * content change. The caller validates the instant's range.
+   * The operator moves the pick, turns a stopped one back on, or turns it off,
+   * on an open pin; `operatorChange` says which need a pick (#6994 BH1). Not a
+   * content change (`updated_at` and revision stay). The caller checks ranges.
+   * An off on a closed pin is kept (#6994 round 7, A1, `offClosed`); a move
+   * there is refused. Any off reaches the pins re-asking it (round 8, P-A).
    */
   setDeadline(
     sessionId: string,
@@ -1099,25 +1059,41 @@ export class PinStore {
   ): PinDeadlineOutcome | null {
     const run = this.db.transaction((): PinDeadlineOutcome | null => {
       const row = this.getRow(sessionId, key);
-      if (!row) return null;
-      if (row.status !== "open") return { refused: "not_open" };
-      const content = JSON.parse(row.content_json) as PinContent;
-      if (!isAutoPickEligible(content)) return { refused: "no_pick" };
+      // Round 9 (D): an off for an evicted pin still reaches its re-asks.
+      if (!row) {
+        const reAsks = this.closures.offEvicted(
+          sessionId,
+          key,
+          request,
+          now,
+          newDeadlineId
+        );
+        // Round 10 (F1): each pin it reached goes back for its frame.
+        return reAsks && reAsks.length > 0 ? { gone: true, reAsks } : null;
+      }
+      if (row.status !== "open") {
+        return this.closures.offClosed(row, request, now, newDeadlineId);
+      }
       const prev = deadlineOf(row);
-      const next = operatorDeadline(
+      const change = operatorChange(
         prev,
+        JSON.parse(row.content_json) as PinContent,
         request,
         row.revision,
         now,
         newDeadlineId
       );
-      if (prev.at === next.at && prev.by === next.by) {
-        return { pin: this.rowToPin(row), changed: false };
-      }
-      this.writeDeadline(row, next);
+      if (change === "no_pick") return { refused: "no_pick" };
+      const { next, ...replaced } = change;
+      const changed = prev.at !== next.at || prev.by !== next.by;
+      if (changed) this.writeDeadline(row, next);
+      // Round 8 (P-A, P-B): an off on an open pin reaches its re-asks too.
+      const reAsks = this.closures.offReAsks(row, request, now, newDeadlineId);
       return {
         pin: this.rowToPin(this.getRow(sessionId, key) as PinRow),
-        changed: true,
+        changed,
+        ...replaced,
+        ...(reAsks.length > 0 ? { reAsks } : {}),
       };
     });
     return run.immediate();
@@ -1467,32 +1443,37 @@ export class PinStore {
 
   /**
    * Delete closed, unstarred pins whose key starts `prefix`, keeping the newest
-   * `keep` (#6455: a permission-heavy session's mirrored prompts). Returns what it
-   * removed, so the service can tell clients each row is gone.
+   * `keep` (#6455: a permission-heavy session's mirrored prompts), each leaving
+   * its eviction row as the cap's eviction does (#6994 round 9, D). Returns what
+   * it removed, so the service can tell clients each row is gone.
    */
   trimClosedByPrefix(
     sessionId: string,
     prefix: string,
-    keep: number
+    keep: number,
+    now: number = Date.now()
   ): Array<{ key: string; status: PinStatus; revision: number }> {
     const run = this.db.transaction(() => {
       const doomed = this.db
         .prepare(
-          `SELECT key, status, revision FROM session_pins
+          `SELECT * FROM session_pins
            WHERE session_id = ? AND key >= ? AND key < ?
              AND status NOT IN ('open', 'live') AND starred = 0
            ORDER BY updated_at DESC, key DESC LIMIT -1 OFFSET ?`
         )
-        .all(sessionId, prefix, prefixEnd(prefix), keep) as Array<{
-        key: string;
-        status: PinStatus;
-        revision: number;
-      }>;
+        .all(sessionId, prefix, prefixEnd(prefix), keep) as PinRow[];
       const remove = this.db.prepare(
         "DELETE FROM session_pins WHERE session_id = ? AND key = ?"
       );
-      for (const row of doomed) remove.run(sessionId, row.key);
-      return doomed;
+      for (const row of doomed) {
+        this.closures.recordEviction(row, now);
+        remove.run(sessionId, row.key);
+      }
+      return doomed.map(row => ({
+        key: row.key,
+        status: row.status,
+        revision: row.revision,
+      }));
     });
     return run.immediate();
   }

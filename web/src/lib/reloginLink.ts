@@ -35,11 +35,17 @@ export type ReloginRequest = {
   accountUuid?: string;
 };
 
-/** The two deep-link search keys on `/settings/account-usage`. */
+/** The deep-link search keys on `/settings/account-usage`. */
 export type ReloginSearch = {
   relogin?: ReloginProvider;
   node?: string;
+  /** #5354 (R1, R9): the account to sign in again; a native one is re-signed in place. */
+  account?: string;
 };
+
+/** #5354: an account id read from a URL must have the canonical uuid shape. */
+const ACCOUNT_UUID_RE =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 /** Upper bound on a node id read from a URL (ids are short config slugs). */
 const MAX_NODE_ID_LENGTH = 128;
@@ -95,7 +101,7 @@ export function buildReloginToast({
  * missing / empty / oversized node yields `undefined` for that key, so a
  * hand-edited URL never opens a flow for a node it did not name.
  *
- * Both keys are ALWAYS present, as `undefined` when invalid, never omitted: as the
+ * Every key is ALWAYS present, as `undefined` when invalid, never omitted: as the
  * route's `validateSearch`, this result is merged over the raw search
  * (`{...raw, ...validated}`), so an omitted key would let the raw value through to
  * `useSearch({ strict: false })` readers (#5417; the system-jobs route's pattern).
@@ -104,6 +110,7 @@ export function parseReloginSearch(
   search: Record<string, unknown>
 ): ReloginSearch {
   const node = search.node;
+  const account = search.account;
   return {
     relogin: search.relogin === "anthropic" ? "anthropic" : undefined,
     node:
@@ -112,14 +119,23 @@ export function parseReloginSearch(
       node.length <= MAX_NODE_ID_LENGTH
         ? node
         : undefined,
+    account:
+      typeof account === "string" && ACCOUNT_UUID_RE.test(account)
+        ? account
+        : undefined,
   };
 }
 
 /** The search object for a re-login request (the inverse of the parser). */
 export function buildReloginSearch(
-  request: Pick<ReloginRequest, "provider" | "nodeId">
-): Required<ReloginSearch> {
-  return { relogin: request.provider, node: request.nodeId };
+  request: Pick<ReloginRequest, "provider" | "nodeId" | "accountUuid">
+): ReloginSearch {
+  return {
+    relogin: request.provider,
+    node: request.nodeId,
+    // #5354: a request that names its account keeps it, so the link can re-sign it.
+    ...(request.accountUuid ? { account: request.accountUuid } : {}),
+  };
 }
 
 /**

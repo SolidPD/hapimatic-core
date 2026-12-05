@@ -22,7 +22,7 @@
  * live ticker).
  */
 import { useContext, useState, type ReactNode } from "react";
-import { findUsageRowHardLock } from "@hapi/protocol";
+import { classifyRefreshingState, findUsageRowHardLock } from "@hapi/protocol";
 import type {
   AccountUsage,
   AccountUsageHistory,
@@ -44,6 +44,8 @@ import { accountShortName } from "@/components/session/accountLabel";
 import { AccountNodeRow, type AccountNodeItem } from "./AccountNodeRow";
 import type { AlertNodeEntry } from "./AccountAlertIcon";
 import { CardRemoveButton } from "./CardRemoveButton";
+import { overduePhrase } from "@/lib/memberHealth";
+import { useMinuteNow } from "@/lib/pins/useMinuteNow";
 import {
   useAccountMonogram,
   useAccountMonogramByUuid,
@@ -195,7 +197,9 @@ export const STATUS_MESSAGE: Record<
   string
 > = {
   expired: "Re-login required",
-  refreshing: "Refreshing sign-in…", // #2281: transient, non-actionable
+  // #2281: transient while inside REFRESHING_GRACE_MS (#6162); past it the card
+  // says since when instead (`RefreshingStatus`).
+  refreshing: "Refreshing sign-in…",
   rate_limited: "Temporarily rate-limited · retrying", // #2608: transient, retriable
   no_scope: "Usage unavailable (missing profile scope)",
   error: "Couldn't load usage.",
@@ -257,6 +261,51 @@ type AccountUsageCardProps = {
    */
   nameGivesWay?: boolean;
 };
+
+/**
+ * #6162 (R3, R4): the card's `refreshing` line. The card's status is the hub's
+ * MERGED status (an `ok` from any node wins), so it reads `refreshing` only when
+ * no node holds a live copy. Inside the grace period on any node it stays
+ * "Refreshing sign-in…"; when every node's copy is past it, it says since when
+ * from the newest expiry ("Not refreshed since 04:40Z (18 h ago)"), in hint
+ * tone with no alert. With no per-node entries (a non-federated fallback) it
+ * keeps the transient text. It reads the minute clock itself, so the card
+ * never does (#6801 Key Decision 15).
+ */
+export function RefreshingStatus(props: {
+  nodeItems: AccountNodeItem[] | undefined;
+}) {
+  const now = useMinuteNow();
+  let newest: { expiredAt: number; overdueMs: number } | null = null;
+  let anyTransient = false;
+  for (const item of props.nodeItems ?? []) {
+    const state = classifyRefreshingState(
+      { usageStatus: item.usageStatus, expiresAt: item.signIn?.expiresAt },
+      now
+    );
+    if (!state) continue;
+    if (state.state === "transient") {
+      anyTransient = true;
+      break;
+    }
+    if (!newest || state.expiredAt > newest.expiredAt) {
+      newest = { expiredAt: state.expiredAt, overdueMs: state.overdueMs };
+    }
+  }
+  if (anyTransient || !newest) {
+    return <span>{STATUS_MESSAGE.refreshing}</span>;
+  }
+  const phrase = overduePhrase(newest);
+  return (
+    <span
+      data-testid="account-not-refreshed"
+      title={`Not refreshed on any node ${phrase}`}
+      className="min-w-0 truncate"
+    >
+      Not refreshed {phrase}
+    </span>
+  );
+}
 
 export function AccountUsageCard(props: AccountUsageCardProps) {
   const {
@@ -456,7 +505,11 @@ export function AccountUsageCard(props: AccountUsageCardProps) {
             </div>
           ) : (
             <div className="flex items-center gap-2 border-t border-[var(--app-border)] px-3.5 py-2 text-[length:var(--text-body)] text-[var(--app-hint)]">
-              <span>{STATUS_MESSAGE[account.status]}</span>
+              {account.status === "refreshing" ? (
+                <RefreshingStatus nodeItems={nodeItems} />
+              ) : (
+                <span>{STATUS_MESSAGE[account.status]}</span>
+              )}
               {account.status === "error" && onRetry != null && (
                 <Button
                   type="button"

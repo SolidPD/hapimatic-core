@@ -2,6 +2,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { queryKeys } from "@/lib/query-keys";
 import { removeSessionStaging } from "@/lib/pins/staging";
+import { forgetHeldPicksOf } from "@/lib/pins/wordsGuard";
 import type {
   FederationAllSessionsResponse,
   SessionResponse,
@@ -49,6 +50,51 @@ export function subscribePinChanges(
     handlers.delete(handler);
     if (handlers.size === 0) pinChangeHandlers.delete(sessionId);
   };
+}
+
+/**
+ * #6994 (SR1): one `pin-changed` frame of any session, as the app-level words
+ * guard reads it. Like the frame, it carries no pin content.
+ */
+export type AppPinChange = {
+  sessionId: string;
+  key: string;
+  change: string;
+  revision: number;
+  status: string;
+};
+
+const appPinChangeListeners = new Set<(change: AppPinChange) => void>();
+
+/**
+ * #6994 (SR1): follow every session's `pin-changed` frames, at once and
+ * uncoalesced, whether or not a Pins surface of that session is mounted. The
+ * app-level words guard listens, so an agent's re-arm of a pin holding the
+ * operator's words (a re-post adding `ifUnanswered`, a reopen) is turned off
+ * on a session the operator is not looking at.
+ */
+export function subscribeAllPinChanges(
+  listener: (change: AppPinChange) => void
+): () => void {
+  appPinChangeListeners.add(listener);
+  return () => {
+    appPinChangeListeners.delete(listener);
+  };
+}
+
+/**
+ * Hand one frame to every {@link subscribeAllPinChanges} listener; `useSSE`'s
+ * `pin-changed` branch calls it. A listener that throws never stops the others,
+ * nor the SSE handler.
+ */
+export function publishPinChange(change: AppPinChange): void {
+  for (const listener of [...appPinChangeListeners]) {
+    try {
+      listener(change);
+    } catch {
+      // The guard's own failure; the frame's other work goes on.
+    }
+  }
 }
 
 /**
@@ -206,7 +252,10 @@ export function patchOpenPinCount(
   );
 }
 
-/** Drop a removed session's pins caches, and its staged answers (#6450). */
+/**
+ * Drop a removed session's pins caches, and its staged answers (#6450) and
+ * held pick times (#6994 PR-A2, types-F1: memory too).
+ */
 export function removePinQueries(
   queryClient: QueryClient,
   sessionId: string
@@ -214,4 +263,5 @@ export function removePinQueries(
   queryClient.removeQueries({ queryKey: queryKeys.pins(sessionId) });
   queryClient.removeQueries({ queryKey: ["pin-evidence", sessionId] });
   removeSessionStaging(sessionId);
+  forgetHeldPicksOf(sessionId);
 }

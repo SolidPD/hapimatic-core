@@ -13,7 +13,6 @@ import { PdfViewerModal } from "@/components/PdfViewerModal";
 import { TextFileViewerModal } from "@/components/TextFileViewerModal";
 import { usePdfThumbnail } from "@/hooks/usePdfThumbnail";
 import { getFileCategory, type FileCategory } from "@/lib/file-types";
-import { ATTACHMENT_PICKER_ACCEPT } from "@/lib/allowed-file-types";
 import { Button } from "@/components/ui/button";
 import { BareButton } from "@/components/ui/BareButton";
 import { useVisualViewportHeight } from "@/hooks/useVisualViewportHeight";
@@ -244,6 +243,9 @@ function AttachmentItem({
   const [isEditing, setIsEditing] = useState(false);
   const [editValue, setEditValue] = useState(attachment.name);
   const [viewerOpen, setViewerOpen] = useState(false);
+  // #6497 (R9): a staged image the browser cannot draw (TIFF, PSD...) falls
+  // back to the generic document row instead of a broken image.
+  const [imageFailed, setImageFailed] = useState(false);
 
   // Issue #1075: `attachment.file` is optional (an uploaded attachment can arrive
   // without its in-memory File, e.g. transferred from notes). The composer always
@@ -254,7 +256,7 @@ function AttachmentItem({
     attachment.name,
     file?.type ?? ""
   );
-  const isImage = category === "image";
+  const isImage = category === "image" && !imageFailed;
   const isPdf = category === "pdf";
   const isText = category === "text";
 
@@ -355,6 +357,7 @@ function AttachmentItem({
             src={thumbnailUrl}
             alt={attachment.name}
             className="h-10 w-10 object-cover rounded"
+            onError={() => setImageFailed(true)}
           />
         </button>
       );
@@ -443,7 +446,9 @@ function AttachmentItem({
         <p className="text-xs text-[var(--app-fg)]/50">
           {file ? formatFileSize(file.size) : ""}
           {!attachment.isValid && (
-            <span className="text-red-500 ml-2 font-medium">Unsupported</span>
+            <span className="text-red-500 ml-2 font-medium">
+              {attachment.error ?? "Not sent"}
+            </span>
           )}
           {attachment.isValid && attachment.error && (
             <span className="text-amber-500 ml-2">{attachment.error}</span>
@@ -532,7 +537,6 @@ function AddFilesButton({
         multiple
         onChange={handleChange}
         className="hidden"
-        accept={ATTACHMENT_PICKER_ACCEPT}
       />
       <Button
         type="button"
@@ -593,8 +597,8 @@ export function AttachmentManagementModal({
         </DialogHeader>
         {hasInvalidFiles && (
           <div className="flex-shrink-0 rounded-md bg-red-500/10 border border-red-500/20 p-3 text-sm text-red-400">
-            Some files have unsupported types and will not be sent to Claude.
-            Remove them to send your message.
+            Some files are over 200 MB and will not be sent. Remove them to send
+            your message.
           </div>
         )}
         <div className="flex-1 overflow-y-auto space-y-2 py-2 min-h-0">

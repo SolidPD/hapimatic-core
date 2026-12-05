@@ -237,7 +237,14 @@ export class DeferredApplyWatcher {
     // the staged marker (update-hapimatic.sh removes it on apply/rollback), so
     // this deferral can never become satisfiable. Clear it — and its dead nudge —
     // rather than leave a phantom "pending" state in the UI forever.
-    if (!this.safeIsUpdateAvailable()) {
+    const availability = this.readAvailability();
+    if (availability === "unknown") {
+      // #6215 R12: the marker could not be read (likely mid-rewrite). Keep the
+      // deferral AND skip this tick: nothing is applied while the marker is
+      // unreadable; the next tick reads it again.
+      return;
+    }
+    if (availability === "unavailable") {
       clearDeferral(dataDir);
       this.deps.errorLogger?.info?.(
         "[DeferredApply] cleared stale deferral (no update staged)",
@@ -319,13 +326,14 @@ export class DeferredApplyWatcher {
     await this.maybeNudge(deferral);
   }
 
-  private safeIsUpdateAvailable(): boolean {
+  private readAvailability(): "available" | "unavailable" | "unknown" {
     try {
-      return this.deps.isUpdateAvailable();
+      return this.deps.isUpdateAvailable() ? "available" : "unavailable";
     } catch {
-      // If we cannot read availability, assume still-available (do NOT clear a
-      // deferral we cannot prove is stale).
-      return true;
+      // If we cannot read availability, the deferral is neither cleared (we
+      // cannot prove it stale) nor applied (#6215: never apply on an
+      // unreadable marker).
+      return "unknown";
     }
   }
 

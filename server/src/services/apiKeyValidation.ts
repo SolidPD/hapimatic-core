@@ -5,6 +5,10 @@ import {
   SettingsUnreadableError,
   updateSettings,
 } from "../config/settings";
+import {
+  readAnthropicOrganization,
+  withOrganizationReport,
+} from "./apiKeyOrganization";
 
 /**
  * Per-provider API-key validation (issue #1956, epic #1954 — B3).
@@ -64,7 +68,19 @@ export interface ProbeResult {
   httpStatus?: number;
   modelCount?: number;
   modelCountCapped?: boolean;
+  /** #6790: the organization and workspace the answer's headers reported, on
+   *  any HTTP answer (2xx, 4xx or 5xx). Anthropic only; never logged and never
+   *  copied into `lastValidation`. */
+  organizationId?: string;
+  workspaceId?: string;
 }
+
+/** #6790: reads an answer's identity headers (see
+ *  `readAnthropicOrganization`). */
+type IdentityReader = (headers: Headers) => {
+  organizationId?: string;
+  workspaceId?: string;
+};
 
 /** One adapter per provider. `validate` resolves to a {@link ProbeOutcome} or a
  *  {@link ProbeResult} and NEVER throws — any network/timeout failure is mapped to
@@ -172,14 +188,17 @@ async function readCappedText(
  * the HTTP status, and — for a 2xx answer with a `count` reader — the number of
  * models the key can reach. The body is read only to count, inside a byte cap,
  * and is never returned or logged. `probeGet` keeps its bare-outcome signature
- * for the one-line adapters of #2724 / #4335.
+ * for the one-line adapters of #2724 / #4335. #6790: `readIdentity` reads the
+ * answer's headers on ANY HTTP answer, before the outcome is known to be valid,
+ * with no extra request.
  */
 async function probeGetDetailed(
   url: string,
   headers: Record<string, string>,
   opts: ValidateProbeOptions | undefined,
   classify: (status: number) => ProbeOutcome,
-  count?: ModelCounter
+  count?: ModelCounter,
+  readIdentity?: IdentityReader
 ): Promise<ProbeResult> {
   const fetchImpl = opts?.fetchImpl ?? fetch;
   const timeoutMs = opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -194,7 +213,11 @@ async function probeGetDetailed(
     return { outcome: "transient" };
   }
   const outcome = classify(res.status);
-  const result: ProbeResult = { outcome, httpStatus: res.status };
+  const result: ProbeResult = {
+    outcome,
+    httpStatus: res.status,
+    ...(readIdentity ? readIdentity(res.headers) : {}),
+  };
   if (outcome !== "valid" || !count) return result;
   const text = await readCappedText(res, MODEL_LIST_BYTE_CAP);
   if (text === null) return result;
@@ -249,7 +272,8 @@ const openaiAdapter: ProviderValidationAdapter = {
 };
 
 /** Anthropic: GET /v1/models with x-api-key + the required anthropic-version.
- *  `limit=1000` is the documented page maximum; `has_more` marks a capped count. */
+ *  `limit=1000` is the documented page maximum; `has_more` marks a capped count.
+ *  #6790: the only adapter that reads the answer's organization headers. */
 const anthropicAdapter: ProviderValidationAdapter = {
   validate: (key, opts) =>
     probeGetDetailed(
@@ -257,7 +281,8 @@ const anthropicAdapter: ProviderValidationAdapter = {
       { "x-api-key": key, "anthropic-version": "2023-06-01" },
       opts,
       classifyStandard,
-      countDataList
+      countDataList,
+      readAnthropicOrganization
     ),
 };
 
@@ -372,9 +397,13 @@ export function applyTransition(
 }
 
 /** Result of {@link validateApiKeyById}. The route redacts `entry` before it
- *  crosses the HTTP boundary; the secret never leaves the process. */
+ *  crosses the HTTP boundary; the secret never leaves the process.
+ *  #6790: `probeHttpStatus` is the HTTP status of the probe THIS call made. It
+ *  is absent when the TTL gate answered or the probe got no HTTP answer (a
+ *  transient probe of a valid key keeps the old `lastValidation`, so that field
+ *  cannot tell). */
 export type ValidateApiKeyResult =
-  | { ok: true; entry: StoredApiKey }
+  | { ok: true; entry: StoredApiKey; probeHttpStatus?: number }
   | { ok: false; reason: "not_found" | "unreadable" };
 
 export interface ValidateApiKeyOptions {
@@ -405,6 +434,11 @@ export interface ValidateApiKeyOptions {
  * `lastValidation` (the reachable-model count it last reported). Its
  * `lastValidatedAt` still advances, so the TTL cache throttles re-probes of a
  * provider that is down.
+ *
+ * #6790: the probe's organization report is merged into the entry
+ * ({@link withOrganizationReport}) only when the entry still holds the key that
+ * was probed: a key edited during the probe never inherits its organization.
+ * The organization fields stay top-level, outside `lastValidation`.
  */
 export async function validateApiKeyById(
   settingsFile: string,
@@ -447,12 +481,17 @@ export async function validateApiKeyById(
       // `current` is spread, so keeping it leaves `lastValidation` exactly as
       // stored — including absent on an entry that never had one.
       const keep = keepsLastKnownGood(current.status, probe.outcome);
-      const next: StoredApiKey = {
+      const nowIso = new Date(now()).toISOString();
+      const built: StoredApiKey = {
         ...current,
         status: applyTransition(current.status, probe.outcome),
-        lastValidatedAt: new Date(now()).toISOString(),
+        lastValidatedAt: nowIso,
         ...(keep ? {} : { lastValidation: toLastValidation(probe) }),
       };
+      const next =
+        current.key === entry.key
+          ? withOrganizationReport(built, probe, nowIso)
+          : built;
       applied.entry = next;
       return {
         ...fresh,
@@ -466,5 +505,11 @@ export async function validateApiKeyById(
     throw error;
   }
   if (!applied.entry) return { ok: false, reason: "not_found" };
-  return { ok: true, entry: applied.entry };
+  return {
+    ok: true,
+    entry: applied.entry,
+    ...(probe.httpStatus !== undefined
+      ? { probeHttpStatus: probe.httpStatus }
+      : {}),
+  };
 }

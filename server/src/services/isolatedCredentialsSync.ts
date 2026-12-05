@@ -170,6 +170,17 @@ export interface IsolatedChainFacts {
   layouts: ChainLayoutFacts[];
   /** Every sign-in marker found beside a folder layout. */
   markers: ChainMarkerFacts[];
+  /**
+   * #6997 PR 2 (S1): true when a chain source exists but could not be read: a
+   * folder layout or the host login's credentials file that does not parse, a
+   * `~/.claude.json` that does not parse (so whether the host login is this
+   * account is unknown), or a sign-in marker that cannot be read or holds
+   * neither a fingerprint nor a time. The facts above then may miss a chain, so
+   * a peer must not treat this node as covered on the remote-only path. Always
+   * set by {@link isolatedChainFacts}; absent only in a reply from a node
+   * before PR 2.
+   */
+  unreadable?: boolean;
 }
 
 /** Issue #6997: the chain-facts reader's options. */
@@ -219,21 +230,21 @@ function readCredentialFacts(
 /**
  * Every existing folder layout's facts, in {@link resolveIsolatedCredentialPaths}
  * order. An unreadable or corrupt file reads as no fingerprint and no deadline,
- * so it is skipped by the fingerprint's fall-through and stops the deadline's.
+ * so it is skipped by the fingerprint's fall-through and stops the deadline's;
+ * `onUnreadable` is told (#6997 PR 2, S1).
  */
 function readIsolatedLayouts(
   accountUuid: string,
-  opts: IsolatedCredentialsSyncOptions
+  opts: IsolatedCredentialsSyncOptions,
+  onUnreadable: () => void = () => {}
 ): ChainLayoutFacts[] {
   const layouts: ChainLayoutFacts[] = [];
   for (const path of resolveIsolatedCredentialPaths(accountUuid, opts)) {
     if (!existsSync(path)) continue;
+    const facts = readCredentialFacts(path, "isolated");
+    if (!facts) onUnreadable();
     layouts.push(
-      readCredentialFacts(path, "isolated") ?? {
-        fingerprint: null,
-        deadlineAt: null,
-        source: "isolated",
-      }
+      facts ?? { fingerprint: null, deadlineAt: null, source: "isolated" }
     );
   }
   return layouts;
@@ -249,16 +260,21 @@ function firstFingerprint(layouts: ChainLayoutFacts[]): string | null {
  * names this account (`oauthAccount.accountUuid`), else null. A holder running
  * on its host login is then covered and compared like a folder. Reads the
  * identity file for the uuid only, and the credentials file for a hash and a
- * time. Never throws.
+ * time. Never throws. #6997 PR 2 (S1): an identity file or a credentials file
+ * that exists but does not parse calls `onUnreadable`, because the host chain
+ * may then be this account's and is not reported; a missing one does not.
  */
 function readHostLoginFacts(
   accountUuid: string,
-  homeDir: string
+  homeDir: string,
+  onUnreadable: () => void
 ): ChainLayoutFacts | null {
+  const identityPath = join(homeDir, ".claude.json");
+  if (!existsSync(identityPath)) return null;
   try {
-    const identity = JSON.parse(
-      readFileSync(join(homeDir, ".claude.json"), "utf-8")
-    ) as { oauthAccount?: { accountUuid?: unknown } } | null;
+    const identity = JSON.parse(readFileSync(identityPath, "utf-8")) as {
+      oauthAccount?: { accountUuid?: unknown };
+    } | null;
     const named = identity?.oauthAccount?.accountUuid;
     if (
       typeof named !== "string" ||
@@ -267,16 +283,25 @@ function readHostLoginFacts(
       return null;
     }
   } catch {
+    onUnreadable();
     return null;
   }
   const path = join(homeDir, ".claude", ".credentials.json");
-  return existsSync(path) ? readCredentialFacts(path, "host") : null;
+  if (!existsSync(path)) return null;
+  const facts = readCredentialFacts(path, "host");
+  if (!facts) onUnreadable();
+  return facts;
 }
 
-/** Every sign-in marker beside a folder layout, in path order. */
+/**
+ * Every sign-in marker beside a folder layout, in path order. #6997 PR 2 (S1):
+ * a marker file that cannot be read, or that holds neither a fingerprint nor a
+ * time, calls `onUnreadable`.
+ */
 function readSignInMarkers(
   accountUuid: string,
-  opts: IsolatedCredentialsSyncOptions
+  opts: IsolatedCredentialsSyncOptions,
+  onUnreadable: () => void
 ): ChainMarkerFacts[] {
   const markers: ChainMarkerFacts[] = [];
   for (const credentialsPath of resolveIsolatedCredentialPaths(
@@ -293,9 +318,11 @@ function readSignInMarkers(
       };
       if (facts.fingerprint !== null || facts.writtenAt !== null) {
         markers.push(facts);
+      } else {
+        onUnreadable();
       }
     } catch {
-      continue;
+      onUnreadable();
     }
   }
   return markers;
@@ -307,7 +334,8 @@ function readSignInMarkers(
  * come from ONE parse of that layout's file, so a deadline always belongs to the
  * fingerprint beside it (M10). The node's own `~/.claude` login joins as one
  * more layout when it is this account (M5), and every sign-in marker is
- * reported (M2). The top-level `fingerprint` and `deadlineAt` keep
+ * reported (M2), with `unreadable` when a source exists but cannot be read
+ * (S1, #6997 PR 2). The top-level `fingerprint` and `deadlineAt` keep
  * {@link isolatedChainFingerprint}'s and {@link readFolderDeadline}'s answers
  * for older callers. Hashes and times only; never returns or logs a token.
  */
@@ -322,11 +350,21 @@ export function isolatedChainFacts(
       deadlineAt: null,
       layouts: [],
       markers: [],
+      unreadable: false,
     };
   }
-  const isolated = readIsolatedLayouts(accountUuid, opts);
-  const host = readHostLoginFacts(accountUuid, opts.homeDir ?? homedir());
+  let unreadable = false;
+  const markUnreadable = (): void => {
+    unreadable = true;
+  };
+  const isolated = readIsolatedLayouts(accountUuid, opts, markUnreadable);
+  const host = readHostLoginFacts(
+    accountUuid,
+    opts.homeDir ?? homedir(),
+    markUnreadable
+  );
   const layouts = host ? [...isolated, host] : isolated;
+  const markers = readSignInMarkers(accountUuid, opts, markUnreadable);
   return {
     fingerprint: firstFingerprint(isolated),
     layoutFingerprints: [
@@ -336,7 +374,8 @@ export function isolatedChainFacts(
     ],
     deadlineAt: isolated[0]?.deadlineAt ?? null,
     layouts,
-    markers: readSignInMarkers(accountUuid, opts),
+    markers,
+    unreadable,
   };
 }
 

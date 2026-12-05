@@ -110,7 +110,15 @@ export const SELF_KNOWLEDGE_CEILING: Record<SelfKnowledgeScope, number> = {
   // sentence. Measured render 14,878 B before and 15,071 B after. The
   // raise keeps the budgets of #6224 (75 B) and #6559 (100 B), with about
   // 54 B spare.
-  user: 15300,
+  // RAISED to 15,500 B by #6994 (the Pins PM's expert-review ruling ER5,
+  // 2026-11-28; the raise is named in the PR description): the Pins
+  // paragraph gains the 154 B sentence that a choice accepts nothing else
+  // the pin showed (ER6) and the 80 B line on an automatic pick turned off
+  // (RM17). Measured render 15,150 B before and 15,386 B after. The raise
+  // keeps #6224's 75 B, with about 39 B spare; #6994 PR-B's `wordsNotSent`
+  // sentence (about 102 B) does not fit beside it, so whichever of PR-B and
+  // #6224 lands second raises again, in review.
+  user: 15500,
   // Greenfield: no replaced-doc anchor. Fits the current full user∪operator
   // render (~16 KB) with headroom for the catalog to fill as #3745 lands more
   // RPC entries, and catches the ~64–80 KB REST-inclusion runaway (R3). A

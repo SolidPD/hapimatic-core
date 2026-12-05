@@ -5,13 +5,16 @@ import { FadeTruncate } from "@/components/session/FadeTruncate";
 import { PinActionButton } from "@/components/pins/PinAnswerControls";
 import { PinDetail } from "@/components/pins/PinDetail";
 import { PinIdControl } from "@/components/pins/PinIdControl";
+import { UnsentNote } from "@/components/pins/PinsSubmitNotes";
 import { HoverTooltipButton } from "@/components/ui/tooltip";
 import { pinReopenErrorMessage } from "@/hooks/queries/usePins";
 import { ACTION_COLLAPSE_RANK } from "@/lib/pins/actionRowFit";
+import { clearUnsent, unsentWords, useStagedPin } from "@/lib/pins/staging";
 import {
   PIN_BOX_CLASS,
   PinDetailsToggle,
   PinIndicator,
+  PinRowMarker,
   PinKindBadge,
   stopRowToggle,
   usePinsContext,
@@ -35,6 +38,11 @@ const RECEIPT_ICON: CSSProperties = { width: "11px", height: "11px" };
 const ACTION_ICON: CSSProperties = { width: "14px", height: "14px" };
 /** #6456 (R8): the operator's Reopen on a superseded pin. */
 export const REOPEN_TOOLTIP = "Put this pin back in Action Items";
+/** #6994 (R8): the footer of a closed pin's kept drafts. */
+export const KEPT_DRAFTS_LABEL = "Kept on this device, not sent";
+/** #6994 (R8): the collapsed row's marker for those drafts. */
+export const KEPT_DRAFTS_TOOLTIP =
+  "Words you typed on this pin are kept on this device and were not sent; open the pin to see them";
 // Mockup v6 :172-181. The grid, the recede (opacity, saturation, 11.5px
 // type), and the narrow-screen columns live in index.css
 // (`pins-completed-row`), because a hover and a media query cannot be inline.
@@ -182,6 +190,9 @@ function useReopenAction(
  * cells keep the first line. Below 600px (Pins PM ruling E2) the wrapped title
  * takes the row's width and the answer, time, channel, and receipt move to the
  * line below it (`pins-completed-row[data-title-wraps]` in index.css).
+ * #6994 (R8): drafts typed on the pin and kept on this device show whole in the
+ * expanded detail, with Copy and a Clear that forgets only them, and a dot
+ * marks the collapsed row.
  */
 export const CompletedPinRow = memo(function CompletedPinRow(
   props: CompletedPinRowProps
@@ -198,7 +209,14 @@ export const CompletedPinRow = memo(function CompletedPinRow(
     (element: HTMLDivElement | null) => observe(pin.key, element),
     [observe, pin.key]
   );
-  const { timeZone } = usePinsContext();
+  const { sessionId, timeZone } = usePinsContext();
+  // #6994 (R8): drafts typed on the pin that no Submit sent (an own answer not
+  // chosen, a question not added) stay on this device after the pin closed.
+  const kept = unsentWords(useStagedPin(sessionId, pin.key)) !== null;
+  const clearKept = useCallback(
+    (key: string) => clearUnsent(sessionId, key),
+    [sessionId]
+  );
   const answer = completedAnswerText(pin);
   // #6456 (Pins PM O1): a row with no answer has no answer cell, and its title
   // takes that column (`pins-completed-row[data-no-answer]` in index.css).
@@ -256,6 +274,10 @@ export const CompletedPinRow = memo(function CompletedPinRow(
               {pin.title}
             </FadeTruncate>
           )}
+          {/* The expanded detail shows the drafts themselves. */}
+          {kept && !expanded ? (
+            <PinRowMarker armed={armed} label={KEPT_DRAFTS_TOOLTIP} />
+          ) : null}
         </span>
         {noAnswer ? null : (
           <span
@@ -333,6 +355,19 @@ export const CompletedPinRow = memo(function CompletedPinRow(
                 <p className="mt-1 whitespace-pre-wrap text-[length:var(--text-body-dense)] text-[var(--app-hint)]">
                   {note}
                 </p>
+              ) : null}
+              {/* #6994 (R8, RM5): only the drafts, and Clear forgets only them;
+                  a staged note or a chosen own answer is not this row's. */}
+              {kept ? (
+                <div className="mt-1">
+                  <UnsentNote
+                    sessionId={sessionId}
+                    pinKey={pin.key}
+                    drafts
+                    label={KEPT_DRAFTS_LABEL}
+                    onClear={clearKept}
+                  />
+                </div>
               ) : null}
             </div>
           }

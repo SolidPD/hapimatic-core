@@ -9,6 +9,9 @@ import { AccountChip } from "@/components/session/AccountChip";
 import { PROVIDER_NODE_ERROR_TEXT } from "@/components/AccountUsage/ProviderSectionBodies";
 import { formatRefreshUtc, formatSince } from "./addModalDone";
 import type { LoginNode } from "./NodeLoginList";
+import { bucketMembers, signInMemberState } from "@/lib/memberHealth";
+import { useMinuteNow } from "@/lib/pins/useMinuteNow";
+import { pickSignInAgeInput } from "@/lib/signInAge";
 
 /**
  * One node's row in the "+ Add" modal's "Subscription login" section (issue
@@ -18,9 +21,27 @@ import type { LoginNode } from "./NodeLoginList";
  * degraded OpenAI line (S10) and took that file past the 1500-line lint limit.
  */
 
+/**
+ * #6162: an account's member state on its node, by the one rule the node rows
+ * use (`signInMemberState`), so the modal never says "refreshing" for a
+ * healthy account and never says it runs when it has not been refreshed.
+ */
+function accountState(a: AccountHealthEntry, now: number) {
+  return signInMemberState(
+    {
+      signIn: pickSignInAgeInput(a),
+      needsRelogin: a.needsRelogin,
+      usageStatus: a.usageStatus,
+      expiresAt: a.expiresAt,
+    },
+    now
+  );
+}
+
 function accountStatusText(
   a: AccountHealthEntry,
-  compact: boolean
+  compact: boolean,
+  now: number
 ): { text: string; tone: "bad" | "muted" } {
   if (a.authKind === "env-token") return { text: "env token", tone: "muted" };
   if (a.needsRelogin) {
@@ -29,17 +50,28 @@ function accountStatusText(
       tone: "bad",
     };
   }
+  const member = accountState(a, now);
+  if (member.state === "overdue" && member.overdue) {
+    return {
+      text: `not refreshed since ${formatRefreshUtc(member.overdue.expiredAt, { compact })}`,
+      tone: "muted",
+    };
+  }
+  // #6162 X-5354F1: the Claude Code binary holds and rotates a native
+  // login's credential, so lastRefreshedAt is always null for it.
+  if (a.authKind === "native") return { text: "native login", tone: "muted" };
   if (a.lastRefreshedAt === null)
     return { text: "never refreshed", tone: "muted" };
   return {
-    text: `refreshing · last ${formatRefreshUtc(a.lastRefreshedAt, { compact })}`,
+    text: `refreshed ${formatRefreshUtc(a.lastRefreshedAt, { compact })}`,
     tone: "muted",
   };
 }
 
 function nodeSummary(
   node: LoginNode,
-  provider: "anthropic" | "openai"
+  provider: "anthropic" | "openai",
+  now: number
 ): {
   text: string;
   bad: boolean;
@@ -75,7 +107,17 @@ function nodeSummary(
     return { text: `${dead} of ${total} accounts need re-login`, bad: true };
   }
   const count = `${total} account${total === 1 ? "" : "s"}`;
-  const tail = total > 0 ? "all refreshing" : null;
+  // #6162: the accounts not running ("2 not refreshed", "1 ending"), or
+  // nothing when all run; never "all refreshing" for healthy accounts.
+  const notRunning = bucketMembers(
+    node.accounts
+      .filter(a => a.authKind !== "env-token")
+      .map(a => accountState(a, now))
+  ).filter(b => b.key !== "running");
+  const tail =
+    notRunning.length > 0
+      ? notRunning.map(b => `${b.members.length} ${b.many}`).join(" · ")
+      : null;
   return {
     text: [where, role, count, tail].filter(Boolean).join(" · "),
     bad: false,
@@ -119,8 +161,9 @@ export function NodeRow(props: {
   compact: boolean;
 }) {
   const { node, provider, selected, compact } = props;
+  const now = useMinuteNow();
   const [expanded, setExpanded] = useState(false);
-  const summary = nodeSummary(node, provider);
+  const summary = nodeSummary(node, provider, now);
   const disabled = node.disabledReason !== null;
   const radioId = `add-node-${node.nodeId}`;
   return (
@@ -187,7 +230,7 @@ export function NodeRow(props: {
         >
           {provider === "anthropic" &&
             node.accounts.map(a => {
-              const st = accountStatusText(a, compact);
+              const st = accountStatusText(a, compact, now);
               return (
                 <li
                   key={a.accountUuid}

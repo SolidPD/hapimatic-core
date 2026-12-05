@@ -40,6 +40,7 @@ import type {
   SessionWorkflowBadge,
   SessionWorkflowStateResponse,
   StoredAccount,
+  AnyStoredAccount,
   SessionView,
   UiCollapseState,
   CacheKeepaliveResponse,
@@ -51,6 +52,7 @@ import {
   isMaxClassSubscription,
   isQualifiedApiKeyRef,
   generateSessionId,
+  fieldMcpServerStatuses,
   type JobRegistry,
 } from "@hapi/protocol";
 import { resolveSpawnPosture } from "@hapi/protocol/modes";
@@ -125,6 +127,10 @@ import { loadApprovalHygieneConfig } from "../config/approvalHygieneConfig";
 import { TimelogResetService } from "./timelogReset";
 import { McpConfigStore } from "./mcpConfigStore";
 import { McpCatalogService } from "../services/mcpCatalogService";
+import {
+  nativeSignInRefusal,
+  type NativeSignInVerdict,
+} from "../services/nativeSignInState";
 import { SessionRespawn } from "./sessionRespawn";
 import {
   AccountRestart,
@@ -136,10 +142,12 @@ import {
 import { configuration } from "../configuration";
 import { readRedactedApiKeyById } from "../web/routes/apiKeys";
 import { SessionDeletion } from "./sessionDeletion";
+import { isHubArchiveHeld } from "./archiveHold";
 import {
   SessionLifecycleOps,
   levelsForModelSwitch,
   parseEffortRefit,
+  type ArchiveOutcome,
 } from "./sessionLifecycleOps";
 import {
   SessionRelaunch,
@@ -509,6 +517,15 @@ export interface AccountValidator {
   /** The node's default ("active") account (#3839: resume binds it). Optional
    *  so test doubles that only validate need not implement it. */
   getActiveAccount?(): { accountUuid: string } | null;
+  /** #5354 (R3): any record, native included (`getRaw` rejects the native shape).
+   *  Optional; a double without it falls back to `getRaw`. */
+  getRawAny?(accountUuid: string): AnyStoredAccount | null;
+  /** #5354 (R3, R17): a native record's folder sign-in has ended; null when the
+   *  uuid is unknown or not native. Optional for doubles. */
+  nativeSignInEnded?(accountUuid: string): boolean | null;
+  /** #5354 R-1: one folder read's verdict (live, ended, unreadable); null when the uuid is
+   *  unknown or not native. Optional for doubles; without it the gates read `nativeSignInEnded`. */
+  nativeSignInVerdict?(accountUuid: string): NativeSignInVerdict | null;
 }
 
 /**
@@ -922,7 +939,47 @@ export class SyncEngine {
                   { category: "sync", sessionId }
                 );
               }
+              // #6121 (R4): the hub archived this session (its stored metadata
+              // carries the hub's archive mark), so its live wrapper is one the
+              // archive meant to stop: never re-mark it active. Connected, ask
+              // for a kill re-send and return (the #6264 re-check would only
+              // skip the archive and log a misleading "came back" line).
+              // Socketless, skip only the re-mark: the re-check and the
+              // terminal archive below run as before. A row without the mark
+              // keeps the #1661 re-mark exactly; a throw here reads as no mark.
+              let hubHeld = false;
+              let hubHeldConnected = false;
               if (alive === true && !cutOff) {
+                try {
+                  const fresh = this.sessionCache.getSession(sessionId);
+                  hubHeld = isHubArchiveHeld(fresh?.metadata);
+                  if (hubHeld) {
+                    hubHeldConnected =
+                      this.rpcGateway.hasConnectedCli(sessionId);
+                  }
+                } catch (error) {
+                  hubHeld = false;
+                  this.errorLogger?.warn(
+                    `Force-kill watchdog: reading the hub archive mark of ${sessionId} threw (${error instanceof Error ? error.message : String(error)}); treating it as unmarked (issue #6121)`,
+                    { category: "sync", sessionId }
+                  );
+                }
+              }
+              if (hubHeld && hubHeldConnected) {
+                this.errorLogger?.warn(
+                  `Force-kill watchdog: session ${sessionId} is alive but archived by the hub; not re-marking it active, re-sending the kill (issue #6121)`,
+                  { category: "sync", sessionId }
+                );
+                this.sessionLifecycleOps?.resendHeldArchiveKill(sessionId);
+                return;
+              }
+              if (hubHeld) {
+                this.errorLogger?.warn(
+                  `Force-kill watchdog: session ${sessionId} is alive but archived by the hub; not re-marking it active (issue #6121)`,
+                  { category: "sync", sessionId }
+                );
+              }
+              if (alive === true && !cutOff && !hubHeld) {
                 this.errorLogger?.warn(
                   `Force-kill watchdog: session ${sessionId} flagged inactive >5min but the daemon reports it ALIVE — skipping archive, refreshing activeAt (issue #1661)`,
                   { category: "sync", sessionId }
@@ -988,6 +1045,11 @@ export class SyncEngine {
           );
         })();
       },
+      // #6121 (R3): a heartbeat the cache held because the hub archived the
+      // session; re-send the kill (rate-limited). The lifecycle ops object is
+      // built later in this constructor, hence the optional call.
+      onHeldArchivedHeartbeat: sid =>
+        this.sessionLifecycleOps?.resendHeldArchiveKill(sid),
       // #6264: the 5 s inactivity tick was itself blocked (a server stall), so
       // the stall time was taken out of the force-kill clocks.
       onStallReset: (gapMs, inactiveSessions) => {
@@ -1222,7 +1284,9 @@ export class SyncEngine {
       eventPublisher: this.eventPublisher,
       errorLogger,
       getAccountService: () => this.accountService,
-      archiveSession: (sid, opts) => this.archiveSession(sid, opts),
+      archiveSession: async (sid, opts) => {
+        await this.archiveSession(sid, opts);
+      },
       spawnSession: opts => this.spawnSession(opts),
       // Issue #2002: close the mid-turn session's open telemetry turn around the
       // hard kill (killSession emits no turn:finalize). Lazy getter — turnLifecycle
@@ -1296,7 +1360,9 @@ export class SyncEngine {
       sessionCache: this.sessionCache,
       rpcGateway: this.rpcGateway,
       errorLogger,
-      archiveSession: (sid, opts) => this.archiveSession(sid, opts),
+      archiveSession: async (sid, opts) => {
+        await this.archiveSession(sid, opts);
+      },
       spawnSession: opts => this.spawnSession(opts),
       getTurnLifecycle: () => this.turnLifecycle,
       apiKeyPlacementRefusal: session => this.apiKeyPlacementRefusal(session),
@@ -1924,21 +1990,29 @@ export class SyncEngine {
   }
 
   updateMcpStatus(status: McpStatusUpdate): void {
-    const key = status.projectDir ?? "__global__";
-    this.mcpStatusByProject.set(key, status);
+    // Issue #5545: a poster on an older build sends raw server URLs, and one
+    // can carry a key. #7011 (Matt's M-RX1): each row is rebuilt from separate
+    // fields before caching and broadcasting, so neither `GET /api/mcp-status`
+    // nor the `mcp-status-updated` event carries a raw URL, command or status.
+    const redacted: McpStatusUpdate = {
+      ...status,
+      servers: fieldMcpServerStatuses(status.servers),
+    };
+    const key = redacted.projectDir ?? "__global__";
+    this.mcpStatusByProject.set(key, redacted);
     // Issue #6171: the names outlive this memory-only cache.
     try {
-      this.store.mcpServerStats.touchNames(status.servers.map(s => s.name));
+      this.store.mcpServerStats.touchNames(redacted.servers.map(s => s.name));
     } catch {
       // Best-effort: the live cache above still answers until a restart.
     }
     this.eventPublisher.emit({
       type: "mcp-status-updated" as const,
-      data: status,
+      data: redacted,
     });
     // Round 11 (epic #3285): a reconnected session's MCP state is now known —
     // apply anything saved for it while it was disconnected.
-    this.replayStagedMcpDesired(status.projectDir);
+    this.replayStagedMcpDesired(redacted.projectDir);
   }
 
   getMessagesPage(
@@ -2055,6 +2129,20 @@ export class SyncEngine {
     // Issue #4383: background-agents snapshot forwarded whole to the cache (K11).
     backgroundAgents?: BackgroundAgentsSnapshot | null;
   }): void {
+    // #5655: a heartbeat from a session this hub archived while its folder was
+    // gone comes from a process the archive meant to stop; it must not set the
+    // record active again (the hold also re-sends the kill). A throw falls
+    // through to today's handling, because this listener is synchronous.
+    try {
+      if (this.sessionLifecycleOps.holdCwdGoneArchivedHeartbeat(payload.sid)) {
+        return;
+      }
+    } catch (error) {
+      this.errorLogger?.warn(
+        `#5655 heartbeat hold check threw for ${payload.sid} (${error instanceof Error ? error.message : String(error)}); handling the heartbeat as before`,
+        { category: "sync-archive-session", sessionId: payload.sid }
+      );
+    }
     const aliveResult = this.sessionCache.handleSessionAlive(payload);
     // #3478: the session came back active, by any driver (reconnect, a daemon
     // reconnect-respawn, RecoveryService, a revival through an account switch).
@@ -3655,7 +3743,9 @@ export class SyncEngine {
       /** #2683: deliberate archive-for-reconnect of a LIVE session — tag window A. */
       preserveForReconnect?: boolean;
     }
-  ): Promise<void> {
+  ): Promise<ArchiveOutcome> {
+    // #5655: what the archive did (folder gone, how its kill ended), for the
+    // archive answers. Callers that need nothing ignore it.
     return this.sessionLifecycleOps.archiveSession(sessionId, opts);
   }
 
@@ -4535,6 +4625,25 @@ export class SyncEngine {
           message: `Account ${acct.emailAddress} is unrefreshable — user must re-login before it can be used`,
           code: "account_unrefreshable",
         };
+      }
+      // Issue #5354 (R17, A4): `getRaw` rejects a native record, so an ended
+      // native sign-in is refused here from its folder, before the daemon starts
+      // any claude process, with the same code and the in-app renewal. R-1: one
+      // that could not be read is refused too, with a line that claims no end.
+      const verdict: NativeSignInVerdict | null =
+        this.accountService.nativeSignInVerdict?.(opts.accountUuid) ??
+        (this.accountService.nativeSignInEnded?.(opts.accountUuid) === true
+          ? "ended"
+          : null);
+      if (verdict === "ended" || verdict === "unreadable") {
+        const email = this.accountService.getRawAny?.(
+          opts.accountUuid
+        )?.emailAddress;
+        const refusal = nativeSignInRefusal(
+          typeof email === "string" ? email : undefined,
+          verdict
+        );
+        if (refusal) return { type: "error", ...refusal };
       }
       // Issue #2457: an account whose stored token is clock-EXPIRED with no path
       // to refresh (no refresh token) will deterministically throw in the CLI

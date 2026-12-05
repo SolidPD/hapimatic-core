@@ -978,6 +978,24 @@ export const PinDeadlineRequestSchema = z.union([
 ]);
 export type PinDeadlineRequest = z.infer<typeof PinDeadlineRequestSchema>;
 
+/**
+ * #6994 (PR-A2, step4-F1): the query the web's words guard adds to its own
+ * deadline writes. Its restore carries `?writer=words-guard`, which the hub
+ * counts in the session's words-guard bucket instead of the shared pin-write
+ * one, so the guard's sweeps never refuse the operator's star, seen, dismiss,
+ * reopen or the deadline dialog's Save; it only chooses the bucket, and the
+ * write is still counted and limited. The hub's forward builds its own path,
+ * so an owning node never sees either value.
+ *
+ * #6994 (PR-A3, step4-F2): its off carries `?writer=words-guard-off`, which
+ * the hub lets through uncounted, so no limit can keep a pick on beside the
+ * operator's typed words. A write carrying it must be the off body, or the
+ * hub answers 400: an off can only turn a pick off, never on.
+ */
+export const PIN_DEADLINE_WRITER_PARAM = "writer";
+export const PIN_DEADLINE_WORDS_GUARD_WRITER = "words-guard";
+export const PIN_DEADLINE_WORDS_GUARD_OFF_WRITER = "words-guard-off";
+
 /** `?status=&limit=` on the list routes. */
 export const PinListQuerySchema = z.object({
   status: z.enum(PIN_STATUSES).optional(),
@@ -1089,10 +1107,23 @@ export const PinByIdErrorBodySchema = z
   })
   .loose();
 
+/** #6994 round 7 (A1, W1): one pin an operator's off reached through `repeats`. */
+export const PinDeadlineReAskSchema = z
+  .object({
+    key: z.string(),
+    revision: z.number().int().positive(),
+    replacedDeadlineAt: z.string().nullable(),
+  })
+  .loose();
+export type PinDeadlineReAsk = z.infer<typeof PinDeadlineReAskSchema>;
+
 /**
  * Every pin write. `changed` is false for a no-op. A resolve also carries
  * `moot`: true when the answer was recorded in the history but changed nothing,
- * because the pin was no longer open or the answer named another revision.
+ * because the pin was no longer open or the answer named another revision. An
+ * operator's off on the deadline route also carries `replacedDeadlineAt`
+ * (#6994): the running pick's time it turned off (ISO), or null when none was
+ * running. A node built before #6994 sends none.
  */
 export const PinMutationResponseSchema = z
   .object({
@@ -1100,6 +1131,14 @@ export const PinMutationResponseSchema = z
     openPinCount: z.number().int().nonnegative(),
     changed: z.boolean(),
     moot: z.boolean().optional(),
+    replacedDeadlineAt: z.string().nullable().optional(),
+    /**
+     * #6994 round 7 (A1, W1): an off on a closed pin names each open pin of the
+     * session re-asking it, which that off turned off, with the running time it
+     * replaced (null when none ran). Since round 8 (P-A), an off on an open pin
+     * names them too.
+     */
+    reAsks: z.array(PinDeadlineReAskSchema).optional(),
   })
   .loose();
 export type PinMutationResponse = z.infer<typeof PinMutationResponseSchema>;

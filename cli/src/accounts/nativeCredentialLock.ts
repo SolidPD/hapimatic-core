@@ -92,6 +92,30 @@ export const NATIVE_LOCK_BUDGETS: NativeLockBudgetSet = {
   storageWrite: NATIVE_STORAGE_WRITE_LOCK_BUDGETS,
 };
 
+/**
+ * How long a rotation keeps retrying its credentials write once its OAuth
+ * refresh has succeeded (#5058, ruling A2). The rotation holds `.rotate.lock`
+ * and native's refresh lock throughout, so no native refresh can present the
+ * consumed token meanwhile. The deadline is checked before each attempt, so
+ * the bound is this value plus at most one attempt's wait.
+ */
+export const POST_REFRESH_WRITE_DEADLINE_MS = 60_000;
+
+/**
+ * One post-refresh storage-write attempt waits past the lock's stale time
+ * (#5058). The plain wait is 10 s against a 15 s stale time, so a lock whose
+ * holder died less than 5 s before the wait started cannot be reaped inside
+ * one wait and the write throws `FileLockTimeoutError`. Waiting the stale time
+ * plus a margin (20 s in production) reaps such a lock and lands the write.
+ * Every other writer keeps {@link NATIVE_STORAGE_WRITE_LOCK_BUDGETS}.
+ */
+export function postRefreshStorageWriteAttempt(
+  b: NativeLockBudgets
+): NativeLockBudgets {
+  const margin = Math.max(2 * b.maxRetryMs, Math.ceil(b.staleMs / 3));
+  return { ...b, waitMs: Math.max(b.waitMs, b.staleMs + margin) };
+}
+
 /** mtimes this close to the one we last wrote still belong to our lock. */
 const OWN_MTIME_TOLERANCE_MS = 1_000;
 

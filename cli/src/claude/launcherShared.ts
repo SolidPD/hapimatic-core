@@ -117,6 +117,64 @@ export const COMPACT_AT_INHERITED_ENV_VARS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Issue #6547: the Claude Code variable that turns off its unknown-model window
+ * enforcement (read in 2.1.321; Claude Code below 2.1.223 ignores it). Hapimatic
+ * sets it to `"1"` in every Claude child's LAUNCH environment when the env being
+ * built holds no value for it ({@link applyUnknownModelWindowDefault}). A settings
+ * `env` value outranks the launch environment, so an operator's own settings win.
+ * Never stripped: it is in no shared strip, unset or scrub set. Only the
+ * daemon-to-wrapper hop unsets it (`extraUnsetNames` in `tmuxSpawnAdapter.ts`), so
+ * a copy frozen in the tmux server never passes as an operator value; the env
+ * file then re-exports the daemon's own value, when it has one.
+ */
+export const UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV =
+  "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT";
+
+/**
+ * Issue #6547: the kill switch for the default above. ON unless the value,
+ * trimmed and lower-cased, is `0`, `false`, `no` or `off`
+ * ({@link unknownModelWindowBackstopOn}). Forwarded into a tmux-persisted worker
+ * with a value always (`buildUnknownModelWindowEnv`, `daemon/tmuxSpawnAdapter.ts`).
+ */
+export const UNKNOWN_MODEL_WINDOW_BACKSTOP_ENV =
+  "HAPI_UNKNOWN_MODEL_WINDOW_BACKSTOP";
+
+/**
+ * Issue #6547: whether the unknown-model window default applies. Parsed exactly
+ * like #6617's `permissionNarrowingHolds`: off only for `0`, `false`, `no` or
+ * `off` (trimmed, lower-cased); absent and empty are on. Read at call time from
+ * `process.env`, which in a tmux-persisted worker holds the daemon's forwarded
+ * value rather than the tmux server's frozen one.
+ */
+export function unknownModelWindowBackstopOn(
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  const value = env[UNKNOWN_MODEL_WINDOW_BACKSTOP_ENV]?.trim().toLowerCase();
+  return !(
+    value === "0" ||
+    value === "false" ||
+    value === "no" ||
+    value === "off"
+  );
+}
+
+/**
+ * Issue #6547 (R1, R2, R3): set {@link UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV} to
+ * `"1"` on `target` when the switch is on and `target` holds no value for it.
+ * A value already present (the ambient copy or an explicit layer) is passed
+ * unchanged, the empty string included: presence is `!== undefined`, never a
+ * truthiness test. With the switch off, `target` is left exactly as it is.
+ */
+export function applyUnknownModelWindowDefault(
+  target: Record<string, unknown>,
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  if (!unknownModelWindowBackstopOn(env)) return;
+  if (target[UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV] !== undefined) return;
+  target[UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV] = "1";
+}
+
+/**
  * `claude` CLI flags that also set CLAUDE_CODE_ENTRYPOINT=sdk-cli internally
  * (per Claude Code source `entrypoints/print.ts`). The launchers reject these
  * flags at spawn time so a stray operator override cannot bypass the env-scrub.
@@ -172,6 +230,11 @@ export const FORBIDDEN_CLAUDE_ARGS = new Set([
  *    `ANTHROPIC_BASE_URL`, stripped from ambient ONLY. These launchers run only
  *    subscription sessions, which talk to Anthropic directly.
  *
+ * Issue #6547: after the `extra` layer, {@link UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV}
+ * is set to `"1"` when absent and the switch ({@link unknownModelWindowBackstopOn})
+ * is on, and kept when present (ambient or `extra`, the empty string included). It
+ * is never stripped.
+ *
  * Returns a plain string-to-string map suitable for `Bun.spawn({env})` or for
  * use as a shell-command env prefix (after escaping).
  */
@@ -215,6 +278,9 @@ export function buildLauncherEnv(
   }
   // Issue #6918: the pty/tmux agent child carries the agent marker.
   env[AGENT_CALLER_ENV] = "1";
+  // Issue #6547: the unknown-model window default, after the explicit layer so an
+  // ambient or explicit value is kept; in no strip set, so the re-strips keep it.
+  applyUnknownModelWindowDefault(env);
   // R21 (#1429): defense-in-depth re-strip. Without this, a caller passing
   // `claudeEnvVars` containing any SDK_SIGNAL_ENV_VARS key would silently
   // re-introduce it after the initial strip — directly contradicting the
@@ -275,6 +341,12 @@ export function buildLauncherEnv(
  * Claude child. The wrapper keeps the URL so a key session's wrapper can pass it
  * on; its own Claude-child build (`sdk/query.ts`) applies the subscription strip.
  *
+ * Issue #6547: a Claude child's env (every caller but `wrapperEnv`, API-key
+ * sessions included) gets {@link UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV} set to `"1"`
+ * after the explicit layer when absent and the switch is on, and keeps a value
+ * already present (ambient or explicit, the empty string included). It is never
+ * stripped, and never set on the wrapper env (`wrapperEnv`).
+ *
  * `HAPI_ACCOUNT_UUID` is stripped too — the child never reads it. Returns a NEW
  * record; the input is never mutated (it may BE `process.env`, which
  * `withBunRuntimeEnv` returns unchanged outside a compiled binary). Generic over the
@@ -311,7 +383,13 @@ export function buildSdkSpawnEnv<V>(
   // Issue #6918: the sdk and local agent child carries the agent marker; the
   // wrapper's own env (the daemon building it) never does.
   if (options.wrapperEnv) delete result[AGENT_CALLER_ENV];
-  else result[AGENT_CALLER_ENV] = "1";
+  else {
+    result[AGENT_CALLER_ENV] = "1";
+    // Issue #6547 (R5): the default reaches the Claude child only, never the
+    // wrapper's own env, so no downstream builder reads Hapimatic's "1" as an
+    // operator value. An API-key session's child gets it too.
+    applyUnknownModelWindowDefault(result);
+  }
   // Issue #4568 (F1): an API-key session's ONLY credential is its `apiKeyHelper`.
   // Drop, after the explicit layer too, every env credential Claude Code ranks
   // above the helper — measured on 2.1.280, an inherited `ANTHROPIC_API_KEY`
@@ -435,10 +513,13 @@ export function buildTmuxEnvFileCommand(opts: {
   subscriptionClaudePane?: boolean;
   /**
    * #5963: names the `unset` clears after {@link paneEnvUnsetNames}'s, de-duplicated.
-   * The tmux launcher passes the active scrub set. Omitted by the daemon→wrapper
-   * hop: its pane command starts `bash <script>` under the same filter
-   * (`buildPaneInitialCommand`), and that non-login bash reads no login dotfile
-   * that could export a name back.
+   * The tmux launcher passes the active scrub set. The daemon→wrapper hop needs
+   * none of the scrub set: its pane command starts `bash <script>` under the same
+   * filter (`buildPaneInitialCommand`), and that non-login bash reads no login
+   * dotfile that could export a name back. It passes only
+   * {@link UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV} (#6547), so a copy frozen in the
+   * tmux server's environment is removed before the env file re-exports the
+   * daemon's own value, when it has one.
    */
   extraUnsetNames?: readonly string[];
 }): { fullCommand: string; envFileBody: string } {

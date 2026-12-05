@@ -438,8 +438,9 @@ export function createFederationApiKeyRoutes(
             keys,
             // What this build reports on each key beyond the redacted view,
             // whatever the spend reader's state: the per-key
-            // `creditUnavailable` says when a key has no reading.
-            includes: ["credit"],
+            // `creditUnavailable` says when a key has no reading. #6790: each
+            // key may carry its `organization` view (absent until it reports).
+            includes: ["credit", "organization"],
           });
         },
         c

@@ -39,6 +39,8 @@ export type AddToProviderModalProps = {
   /** Preselect this node (a per-node row, a spawn target, a staged session, or
    *  the re-login deep link). Absent ⇒ the node whose UI is open. */
   initialNodeId?: string;
+  /** #5354 (R1, R9): the re-login link's account; a native one is signed in again. */
+  reSignAccountUuid?: string;
   /** Fired after each successful add (a login or a stored key). */
   onAdded?: () => void;
 };
@@ -132,6 +134,7 @@ function AddToProviderBody(props: AddToProviderModalProps) {
     node: provider === "anthropic" ? selectedNode : null,
     isOpen: props.isOpen,
     onAdded: handleAdded,
+    reSignAccountUuid: props.reSignAccountUuid,
   });
   const openai = useOpenAiLoginStep(api, {
     node: provider === "openai" ? selectedNode : null,

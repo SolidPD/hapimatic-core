@@ -10,6 +10,7 @@ import type {
   NodeActiveAccountResponse,
   SetSessionPaymentMethodRequest,
   InVmLoginCancelResponse,
+  ReSignIdentityChange,
 } from "@/types/api";
 import type { AccountExhaustion, ProviderId } from "@hapi/protocol";
 import { exhaustedLimitText, readAccountExhausted } from "@/lib/accountLimit";
@@ -651,34 +652,82 @@ export function useAccountLogin(
   };
 }
 
+/** #5354: a finished in-VM sign-in: the account, and what changed after a re-sign (D3). */
+export type InVmSignedIn = {
+  account: RedactedAccount;
+  identityChanged?: ReSignIdentityChange;
+};
+
+/** PR A close, SF1: a landed re-sign this VM cannot finish yet, with the server's message. */
+export type InVmSavePending = { savePending: string };
+
+function signedIn(res: {
+  account: RedactedAccount;
+  identityChanged?: ReSignIdentityChange;
+}): InVmSignedIn {
+  return res.identityChanged
+    ? { account: res.account, identityChanged: res.identityChanged }
+    : { account: res.account };
+}
+
+/**
+ * #5354 (R15): the account an `already_added` refusal offers to sign in again, read from the
+ * error's body (`reSignAccountUuid`), or undefined.
+ */
+export function reSignOfferFrom(err: unknown): string | undefined {
+  if (!(err instanceof ApiError) || !err.body) return undefined;
+  try {
+    const parsed = JSON.parse(err.body) as { reSignAccountUuid?: unknown };
+    const uuid = parsed.reSignAccountUuid;
+    return typeof uuid === "string" && uuid.length > 0 ? uuid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Issue #4349: the in-VM sign-in a tenant VM uses instead of the web OAuth login. `start` creates
- * an empty per-account config dir and returns the command to run in a terminal on the VM; `check`
- * asks the server whether Claude Code's own `/login` has finished there — it resolves `null` while
- * not yet signed in, and the new account once registered (refreshing the account list). `submit`
- * (#6211) passes a pasted code to the binary signing in on the VM, resolving `null` while the
- * exchange still runs. No token passes through any of these calls, and all of them reject with an
- * `ApiError` carrying the server's clean message and its `code` (see {@link cleanLoginError}).
+ * an empty per-account config dir and returns the sign-in page of Claude Code running on the VM
+ * (M-SIGNIN: the in-app page is the only user path, never a terminal); `check` asks the server
+ * whether that sign-in has finished there. It resolves `null` while not yet signed in, and the
+ * new account once registered (refreshing the account list). `submit` (#6211) passes a pasted
+ * code to the binary signing in on the VM, resolving `null` while the exchange still runs.
+ * #5354: `start({ accountUuid })` signs that native account in again, in its own folder, and
+ * `check` and `submit` resolve the account with `identityChanged` when set. No token passes
+ * through any of these calls, and all of them reject with an `ApiError` carrying the server's
+ * clean message and its `code` (see {@link cleanLoginError}).
  */
 export function useInVmAccountLogin(api: ApiClient | null): {
-  start: () => Promise<InVmLoginStartResponse>;
-  check: (loginToken: string) => Promise<RedactedAccount | null>;
-  submit: (loginToken: string, code: string) => Promise<RedactedAccount | null>;
+  start: (opts?: { accountUuid?: string }) => Promise<InVmLoginStartResponse>;
+  check: (loginToken: string) => Promise<InVmSignedIn | InVmSavePending | null>;
+  submit: (loginToken: string, code: string) => Promise<InVmSignedIn | null>;
   cancel: (loginToken: string) => Promise<InVmLoginCancelResponse | null>;
 } {
   const queryClient = useQueryClient();
+  // #5354: a re-sign changes an account's health, so the node rows refresh too.
+  const refreshAccounts = () =>
+    Promise.all([
+      queryClient.invalidateQueries({ queryKey: queryKeys.accounts }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.accountHealth }),
+    ]);
   return {
-    start: async () => {
+    start: async opts => {
       if (!api) throw new Error("API unavailable");
-      return await api.startInVmAccountLogin();
+      try {
+        return await api.startInVmAccountLogin(opts);
+      } catch (err) {
+        // #5354 RF1 (h): a re-sign refusal (404 not_found, 409 busy) reads as its clean message.
+        throw cleanLoginError(err);
+      }
     },
     check: async loginToken => {
       if (!api) throw new Error("API unavailable");
       try {
         const res = await api.completeInVmAccountLogin(loginToken);
-        if (!res.ok) return null; // not_signed_in (HTTP 202): keep waiting
-        await queryClient.invalidateQueries({ queryKey: queryKeys.accounts });
-        return res.account;
+        // not_signed_in (HTTP 202): keep waiting, quietly unless the server says it is stuck.
+        if (!res.ok) return res.stuck ? { savePending: res.error } : null;
+        await refreshAccounts();
+        return signedIn(res);
       } catch (err) {
         // Surface the body's human `error` (e.g. already_added), not the transport string. A rate
         // limit or server error passes through unchanged so the dialog keeps waiting.
@@ -693,8 +742,8 @@ export function useInVmAccountLogin(api: ApiClient | null): {
       try {
         const res = await api.submitInVmAccountCode(loginToken, code);
         if (!res.ok) return null; // signing_in (HTTP 202): keep polling
-        await queryClient.invalidateQueries({ queryKey: queryKeys.accounts });
-        return res.account;
+        await refreshAccounts();
+        return signedIn(res);
       } catch (err) {
         throw cleanLoginError(err);
       }
@@ -703,9 +752,7 @@ export function useInVmAccountLogin(api: ApiClient | null): {
       if (!api) return null;
       try {
         const res = await api.cancelInVmAccountLogin(loginToken);
-        if (res.account) {
-          await queryClient.invalidateQueries({ queryKey: queryKeys.accounts });
-        }
+        if (res.account) await refreshAccounts();
         return res;
       } catch (err) {
         // Issue #6028: the server answers 200 even for an unknown token, so every

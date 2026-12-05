@@ -17,7 +17,10 @@ import { createRateLimiter } from "../middleware/rateLimit";
 import { operatorOnly } from "../middleware/operatorOnly";
 import { cataloged } from "../../capabilities/cataloged";
 import { scrubString } from "../../sentry";
-import { isFileTypeAllowed } from "./upload";
+import {
+  feedbackAttachmentMimeType,
+  isFeedbackAttachmentAllowed,
+} from "@hapi/protocol/attachmentPolicy";
 import {
   buildFeedbackEmail,
   sendFeedbackEmail,
@@ -408,9 +411,12 @@ export function createFeedbackRoutes(
       const metadata = scrubMetadata(data.metadata);
 
       // Issue #2665 — validate + associate attachments (Path A: base64-in-payload).
-      // MIME allowlist + byte size are RE-VALIDATED server-side (never trust the
-      // client): a disallowed / empty / oversize attachment is rejected 400, at
-      // parity with POST /sessions/:id/upload (V1). This is distinct from the R4
+      // Type + byte size are RE-VALIDATED server-side (never trust the client):
+      // a disallowed / empty / oversize attachment is rejected 400. Issue #6497
+      // (R6): feedback keeps its own narrow list (chat uploads take any type),
+      // the EXTENSION alone decides (a client-declared MIME never admits a
+      // file), and the stored and emailed type is derived from the extension.
+      // This is distinct from the R4
       // graceful-degradation path below — a failed EMAIL send still 201s with the
       // row (and its attachment refs) persisted. The bytes ride the email; the row
       // persists only the refs (filename/mimeType/size), not the file bytes.
@@ -421,9 +427,17 @@ export function createFeedbackRoutes(
         if (bytes === 0) {
           return c.json({ error: "Attachment is empty or malformed" }, 400);
         }
-        if (!isFileTypeAllowed(att.mimeType, att.filename)) {
+        // Scrub the free-text filename (defense-in-depth, same discipline as the
+        // description/metadata); the file bytes are consented content and are
+        // never scrubbed. Only the TYPE DECISION (the allow check and the
+        // derived type) reads the raw name's extension, because the JWT scrub
+        // can swallow it: "eyJ" + 20 token chars + ".png" scrubs to
+        // "[JWT-REDACTED]". The stored, emailed and returned name is always
+        // the scrubbed one (#6497).
+        const filename = scrubString(att.filename);
+        if (!isFeedbackAttachmentAllowed(att.filename)) {
           return c.json(
-            { error: `Attachment type not allowed: ${att.mimeType}` },
+            { error: `Attachment type not allowed: ${filename}` },
             400
           );
         }
@@ -438,12 +452,11 @@ export function createFeedbackRoutes(
             400
           );
         }
-        // Scrub the free-text filename (defense-in-depth, same discipline as the
-        // description/metadata); the file bytes are consented content — never scrubbed.
-        const filename = scrubString(att.filename);
         emailAttachments.push({
           filename,
-          mimeType: att.mimeType,
+          // #6497 (R6): never the client's declared type; read from the raw
+          // name's extension, which the scrub can remove.
+          mimeType: feedbackAttachmentMimeType(att.filename),
           data: att.data,
         });
       }

@@ -12,8 +12,10 @@ import {
   STAGED_LEGACY_NOTE_MAX_CHARS,
   STAGED_MESSAGE_MAX_CHARS,
   STAGED_WRITE_IN_MAX_CHARS,
+  unsentWords,
   type StagedPin,
   type StagedPins,
+  type UnsentSource,
 } from "@/lib/pins/staging";
 
 /**
@@ -56,9 +58,17 @@ export type StaleStaged = { key: string; staged: number; current: number };
  * the operator shortens it. #6969 (E1): with it the agent's message would pass
  * its cap, so it goes in the next Submit and the rest go now. `unread`: the
  * session's note limit could not be read, so the note waits at 2,048.
+ * #6994 (R1): its answer would settle the pin while words typed on it stay
+ * unsent (`chars` of them, typed `from` there), so Submit asks what to do.
  */
 export type HeldStaged =
   | { key: string; reason: "note_empty" }
+  | {
+      key: string;
+      reason: "words_unsent";
+      chars: number;
+      from: UnsentSource[];
+    }
   | {
       key: string;
       reason: "note_too_long" | "write_in_too_long";
@@ -315,6 +325,20 @@ function entryFor(
 }
 
 /**
+ * #6994 (R1): whether an entry settles its pin, as the server's `resolves()`
+ * reads it (`server/src/sync/pinSubmission.ts`): a dismissal, a choice, a
+ * write-in, or every step done. A note or questions leave the pin open.
+ */
+function settlesPin(entry: PinSubmissionEntry): boolean {
+  return (
+    entry.dismiss === true ||
+    entry.choice !== undefined ||
+    entry.writeIn !== undefined ||
+    (entry.steps !== undefined && entry.steps.done === entry.steps.total)
+  );
+}
+
+/**
  * #6452 (ruling D5): the open pins whose automatic pick the operator moved or
  * turned off since the agent last heard. The next Submit carries the change.
  */
@@ -359,6 +383,13 @@ export function buildSubmissionRequest(input: {
    * and says why. Required, so no caller can miss it.
    */
   noteMaxChars: number | null;
+  /**
+   * #6994 (R13, ER1): this copy of the app's id (`pinsClientId`), which the
+   * request carries, so the hub refuses a Submit from a copy that predates the
+   * unsent-words hold. Required, so no caller can miss it, and set here, so a
+   * pending Submit saved by this copy carries it on its replay.
+   */
+  pinsClient: string;
   /**
    * #6969: rebuilt beside a pending Submit's frozen request, which goes as it
    * is. Every key in such a rebuild is one the frozen request carries, so no
@@ -425,6 +456,24 @@ export function buildSubmissionRequest(input: {
     }
     const entry = entryFor(key, staged, pin);
     if (!entry) continue;
+    // #6994 (R1, Matt's item 2): an answer that settles its pin never goes
+    // while words typed on it stay unsent; Submit holds it and asks. An entry
+    // that leaves its pin open goes (#6969 F2 names its draft), and a pin the
+    // cache shows closed is not held, because nothing could land there (RM5).
+    const unsent = input.frozen ? null : unsentWords(staged);
+    if (
+      unsent &&
+      settlesPin(entry) &&
+      (pin === undefined || pin.status === "open")
+    ) {
+      held.push({
+        key,
+        reason: "words_unsent",
+        chars: unsent.chars,
+        from: unsent.from,
+      });
+      continue;
+    }
     const size = estimateEntryChars(entry, pin);
     if (size > room) {
       held.push({ key, reason: "message_full" });
@@ -472,6 +521,7 @@ export function buildSubmissionRequest(input: {
       entries.length > 0
         ? {
             submissionId: input.submissionId,
+            pinsClient: input.pinsClient,
             ...(timeZone ? { timeZone } : {}),
             entries,
           }

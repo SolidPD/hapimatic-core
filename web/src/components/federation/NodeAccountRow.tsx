@@ -61,11 +61,14 @@ import { useNodeActiveAccount } from "@/hooks/queries/useNodeActiveAccount";
 import type { AttentionRing } from "@/lib/attentionRing";
 import {
   attentionBuckets,
+  bucketMembers,
   isAttentionState,
   MEMBER_BUCKET_TEXT_CLASS,
   memberHealthTone,
   memberHealthTooltipLines,
   memberStateWords,
+  overduePhrase,
+  overdueSentence,
   signInMemberState,
   sortWorstFirst,
   type SignInMemberState,
@@ -107,7 +110,16 @@ export function nodeAccountMember(
     label,
     monogram: host?.monogram ?? entry.monogram ?? undefined,
     signIn,
-    ...signInMemberState({ signIn, needsRelogin: entry.needsRelogin }, now),
+    ...signInMemberState(
+      {
+        signIn,
+        needsRelogin: entry.needsRelogin,
+        // #6162: the `refreshing` time limit reads the entry's own facts.
+        usageStatus: entry.usageStatus,
+        expiresAt: entry.expiresAt,
+      },
+      now
+    ),
   };
 }
 
@@ -162,6 +174,9 @@ export function memberSentence(
       return `${m.label}: its sign-in on ${nodeLabel} ends in ${daysLeftPhrase(m.daysLeft ?? 0, m.ending?.estimated === true)}${tap}${email}`;
     case "quarantined":
       return `${m.label}: quarantined on ${nodeLabel}; its login was shared with a host's ~/.claude, so Hapimatic holds it until a new sign-in${tap}${email}`;
+    case "overdue":
+      // #6162: never "running", because nothing has rotated this copy.
+      return `${m.label}: not refreshed on ${nodeLabel}${m.overdue ? ` ${overduePhrase(m.overdue)}` : ""}${isDefault ? " · the default account" : ""}${email}`;
     default:
       return `${m.label}: running on ${nodeLabel}${isDefault ? " · the default account" : ""}${email}`;
   }
@@ -247,7 +262,7 @@ function AccountTile(props: {
   wide: boolean;
 }) {
   const { m, nodeId, nodeLabel, isDefault, wide } = props;
-  const words = memberStateWords(m.state);
+  const words = memberStateWords(m.state, m.overdue);
   return (
     <div
       data-testid={`node-account-${m.key}`}
@@ -279,6 +294,16 @@ function AccountTile(props: {
           <span className={words.phoneHidden ? "max-sm:hidden" : undefined}>
             {words.text}
           </span>
+        </span>
+      ) : m.state === "overdue" && m.overdue ? (
+        // #6162: no alarm, so it stays in the grid; the words say why it is
+        // not "running" and truncate before the chip does.
+        <span
+          data-testid="node-account-state-words"
+          title={overdueSentence(m.overdue, nodeLabel)}
+          className={`min-w-0 flex-1 basis-0 truncate text-[length:var(--text-caption-xs)] ${words.className}`}
+        >
+          {words.text}
         </span>
       ) : null}
       {wide && m.canRelogin ? (
@@ -333,6 +358,15 @@ function AttentionText(props: {
             nodeLabel={nodeLabel}
             surface="node-card"
           />
+          {m.state === "overdue" && m.overdue ? (
+            <span
+              data-testid="node-account-single-words"
+              title={overdueSentence(m.overdue, nodeLabel)}
+              className="text-[var(--app-hint)]"
+            >
+              {memberStateWords(m.state, m.overdue).text}
+            </span>
+          ) : null}
         </span>
         {notRead}
       </>
@@ -340,15 +374,29 @@ function AttentionText(props: {
   }
   const attention = attentionBuckets(members);
   if (attention.length === 0) {
-    return rejected > 0 ? (
+    const buckets = bucketMembers(members);
+    if (
+      rejected === 0 &&
+      buckets.length === 1 &&
+      buckets[0].key === "running"
+    ) {
+      return <span className="text-[var(--status-ok)]">all running</span>;
+    }
+    // #6162: a not-refreshed account is never counted as running.
+    return (
       <>
-        <span className={MEMBER_BUCKET_TEXT_CLASS.running}>
-          {members.length} running
-        </span>
+        {buckets.map((b, i) => (
+          <span key={b.key} data-testid={`node-account-summary-${b.key}`}>
+            {i > 0 ? (
+              <span className="mx-1 text-[var(--app-hint)]">·</span>
+            ) : null}
+            <span className={MEMBER_BUCKET_TEXT_CLASS[b.key]}>
+              {b.members.length} {b.many}
+            </span>
+          </span>
+        ))}
         {notRead}
       </>
-    ) : (
-      <span className="text-[var(--status-ok)]">all running</span>
     );
   }
   return (

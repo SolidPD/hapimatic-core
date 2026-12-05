@@ -43,6 +43,7 @@ import {
 import {
   archiveResponseBody,
   peerArchiveOpenPinCount,
+  peerArchiveStopFields,
   readPeerArchiveBody,
 } from "./pinRouteHelpers";
 import {
@@ -684,16 +685,18 @@ export function createSessionsRoutes(
         // orphan reconciliation reaper preserves it for reconnect. Window B is
         // still reaped by reapRemoteWindow; only window A (the reconnect target)
         // is tagged and preserved.
-        await engine.archiveSession(sessionResult.sessionId, {
+        const outcome = await engine.archiveSession(sessionResult.sessionId, {
           reapRemoteWindow: true,
           preserveForReconnect: true,
         });
         // #6454: the open pins the session asked, answerable after the archive.
+        // #5655: plus what an archive of a folder-gone session did.
         return c.json(
           archiveResponseBody(
             engine.pins,
             sessionResult.sessionId,
-            resolvePinsEnabled()
+            resolvePinsEnabled(),
+            outcome
           )
         );
       }
@@ -732,15 +735,18 @@ export function createSessionsRoutes(
             // for the next poll cycle.
             registry.markSessionInactive(sessionId);
             // #6454: relay the peer's open-pin count, unless this hub's Pins
-            // gate is closed (the list projection drops it then too).
+            // gate is closed (the list projection drops it then too). #5655:
+            // relay the peer's folder-gone outcome whatever the gate, so the
+            // body is read on every success (bounded, fail-open).
+            const peerBody = await readPeerArchiveBody(resp);
             const openPinCount = resolvePinsEnabled()
-              ? peerArchiveOpenPinCount(await readPeerArchiveBody(resp))
+              ? peerArchiveOpenPinCount(peerBody)
               : undefined;
-            return c.json(
-              openPinCount !== undefined
-                ? { ok: true, openPinCount }
-                : { ok: true }
-            );
+            return c.json({
+              ok: true,
+              ...(openPinCount !== undefined ? { openPinCount } : {}),
+              ...peerArchiveStopFields(peerBody),
+            });
           }
           // #5433: a cut body is a logged 502 (readProxyBodyOr502).
           const read = await readProxyBodyOr502(c, resp, {
@@ -834,9 +840,12 @@ export function createSessionsRoutes(
         // with the account_unrefreshable (409) and cwd_missing (502) branches above.
         // #6156: a reconnect that falls back to a fresh spawn (no claudeSessionId)
         // can meet the daemon's memory gate; same retryable-conflict surface.
+        // #7178 S1-7178: the pre-spawn gate's unreadable native sign-in, refused
+        // before any claude process starts; the web shows the server's line.
         if (
           result.code === "at_capacity" ||
-          result.code === "insufficient_memory"
+          result.code === "insufficient_memory" ||
+          result.code === "native_sign_in_unreadable"
         ) {
           return c.json({ error: result.message, code: result.code }, 409);
         }

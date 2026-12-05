@@ -171,15 +171,16 @@ class Configuration {
   public readonly idleRotateAnywayEnabled: boolean;
 
   /**
-   * Issue #3784: cross-node chain-independence rotation kill-switch
+   * Issue #3784 + #6997: cross-node chain-independence rotation kill-switch
    * (HAPI_IDLE_ROTATE_REMOTE_INDEPENDENT). When ON, the idle-refresh backstop's
    * MIXED (local AND remote) near-expiry case may rotate THIS node's own chain +
-   * restart its own session once {@link TokenRefreshService} proves this node's
-   * refresh-token chain is a DISTINCT grant from every remote holder's — instead
-   * of the unconditional P-REVOKE skip. Default **OFF** (truthy-enable, mirroring
-   * {@link omniboxSandboxEnabled} / {@link rotationLeaseEnabled}): ship gated, flip
-   * ON only after the #3784 controlled cross-node validation. OFF ⇒ byte-identical
-   * to the pre-#3784 skip. Forwarded into the tmux worker like the sibling flags.
+   * restart its own idle sessions, and its REMOTE-ONLY case (held only on
+   * another node) may rotate this node's own chain, restarting nothing, once
+   * {@link TokenRefreshService} proves this node's refresh-token chain is a
+   * DISTINCT grant from every remote holder's, instead of the unconditional
+   * P-REVOKE skip. Default **ON** since #6997 PR 2 (inverted parse, mirroring
+   * {@link idleRefreshEnabled}); `0`/`false`/`no`/`off` restores the pre-#3784
+   * skip. Read by the daemon only.
    */
   public readonly idleRotateWhenRemoteIndependentEnabled: boolean;
 
@@ -361,19 +362,20 @@ class Configuration {
       process.env.HAPI_IDLE_ROTATE_ANYWAY?.toLowerCase() || ""
     );
 
-    // Issue #3784: cross-node chain-independence rotation (default OFF). Ship
-    // gated; flip ON only after the controlled cross-node validation. Truthy-
-    // enable (mirror omniboxSandboxEnabled / rotationLeaseEnabled), NOT inverted
-    // — an absent/unset env keeps it OFF (byte-identical to the pre-#3784 skip).
-    // Issue #6997 (PR 1, Matt's D1 = R1): the same switch also enables the
-    // REMOTE-ONLY case (held on another node, none here); the parse is
-    // unchanged, so it stays OFF wherever it is unset. PR 2 inverts it after the
-    // RP1 + MS1 canary soak.
-    this.idleRotateWhenRemoteIndependentEnabled = [
-      "true",
-      "1",
-      "yes",
-      "on",
+    // Issue #3784 + #6997: cross-node chain-independence rotation, for the
+    // MIXED and the REMOTE-ONLY case. PR 1 shipped it truthy-enable (OFF when
+    // unset), with RP1 and MS1 as the canary; its soak passed (2026-11-28), so
+    // PR 2 (Matt's D1 = R1) inverts the parse, mirroring idleRefreshEnabled: ON
+    // unless explicitly set falsy, so a bare/unset env turns it on and
+    // HAPI_IDLE_ROTATE_REMOTE_INDEPENDENT={0,false,no,off} is the kill switch (no
+    // redeploy; a daemon restart applies it). ON means a proven MIXED account
+    // rotates this node's chain and RESTARTS this node's idle bound sessions (a
+    // visible restart; the daemon's startup line says so).
+    this.idleRotateWhenRemoteIndependentEnabled = ![
+      "false",
+      "0",
+      "no",
+      "off",
     ].includes(
       process.env.HAPI_IDLE_ROTATE_REMOTE_INDEPENDENT?.toLowerCase() || ""
     );

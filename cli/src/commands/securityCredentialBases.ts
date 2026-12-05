@@ -11,7 +11,7 @@
  * daemon records in `daemon.state.json` (read once by the caller, #4886). The CLI's
  * configured base comes last, so a future override cannot slip past the audit.
  */
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -108,4 +108,22 @@ export function fixRootDirs(bases: CredentialBase[]): string[] {
       }
     })
     .map(b => b.dir);
+}
+
+/**
+ * Issue #5058 (R13): the credential file names the audit checks in one account
+ * folder: `.credentials.json` (absent is fine) and every entry whose name starts
+ * with `.credentials.json.` (the pending write-back, a quarantined copy, a
+ * leftover temp file). Lists names only; opens no file; never throws.
+ */
+export function credentialFileNames(dir: string): string[] {
+  let extra: string[] = [];
+  try {
+    extra = readdirSync(dir)
+      .filter(name => name.startsWith(".credentials.json."))
+      .sort();
+  } catch {
+    // An unreadable folder: its own dir target reports it.
+  }
+  return [".credentials.json", ...extra];
 }

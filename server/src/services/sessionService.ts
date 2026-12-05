@@ -164,6 +164,8 @@ function switchAccountCodeToStatus(code: string | undefined): number {
     // with the account's state — 409, never the 500 an unmapped code falls to.
     case "not_active":
     case "account_unrefreshable":
+    case "native_account_off_tenant": // #5354 (R3): refused before any kill
+    case "native_sign_in_unreadable": // #5354 R-1 (#7178): refused before any kill
     case "account_exhausted":
     case "no_change":
     case "at_capacity":

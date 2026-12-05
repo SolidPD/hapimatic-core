@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ApiError } from "@/api/client";
+import { apiErrorServerMessage } from "@/lib/apiErrorMessage";
 import { reloginToastFromError } from "@/lib/reloginLink";
 
 /**
@@ -29,6 +30,8 @@ export const ACCOUNT_UNREFRESHABLE_TOAST_MESSAGE =
  *   - `account_unrefreshable` (409) → the shared re-login message above, or
  *     "Re-login required on <node>" when the 409 names its node (#4461; see
  *     {@link getReconnectErrorToastOptions}, which also carries the action).
+ *   - `native_sign_in_unreadable` (409, #7178) → the server's own line, else
+ *     the generic fallback below.
  *   - anything else (a code-less 500, a thrown network/timeout error, a plain
  *     `Error`, or a non-error value) → a generic "try again" fallback.
  *
@@ -97,6 +100,14 @@ function reconnectErrorMessage(err: unknown): string {
   // that gap — the specific silent case #1835 exists to close.
   if (err instanceof ApiError && err.code === "account_unrefreshable") {
     return ACCOUNT_UNREFRESHABLE_TOAST_MESSAGE;
+  }
+  // #7178 S1-7178: a reconnect refused because the native account's sign-in
+  // could not be read (409, `sessions.ts`). The server's line claims no end and
+  // points to a retry, then Sign in again; show it as is. With no readable line,
+  // fall through to the generic text below.
+  if (err instanceof ApiError && err.code === "native_sign_in_unreadable") {
+    const line = apiErrorServerMessage(err);
+    if (line) return line;
   }
   // Issue #1835 (R3): every other reconnect failure (a code-less 500, a thrown
   // network/timeout error, a plain Error, or a non-error value) now gets a

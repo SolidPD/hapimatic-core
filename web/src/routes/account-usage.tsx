@@ -65,7 +65,10 @@ import {
   type AccountNodeItem,
   type NodeFacts,
 } from "@/components/AccountUsage/AccountNodeRow";
-import type { AlertNodeEntry } from "@/components/AccountUsage/AccountAlertIcon";
+import {
+  reloginAlertsByUuid,
+  type AlertNodeEntry,
+} from "@/components/AccountUsage/AccountAlertIcon";
 import { useProviderAuthState } from "@/hooks/queries/useProviderAuthState";
 import { accountShortName } from "@/components/session/accountLabel";
 import { useAccounts } from "@/hooks/queries/useAccounts";
@@ -403,25 +406,12 @@ export default function AccountUsagePage(props?: { onBack?: () => void }) {
       nodeItemsByKey.get(`${provider}:${accountUuid}`) ?? EMPTY_NODE_ITEMS,
     [nodeItemsByKey]
   );
-  // R4: per Anthropic account, the nodes whose record needs a re-login (only a
-  // node whose read is `ok` carries a trustworthy flag — R6 amended).
-  const alertByUuid = useMemo(() => {
-    const m = new Map<string, AlertNodeEntry[]>();
-    for (const row of healthNodes) {
-      if (row.status !== "ok") continue;
-      for (const e of row.accounts) {
-        if (e.provider !== "anthropic" || !e.needsRelogin) continue;
-        const list = m.get(e.accountUuid) ?? [];
-        list.push({
-          nodeLabel: row.nodeLabel,
-          since: e.since,
-          sinceSource: e.sinceSource,
-        });
-        m.set(e.accountUuid, list);
-      }
-    }
-    return m;
-  }, [healthNodes]);
+  // R4: per Anthropic account, the nodes whose record needs a re-login, with
+  // the death time when trusted (#6162 R6); the switcher uses the same builder.
+  const alertByUuid = useMemo(
+    () => reloginAlertsByUuid(healthNodes),
+    [healthNodes]
+  );
   const geminiPeers = useMemo(
     () =>
       geminiPeerRows(googleUsageRows, keysByProvider.gemini, uiHost.nodeLabel),

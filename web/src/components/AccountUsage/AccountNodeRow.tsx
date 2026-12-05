@@ -26,6 +26,9 @@
  * - **quarantined** (#6800's host-chain hold): a grey ring at 75 % (NodeBadge
  *   `held`). The record also needs a new sign-in (`needsRelogin`), so its pill
  *   and tile keep the re-login.
+ * - **not refreshed** (#6162's `overdue`: the copy read `refreshing` past the
+ *   grace period): a grey strip cell, "not refreshed · 18 h" on its tile, and
+ *   since-when in its title. Not an alarm: no ring, no re-login.
  * - **running**: the node's default (`set`, or `expired` when the default is the
  *   unrefreshable record) carries a mint ring and a "default" caption; any other
  *   online node offers "set default" (#3973's confirm and toast), gated by
@@ -39,6 +42,7 @@
 import { useState } from "react";
 import {
   displayNodeLabel,
+  type AccountUsageStatus,
   type NodeAccountHealth,
   type ProviderId,
   type SignInAgeInput,
@@ -64,9 +68,11 @@ import {
   memberHealthTooltipLines,
   memberStateWords,
   MEMBER_BUCKET_TEXT_CLASS,
+  overdueSentence,
   signInMemberState,
   sortWorstFirst,
   type MemberHealthState,
+  type OverdueFacts,
 } from "@/lib/memberHealth";
 import { SignInAgeToken } from "./SignInAgeToken";
 import { SignInAgainButton } from "./SignInAgainButton";
@@ -87,6 +93,12 @@ export type AccountNodeItem = {
    * Absent for a `machines` label, which has no health entry.
    */
   signIn?: SignInAgeInput;
+  /**
+   * #6162: this node's cached usage status for the account, which the
+   * `refreshing` time limit reads with `signIn.expiresAt`. Absent for a
+   * `machines` label.
+   */
+  usageStatus?: AccountUsageStatus | null;
 };
 
 /** A resolved node: its id and its label. */
@@ -145,6 +157,7 @@ export function buildAccountNodeItems(input: {
       isUiHost: row.isLocal || facts.isUiHost === true,
       needsRelogin: input.provider === "anthropic" && entry.needsRelogin,
       signIn: pickSignInAgeInput(entry),
+      usageStatus: entry.usageStatus,
     });
   }
   const labels =
@@ -196,6 +209,8 @@ export type AccountNodeMember = {
   /** Whole days left, for an ending node. */
   daysLeft?: number;
   ending: SignInEnding | null;
+  /** For a node whose copy is `overdue` (#6162). */
+  overdue?: OverdueFacts;
   /** The pill's tap and the tile's button open the re-login for this node. */
   canRelogin: boolean;
 };
@@ -204,7 +219,8 @@ export type AccountNodeMember = {
  * A node's state for this account at `now`. A node the page has not read (a
  * `machines` label, or an unresolved one) is `unread`; a quarantined record is
  * `quarantined` even though it also needs a re-login; then re-login; then the
- * one warning-window rule (`computeSignInEnding`); else running.
+ * one warning-window rule (`computeSignInEnding`); then the `refreshing` time
+ * limit (`overdue`, #6162); else running.
  */
 export function accountNodeMember(
   item: AccountNodeItem,
@@ -219,7 +235,12 @@ export function accountNodeMember(
     item,
     key,
     ...signInMemberState(
-      { signIn: item.signIn, needsRelogin: item.needsRelogin },
+      {
+        signIn: item.signIn,
+        needsRelogin: item.needsRelogin,
+        usageStatus: item.usageStatus,
+        expiresAt: item.signIn?.expiresAt,
+      },
       now
     ),
   };
@@ -251,6 +272,10 @@ function pillTitle(member: AccountNodeMember): string | undefined {
       return `Sign-in on ${label} ends in ${daysLeftPhrase(member.daysLeft ?? 0, member.ending?.estimated === true)}${tap}`;
     case "quarantined":
       return `Quarantined on ${label}: its login was shared with a host's ~/.claude, so Hapimatic holds it until a new sign-in${tap}`;
+    case "overdue":
+      return member.overdue
+        ? overdueSentence(member.overdue, label)
+        : undefined;
     default:
       return undefined;
   }
@@ -368,7 +393,7 @@ function NodeTile(props: {
     ctx.api != null &&
     ctx.canSetDefault &&
     !ctx.disableSetActive;
-  const words = memberStateWords(member.state);
+  const words = memberStateWords(member.state, member.overdue);
   return (
     <div
       data-testid={`account-node-${member.key}`}
@@ -402,6 +427,16 @@ function NodeTile(props: {
           <span className={words.phoneHidden ? "max-sm:hidden" : undefined}>
             {words.text}
           </span>
+        </span>
+      ) : member.state === "overdue" ? (
+        // #6162: a not-refreshed copy is no alarm, so it stays in the grid,
+        // but its words and since-when say why it is not "running".
+        <span
+          data-testid="account-node-state-words"
+          title={pillTitle(member)}
+          className={`min-w-0 flex-1 truncate text-[length:var(--text-caption-xs)] ${words.className}`}
+        >
+          {words.text}
         </span>
       ) : null}
       {isDefault ? (
@@ -481,6 +516,15 @@ function SinglePill(props: { member: AccountNodeMember; ctx: RowContext }) {
           surface="node-row"
         />
       )}
+      {member.state === "overdue" ? (
+        <span
+          data-testid="account-node-single-words"
+          title={pillTitle(member)}
+          className="text-[var(--app-hint)]"
+        >
+          {memberStateWords(member.state, member.overdue).text}
+        </span>
+      ) : null}
     </span>
   );
 }
