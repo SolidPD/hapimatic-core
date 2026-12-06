@@ -112,6 +112,10 @@ const ACCOUNT_PROVIDER: Record<
  * home with no `auth.json`, so treating it as a failed read would hide the nudge on
  * exactly the new VMs it is for. The cost is a keyring-only Codex login reading as
  * none, which is unusual on a headless VM and only ever shows a dismissible nudge.
+ *
+ * An account whose sign-in has ended (`unrefreshable === true`) is not a connected
+ * provider (#7130): the server refuses every spawn on it, so a node whose only
+ * accounts have ended reads `none` once every read answers.
  */
 export function deriveModelConnection(
   sources: ModelConnectionSources
@@ -120,6 +124,7 @@ export function deriveModelConnection(
   const providers: ModelConnectionProvider[] = [];
 
   for (const account of accounts?.accounts ?? []) {
+    if (account.unrefreshable === true) continue;
     providers.push({
       ...ACCOUNT_PROVIDER[account.provider ?? "anthropic"],
       label: account.nickname || account.emailAddress || account.displayName,
@@ -277,8 +282,10 @@ export function useModelConnection(
 ): ModelConnection {
   const accounts = useAccounts(api, true);
   const apiKeys = useApiKeys(api);
+  // #7130: an ended account is not a connection, so it does not hold the
+  // provider-auth read off (a node with only ended accounts can then read none).
   const foundWithoutAuthRead =
-    accounts.accounts.length > 0 ||
+    accounts.accounts.some(a => a.unrefreshable !== true) ||
     accounts.envCredentialPresent ||
     (apiKeys.data?.length ?? 0) > 0;
   const authState = useProviderAuthState(

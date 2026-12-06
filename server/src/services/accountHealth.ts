@@ -12,6 +12,7 @@ import {
 } from "@hapi/protocol";
 import { nativeSignInEnded, type NativeSignInState } from "./nativeSignInState";
 import type { AccountService } from "./accountService";
+import type { StoredMachine } from "../store/types";
 import type { NicknameStore } from "../accounts/nicknameStore";
 import type { MonogramStore } from "../accounts/monogramStore";
 import type { UsageService } from "../accounts/usageService";
@@ -62,6 +63,14 @@ export interface AccountHealthReaderDeps {
   readNativeSignInState?: (
     record: NativeAnthropicStoredAccount
   ) => NativeSignInState;
+  /**
+   * Issue #6162 (PR 2, Expert review M-1): whether this node's own daemon
+   * reports itself the machine rotator in its DaemonState. Only then does an
+   * entry carry the backstop's hold keys; absent or false omits them, so the
+   * copy reads the neutral overdue. Never read from `daemon.state.json` (it
+   * holds the control token).
+   */
+  isMachineRotator?: () => boolean;
 }
 
 /** A fact the envelope may carry: a finite number, else null. */
@@ -69,10 +78,68 @@ function finiteOrNull(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+/**
+ * Issue #6162 (PR 2): the record's hold when it is for the stored expiry, with
+ * finite numbers and string holders only, because one bad entry would make the
+ * parse below throw for the whole node (M-17). Else null: no current hold.
+ */
+function currentHold(
+  stored: StoredAccount
+): { cause: string; holders: string[]; seenAt: number } | null {
+  const hold = stored.refreshHold;
+  if (
+    !hold ||
+    typeof hold.cause !== "string" ||
+    hold.forExpiresAt !== stored.expiresAt ||
+    finiteOrNull(hold.seenAt) === null ||
+    !Array.isArray(hold.holders)
+  ) {
+    return null;
+  }
+  return {
+    cause: hold.cause,
+    holders: hold.holders.filter(h => typeof h === "string"),
+    seenAt: hold.seenAt,
+  };
+}
+
+/**
+ * Issue #6162 (PR 2, DR-6162-PR2c): whether THIS server's own daemon reports
+ * itself the machine rotator. Its record is the stored machine on this host
+ * (`metadata.host`, the daemon's `os.hostname()`) whose `metadata.happyHomeDir`
+ * is this server's data dir, the match `getProviderAuthState` uses; when a
+ * re-registered machine left several, the most recently active one speaks.
+ * The role comes from the stored DaemonState, never `daemon.state.json`, which
+ * holds the control token. No record, or a daemon that does not say, is not
+ * the rotator, so every copy reads the neutral overdue (M-1).
+ */
+export function localDaemonIsMachineRotator(
+  machines: readonly Pick<
+    StoredMachine,
+    "metadata" | "daemonState" | "activeAt" | "updatedAt"
+  >[],
+  local: { dataDir: string; host: string }
+): boolean {
+  let best: (typeof machines)[number] | null = null;
+  let bestAt = Number.NEGATIVE_INFINITY;
+  for (const m of machines) {
+    const md = m.metadata as { host?: unknown; happyHomeDir?: unknown } | null;
+    if (md?.happyHomeDir !== local.dataDir || md?.host !== local.host) continue;
+    const at = m.activeAt ?? m.updatedAt;
+    if (best === null || at > bestAt) {
+      best = m;
+      bestAt = at;
+    }
+  }
+  const state = best?.daemonState as { machineRotator?: unknown } | null;
+  return state?.machineRotator === true;
+}
+
 export function readNodeAccountHealth(
   deps: AccountHealthReaderDeps
 ): NodeAccountHealthFacts {
   const usage = deps.usageService?.getLatest() ?? null;
+  const rotator = deps.isMachineRotator?.() === true;
   const accounts: AccountHealthEntry[] = [];
   // #5354: this pass reads each native folder once below, so the list does not read it too.
   for (const row of deps.accountService.list({ skipNativeSignIn: true })) {
@@ -156,6 +223,8 @@ export function readNodeAccountHealth(
         // so the hub never drops the entry for it on ingress.
         signInDeaths: stored?.signInDeaths,
         ...deadlineFacts,
+        // #6162 (PR 2): a rotator's vetted hold; omitted otherwise (M-1).
+        refreshHold: rotator && oauth ? currentHold(stored) : undefined,
         // #5354 (R10): the same read decides the end (`deriveAccountHealth` ignores it unless native).
         signInEnded: nativeState
           ? nativeSignInEnded(nativeState, deps.now())

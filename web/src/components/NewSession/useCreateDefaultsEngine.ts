@@ -407,8 +407,16 @@ export function useCreateDefaultsEngine(params: {
         }
         if (typeof value !== "string") return "drop";
         if (dataRef.current.accounts.length === 0) return "wait";
-        if (!dataRef.current.accounts.some(a => a.accountUuid === value))
-          return "drop"; // account no longer stored
+        const stored = dataRef.current.accounts.find(
+          a => a.accountUuid === value
+        );
+        if (!stored) return "drop"; // account no longer stored
+        // #7130: a saved account whose sign-in has ended is not restored for
+        // this visit (the saved default is kept, so a renewed account restores
+        // again); the form's own default pick stands, since the server refuses
+        // this one. This list can be a stale cached read, so the form's #7130
+        // re-check also swaps a restored account a later read shows ended.
+        if (stored.unrefreshable === true) return "drop";
         set.account(value);
         return "applied";
       }

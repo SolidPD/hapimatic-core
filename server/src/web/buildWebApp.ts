@@ -25,7 +25,7 @@ import { cataloged } from "../capabilities/cataloged";
 import { cors } from "hono/cors";
 import { join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { Database } from "bun:sqlite";
 import { serveStatic } from "hono/bun";
 import { configuration } from "../configuration";
@@ -238,7 +238,10 @@ import {
   createScorecardIngestRoute,
 } from "./routes/scorecard";
 import { createFederationRoutes } from "./routes/federation";
-import { readNodeAccountHealth } from "../services/accountHealth";
+import {
+  localDaemonIsMachineRotator,
+  readNodeAccountHealth,
+} from "../services/accountHealth";
 import {
   readFolderDeadline,
   readFolderSignInAt,
@@ -919,6 +922,13 @@ export function buildWebApp(options: {
         readFolderSignInAt(uuid, { dataDir: configuration.dataDir }),
       // Issue #5354 (R9, R10): a native record's own folder, read once per pass.
       readNativeSignInState: readNativeState,
+      // Issue #6162 (PR 2, DR-6162-PR2c): this node's own daemon's role, so the
+      // backstop's hold reaches an entry only on the machine rotator (M-1).
+      isMachineRotator: () =>
+        localDaemonIsMachineRotator(options.store.machines.getMachines(), {
+          dataDir: configuration.dataDir,
+          host: hostname(),
+        }),
     });
   // Issue #4461: THIS node's identity, the one stamped on an
   // account_unrefreshable 409 and on this node's own SSE refusal events.

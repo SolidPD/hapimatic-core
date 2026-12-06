@@ -66,11 +66,15 @@ import {
   MEMBER_BUCKET_TEXT_CLASS,
   memberHealthTone,
   memberHealthTooltipLines,
+  deferredSentence,
+  holdWords,
   memberStateWords,
   overduePhrase,
   overdueSentence,
+  pickRefreshHold,
   signInMemberState,
   sortWorstFirst,
+  stalledSentence,
   type SignInMemberState,
 } from "@/lib/memberHealth";
 import { useMinuteNow } from "@/lib/pins/useMinuteNow";
@@ -86,6 +90,15 @@ export type NodeAccountMember = SignInMemberState & {
   label: string;
   monogram?: AccountMonogram;
   signIn: SignInAgeInput;
+  /** A `deferred` member's hold words and sentence (#6162 PR 2). */
+  holdText?: string;
+  holdTitle?: string;
+};
+
+/** How a hold names its holder nodes (#6162 PR 2, M-12), and this node's label. */
+export type HoldNaming = {
+  labelOf: (nodeId: string) => string | undefined;
+  nodeLabel: string;
 };
 
 /**
@@ -96,7 +109,8 @@ export type NodeAccountMember = SignInMemberState & {
 export function nodeAccountMember(
   entry: AccountHealthEntry,
   labels: ReadonlyMap<string, AccountLabelSource>,
-  now: number
+  now: number,
+  naming?: HoldNaming
 ): NodeAccountMember {
   const host = labels.get(entry.accountUuid);
   const label =
@@ -104,7 +118,7 @@ export function nodeAccountMember(
     (entry.nickname ?? "").trim() ||
     accountShortName(entry.emailAddress);
   const signIn = pickSignInAgeInput(entry);
-  return {
+  const m: NodeAccountMember = {
     entry,
     key: entry.accountUuid,
     label,
@@ -117,23 +131,53 @@ export function nodeAccountMember(
         // #6162: the `refreshing` time limit reads the entry's own facts.
         usageStatus: entry.usageStatus,
         expiresAt: entry.expiresAt,
+        hold: pickRefreshHold(entry),
       },
       now
     ),
   };
+  if (m.state === "deferred" && m.hold && m.overdue) {
+    // NA-6162: a holder this card cannot name reads "another node".
+    const labelOf = naming?.labelOf ?? (() => undefined);
+    return {
+      ...m,
+      holdText: holdWords(m.hold, labelOf),
+      holdTitle: deferredSentence(
+        m.overdue,
+        m.hold,
+        labelOf,
+        naming?.nodeLabel ?? ""
+      ),
+    };
+  }
+  return m;
 }
 
 /** The node's Anthropic members (Q1: every auth kind), worst first. */
 export function nodeAccountMembers(
   row: NodeAccountHealth,
   labels: ReadonlyMap<string, AccountLabelSource>,
-  now: number
+  now: number,
+  labelOf: (nodeId: string) => string | undefined = () => undefined
 ): NodeAccountMember[] {
+  const naming = { labelOf, nodeLabel: row.nodeLabel };
   return sortWorstFirst(
     row.accounts
       .filter(e => e.provider === "anthropic")
-      .map(e => nodeAccountMember(e, labels, now))
+      .map(e => nodeAccountMember(e, labels, now, naming))
   );
+}
+
+/** A past-grace member's title (#6162): held, not refreshing, or not refreshed. */
+function pastGraceTitle(
+  m: NodeAccountMember,
+  nodeLabel: string
+): string | undefined {
+  if (!m.overdue) return undefined;
+  if (m.state === "stalled") return stalledSentence(m.overdue, nodeLabel);
+  if (m.state === "deferred") return m.holdTitle;
+  if (m.state === "overdue") return overdueSentence(m.overdue, nodeLabel);
+  return undefined;
 }
 
 /** The chip's ring: its attention state, else mint for the node's default. */
@@ -144,6 +188,7 @@ function memberRing(
   switch (m.state) {
     case "relogin":
       return "alert";
+    case "stalled":
     case "due":
     case "ending":
       return "warn";
@@ -174,6 +219,12 @@ export function memberSentence(
       return `${m.label}: its sign-in on ${nodeLabel} ends in ${daysLeftPhrase(m.daysLeft ?? 0, m.ending?.estimated === true)}${tap}${email}`;
     case "quarantined":
       return `${m.label}: quarantined on ${nodeLabel}; its login was shared with a host's ~/.claude, so Hapimatic holds it until a new sign-in${tap}${email}`;
+    case "stalled":
+      // #6162 PR 2: nothing holds it and nothing will refresh it.
+      return `${m.label}: not refreshing on ${nodeLabel}${m.overdue ? ` ${overduePhrase(m.overdue)}` : ""}; sign in again if it stays${tap}${email}`;
+    case "deferred":
+      // #6162 PR 2: the backstop holds it for a recorded cause.
+      return `${m.label}: held on ${nodeLabel}${m.holdText ? `, ${m.holdText}` : ""}${isDefault ? " · the default account" : ""}${email}`;
     case "overdue":
       // #6162: never "running", because nothing has rotated this copy.
       return `${m.label}: not refreshed on ${nodeLabel}${m.overdue ? ` ${overduePhrase(m.overdue)}` : ""}${isDefault ? " · the default account" : ""}${email}`;
@@ -262,7 +313,8 @@ function AccountTile(props: {
   wide: boolean;
 }) {
   const { m, nodeId, nodeLabel, isDefault, wide } = props;
-  const words = memberStateWords(m.state, m.overdue);
+  const words = memberStateWords(m.state, m.overdue, m.holdText);
+  const graceTitle = pastGraceTitle(m, nodeLabel);
   return (
     <div
       data-testid={`node-account-${m.key}`}
@@ -295,12 +347,12 @@ function AccountTile(props: {
             {words.text}
           </span>
         </span>
-      ) : m.state === "overdue" && m.overdue ? (
-        // #6162: no alarm, so it stays in the grid; the words say why it is
+      ) : graceTitle !== undefined ? (
+        // #6162: a past-grace copy stays in the grid; the words say why it is
         // not "running" and truncate before the chip does.
         <span
           data-testid="node-account-state-words"
-          title={overdueSentence(m.overdue, nodeLabel)}
+          title={graceTitle}
           className={`min-w-0 flex-1 basis-0 truncate text-[length:var(--text-caption-xs)] ${words.className}`}
         >
           {words.text}
@@ -358,13 +410,15 @@ function AttentionText(props: {
             nodeLabel={nodeLabel}
             surface="node-card"
           />
-          {m.state === "overdue" && m.overdue ? (
+          {pastGraceTitle(m, nodeLabel) !== undefined ? (
             <span
               data-testid="node-account-single-words"
-              title={overdueSentence(m.overdue, nodeLabel)}
-              className="text-[var(--app-hint)]"
+              title={pastGraceTitle(m, nodeLabel)}
+              className={
+                memberStateWords(m.state, m.overdue, m.holdText).className
+              }
             >
-              {memberStateWords(m.state, m.overdue).text}
+              {memberStateWords(m.state, m.overdue, m.holdText).text}
             </span>
           ) : null}
         </span>
@@ -492,12 +546,25 @@ export type NodeAccountRowProps = {
   read: boolean;
   /** The UI host's account labels by uuid (`useAccountLabelsByUuid`). */
   labels?: ReadonlyMap<string, AccountLabelSource>;
+  /**
+   * Node labels by node id, so a hold names its holder nodes (#6162 PR 2,
+   * M-12). Absent: the recorded ids show as they are.
+   */
+  nodeLabels?: ReadonlyMap<string, string>;
 };
 
 const NO_LABELS: ReadonlyMap<string, AccountLabelSource> = new Map();
 
 export function NodeAccountRow(props: NodeAccountRowProps) {
-  const { api, nodeId, nodeLabel, row, read, labels = NO_LABELS } = props;
+  const {
+    api,
+    nodeId,
+    nodeLabel,
+    row,
+    read,
+    labels = NO_LABELS,
+    nodeLabels,
+  } = props;
   const now = useMinuteNow();
   const [open, setOpen] = useState(false);
   // ONE read of the node's default per row (R12), never per tile.
@@ -532,7 +599,9 @@ export function NodeAccountRow(props: NodeAccountRowProps) {
       />
     );
   }
-  const members = nodeAccountMembers(row, labels, now);
+  const members = nodeAccountMembers(row, labels, now, id =>
+    nodeLabels?.get(id)
+  );
   const rejected = row.rejectedEntries ?? 0;
   if (members.length === 0) {
     // R8: entries the read could not parse mean the list is incomplete, so

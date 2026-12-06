@@ -15,6 +15,7 @@
  * - Optional Telegram bot for notifications and Mini App entrypoint
  */
 
+import { hostname } from "node:os";
 import { join } from "node:path";
 import {
   createConfiguration,
@@ -88,7 +89,10 @@ import {
   createSignInDeathAlertLoop,
   describeSignInDeathAlertSwitch,
 } from "./notifications/signInDeathAlertLoop";
-import { readNodeAccountHealth } from "./services/accountHealth";
+import {
+  localDaemonIsMachineRotator,
+  readNodeAccountHealth,
+} from "./services/accountHealth";
 import { resolveInVmAccountConfigsDir } from "./services/accountLoginService";
 import { readNativeSignInState } from "./services/nativeSignInState";
 import {
@@ -2077,6 +2081,13 @@ async function main() {
         // #5354 (R9): a native entry's folder deadline feeds the #6161 producer.
         readNativeSignInState: record =>
           readNativeSignInState(record, inVmAccountConfigsDir),
+        // #6162 (PR 2, DR-6162-PR2c): this node's own daemon's role, so the
+        // backstop's hold reaches an entry only on the machine rotator (M-1).
+        isMachineRotator: () =>
+          localDaemonIsMachineRotator(store.machines.getMachines(), {
+            dataDir: config.dataDir,
+            host: hostname(),
+          }),
       }).accounts.map(entry => ({
         entry,
         nodeId: local.nodeId,

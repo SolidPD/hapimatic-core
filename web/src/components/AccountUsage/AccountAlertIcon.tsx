@@ -27,16 +27,33 @@
  * death time (#6801's `unrefreshableAt`), else the since-time as before. The
  * page and the account switcher build their re-login entries with ONE builder,
  * {@link reloginAlertsByUuid}, so the two cannot disagree.
+ *
+ * Issue #6162 PR 2 (R6, M-14): a copy past the refreshing grace period that
+ * nothing holds is `stalled`, and it raises this alert as its own kind ("Not
+ * refreshing on <node> since 04:40Z (18 h); sign in again if it stays"),
+ * amber, never announced as a re-login. The icon finds stalled copies among
+ * the card's node items on its own minute clock, with the member rule
+ * (`signInMemberState`), so the alert and the node row always agree. A held
+ * (`deferred`) copy and the neutral `overdue` copy raise nothing, and no
+ * notification is sent for a stall (D3).
  */
 import { CircleAlert } from "lucide-react";
 import {
   computeSignInEnding,
   type AccountHealthSinceSource,
+  type AccountUsageStatus,
   type NodeAccountHealth,
   type SignInAgeInput,
 } from "@hapi/protocol";
 import { HoverTooltipButton } from "@/components/ui/tooltip";
-import { formatExpiredClock, formatOverdueAge } from "@/lib/memberHealth";
+import {
+  formatExpiredClock,
+  formatOverdueAge,
+  signInMemberState,
+  stalledSentence,
+  type OverdueFacts,
+  type RefreshHoldInput,
+} from "@/lib/memberHealth";
 import { daysLeftPhrase } from "@/lib/signInAge";
 import { useMinuteNow } from "@/lib/pins/useMinuteNow";
 import { formatSince } from "./addModalDone";
@@ -54,8 +71,13 @@ export type AlertNodeEntry = {
    * `unrefreshableAt`, which a node sends only when the time is trusted.
    */
   diedAt?: number;
-  /** Issue #6161: `ending` for a sign-in inside its warning window. */
-  kind?: "relogin" | "ending";
+  /**
+   * Issue #6161: `ending` for a sign-in inside its warning window. Issue #6162
+   * PR 2: `stalled` for a copy past the grace period that nothing holds.
+   */
+  kind?: "relogin" | "ending" | "stalled";
+  /** Issue #6162 PR 2: when the stalled copy expired, and for how long. */
+  overdue?: OverdueFacts;
   /** Issue #6161: whole days left (`kind: "ending"`). */
   daysLeft?: number;
   /** Issue #6161: the deadline has passed (`kind: "ending"`). */
@@ -64,18 +86,37 @@ export type AlertNodeEntry = {
   estimated?: boolean;
 };
 
-/** Issue #6161 (R13): a card node the icon may list as ending. */
+/**
+ * Issue #6161 (R13): a card node the icon may list as ending. Issue #6162 PR
+ * 2: its cached usage status and hold facts let the icon list it as stalled.
+ */
 export type EndingCandidate = {
   nodeLabel: string;
   needsRelogin: boolean;
   signIn?: SignInAgeInput;
+  usageStatus?: AccountUsageStatus | null;
+  refreshHold?: RefreshHoldInput;
 };
+
+/** A re-login entry: no kind (the default) or `relogin`. */
+function isRelogin(entry: AlertNodeEntry): boolean {
+  return entry.kind === undefined || entry.kind === "relogin";
+}
 
 /** "Sign-in on <node> ends in N days" / "… reached its end date". */
 function endingLine(entry: AlertNodeEntry): string {
   const where = `Sign-in on ${entry.nodeLabel ?? "this node"}`;
   if (entry.due) return `${where} reached its end date`;
   return `${where} ends in ${daysLeftPhrase(entry.daysLeft ?? 0, entry.estimated === true)}`;
+}
+
+/** "Not refreshing on <node> since 04:40Z (18 h); sign in again if it stays". */
+function stalledLine(entry: AlertNodeEntry): string {
+  if (entry.overdue) return stalledSentence(entry.overdue, entry.nodeLabel);
+  const where = entry.nodeLabel
+    ? `Not refreshing on ${entry.nodeLabel}`
+    : "Not refreshing";
+  return `${where}; sign in again if it stays`;
 }
 
 /**
@@ -85,6 +126,7 @@ function endingLine(entry: AlertNodeEntry): string {
  */
 export function alertLine(entry: AlertNodeEntry, now?: number): string {
   if (entry.kind === "ending") return endingLine(entry);
+  if (entry.kind === "stalled") return stalledLine(entry);
   const where = entry.nodeLabel
     ? `Re-login required on ${entry.nodeLabel}`
     : "Re-login required";
@@ -129,7 +171,8 @@ export function reloginAlertsByUuid(
 
 /** The accessible name: every node in one sentence. */
 export function alertLabel(entries: AlertNodeEntry[]): string {
-  const relogin = entries.filter(e => e.kind !== "ending");
+  const relogin = entries.filter(isRelogin);
+  const stalled = entries.filter(e => e.kind === "stalled");
   const ending = entries.filter(e => e.kind === "ending");
   const parts: string[] = [];
   if (relogin.length > 0) {
@@ -142,8 +185,36 @@ export function alertLabel(entries: AlertNodeEntry[]): string {
         : "Re-login required"
     );
   }
-  parts.push(...ending.map(endingLine));
+  parts.push(...stalled.map(stalledLine), ...ending.map(endingLine));
   return parts.join("; ");
+}
+
+/**
+ * Issue #6162 PR 2 (R6, M-14): the stalled entries among a card's node items at
+ * `now`, by the member rule the node row uses, so a quarantined, re-login,
+ * ending or held copy is never listed as stalled.
+ */
+export function stalledAlertEntries(
+  candidates: EndingCandidate[],
+  now: number
+): AlertNodeEntry[] {
+  const out: AlertNodeEntry[] = [];
+  for (const c of candidates) {
+    if (c.needsRelogin || !c.signIn) continue;
+    const s = signInMemberState(
+      {
+        signIn: c.signIn,
+        needsRelogin: false,
+        usageStatus: c.usageStatus,
+        expiresAt: c.signIn.expiresAt,
+        hold: c.refreshHold,
+      },
+      now
+    );
+    if (s.state !== "stalled" || !s.overdue) continue;
+    out.push({ nodeLabel: c.nodeLabel, kind: "stalled", overdue: s.overdue });
+  }
+  return out;
 }
 
 /**
@@ -174,8 +245,9 @@ export function endingAlertEntries(
 export const ALERT_TOOLTIP_MAX_LINES = 5;
 
 /**
- * The tooltip's lines: worst first (re-login, then due, then the fewest days
- * left), at most {@link ALERT_TOOLTIP_MAX_LINES}, then "and N more".
+ * The tooltip's lines: worst first (re-login, then stalled (#6162 PR 2), then
+ * due, then the fewest days left), at most {@link ALERT_TOOLTIP_MAX_LINES},
+ * then "and N more".
  */
 export function alertTooltipLines(
   entries: AlertNodeEntry[],
@@ -184,13 +256,14 @@ export function alertTooltipLines(
   lines: string[];
   more: number;
 } {
-  const rank = (e: AlertNodeEntry) => (e.kind !== "ending" ? 0 : e.due ? 1 : 2);
+  const rank = (e: AlertNodeEntry) =>
+    isRelogin(e) ? 0 : e.kind === "stalled" ? 1 : e.due ? 2 : 3;
   const sorted = entries
     .map((e, i) => ({ e, i }))
     .sort(
       (a, b) =>
         rank(a.e) - rank(b.e) ||
-        (rank(a.e) === 2 ? (a.e.daysLeft ?? 0) - (b.e.daysLeft ?? 0) : 0) ||
+        (rank(a.e) === 3 ? (a.e.daysLeft ?? 0) - (b.e.daysLeft ?? 0) : 0) ||
         a.i - b.i
     )
     .map(x => x.e);
@@ -203,17 +276,22 @@ export function alertTooltipLines(
 
 export function AccountAlertIcon(props: {
   nodes: AlertNodeEntry[];
-  /** Issue #6161: the card's node items, checked for an ending sign-in. */
+  /**
+   * Issue #6161: the card's node items, checked for an ending sign-in, and
+   * (#6162 PR 2) for a stalled copy.
+   */
   endingCandidates?: EndingCandidate[];
 }) {
   const now = useMinuteNow();
+  const candidates = props.endingCandidates ?? [];
   const nodes = [
     ...props.nodes,
-    ...endingAlertEntries(props.endingCandidates ?? [], now),
+    ...stalledAlertEntries(candidates, now),
+    ...endingAlertEntries(candidates, now),
   ];
   if (nodes.length === 0) return null;
   const stop = (e: React.SyntheticEvent) => e.stopPropagation();
-  const anyRelogin = nodes.some(n => n.kind !== "ending");
+  const anyRelogin = nodes.some(isRelogin);
   const tip = alertTooltipLines(nodes, now);
   return (
     <HoverTooltipButton

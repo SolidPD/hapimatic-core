@@ -61,6 +61,7 @@ import {
   formatResetAbsolute,
   formatResetCountdown,
 } from "@/components/AccountUsage/AccountUsageCard";
+import { buildAccountNodeItems } from "@/components/AccountUsage/AccountNodeRow";
 import {
   ApiKeyCredit,
   UseFirstChip,
@@ -753,6 +754,22 @@ export function AccountSelectorModal({
     );
     return local ? reloginAlertsByUuid([local]) : new Map();
   }, [signInHealth.nodes, signInHealth.localNodeId]);
+  // #6162 S4-J1: the card's `refreshing` line reads every node's copy of the
+  // account, built as Provider Accounts builds its node row, so the two say the
+  // same thing ("Not refreshed since ...", "Held: ...", "Not refreshing since
+  // ..."). Only that line reads them: the picker shows no node row, and row 1's
+  // alert keeps the UI host's own record (M-13).
+  const refreshingItems = (accountUuid: string) =>
+    targetProvider === "anthropic"
+      ? buildAccountNodeItems({
+          provider: "anthropic",
+          accountUuid,
+          machines: [],
+          resolveLabel: () => undefined,
+          healthNodes: signInHealth.nodes,
+          describe: () => ({}),
+        })
+      : undefined;
   const pickerAlertNodes = (
     accountUuid: string
   ): AlertNodeEntry[] | undefined => {
@@ -1022,6 +1039,7 @@ export function AccountSelectorModal({
                       ? pickerAlertNodes(account.accountUuid)
                       : undefined
                   }
+                  refreshingItems={refreshingItems(account.accountUuid)}
                   currentMarker={
                     activeUuid != null &&
                     !selectedApiKeyId &&

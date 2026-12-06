@@ -26,13 +26,25 @@
  * errs quiet.
  *
  * Nothing here reads or sets `unrefreshable` (the HARD spawn gate, #1520): an
- * overdue copy is display-only (R9). PR 2 of #6162 adds the backstop's hold
- * facts and splits `overdue` into `deferred` and `stalled`.
+ * overdue copy is display-only (R9).
+ *
+ * Past the window, PR 2 of #6162 reads the idle backstop's hold facts. A copy
+ * whose entry carries no hold key (an older node, or an instance whose daemon is
+ * not the machine rotator) stays the neutral `overdue`; a cause seen within
+ * `2 * HOLD_REFRESH_MS` reads `deferred` (something is deliberately holding it);
+ * any other copy, including a stale hold, reads `stalled` (nothing will refresh
+ * it here, so sign in again if it stays).
  */
 import type { AccountUsageStatus } from "./usage";
 
 /** How long past its expiry a `refreshing` copy stays `transient`. */
 export const REFRESHING_GRACE_MS = 15 * 60_000;
+
+/**
+ * Issue #6162 (PR 2): the idle backstop rewrites a lasting hold at least this
+ * often, so a hold not seen for twice this long has ended.
+ */
+export const HOLD_REFRESH_MS = 60 * 60_000;
 
 /** The facts the rule reads (an account-health entry carries both). */
 export interface RefreshingStateInput {
@@ -40,6 +52,13 @@ export interface RefreshingStateInput {
   usageStatus: AccountUsageStatus | null | undefined;
   /** The copy's stored token expiry, epoch ms (null or 0 when unknown). */
   expiresAt: number | null | undefined;
+  /**
+   * Issue #6162 (PR 2): the hold facts. An ABSENT `refreshHoldCause` means the
+   * node sends none (`overdue`); null means the rotator holds nothing.
+   */
+  refreshHoldCause?: string | null;
+  refreshHoldHolders?: string[];
+  refreshHoldSeenAt?: number | null;
 }
 
 export type RefreshingState =
@@ -49,7 +68,17 @@ export type RefreshingState =
    * Past the window. `overdueMs` is the time since the token expired
    * (`nowMs - expiredAt`, at least `REFRESHING_GRACE_MS`).
    */
-  | { state: "overdue"; expiredAt: number; overdueMs: number };
+  | { state: "overdue"; expiredAt: number; overdueMs: number }
+  /** Past the window and deliberately held (#6162 PR 2): `cause` says why. */
+  | {
+      state: "deferred";
+      expiredAt: number;
+      overdueMs: number;
+      cause: string;
+      holders: string[];
+    }
+  /** Past the window and nothing holds it (#6162 PR 2). */
+  | { state: "stalled"; expiredAt: number; overdueMs: number };
 
 /**
  * The state of one `refreshing` copy at `nowMs`, or null when the rule does not
@@ -73,9 +102,22 @@ export function classifyRefreshingState(
   if (nowMs < expiresAt + REFRESHING_GRACE_MS) {
     return { state: "transient", expiredAt: expiresAt };
   }
-  return {
-    state: "overdue",
-    expiredAt: expiresAt,
-    overdueMs: nowMs - expiresAt,
-  };
+  const past = { expiredAt: expiresAt, overdueMs: nowMs - expiresAt };
+  if (input.refreshHoldCause === undefined)
+    return { state: "overdue", ...past };
+  const seenAt = input.refreshHoldSeenAt;
+  if (
+    typeof input.refreshHoldCause === "string" &&
+    typeof seenAt === "number" &&
+    Number.isFinite(seenAt) &&
+    nowMs - seenAt <= 2 * HOLD_REFRESH_MS
+  ) {
+    return {
+      state: "deferred",
+      ...past,
+      cause: input.refreshHoldCause,
+      holders: input.refreshHoldHolders ?? [],
+    };
+  }
+  return { state: "stalled", ...past };
 }

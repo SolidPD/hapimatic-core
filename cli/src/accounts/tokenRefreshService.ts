@@ -54,6 +54,11 @@ import {
   type ChainIndependence,
   type LocalChainFacts,
 } from "@/accounts/remoteChainIndependence";
+import {
+  decideHoldWrite,
+  degradedHoldCause,
+  remoteSessionHoldCause,
+} from "@/accounts/refreshHold";
 import type {
   AccountIndexEntry,
   StoredAccount,
@@ -1784,6 +1789,12 @@ export class TokenRefreshService {
               expiresAt,
               inLeadOnly
             );
+            // #6162 PR 2 (DR-6162-PR2 row (a)): the held skip is a hold too.
+            await this.recordHold(
+              account,
+              remoteSessionHoldCause(held.decision.cause),
+              holderNodeIds
+            );
             continue;
           }
           this.unknownProbeHeld.delete(uuid);
@@ -1829,6 +1840,11 @@ export class TokenRefreshService {
               });
             }
             this.logRemoteBindingSkip(decision, uuid, expiresAt, inLeadOnly);
+            await this.recordHold(
+              account,
+              remoteSessionHoldCause(decision.cause),
+              holderNodeIds
+            );
             continue;
           }
           // decision.action === "rotate": independent chain proven. The rotation
@@ -1842,6 +1858,7 @@ export class TokenRefreshService {
             logger.info(
               `[IDLE_REFRESH] skip ${uuid} (${account.emailAddress}) — this node's chain fingerprint is unreadable; a proven rotation cannot be re-checked (fail-safe; #6997)`
             );
+            await this.recordHold(account, "local-unreadable", holderNodeIds);
             continue;
           }
           if (inLeadOnly) logger.debug(decision.message);
@@ -1864,6 +1881,7 @@ export class TokenRefreshService {
           } else {
             logger.info(msg);
           }
+          await this.recordHold(account, "sibling-instance", []);
           continue;
         }
         // A LOCAL binding keeps the pre-#3541 P-REVOKE skip UNLESS rotate-anyway
@@ -1874,6 +1892,7 @@ export class TokenRefreshService {
           logger.info(
             `[IDLE_REFRESH] skip ${uuid} (${account.emailAddress}) — live session bound (P-REVOKE guard)`
           );
+          await this.recordHold(account, "local-session", []);
           continue;
         }
         // Issue #1834 + #3640: session visibility was lost this pass on at least
@@ -1895,13 +1914,12 @@ export class TokenRefreshService {
           // Name the degraded axis (or axes) so the operator sees which
           // visibility was lost this pass. #4423: a machine-wide /proc scan that
           // could not list processes is a third axis (sibling liveness unknown).
-          const degradedAxis = [
+          const axes = [
             live.federationDegraded && "federation",
             live.localDegraded && "local",
             sibling.degraded && "machine-wide /proc",
-          ]
-            .filter(Boolean)
-            .join(" and ");
+          ].filter((axis): axis is string => typeof axis === "string");
+          const degradedAxis = axes.join(" and ");
           // D10a bounded escalation: this guard runs AFTER the near-expiry gate
           // above, so any account reaching it was inside its expiry buffer and
           // would have been rotated this pass. Surface that one skip loudly —
@@ -1922,6 +1940,7 @@ export class TokenRefreshService {
           } else {
             logger.info(msg);
           }
+          await this.recordHold(account, degradedHoldCause(axes), []);
           continue;
         }
         // Issue #3541: rotate-anyway gate for a LOCALLY-bound account. Reached
@@ -2045,6 +2064,7 @@ export class TokenRefreshService {
             logger.info(
               `[IDLE_REFRESH] defer ${uuid} (${account.emailAddress}) — family lease held by another node`
             );
+            await this.recordHold(account, "lease-held", []);
             continue;
           }
           try {
@@ -2112,6 +2132,40 @@ export class TokenRefreshService {
       // R7: never throw into the daemon maintenance loop (fail-safe).
       logger.warn(
         `[IDLE_REFRESH] backstop pass error: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  /**
+   * Issue #6162 (PR 2, Task 10): record why the backstop holds this account
+   * (D1-1). The pass's snapshot pre-checks it, so an unchanged hold costs no
+   * store write; the write itself is field-scoped and reads `forExpiresAt`
+   * from the record under the store lock (Expert review M-8), and a failure
+   * is logged here, never thrown, so it cannot skip later accounts (M-7).
+   */
+  private async recordHold(
+    account: StoredAccount,
+    cause: string,
+    holders: Iterable<string>
+  ): Promise<void> {
+    const want = { cause, holders: [...holders] };
+    const now = this.now();
+    const forExpiresAt = account.expiresAt;
+    if (!decideHoldWrite(account.refreshHold, { ...want, forExpiresAt }, now)) {
+      return;
+    }
+    try {
+      await this.persistMerge(account.accountUuid, current => {
+        const hold = decideHoldWrite(
+          current.refreshHold,
+          { ...want, forExpiresAt: current.expiresAt },
+          now
+        );
+        return hold ? { ...current, refreshHold: hold } : current;
+      });
+    } catch (err) {
+      logger.warn(
+        `[IDLE_REFRESH] could not record the hold (${cause}) for ${account.accountUuid}: ${err instanceof Error ? err.message : String(err)}`
       );
     }
   }

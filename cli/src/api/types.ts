@@ -97,6 +97,9 @@ export const DaemonStateSchema = z
         z.string(),
       ])
       .optional(),
+    // Issue #6162 (M-1): whether this daemon is the machine rotator (runs the
+    // idle backstop). The hub reads it to decide whether hold facts apply.
+    machineRotator: z.boolean().optional(),
   })
   .passthrough();
 

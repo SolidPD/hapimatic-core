@@ -26,9 +26,15 @@
  * - **quarantined** (#6800's host-chain hold): a grey ring at 75 % (NodeBadge
  *   `held`). The record also needs a new sign-in (`needsRelogin`), so its pill
  *   and tile keep the re-login.
- * - **not refreshed** (#6162's `overdue`: the copy read `refreshing` past the
- *   grace period): a grey strip cell, "not refreshed · 18 h" on its tile, and
- *   since-when in its title. Not an alarm: no ring, no re-login.
+ * - **not refreshing** (#6162 PR 2's `stalled`: past the `refreshing` grace
+ *   period and nothing holds it): an amber strip cell, "not refreshing · 18 h"
+ *   on its tile, and the in-app sign-in (tap and button); no notification.
+ * - **held** (#6162 PR 2's `deferred`: the node's idle backstop holds it for a
+ *   recorded cause): a grey strip cell, the cause's words on its tile ("in use
+ *   on ms2"), and the plain cause in its title. Not an alarm: no re-login.
+ * - **not refreshed** (#6162's neutral `overdue`: past the grace period on a
+ *   node that sends no hold facts): a grey strip cell, "not refreshed · 18 h" on
+ *   its tile, and since-when in its title. Not an alarm: no ring, no re-login.
  * - **running**: the node's default (`set`, or `expired` when the default is the
  *   unrefreshable record) carries a mint ring and a "default" caption; any other
  *   online node offers "set default" (#3973's confirm and toast), gated by
@@ -66,13 +72,19 @@ import {
   isAttentionState,
   memberHealthTone,
   memberHealthTooltipLines,
+  deferredSentence,
+  holdWords,
   memberStateWords,
   MEMBER_BUCKET_TEXT_CLASS,
   overdueSentence,
+  pickRefreshHold,
   signInMemberState,
   sortWorstFirst,
+  stalledSentence,
+  type HoldFacts,
   type MemberHealthState,
   type OverdueFacts,
+  type RefreshHoldInput,
 } from "@/lib/memberHealth";
 import { SignInAgeToken } from "./SignInAgeToken";
 import { SignInAgainButton } from "./SignInAgainButton";
@@ -99,6 +111,8 @@ export type AccountNodeItem = {
    * `machines` label.
    */
   usageStatus?: AccountUsageStatus | null;
+  /** The entry's hold facts (#6162 PR 2; absent keys stay absent). */
+  refreshHold?: RefreshHoldInput;
 };
 
 /** A resolved node: its id and its label. */
@@ -158,6 +172,10 @@ export function buildAccountNodeItems(input: {
       needsRelogin: input.provider === "anthropic" && entry.needsRelogin,
       signIn: pickSignInAgeInput(entry),
       usageStatus: entry.usageStatus,
+      // #6162 PR 2: only an entry that carries the hold key (M-1).
+      ...(entry.refreshHoldCause !== undefined
+        ? { refreshHold: pickRefreshHold(entry) }
+        : {}),
     });
   }
   const labels =
@@ -209,8 +227,12 @@ export type AccountNodeMember = {
   /** Whole days left, for an ending node. */
   daysLeft?: number;
   ending: SignInEnding | null;
-  /** For a node whose copy is `overdue` (#6162). */
+  /** For a node whose copy is past the grace period (#6162). */
   overdue?: OverdueFacts;
+  /** For a `deferred` node (#6162 PR 2): the hold, its words and its sentence. */
+  hold?: HoldFacts;
+  holdText?: string;
+  holdTitle?: string;
   /** The pill's tap and the tile's button open the re-login for this node. */
   canRelogin: boolean;
 };
@@ -220,30 +242,44 @@ export type AccountNodeMember = {
  * `machines` label, or an unresolved one) is `unread`; a quarantined record is
  * `quarantined` even though it also needs a re-login; then re-login; then the
  * one warning-window rule (`computeSignInEnding`); then the `refreshing` time
- * limit (`overdue`, #6162); else running.
+ * limit (#6162: `deferred`, `stalled` or the neutral `overdue`); else running.
+ * `labelOf` maps a hold's holder node ids to their labels (M-12).
  */
 export function accountNodeMember(
   item: AccountNodeItem,
-  now: number
+  now: number,
+  labelOf: (nodeId: string) => string | undefined = () => undefined
 ): AccountNodeMember {
   const key = item.nodeId ?? `label:${item.nodeLabel}`;
   if (!item.nodeId || (item.signIn === undefined && !item.needsRelogin)) {
     return { item, key, state: "unread", ending: null, canRelogin: false };
   }
   // The one state rule, shared with the node card's account row (#6884 R5).
-  return {
-    item,
-    key,
-    ...signInMemberState(
-      {
-        signIn: item.signIn,
-        needsRelogin: item.needsRelogin,
-        usageStatus: item.usageStatus,
-        expiresAt: item.signIn?.expiresAt,
-      },
-      now
-    ),
-  };
+  const s = signInMemberState(
+    {
+      signIn: item.signIn,
+      needsRelogin: item.needsRelogin,
+      usageStatus: item.usageStatus,
+      expiresAt: item.signIn?.expiresAt,
+      hold: item.refreshHold,
+    },
+    now
+  );
+  if (s.state === "deferred" && s.hold && s.overdue) {
+    return {
+      item,
+      key,
+      ...s,
+      holdText: holdWords(s.hold, labelOf),
+      holdTitle: deferredSentence(s.overdue, s.hold, labelOf, item.nodeLabel),
+    };
+  }
+  return { item, key, ...s };
+}
+
+/** A copy past the `refreshing` grace period (#6162): its words stay on the row. */
+function isPastGrace(state: MemberHealthState): boolean {
+  return state === "overdue" || state === "deferred" || state === "stalled";
 }
 
 /** The label the pill shows (the system casing rule), for tooltips. */
@@ -272,6 +308,12 @@ function pillTitle(member: AccountNodeMember): string | undefined {
       return `Sign-in on ${label} ends in ${daysLeftPhrase(member.daysLeft ?? 0, member.ending?.estimated === true)}${tap}`;
     case "quarantined":
       return `Quarantined on ${label}: its login was shared with a host's ~/.claude, so Hapimatic holds it until a new sign-in${tap}`;
+    case "stalled":
+      return member.overdue
+        ? stalledSentence(member.overdue, label)
+        : undefined;
+    case "deferred":
+      return member.holdTitle;
     case "overdue":
       return member.overdue
         ? overdueSentence(member.overdue, label)
@@ -393,7 +435,7 @@ function NodeTile(props: {
     ctx.api != null &&
     ctx.canSetDefault &&
     !ctx.disableSetActive;
-  const words = memberStateWords(member.state, member.overdue);
+  const words = memberStateWords(member.state, member.overdue, member.holdText);
   return (
     <div
       data-testid={`account-node-${member.key}`}
@@ -428,9 +470,9 @@ function NodeTile(props: {
             {words.text}
           </span>
         </span>
-      ) : member.state === "overdue" ? (
-        // #6162: a not-refreshed copy is no alarm, so it stays in the grid,
-        // but its words and since-when say why it is not "running".
+      ) : isPastGrace(member.state) ? (
+        // #6162: a past-grace copy stays in the grid, and its words and title
+        // say why it is not "running" (held, not refreshing, not refreshed).
         <span
           data-testid="account-node-state-words"
           title={pillTitle(member)}
@@ -516,13 +558,16 @@ function SinglePill(props: { member: AccountNodeMember; ctx: RowContext }) {
           surface="node-row"
         />
       )}
-      {member.state === "overdue" ? (
+      {isPastGrace(member.state) ? (
         <span
           data-testid="account-node-single-words"
           title={pillTitle(member)}
-          className="text-[var(--app-hint)]"
+          className={
+            memberStateWords(member.state, member.overdue, member.holdText)
+              .className
+          }
         >
-          {memberStateWords(member.state, member.overdue).text}
+          {memberStateWords(member.state, member.overdue, member.holdText).text}
         </span>
       ) : null}
     </span>
@@ -620,7 +665,11 @@ export function AccountNodeRow(props: AccountNodeRowProps) {
     disableSetActive,
     canSetDefault,
   };
-  const members = sortWorstFirst(items.map(i => accountNodeMember(i, now)));
+  // #6162 PR 2 (M-12): a hold names its holder nodes by label.
+  const labelOf = (id: string) => items.find(i => i.nodeId === id)?.nodeLabel;
+  const members = sortWorstFirst(
+    items.map(i => accountNodeMember(i, now, labelOf))
+  );
   const nodesWord = members.length === 1 ? "node" : "nodes";
   const tipLines = memberHealthTooltipLines(
     members,

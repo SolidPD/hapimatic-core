@@ -10,6 +10,9 @@ import { BareButton } from "@/components/ui/BareButton";
  * of the section stack, above Host Server) so the whole-form actions read as
  * page-level controls rather than footer chrome. Renders nothing outside a
  * `CreateDefaultsProvider`.
+ *
+ * On a narrow window (393 px) the three labels do not fit: each button may
+ * shrink and its label truncates, so nothing spills past the column (OOS-12).
  */
 export function DefaultsActionsBar() {
   const defaults = useCreateDefaults();
@@ -21,31 +24,31 @@ export function DefaultsActionsBar() {
         type="button"
         onClick={defaults.restoreAll}
         disabled={!defaults.hasAny}
-        className="flex shrink-0 items-center gap-1 rounded px-1.5 py-1 text-xs font-medium text-[var(--app-hint)] hover:bg-[var(--app-hover)] hover:text-[var(--app-fg)] disabled:opacity-40"
+        className="flex min-w-0 items-center gap-1 rounded px-1.5 py-1 text-xs font-medium text-[var(--app-hint)] hover:bg-[var(--app-hover)] hover:text-[var(--app-fg)] disabled:opacity-40"
         title="Re-apply your bookmarked values to the form"
       >
-        <RotateCcwIcon className="h-3 w-3" />
-        Restore Defaults
+        <RotateCcwIcon className="h-3 w-3 shrink-0" />
+        <span className="min-w-0 truncate">Restore Defaults</span>
       </BareButton>
       <Button
         type="button"
         variant="ghost"
         onClick={defaults.makeAll}
-        className="flex h-auto shrink-0 items-center justify-start gap-1 rounded px-1.5 py-1 text-xs font-medium text-[var(--app-hint)] hover:bg-[var(--app-hover)] hover:text-[var(--app-fg)]"
+        className="flex h-auto min-w-0 items-center justify-start gap-1 rounded px-1.5 py-1 text-xs font-medium text-[var(--app-hint)] hover:bg-[var(--app-hover)] hover:text-[var(--app-fg)]"
         title="Bookmark every field at its current value"
       >
-        <BookmarkIcon filled className="h-3 w-3 text-amber-400/80" />
-        Make all defaults
+        <BookmarkIcon filled className="h-3 w-3 shrink-0 text-amber-400/80" />
+        <span className="min-w-0 truncate">Make all defaults</span>
       </Button>
       <BareButton
         type="button"
         onClick={defaults.clearAll}
         disabled={!defaults.hasAny}
-        className="flex shrink-0 items-center gap-1 rounded px-1.5 py-1 text-xs font-medium text-[var(--app-hint)] hover:bg-[var(--app-hover)] hover:text-[var(--app-fg)] disabled:opacity-40"
+        className="flex min-w-0 items-center gap-1 rounded px-1.5 py-1 text-xs font-medium text-[var(--app-hint)] hover:bg-[var(--app-hover)] hover:text-[var(--app-fg)] disabled:opacity-40"
         title="Remove every bookmark (field values stay as they are)"
       >
-        <BookmarkIcon className="h-3 w-3" />
-        Clear all defaults
+        <BookmarkIcon className="h-3 w-3 shrink-0" />
+        <span className="min-w-0 truncate">Clear all defaults</span>
       </BareButton>
     </div>
   );

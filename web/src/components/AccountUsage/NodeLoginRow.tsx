@@ -9,7 +9,12 @@ import { AccountChip } from "@/components/session/AccountChip";
 import { PROVIDER_NODE_ERROR_TEXT } from "@/components/AccountUsage/ProviderSectionBodies";
 import { formatRefreshUtc, formatSince } from "./addModalDone";
 import type { LoginNode } from "./NodeLoginList";
-import { bucketMembers, signInMemberState } from "@/lib/memberHealth";
+import {
+  bucketMembers,
+  holdWords,
+  pickRefreshHold,
+  signInMemberState,
+} from "@/lib/memberHealth";
 import { useMinuteNow } from "@/lib/pins/useMinuteNow";
 import { pickSignInAgeInput } from "@/lib/signInAge";
 
@@ -33,6 +38,7 @@ function accountState(a: AccountHealthEntry, now: number) {
       needsRelogin: a.needsRelogin,
       usageStatus: a.usageStatus,
       expiresAt: a.expiresAt,
+      hold: pickRefreshHold(a),
     },
     now
   );
@@ -51,6 +57,18 @@ function accountStatusText(
     };
   }
   const member = accountState(a, now);
+  // #6162 PR 2: nothing holds a stalled copy, so it asks for a sign-in if it
+  // stays; a held copy says why it waits (a holder it cannot name reads
+  // "another node", never its id: NA-6162).
+  if (member.state === "stalled" && member.overdue) {
+    return {
+      text: `not refreshing since ${formatRefreshUtc(member.overdue.expiredAt, { compact })}`,
+      tone: "bad",
+    };
+  }
+  if (member.state === "deferred" && member.hold) {
+    return { text: holdWords(member.hold, () => undefined), tone: "muted" };
+  }
   if (member.state === "overdue" && member.overdue) {
     return {
       text: `not refreshed since ${formatRefreshUtc(member.overdue.expiredAt, { compact })}`,

@@ -44,7 +44,14 @@ import { accountShortName } from "@/components/session/accountLabel";
 import { AccountNodeRow, type AccountNodeItem } from "./AccountNodeRow";
 import type { AlertNodeEntry } from "./AccountAlertIcon";
 import { CardRemoveButton } from "./CardRemoveButton";
-import { overduePhrase } from "@/lib/memberHealth";
+import {
+  holdCausePlain,
+  holdWords,
+  overduePhrase,
+  stalledSentence,
+  type HoldFacts,
+  type OverdueFacts,
+} from "@/lib/memberHealth";
 import { useMinuteNow } from "@/lib/pins/useMinuteNow";
 import {
   useAccountMonogram,
@@ -245,6 +252,13 @@ type AccountUsageCardProps = {
   alertNodes?: AlertNodeEntry[];
   /** #4466 R6: the node row's items; absent or empty ⇒ no node row. */
   nodeItems?: AccountNodeItem[];
+  /**
+   * #6162 S4-J1: the per-node copies the `refreshing` line reads when the card
+   * has no `nodeItems` (the account switcher), so the switcher and Provider
+   * Accounts say the same thing. They show no node row and add nothing to row
+   * 1's alert.
+   */
+  refreshingItems?: AccountNodeItem[];
   /** #4466 R8: render "Remove Account"; the page owns the confirm. */
   onRemove?: () => void;
   /** Whose per-node default the node row reads and sets (default anthropic). */
@@ -270,23 +284,39 @@ type AccountUsageCardProps = {
  * from the newest expiry ("Not refreshed since 04:40Z (18 h ago)"), in hint
  * tone with no alert. With no per-node entries (a non-federated fallback) it
  * keeps the transient text. It reads the minute clock itself, so the card
- * never does (#6801 Key Decision 15).
+ * never does (#6801 Key Decision 15). #6162 PR 2: past grace on every node,
+ * the worst node's state speaks: a copy nothing holds reads "Not refreshing
+ * since 04:40Z (18 h); sign in again if it stays" in warn tone; else a held
+ * copy reads its cause ("Held: in use on ms2", the plain cause in its title);
+ * else the neutral "Not refreshed" above.
  */
 export function RefreshingStatus(props: {
   nodeItems: AccountNodeItem[] | undefined;
 }) {
   const now = useMinuteNow();
-  let newest: { expiredAt: number; overdueMs: number } | null = null;
+  const items = props.nodeItems ?? [];
+  const rank = { overdue: 0, deferred: 1, stalled: 2 } as const;
+  let worst: keyof typeof rank = "overdue";
+  let newest: OverdueFacts | null = null;
+  let hold: HoldFacts | null = null;
   let anyTransient = false;
-  for (const item of props.nodeItems ?? []) {
+  for (const item of items) {
     const state = classifyRefreshingState(
-      { usageStatus: item.usageStatus, expiresAt: item.signIn?.expiresAt },
+      {
+        usageStatus: item.usageStatus,
+        expiresAt: item.signIn?.expiresAt,
+        ...item.refreshHold,
+      },
       now
     );
     if (!state) continue;
     if (state.state === "transient") {
       anyTransient = true;
       break;
+    }
+    if (rank[state.state] > rank[worst]) worst = state.state;
+    if (state.state === "deferred" && !hold) {
+      hold = { cause: state.cause, holders: state.holders };
     }
     if (!newest || state.expiredAt > newest.expiredAt) {
       newest = { expiredAt: state.expiredAt, overdueMs: state.overdueMs };
@@ -296,6 +326,31 @@ export function RefreshingStatus(props: {
     return <span>{STATUS_MESSAGE.refreshing}</span>;
   }
   const phrase = overduePhrase(newest);
+  if (worst === "stalled") {
+    const sentence = stalledSentence(newest);
+    return (
+      <span
+        data-testid="account-not-refreshing"
+        title={sentence}
+        className="min-w-0 truncate text-[var(--status-warn)]"
+      >
+        {sentence}
+      </span>
+    );
+  }
+  if (worst === "deferred" && hold) {
+    const labelOf = (id: string) => items.find(i => i.nodeId === id)?.nodeLabel;
+    const words = holdWords(hold, labelOf);
+    return (
+      <span
+        data-testid="account-held"
+        title={`Held ${phrase}: ${words} (${holdCausePlain(hold.cause)})`}
+        className="min-w-0 truncate"
+      >
+        Held: {words}
+      </span>
+    );
+  }
   return (
     <span
       data-testid="account-not-refreshed"
@@ -320,6 +375,7 @@ export function AccountUsageCard(props: AccountUsageCardProps) {
     dragHandle,
     alertNodes,
     nodeItems,
+    refreshingItems,
     onRemove,
     provider = "anthropic",
     rowTrailing,
@@ -418,7 +474,8 @@ export function AccountUsageCard(props: AccountUsageCardProps) {
           planLabel={account.planLabel ?? undefined}
           alertNodes={alertNodes}
           // #6161 (R13): the node items, so row 1's alert also lists an ending
-          // sign-in, read on the icon's own minute clock.
+          // sign-in and (#6162 PR 2) a stalled copy, read on the icon's own
+          // minute clock.
           endingCandidates={nodeItems}
           score={account.score ?? null}
           // #5879: only rows whose meters are known decide a lock (the same
@@ -506,7 +563,7 @@ export function AccountUsageCard(props: AccountUsageCardProps) {
           ) : (
             <div className="flex items-center gap-2 border-t border-[var(--app-border)] px-3.5 py-2 text-[length:var(--text-body)] text-[var(--app-hint)]">
               {account.status === "refreshing" ? (
-                <RefreshingStatus nodeItems={nodeItems} />
+                <RefreshingStatus nodeItems={nodeItems ?? refreshingItems} />
               ) : (
                 <span>{STATUS_MESSAGE[account.status]}</span>
               )}

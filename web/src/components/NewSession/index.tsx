@@ -45,7 +45,6 @@ import { buildClaimedIssueIndex } from "@/lib/claimedIssues";
 import { selectOptimalAccountUuid } from "@/lib/selectOptimalAccount";
 import type { LinkedIssue } from "@hapi/protocol/types";
 import {
-  findUsageRowHardLock,
   LOCAL_NODE_ID,
   MCP_SET_CAPABILITY,
   resolveModelFamily,
@@ -57,6 +56,7 @@ import { ActionButtons } from "./ActionButtons";
 import { FooterBar } from "./FooterBar";
 import { DefaultsActionsBar } from "./DefaultsActionsBar";
 import { useKeyboardAwareFieldFocus } from "./useKeyboardAwareFieldFocus";
+import { freeAccountFor } from "./accountPick";
 import {
   buildMeterTargetLabel,
   buildSectionSummaries,
@@ -86,8 +86,7 @@ import {
   getSpawnPermissionModeOptionsForFlavor,
 } from "@hapi/protocol/modes";
 import type { ModelMode, PermissionMode } from "@hapi/protocol/modes";
-import type { AccountUsage, EffortLevel } from "@hapi/protocol";
-import type { RedactedAccount } from "@/types/api";
+import type { EffortLevel } from "@hapi/protocol";
 import { AgentSelector } from "./AgentSelector";
 import { CapabilityChips } from "./CapabilityChips";
 import { McpSetField } from "./McpSetField";
@@ -163,56 +162,6 @@ import {
   defaultScheduleState,
   type ScheduleState,
 } from "./ScheduleSection";
-
-/** Issue #5879: whether a known usage row holds the account at a usage cap
- *  (the server's refusal predicate; an unread or degraded row is not locked).
- *  `modelFamily` adds that model's `weekly_scoped` window, as the server does. */
-function isAccountLocked(
-  usage: AccountUsage[],
-  accountUuid: string,
-  modelFamily: string | null
-): boolean {
-  return (
-    findUsageRowHardLock(
-      usage.find(u => u.accountUuid === accountUuid),
-      { modelFamily }
-    ) !== null
-  );
-}
-
-/** Issue #5879: `accountUuid`, or — when it is at a usage cap — the lowest-score
- *  free account, else the first free, refreshable one. When every account is
- *  locked it stays, and the server's 409 names the way out. */
-function freeAccountFor(
-  accountUuid: string,
-  scopedAccounts: RedactedAccount[],
-  usage: AccountUsage[],
-  modelFamily: string | null
-): string {
-  const isFree = (uuid: string) => !isAccountLocked(usage, uuid, modelFamily);
-  if (isFree(accountUuid)) return accountUuid;
-  // The served score ignores a model's own weekly window, so the lowest-score
-  // pick is taken from the free accounts only (the server's alternative).
-  const optimal = selectOptimalAccountUuid(
-    scopedAccounts.filter(a => isFree(a.accountUuid)),
-    usage
-  );
-  if (optimal) return optimal;
-  // Otherwise the first free account whose token is not known dead: an unread
-  // row is fine (fail-open), an expired or errored one is not.
-  const healthy = (uuid: string) => {
-    const status = usage.find(u => u.accountUuid === uuid)?.status;
-    return status === undefined || status === "ok" || status === "rate_limited";
-  };
-  return (
-    scopedAccounts.find(
-      a =>
-        a.unrefreshable !== true &&
-        isFree(a.accountUuid) &&
-        healthy(a.accountUuid)
-    )?.accountUuid ?? accountUuid
-  );
-}
 
 /** Imperative handle exposed to the page header (expand/collapse-all button). */
 export type NewSessionHandle = { toggleAll: () => void };
@@ -409,9 +358,14 @@ export const NewSession = forwardRef<
   // is handed back, and it keeps the usage query on until it runs).
   const accountAutoPickedRef = useRef(false);
   const [lockCheckPending, setLockCheckPending] = useState(true);
+  // Issue #7130: the bound account came from a restored saved default, which
+  // was checked against a list that can be stale, so the #7130 re-check below
+  // may still swap it. A hand pick and a provider change clear it.
+  const accountRestoredRef = useRef(false);
   const handleAccountChange = (uuid: string | null) => {
     accountInitializedRef.current = true;
     accountAutoPickedRef.current = false;
+    accountRestoredRef.current = false;
     setLockCheckPending(false);
     setAccountUuid(uuid);
     setAccountForced(false);
@@ -423,6 +377,7 @@ export const NewSession = forwardRef<
   const handleApiKeyChange = (id: string) => {
     accountInitializedRef.current = true;
     accountAutoPickedRef.current = false;
+    accountRestoredRef.current = false;
     setLockCheckPending(false);
     setApiKeyId(id);
     setAccountUuid(null);
@@ -948,6 +903,43 @@ export const NewSession = forwardRef<
     spawnModelFamily,
   ]);
 
+  // Issue #7130: the default effect decides once, from the accounts list it
+  // has then: none yet, or a cached one that can be hours old (`useAccounts`
+  // reports `isLoading` only on a first fetch). When a later read shows the
+  // auto-picked or restored account's sign-in has ended, swap it for a usable
+  // account. A hand pick is never swapped, and with nothing usable
+  // `freeAccountFor` keeps it, so Create meets the server's refusal and its
+  // in-app sign-in.
+  useEffect(() => {
+    const swappable =
+      accountAutoPickedRef.current || accountRestoredRef.current;
+    if (!swappable || accountUuid === null) return;
+    const scopedAccounts = accounts.filter(
+      a =>
+        (a.provider ?? "anthropic") === (accountSelectorProvider ?? "anthropic")
+    );
+    const picked = scopedAccounts.find(a => a.accountUuid === accountUuid);
+    if (picked?.unrefreshable !== true) return;
+    const pick = freeAccountFor(
+      accountUuid,
+      scopedAccounts,
+      accountUsage,
+      spawnModelFamily
+    );
+    if (pick === accountUuid) return;
+    // The swapped-in account is the form's choice, not a saved one, so it is
+    // an auto-pick from here on (the #5879 model swap moves it off a cap).
+    accountAutoPickedRef.current = true;
+    accountRestoredRef.current = false;
+    setAccountUuid(pick);
+  }, [
+    accounts,
+    accountUuid,
+    accountSelectorProvider,
+    accountUsage,
+    spawnModelFamily,
+  ]);
+
   // Issue #5879: picking a model can put the auto-picked account at that model's
   // weekly cap (the Fable weekly window). Swap it once for a free account; a
   // user's pick is never swapped — the picker shows it locked, with the
@@ -986,6 +978,7 @@ export const NewSession = forwardRef<
       prevAccountProviderRef.current = accountSelectorProvider;
       accountInitializedRef.current = false;
       accountAutoPickedRef.current = false;
+      accountRestoredRef.current = false;
       setLockCheckPending(true);
       setAccountUuid(null);
       setAccountForced(false);
@@ -1273,6 +1266,7 @@ export const NewSession = forwardRef<
         account: v => {
           accountInitializedRef.current = true;
           accountAutoPickedRef.current = false;
+          accountRestoredRef.current = true;
           setAccountUuid(v);
           setAccountForced(false);
           // #4568: a restored account replaces a picked key (one credential).

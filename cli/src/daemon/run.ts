@@ -121,6 +121,7 @@ import {
   scanSiblingBoundAccounts,
   type SiblingBindingScan,
 } from "@/accounts/machineRotator";
+import { withRotatorRole } from "@/accounts/refreshHold";
 
 /**
  * Additive test seams for {@link startDaemon} (issue #2079, characterization
@@ -647,7 +648,14 @@ export async function startDaemon(
     }
 
     // Create realtime machine session
-    const apiMachine = api.machineSyncClient(machine);
+    // Issue #4423: the machine-rotator role, evaluated once; #6162 reports it.
+    const role = resolveMachineRotatorRole({
+      selfIsWorktreeDaemonUnit: instanceKind.kind === "test", // #6756
+      serverUrl: configuration.serverUrl,
+      idleRefreshEnabled: configuration.idleRefreshEnabled,
+    });
+    ctx.machineRotator = role.rotator;
+    const apiMachine = api.machineSyncClient(withRotatorRole(machine, role));
 
     // Set RPC handlers
     apiMachine.setRPCHandlers({
@@ -1277,13 +1285,6 @@ export async function startDaemon(
     logger.info(
       `[IDLE_REFRESH] backstop ${configuration.idleRefreshEnabled ? "enabled" : "disabled"}`
     );
-    // Issue #4423: the machine-rotator role, evaluated once (soak S1 reads it).
-    const role = resolveMachineRotatorRole({
-      selfIsWorktreeDaemonUnit: instanceKind.kind === "test", // #6756
-      serverUrl: configuration.serverUrl,
-      idleRefreshEnabled: configuration.idleRefreshEnabled,
-    });
-    ctx.machineRotator = role.rotator;
     logger.info(machineRotatorRoleLine(role, configuration.idleRefreshEnabled));
     const crossNode = configuration.idleRotateWhenRemoteIndependentEnabled;
     logger.info(crossNodeRotationStartupLine(crossNode, role, tenantVm));

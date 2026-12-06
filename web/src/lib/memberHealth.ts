@@ -7,13 +7,16 @@
  * names it, a state with more shows a count, so 1 member and 25 members draw
  * the same one-line summary.
  *
- * Worst first: re-login, then due, then ending (fewest days first), then
- * quarantined, then overdue, then running, then not read. `unread` is a member
- * whose health this page has not read (an offline node, or the read still
- * loading): it is never painted as running, because nothing says it runs.
- * `overdue` (#6162 R4) is a copy that has read `refreshing` past the grace
- * period (`classifyRefreshingState`): not an alarm, but never "running" either,
- * because nothing has rotated it.
+ * Worst first: re-login, then stalled, then due, then ending (fewest days
+ * first), then quarantined, then deferred, then overdue, then running, then not
+ * read. `unread` is a member whose health this page has not read (an offline
+ * node, or the read still loading): it is never painted as running, because
+ * nothing says it runs. Past the `refreshing` grace period
+ * (`classifyRefreshingState`, #6162) a copy is `deferred` when the node's idle
+ * backstop holds it for a recorded cause (shown, never alarmed on), `stalled`
+ * when nothing holds it (an attention state with a sign-in action), and the
+ * neutral `overdue` when the node sends no hold facts (an older node, or an
+ * instance that is not the machine rotator).
  *
  * Pure functions only, so the account card's node row (`AccountNodeRow`) and
  * the node card's account row (`NodeAccountRow`, #6884) share them: the
@@ -24,6 +27,7 @@ import {
   classifyRefreshingState,
   computeSignInEnding,
   type AccountUsageStatus,
+  type RefreshingStateInput,
   type SignInAgeInput,
   type SignInEnding,
 } from "@hapi/protocol";
@@ -31,9 +35,11 @@ import type { HealthTone } from "@/components/ui/HealthStrip";
 
 export type MemberHealthState =
   | "relogin"
+  | "stalled"
   | "due"
   | "ending"
   | "quarantined"
+  | "deferred"
   | "overdue"
   | "running"
   | "unread";
@@ -41,12 +47,14 @@ export type MemberHealthState =
 /** Severity order, worst first. */
 export const MEMBER_HEALTH_SEVERITY: Record<MemberHealthState, number> = {
   relogin: 0,
-  due: 1,
-  ending: 2,
-  quarantined: 3,
-  overdue: 4,
-  running: 5,
-  unread: 6,
+  stalled: 1,
+  due: 2,
+  ending: 3,
+  quarantined: 4,
+  deferred: 5,
+  overdue: 6,
+  running: 7,
+  unread: 8,
 };
 
 /** The strip tone each state paints. */
@@ -54,10 +62,12 @@ export function memberHealthTone(state: MemberHealthState): HealthTone {
   switch (state) {
     case "relogin":
       return "hot";
+    case "stalled":
     case "due":
     case "ending":
       return "warn";
     case "quarantined":
+    case "deferred":
     case "overdue":
       return "held";
     case "running":
@@ -71,14 +81,45 @@ export function memberHealthTone(state: MemberHealthState): HealthTone {
 export function isAttentionState(state: MemberHealthState): boolean {
   return (
     state === "relogin" ||
+    state === "stalled" ||
     state === "due" ||
     state === "ending" ||
     state === "quarantined"
   );
 }
 
-/** An `overdue` member's facts (#6162 R4): when its token expired, and how long ago. */
+/**
+ * A past-grace member's facts (#6162 R4; `overdue`, `deferred` and `stalled`):
+ * when its token expired, and how long ago.
+ */
 export type OverdueFacts = { expiredAt: number; overdueMs: number };
+
+/** Why the backstop holds a `deferred` copy (#6162 PR 2): its cause and holder node ids. */
+export type HoldFacts = { cause: string; holders: string[] };
+
+/** The hold facts an entry carries (#6162 PR 2, Task 11). */
+export type RefreshHoldInput = Pick<
+  RefreshingStateInput,
+  "refreshHoldCause" | "refreshHoldHolders" | "refreshHoldSeenAt"
+>;
+
+/**
+ * An entry's hold facts for the rule (#6162 PR 2). An entry with no
+ * `refreshHoldCause` key (an older node, or an instance that is not the machine
+ * rotator) gives none, so its copy stays the neutral `overdue` (M-1).
+ */
+export function pickRefreshHold(entry: {
+  refreshHoldCause?: string | null;
+  refreshHoldHolders?: string[];
+  refreshHoldSeenAt?: number | null;
+}): RefreshHoldInput {
+  if (entry.refreshHoldCause === undefined) return {};
+  return {
+    refreshHoldCause: entry.refreshHoldCause,
+    refreshHoldHolders: entry.refreshHoldHolders,
+    refreshHoldSeenAt: entry.refreshHoldSeenAt,
+  };
+}
 
 /** A read member's state (never `unread`), with its window facts. */
 export type SignInMemberState = {
@@ -86,8 +127,10 @@ export type SignInMemberState = {
   /** Whole days left, for a `due` or `ending` member. */
   daysLeft?: number;
   ending: SignInEnding | null;
-  /** For an `overdue` member only. */
+  /** For an `overdue`, `deferred` or `stalled` member only. */
   overdue?: OverdueFacts;
+  /** For a `deferred` member only (#6162 PR 2). */
+  hold?: HoldFacts;
   /** Its chip's tap and its tile's button may open the re-login. */
   canRelogin: boolean;
 };
@@ -97,10 +140,12 @@ export type SignInMemberState = {
  * Order: a quarantined record is `quarantined` even though it also needs a
  * re-login (its re-login stays possible when `needsRelogin`); then re-login;
  * then the one warning-window rule (`computeSignInEnding`: `due` or `ending`),
- * which wins over `overdue` because its consequence is bigger; then the
- * `refreshing` time limit (`classifyRefreshingState`, #6162: past the grace
- * period it is `overdue`, inside it still running); else running. The caller
- * decides `unread` first (a member it has not read).
+ * which wins over the past-grace states because its consequence is bigger;
+ * then the `refreshing` time limit (`classifyRefreshingState`, #6162: inside
+ * the grace period it is still running; past it `deferred` for a current hold,
+ * `stalled` with a re-login when nothing holds it, the neutral `overdue` when
+ * the entry sends no hold facts); else running. The caller decides `unread`
+ * first (a member it has not read).
  */
 export function signInMemberState(
   input: {
@@ -110,6 +155,8 @@ export function signInMemberState(
     usageStatus?: AccountUsageStatus | null;
     /** The copy's stored token expiry, epoch ms (#6162). */
     expiresAt?: number | null;
+    /** The entry's hold facts (#6162 PR 2; `pickRefreshHold`). */
+    hold?: RefreshHoldInput;
   },
   now: number
 ): SignInMemberState {
@@ -134,18 +181,34 @@ export function signInMemberState(
     };
   }
   const refreshing = classifyRefreshingState(
-    { usageStatus: input.usageStatus, expiresAt: input.expiresAt },
+    {
+      usageStatus: input.usageStatus,
+      expiresAt: input.expiresAt,
+      ...input.hold,
+    },
     now
   );
-  if (refreshing?.state === "overdue") {
+  if (refreshing && refreshing.state !== "transient") {
+    const overdue = {
+      expiredAt: refreshing.expiredAt,
+      overdueMs: refreshing.overdueMs,
+    };
+    if (refreshing.state === "deferred") {
+      return {
+        state: "deferred",
+        ending: null,
+        overdue,
+        hold: { cause: refreshing.cause, holders: refreshing.holders },
+        canRelogin: false,
+      };
+    }
     return {
-      state: "overdue",
+      state: refreshing.state,
       ending: null,
-      overdue: {
-        expiredAt: refreshing.expiredAt,
-        overdueMs: refreshing.overdueMs,
-      },
-      canRelogin: false,
+      overdue,
+      // #6162 PR 2: nothing will refresh a stalled copy, so it offers the
+      // in-app sign-in (M-SIGNIN); the neutral overdue offers nothing.
+      canRelogin: refreshing.state === "stalled",
     };
   }
   return { state: "running", ending: null, canRelogin: false };
@@ -222,6 +285,107 @@ export function overdueSentence(
   return `Not refreshed on ${nodeLabel} ${overduePhrase(overdue)}`;
 }
 
+/** How long ago, with the clock: "since 04:40Z (18 h)" (#6162 PR 2). */
+function sinceClock(overdue: OverdueFacts): string {
+  const now = overdue.expiredAt + overdue.overdueMs;
+  return `since ${formatExpiredClock(overdue.expiredAt, now)} (${formatOverdueAge(overdue.overdueMs)})`;
+}
+
+/** The stalled tile's words (#6162 PR 2): "not refreshing · 18 h". */
+export function stalledWords(overdue: OverdueFacts): string {
+  return `not refreshing · ${formatOverdueAge(overdue.overdueMs)}`;
+}
+
+/**
+ * The stalled sentence (#6162 PR 2): "Not refreshing on RP2 since 04:40Z
+ * (18 h); sign in again if it stays". No notification is sent (D3).
+ */
+export function stalledSentence(
+  overdue: OverdueFacts,
+  nodeLabel?: string
+): string {
+  const lead = nodeLabel ? `Not refreshing on ${nodeLabel}` : "Not refreshing";
+  return `${lead} ${sinceClock(overdue)}; sign in again if it stays`;
+}
+
+/** A remote-session verdict cause (#6997), in plain words for a tooltip. */
+const REMOTE_CAUSE_WORDS: Record<string, string> = {
+  "no-provenance": "cannot confirm the two sign-in chains are independent",
+  "copy-collision": "the same copy is on another node",
+  "same-sign-in": "the same sign-in is in use on another node",
+  "holder-uncovered": "a node holding it could not be checked",
+  degraded: "the federation view is degraded",
+  "local-unreadable": "this node's copy could not be read",
+  "assess-error": "the independence check failed",
+  "switch-off": "cross-node refresh is switched off",
+};
+
+/**
+ * A hold's short words (#6162 PR 2, Task 12), with holder ids shown as node
+ * labels (M-12): "in use on ms2", "held by a session here; refreshes when
+ * used", "a sibling instance's session holds it", "federation view degraded".
+ * A holder whose label the surface does not have reads "another node" ("2
+ * other nodes" for two), never its raw id (ruling NA-6162).
+ */
+export function holdWords(
+  hold: HoldFacts,
+  labelOf: (nodeId: string) => string | undefined
+): string {
+  const { cause } = hold;
+  if (cause.startsWith("remote-session")) {
+    const names: string[] = [];
+    let unnamed = 0;
+    for (const id of hold.holders) {
+      const label = labelOf(id);
+      if (label) names.push(label);
+      else unnamed += 1;
+    }
+    if (unnamed === 1) names.push("another node");
+    if (unnamed > 1) names.push(`${unnamed} other nodes`);
+    return names.length > 0
+      ? `in use on ${names.join(", ")}`
+      : "in use on another node";
+  }
+  if (cause === "local-session")
+    return "held by a session here; refreshes when used";
+  if (cause === "sibling-instance")
+    return "a sibling instance's session holds it";
+  if (cause.startsWith("degraded")) return "federation view degraded";
+  if (cause === "local-unreadable")
+    return "held: this node's copy is unreadable";
+  if (cause === "lease-held") return "another instance is refreshing it";
+  return "held";
+}
+
+/** A hold's cause in plain words, for the tooltip (#6162 PR 2). */
+export function holdCausePlain(cause: string): string {
+  if (cause.startsWith("remote-session")) {
+    const sub = cause.slice("remote-session:".length);
+    return REMOTE_CAUSE_WORDS[sub] ?? "a session on another node uses it";
+  }
+  if (cause === "local-session") return "a live session on this node uses it";
+  if (cause === "sibling-instance")
+    return "a session of another instance on this node uses it";
+  if (cause.startsWith("degraded:"))
+    return `the federation view is degraded (${cause.slice("degraded:".length)})`;
+  if (cause === "local-unreadable") return "this node's copy could not be read";
+  if (cause === "lease-held") return "another instance holds the refresh lease";
+  return cause;
+}
+
+/**
+ * The deferred sentence (#6162 PR 2): "Held on RP2 since 04:40Z (18 h ago):
+ * in use on ms2 (cannot confirm the two sign-in chains are independent)".
+ */
+export function deferredSentence(
+  overdue: OverdueFacts,
+  hold: HoldFacts,
+  labelOf: (nodeId: string) => string | undefined,
+  nodeLabel: string
+): string {
+  return `Held on ${nodeLabel} ${overduePhrase(overdue)}: ${holdWords(hold, labelOf)} (${holdCausePlain(hold.cause)})`;
+}
+
 /**
  * A tile's state words. For re-login, due and ending they repeat the token
  * ("died 30d", "due", "2d left") and the ring, so a phone hides them
@@ -233,7 +397,9 @@ export function overdueSentence(
  */
 export function memberStateWords(
   state: MemberHealthState,
-  overdue?: OverdueFacts
+  overdue?: OverdueFacts,
+  /** A `deferred` member's hold words (`holdWords`, #6162 PR 2). */
+  deferredText?: string
 ): {
   text: string;
   className: string;
@@ -245,6 +411,12 @@ export function memberStateWords(
         text: "re-login required",
         className: "text-[var(--status-hot)]",
         phoneHidden: true,
+      };
+    case "stalled":
+      return {
+        text: overdue ? stalledWords(overdue) : "not refreshing",
+        className: "text-[var(--status-warn)]",
+        phoneHidden: false,
       };
     case "due":
       return {
@@ -261,6 +433,12 @@ export function memberStateWords(
     case "quarantined":
       return {
         text: "quarantined",
+        className: "text-[var(--app-hint)]",
+        phoneHidden: false,
+      };
+    case "deferred":
+      return {
+        text: deferredText ?? "held",
         className: "text-[var(--app-hint)]",
         phoneHidden: false,
       };
@@ -311,8 +489,10 @@ export function sortWorstFirst<T extends HealthMember>(members: T[]): T[] {
 
 export type MemberHealthBucketKey =
   | "relogin"
+  | "stalled"
   | "ending"
   | "quarantined"
+  | "deferred"
   | "overdue"
   | "running"
   | "unread";
@@ -344,6 +524,14 @@ const BUCKETS: {
     title: "re-login required",
   },
   {
+    // #6162 PR 2: nothing holds it and nothing will refresh it.
+    key: "stalled",
+    states: ["stalled"],
+    one: "not refreshing",
+    many: "not refreshing",
+    title: "not refreshing",
+  },
+  {
     key: "ending",
     states: ["due", "ending"],
     one: "ending",
@@ -356,6 +544,14 @@ const BUCKETS: {
     one: "quarantined",
     many: "quarantined",
     title: "quarantined",
+  },
+  {
+    // #6162 PR 2: the backstop holds it for a recorded cause.
+    key: "deferred",
+    states: ["deferred"],
+    one: "held",
+    many: "held",
+    title: "held",
   },
   {
     // #6162: never dropped and never counted as running (the #6884 trap).
@@ -398,23 +594,30 @@ export function bucketMembers<T extends HealthMember>(
 /** The summary text colour of each bucket's word or count. */
 export const MEMBER_BUCKET_TEXT_CLASS: Record<MemberHealthBucketKey, string> = {
   relogin: "text-[var(--status-hot)]",
+  stalled: "text-[var(--status-warn)]",
   ending: "text-[var(--status-warn)]",
   quarantined: "text-[var(--app-hint)]",
+  deferred: "text-[var(--app-hint)]",
   overdue: "text-[var(--app-hint)]",
   running: "text-[var(--app-hint)]",
   unread: "text-[var(--app-hint)]",
 };
 
 /**
- * The buckets that need attention (re-login, ending, quarantined). `overdue`
- * (#6162) is deliberately not one: a copy past the grace period is shown, not
- * alarmed on (R9); PR 2 of #6162 alerts only on `stalled`.
+ * The buckets that need attention (re-login, stalled, ending, quarantined).
+ * `deferred` and the neutral `overdue` (#6162) are deliberately not: a copy
+ * held for a recorded cause, or one whose node sends no hold facts, is shown,
+ * not alarmed on (R9); only `stalled` alerts, and it sends nothing (D3).
  */
 export function attentionBuckets<T extends HealthMember>(
   members: T[]
 ): MemberHealthBucket<T>[] {
   return bucketMembers(members).filter(
-    b => b.key === "relogin" || b.key === "ending" || b.key === "quarantined"
+    b =>
+      b.key === "relogin" ||
+      b.key === "stalled" ||
+      b.key === "ending" ||
+      b.key === "quarantined"
   );
 }
 

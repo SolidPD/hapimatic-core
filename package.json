@@ -1,7 +1,7 @@
 {
   "name": "hapi",
-  "version": "1.6.0",
-  "versionTimestamp": "2026-12-05T06:03:26.164Z",
+  "version": "1.6.4",
+  "versionTimestamp": "2026-12-06T06:09:42.366Z",
   "private": true,
   "license": "AGPL-3.0-only",
   "workspaces": [

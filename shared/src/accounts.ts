@@ -180,6 +180,23 @@ export const StoredAccountSchema = z
     // and written by every Hapimatic rotation). Spawn-time recovery never seeds
     // a store pair older than this: a pair the file has moved past was consumed.
     isolatedHeadExpiresAt: z.number().optional(),
+    // Issue #6162 (PR 2, R5): why the idle backstop is not rotating this
+    // account's copy on this instance. Written only by the machine rotator's
+    // backstop, on a change or when `seenAt` is over an hour old; it carries no
+    // token. `cause` is a plain string (#5420), `holders` are node ids,
+    // `forExpiresAt` is the store `expiresAt` the hold is for (a reader ignores a
+    // hold for another expiry, so a rotation needs no clear). A malformed hold
+    // reads as absent and never invalidates the record.
+    refreshHold: z
+      .object({
+        cause: z.string(),
+        holders: z.array(z.string()),
+        forExpiresAt: z.number(),
+        since: z.number(),
+        seenAt: z.number(),
+      })
+      .optional()
+      .catch(undefined),
   })
   .passthrough()
   // Issue #2268: every account EXCEPT the "env-token" kind MUST carry a non-empty
@@ -207,6 +224,9 @@ export type StoredAccount = z.infer<typeof StoredAccountSchema>;
  * values) so env-token accounts are never refresh-attempted, marked
  * `unrefreshable`, or gated out of the picker.
  */
+/** Issue #6162 (PR 2): the idle backstop's hold fact, {@link StoredAccount.refreshHold}. */
+export type RefreshHold = NonNullable<StoredAccount["refreshHold"]>;
+
 export function isEnvTokenAccount(account: StoredAccount): boolean {
   return account.authKind === "env-token";
 }

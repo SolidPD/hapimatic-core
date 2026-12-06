@@ -119,6 +119,16 @@ export const AccountHealthEntrySchema = z.object({
    * hub never drops the entry for it.
    */
   capturedAtSource: z.string().nullable().optional(),
+  /**
+   * Issue #6162 (PR 2, R5): the idle backstop's current hold on this copy
+   * (`classifyRefreshingState` reads them). Sent only by a node whose own daemon
+   * is the machine rotator: the cause is null when it holds nothing. ABSENT keys
+   * mean an older node or a non-rotator instance, which read the neutral
+   * `overdue`. Plain strings (#5420); holders are node ids.
+   */
+  refreshHoldCause: z.string().nullable().optional(),
+  refreshHoldHolders: z.array(z.string()).optional(),
+  refreshHoldSeenAt: z.number().nullable().optional(),
 });
 export type AccountHealthEntry = z.infer<typeof AccountHealthEntrySchema>;
 
@@ -320,6 +330,12 @@ export type AccountHealthRecordInput = {
   /** Issue #6895 (R5): the store record's `capturedAtSource` (`adopted`). */
   capturedAtSource?: string | null;
   /**
+   * Issue #6162 (PR 2): the backstop's current hold, as the node reader vetted
+   * it (rotator only, for the stored expiry). Undefined omits the hold keys;
+   * null sends "no hold".
+   */
+  refreshHold?: { cause: string; holders: string[]; seenAt: number } | null;
+  /**
    * Issue #5354 (R10): a `native` record whose folder sign-in has ended, read
    * live from its folder file by the node. Ignored for any other auth kind.
    */
@@ -427,6 +443,14 @@ export function deriveAccountHealth(
               : null,
           folderSignInAt: null,
           capturedAtSource: null,
+        }),
+    // Issue #6162 (PR 2): its own spread, after #6895's (M-9).
+    ...(record.refreshHold === undefined
+      ? {}
+      : {
+          refreshHoldCause: record.refreshHold?.cause ?? null,
+          refreshHoldHolders: record.refreshHold?.holders ?? [],
+          refreshHoldSeenAt: record.refreshHold?.seenAt ?? null,
         }),
   };
 }
