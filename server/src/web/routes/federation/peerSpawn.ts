@@ -259,6 +259,7 @@ export async function spawnForPeer(
     parentSessionId,
     parentRelationship,
     managerStamp: forwardedManagerStampRaw,
+    operatorFacing,
     safeMode,
     launcher,
     model,
@@ -496,6 +497,9 @@ export async function spawnForPeer(
         parentRelationship,
         parentSessionId
       ),
+      // Issue #7225 (R4): the operator-facing mark on the peer-incoming hop
+      // (#1262 trap). Only `true`; this node's choke point queues and writes it.
+      ...(operatorFacing === true ? { operatorFacing: true as const } : {}),
       safeMode,
       launcher,
       // Issue #1733: forward the OpenRouter model on the peer-incoming hop.

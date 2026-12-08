@@ -51,6 +51,7 @@ import { createExtensionPrefsRoutes } from "./routes/extensionPrefs";
 import { createExtensionAdminRoutes } from "./routes/extensionAdmin";
 import { createBookmarksRoutes } from "./routes/bookmarks";
 import { createCliPinRoutes } from "./routes/cliPins";
+import { createCliOperatorFacingRoutes } from "./routes/cliOperatorFacing";
 import { createPinsRoutes } from "./routes/pins";
 import { createBillableSwitchRoutes } from "./routes/billableSwitch";
 import { createBillableTrackingRoutes } from "./routes/billableTracking";
@@ -649,6 +650,17 @@ export function buildWebApp(options: {
       errorLogger: options.errorLogger,
       // #6458 Task 11i: a spoke's by-ID miss says it searched only this node.
       localOnly: isPinLookupLocalOnly(options.federationConfig),
+    })
+  );
+
+  // Issue #7225 (R6, R7): the operator-facing mark's later-mark CLI route, a
+  // sibling /cli route like cliPins.ts (cli.ts has no registry or session
+  // service, so it could not reach another node, and is at its line cap).
+  app.route(
+    "/cli",
+    createCliOperatorFacingRoutes(options.getSyncEngine, {
+      getSessionService: getPinSessionService,
+      getNodeRegistry: options.getNodeRegistry,
     })
   );
 

@@ -32,6 +32,13 @@ import { errorClass } from "../apiKeys";
 import { logAndJson } from "../routeErrorHelper";
 import { runCapabilityInvoke } from "../capabilityPolicy";
 import {
+  applyOperatorFacingOnOwner,
+  forwardedOperatorFacingCaller,
+  OPERATOR_FACING_INVALID_BODY,
+} from "../cliOperatorFacing";
+import { forwardedPinCaller } from "../pinRouteHelpers";
+import {
+  OPERATOR_FACING_MUTATION,
   SESSION_FIELD_MUTATIONS,
   RENAME_MUTATION,
   registerFederationFieldReceiver,
@@ -354,13 +361,75 @@ export function createSessionMutationRoutes(
     }
   );
 
+  // ─── Node-to-node endpoint: PUT /federation/sessions/:id/operator-facing ─
+  // Issue #7225 (R6, R7; expert review XF4): hand-written, never the generic
+  // loop, because a clear is decided HERE, on the owning node, against this
+  // node's own record of the session and the caller its hub forwarded (the
+  // hub's cached summary can be a poll behind after a re-parent), and because
+  // the generic receiver reads a garbled body as `null`, which for this mark is
+  // a clear. Strict namespace check (#6224: a receiver added later is strict).
+  app.put(
+    "/federation/sessions/:id/operator-facing",
+    cataloged(
+      defineCapability({
+        id: "session-lifecycle.api-federation-sessions-operator-facing",
+        domain: "session-lifecycle",
+        surface: "rest",
+        description:
+          "Set or clear a session's operator-facing mark on the node that owns it, deciding a clear against this node's record and the caller the hub forwarded. Peer-incoming receiver.",
+        whenToUse:
+          "When the operator-facing mark of a session whose process lives on a remote federation node is set or cleared.",
+        invocation: {
+          kind: "rest",
+          method: "PUT",
+          path: "/api/federation/sessions/:id/operator-facing",
+        },
+        auth: "federation-token",
+        riskTier: "mutating",
+        availability: { scope: "operator" },
+      })
+    ),
+    async c => {
+      if (!checkFederationToken(deps, c.req.header("authorization"))) {
+        return c.json({ error: "Unauthorized" }, 401);
+      }
+      const engine = deps.getSyncEngine();
+      if (!engine) {
+        return c.json({ error: "Not connected" }, 503);
+      }
+      const session = engine.getSession(c.req.param("id"));
+      if (!session) {
+        return c.json({ error: "Session not found" }, 404);
+      }
+      const nsCheck = checkCallerNamespace(c, session);
+      if (nsCheck) return nsCheck;
+      const body = await c.req.json().catch(() => undefined);
+      const parsed = OPERATOR_FACING_MUTATION.schema.safeParse(body);
+      if (!parsed.success) {
+        return c.json(
+          { error: OPERATOR_FACING_INVALID_BODY, code: "invalid_body" },
+          400
+        );
+      }
+      const answer = applyOperatorFacingOnOwner(
+        engine,
+        session,
+        OPERATOR_FACING_MUTATION.extractValue(parsed.data),
+        forwardedOperatorFacingCaller(c, forwardedPinCaller(c)),
+        "PUT /api/federation/sessions/:id/operator-facing"
+      );
+      return c.json(answer.body, answer.status);
+    }
+  );
+
   // ─── Node-to-node endpoints: the 7 uniform PUT field receivers ─
   // Issue #2082: loop the shared descriptor table. Each PUT receiver is
   // token → engine-null → getSession → checkCallerNamespace → schema →
   // engine.update → logAndJson. rename is PATCH (dynamic 400 +
   // concurrency→409), so it keeps its hand-written receiver above.
   for (const descriptor of SESSION_FIELD_MUTATIONS) {
-    if (descriptor.method !== "PUT") continue;
+    // Issue #7225: a hand-written receiver (operator-facing) is skipped too.
+    if (descriptor.method !== "PUT" || descriptor.handWrittenReceiver) continue;
     registerFederationFieldReceiver(
       app,
       deps,

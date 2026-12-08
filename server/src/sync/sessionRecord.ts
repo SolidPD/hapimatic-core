@@ -111,6 +111,10 @@ export function buildSessionRecord(input: {
     ...(stored.managerStampReason
       ? { managerStampReason: stored.managerStampReason }
       : {}),
+    // Issue #7225: the operator-facing mark is store-owned (null: not marked).
+    // Carried on every rebuild, or the mark is stored but the turn check never
+    // sees it.
+    operatorFacing: stored.operatorFacing ?? null,
     // Issue #6646: the billable switch, present whatever the gate when the
     // node's switch storage is ready (the store leaves both out otherwise, so
     // the record and the summary read "unknown", never "non-billable").

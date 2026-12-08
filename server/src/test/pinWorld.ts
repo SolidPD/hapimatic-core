@@ -99,6 +99,9 @@ export function makePinWorld(dbPath = ":memory:") {
               }
             : null;
         },
+        // #7225 (R3): the engine's bounded opener walk over this world's store.
+        getTurnOpener: (sid, options) =>
+          store.messages.getTurnOpener(sid, options),
       }),
     }),
     getSession: (id: string) => sessions.find(s => s.id === id),

@@ -94,8 +94,13 @@ import {
   PROMPT_DRAFT_MUTATION,
   RENAME_MUTATION,
   CEILING_OVERRIDE_MUTATION,
+  OPERATOR_FACING_JWT_CATALOG_ENTRY,
   resolveClientInvalidBody,
 } from "./sessionMutationHandlers";
+import {
+  createOperatorFacingLimiter,
+  handleOperatorFacingRequest,
+} from "./cliOperatorFacing";
 import type { AccountService } from "../../services/accountService";
 import type { UsageService } from "../../accounts/usageService";
 import {
@@ -3062,6 +3067,28 @@ export function createSessionsRoutes(
         result.status as 400 | 409 | 500 | 502
       );
     }
+  );
+
+  // Issue #7225 (R6, R7): the operator-facing mark, later. Anyone in the
+  // namespace may set it; a clear with `X-Hapi-Session-Id` is that session's
+  // and is applied only for the starting PM (decided on the owning node); a
+  // clear with no session header is the operator's. Hand-written (not the
+  // generic field mutation) because the caller rides to the owning node.
+  app.put(
+    "/sessions/:id/operator-facing",
+    cataloged(OPERATOR_FACING_JWT_CATALOG_ENTRY),
+    createOperatorFacingLimiter("operator-facing", getSyncEngine),
+    c =>
+      handleOperatorFacingRequest(
+        c,
+        {
+          getSyncEngine,
+          getSessionService: () => options?.getSessionService?.() ?? null,
+          getNodeRegistry: () => options?.getNodeRegistry?.() ?? null,
+        },
+        "PUT /api/sessions/:id/operator-facing",
+        true
+      )
   );
 
   // Issue #2862 (Fix 1): the retroactive, federation-aware managed-peer parent

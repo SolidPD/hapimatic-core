@@ -209,6 +209,11 @@ export const spawnBodySchema = z.object({
   /** Issue #2479: "branch" | "spawn". Defaulted to "spawn" by the route when a
    *  parent is present and this is omitted (a PM-originated managed peer). */
   parentRelationship: z.enum(["branch", "spawn"]).optional(),
+  /** Issue #7225 (R4): mark the spawned session operator-facing (the operator
+   *  works with it directly, so Pins treats its asks as his). Plain
+   *  `.optional()` like parentSessionId: a malformed value answers 400. Only
+   *  `true` is threaded; a mark is never written false at spawn. */
+  operatorFacing: z.boolean().optional(),
   /** Issue #6646: the start answer a client may send with a spawn: `{ choice }`
    *  or, from #6778, a person's `{ tracking }` settings, exactly one key (strict:
    *  a client cannot send a kind, an actor or a node); the route builds the
@@ -755,6 +760,12 @@ export function createMachinesRoutes(
         spawnCallerHeaderPresent:
           Boolean(c.req.header(CALLER_SESSION_HEADER)) ||
           (isManagerStampEnabled() && !!c.req.header(SPAWN_CALLER_HEADER)),
+        // Issue #7225 (R4): the operator-facing mark, only `true`, enumerated
+        // here (#1262 trap: an un-enumerated field is dropped silently). It does
+        // not depend on the parent resolving: the choke point queues it alone.
+        ...(parsed.data.operatorFacing === true
+          ? { operatorFacing: true as const }
+          : {}),
       };
 
       // Issue #1565 (Option B): opt-in early-return path. Pre-generate the

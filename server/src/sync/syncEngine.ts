@@ -202,7 +202,12 @@ import {
   runBillableReconcile,
   type ReconcileLive,
 } from "../billable/reconcile";
-import { SessionCache, type BillableSwitchStartHook } from "./sessionCache";
+import {
+  SessionCache,
+  type BillableSwitchStartHook,
+  type OperatorFacingChange,
+  type OperatorFacingWriteResult,
+} from "./sessionCache";
 import {
   filterClaimsToLiveSessions,
   liveSessionIdSet,
@@ -346,6 +351,10 @@ export interface SpawnSessionOptions {
   /** Issue #6918 (R7): a pair the sending node derived and forwarded; the
    *  receiver stores it and never derives locally. */
   forwardedManagerStamp?: ManagerStampWrite;
+  /** Issue #7225 (R4): mark the new session operator-facing. Server-side only:
+   *  it never rides the daemon RPC (rpcGateway and the CLI's rpcTypes are
+   *  unchanged; the daemon has no use for it). Only `true` is acted on. */
+  operatorFacing?: boolean;
   originatingNodeId?: string;
   /** Multi-account (epic #1446, Sub-Issue J): bind the spawned process to this
    *  account by setting HAPI_ACCOUNT_UUID in its env (mirrors originatingNodeId).
@@ -1060,6 +1069,7 @@ export class SyncEngine {
       },
       billableTracker: this.billableTracker,
       billableWrites: this.billableWrites,
+      errorLogger: errorLogger ?? null,
     });
     this.machineCache = new MachineCache(store, this.eventPublisher);
     this.messageService = new MessageService(store, io, this.eventPublisher, {
@@ -1106,9 +1116,13 @@ export class SyncEngine {
       }),
       // #6738 (R12): a PM-managed peer's turns are never nudged or pinned. The
       // parent is read from this node's cache, then the registry's (late-bound).
+      // #7225: the operator-facing mark rides the cached session; the turn's
+      // opener is read with a bounded walk only for a managed session.
       isManagedPeer: managedPeerCheck({
         getSession: sid => this.sessionCache.getSession(sid),
         getParent: pid => this.pinParentState(pid),
+        getTurnOpener: (sid, options) =>
+          store.messages.getTurnOpener(sid, options),
       }),
       // #6739: a Detected pin's body cut or refused build is logged here.
       errorLogger: this.errorLogger,
@@ -4418,6 +4432,24 @@ export class SyncEngine {
   }
 
   /**
+   * Issue #7225 (R6, R7): set or clear a running session's operator-facing mark
+   * on this (the owning) node, the `applyLocal` of `OPERATOR_FACING_MUTATION`
+   * and the target of the `/cli` route and the federation receiver. The caller
+   * check (who may clear) is the route's; this writes and logs. Never throws.
+   */
+  updateSessionOperatorFacing(
+    sessionId: string,
+    value: boolean | null,
+    change: OperatorFacingChange
+  ): OperatorFacingWriteResult {
+    return this.sessionCache.updateSessionOperatorFacing(
+      sessionId,
+      value,
+      change
+    );
+  }
+
+  /**
    * Issue #1905: set or clear a session's per-session ceiling override — the
    * `applyLocal` of `CEILING_OVERRIDE_MUTATION`. Writes a partial
    * {@link CeilingGuardConfigPatch} onto `session.metadata.ceilingOverride`
@@ -4712,6 +4744,19 @@ export class SyncEngine {
         managerStamp
       );
     }
+    // Issue #7225 (R4): queue the operator-facing mark by TAG into the tag's ONE
+    // entry, with or without a resolved parent link and beside any stamp, so a
+    // timeout after the daemon succeeds keeps it (the #2862 reason the queue
+    // exists) and a later orphan heal through `PUT /parent` cannot make the
+    // session managed without it. Skipped for a resume, as the stamp is.
+    const markOperatorFacing =
+      opts.operatorFacing === true && !opts.resumeSessionId;
+    if (markOperatorFacing) {
+      if (!opts.hapiSessionId) {
+        opts.hapiSessionId = generateSessionId();
+      }
+      this.sessionCache.queuePendingOperatorFacingByTag(opts.hapiSessionId);
+    }
 
     // Issue #3611: stamp the resolved `autoSelectOptimalAccount` opt-in onto `opts`
     // so it rides the spawn RPC to the daemon (rpcGateway forwards
@@ -4924,6 +4969,21 @@ export class SyncEngine {
       this.sessionCache.updateSessionManagerStamp(
         result.sessionId,
         managerStamp
+      );
+    }
+    // Issue #7225 (R4): the post-success write of the mark, independent of both
+    // arms above so neither can skip it. It queues by uuid when the child has not
+    // registered yet; when the tag queue already applied it, it is a no-op (and
+    // not logged twice).
+    if (result.type === "success" && markOperatorFacing) {
+      this.sessionCache.updateSessionOperatorFacing(
+        result.sessionId,
+        true,
+        {
+          route: "spawn",
+          caller: { id: opts.parentSessionId ?? null, name: "spawner" },
+        },
+        { queueIfMissing: true }
       );
     }
 

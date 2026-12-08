@@ -8,8 +8,15 @@
  * only a strong ask the agent neither pinned nor answered with a plain
  * statement that nothing is asked (a Detected pin); a weak ask nudges once and
  * the reply stands. A PM-managed peer (a spawned session whose parent its node
- * does not know to be gone or inactive) is never nudged: the server answers
- * `none`, so its PM pins what is the operator's.
+ * does not know to be gone or inactive) is left to its PM: the server answers
+ * `none` (`managed_peer`), so its PM pins what is the operator's. Since #7225 a
+ * spawned session marked operator-facing (`operatorFacing`, set at spawn or
+ * later) is checked like an unmanaged one, and so is an unmarked managed
+ * session's turn when the operator opened it by typing in the web app or its
+ * message carries an answer key. The turn start this process sends is what the
+ * server reads the turn's opener by; a wrapper that sends none (an older one,
+ * or one restarted mid-turn) gets no opener check. The full rule and its named
+ * limits are in server/src/sync/pinTurnCheck.ts.
  *
  * The classifier runs here first, so a turn that asks nothing costs no request.
  * The server decides the match (it holds the pins) and writes the Detected pin

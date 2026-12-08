@@ -45,6 +45,7 @@ export * from "./contextReset";
 export * from "./compactAt";
 export * from "./contextUsage";
 export * from "./mcpSet";
+export * from "./managedPeer";
 export * from "./predictionAccuracy";
 export * from "./conflictSeverity";
 export * from "./mcpListParse";

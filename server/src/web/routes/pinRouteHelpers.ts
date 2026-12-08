@@ -33,7 +33,7 @@ import type {
 import { neutralizePinText, type PinByIdOutcome } from "../../sync/pinById";
 import { capPinText, cleanPinText } from "../../sync/pinText";
 import type { PinSubmissionOutcome } from "../../sync/pinSubmission";
-import { isOperatorUserMessage, type MessageOrigin } from "../../sync/sentFrom";
+import { isTypedInWebApp, type MessageOrigin } from "../../sync/sentFrom";
 import type {
   ArchiveOutcome,
   ArchiveStop,
@@ -1060,8 +1060,14 @@ export function forwardedPinCaller(c: Context): PinCaller | null {
   return { id, name };
 }
 
-/** Whether `caller` is the session that started `session` (its stamp). */
-function isStartingPm(session: Session, caller: PinCaller): boolean {
+/**
+ * Whether `caller` is the session that started `session` (its stamp). Exported
+ * for #7225's clear floor of the operator-facing mark.
+ */
+export function isStartingPm(
+  session: Pick<Session, "parentRelationship" | "parentSessionId">,
+  caller: PinCaller
+): boolean {
   return (
     session.parentRelationship === "spawn" &&
     typeof session.parentSessionId === "string" &&
@@ -1078,33 +1084,9 @@ function operatorHeld(pin: Pin): boolean {
   );
 }
 
-/**
- * A stored message the operator typed in the web app (R4, the Pins PM's
- * stricter reading): an operator message whose door and evidence both read
- * `browser`, on its own origin or, forwarded, on the origin's `via`. A Pins
- * Submit (`pins-submit`), a shell send (`unattributed`), a capability-invoker
- * send, a Telegram or terminal message, and a row with no origin are none.
- */
-export function isTypedInWebApp(content: unknown): boolean {
-  if (!isOperatorUserMessage(content)) return false;
-  const meta = (content as { meta?: { origin?: unknown } }).meta;
-  const origin = meta?.origin as
-    | {
-        door?: unknown;
-        evidence?: unknown;
-        via?: { door?: unknown; evidence?: unknown };
-      }
-    | undefined;
-  if (!origin || typeof origin !== "object") return false;
-  if (origin.door === "browser" && origin.evidence === "browser") return true;
-  const via = origin.via;
-  return (
-    !!via &&
-    typeof via === "object" &&
-    via.door === "browser" &&
-    via.evidence === "browser"
-  );
-}
+// #7225: `isTypedInWebApp` moved to sync/sentFrom.ts (the sync layer's turn
+// check uses it); re-exported here so its callers are unchanged.
+export { isTypedInWebApp };
 
 /** What a retire reads of this node. */
 export type PinRetireEngine = Pick<

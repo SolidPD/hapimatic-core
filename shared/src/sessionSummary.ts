@@ -308,6 +308,9 @@ export type SessionSummary = {
   managerSessionId?: string | null;
   /** Issue #6918: decision marker; absent means undecided (the sweep uses its own rule). */
   managerStampReason?: ManagerStampReason;
+  /** Issue #7225: the operator-facing mark (null or absent: not marked). The
+   *  managed-peer line itself is `isManagedPeerSession` in `managedPeer.ts`. */
+  operatorFacing?: boolean | null;
   /** Branching: user-provided label for this branch */
   branchLabel?: string | null;
   /** Branching: timestamp when this branch was created */
@@ -434,6 +437,8 @@ export function toSessionSummary(
     ...(session.managerStampReason
       ? { managerStampReason: session.managerStampReason }
       : {}),
+    // Issue #7225: the operator-facing mark rides the summary to the hub poll.
+    operatorFacing: session.operatorFacing ?? null,
     branchLabel: session.branchLabel ?? null,
     branchCreatedAt: session.branchCreatedAt ?? null,
     childBranchCount: childBranchCount ?? 0,

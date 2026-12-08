@@ -21,9 +21,27 @@
  *   message just before each stored Stop-hook record (the message a Stop hook
  *   judged), newest first. The turn-end detector (Sub-Issue J, #6456) will call
  *   the same `detect`, so the two will never pin one ask twice.
- * - A PM-managed peer (a session with the parent stamp, whose parent this node
- *   does not know to be gone or inactive) is never nudged or Detected-pinned:
- *   its PM pins what is the operator's (#6738, ruling Q2-1 as refined by RV-3).
+ * - A PM-managed peer is left to its PM, which pins what is the operator's
+ *   (#6738, ruling Q2-1 as refined by RV-3): no nudge and no Detected pin. Since
+ *   #7225 the session-level line is `isManagedPeerSession`
+ *   (shared/src/managedPeer.ts): a session with the spawn parent stamp whose
+ *   parent this node does not know to be gone or inactive, UNLESS it carries the
+ *   operator-facing mark (`operatorFacing: true`, set at spawn or later), which
+ *   makes it checked like an unmanaged session whatever its parent's state. Two
+ *   per-turn triggers also check an unmarked managed session's turn like an
+ *   unmanaged one's, for that turn only (#7225; they only add nudges):
+ *   (R3) the turn was opened by a prompt the operator typed in the web app, read
+ *   by a bounded walk (`MessageStore.getTurnOpener`, `turnOpenedByOperator`); a
+ *   caller with no `turnStartedAt` (an older wrapper, or one restarted mid-turn)
+ *   gets no opener check, and the `browser` origin is a hint a hand-built request
+ *   can carry (callerOrigin.ts); and (R12) the judged message carries an answer
+ *   key (`answerKeyBlocks`). Named limits (still dropped, accepted): L1 an
+ *   unmarked operator-facing session in a turn the operator did not open whose
+ *   ask carries no answer key; L2 a turn opened by Telegram, the terminal, a Pins
+ *   Submit or a token-only prompt, a turn longer than the 200-row walk, or a
+ *   wrapper that sent no turn start; L4 a Fan-Out child with a live parent; L5 a
+ *   parent found nowhere. L9 (an over-ask): a later turn opened by an input that
+ *   leaves no stored row can read an older typed prompt as its opener.
  *
  * Every `none` answer names why: `no_signals`, `weak_signal`, `reply_stands`,
  * `nothing_asked`, `matched`, `no_unpinned_ask`, `managed_peer`, or a write
@@ -55,10 +73,13 @@ import {
   scanPinFences,
   ServerPinContentSchema,
   standsAsToken,
+  type AnswerKeyBlock,
   type DecisionSignal,
   type DecisionSignals,
   type Pin,
   type PinContent,
+  isManagedPeerSession,
+  managedPeerParentDecides,
 } from "@hapi/protocol";
 import { unwrapRoleWrappedRecordEnvelope } from "@hapi/protocol/messages";
 import type { ErrorLogger } from "../logging/errorLogger";
@@ -75,7 +96,8 @@ import {
   isStopHookFeedbackRecord,
 } from "./needsReviewContent";
 import type { PinService, PinSessionRef } from "./pinService";
-import { isOperatorUserMessage } from "./sentFrom";
+import { isOperatorUserMessage, turnOpenedByOperator } from "./sentFrom";
+import type { TurnOpenerRead } from "../store/messageStore";
 
 /** The Detected pin's key prefix. */
 export const DETECTED_PIN_PREFIX = "detected:";
@@ -83,6 +105,13 @@ export const DETECTED_PIN_PREFIX = "detected:";
 export const DETECTED_OPEN_MAX = 10;
 /** Pins and messages this close before the turn's start still count as this turn. */
 export const TURN_SKEW_MS = 10_000;
+/**
+ * #7225 (XF8): the turn opener may be stored at most this long after the turn's
+ * start (not TURN_SKEW_MS), so a PM relay stored just after an operator-opened
+ * turn is not taken as its opener, nor an operator prompt typed just after a
+ * relay-opened turn.
+ */
+export const TURN_OPENER_SKEW_MS = 2_000;
 /**
  * Stored messages a detection reads, newest first (#6738: was 20). A reply with
  * more than about 36 tool rows pushes the message a Stop hook judged out of it,
@@ -164,10 +193,16 @@ export type PinTurnCheckOptions = {
    */
   resolveOpenPinNamespace: (pinId: string, namespace: string) => boolean;
   /**
-   * True for a PM-managed peer (#6738, R12): its turns get no nudge and no
-   * Detected pin. Build it with {@link managedPeerCheck}.
+   * True for a PM-managed peer (#6738, R12) in this turn: no nudge and no
+   * Detected pin. Build it with {@link managedPeerCheck}. `turnStartedAt` is
+   * REQUIRED (it may be undefined), so a caller that forgets the turn start
+   * (#6456's planned `decide`) fails typecheck instead of losing the #7225
+   * per-turn opener trigger.
    */
-  isManagedPeer: (sessionId: string) => boolean;
+  isManagedPeer: (
+    sessionId: string,
+    turnStartedAt: number | undefined
+  ) => boolean;
   /**
    * #6739: where a Detected pin's body cut or refused build is logged (debug,
    * not persisted), the prompt mirror's form. Optional: tests leave it out.
@@ -182,38 +217,70 @@ export type ParentSessionState = {
 };
 
 /**
- * `isManagedPeer` over two reads (#6738, R12; the expert review's ruling RV-3).
- * A session is a PM-managed peer when it carries the parent stamp
- * (`parentRelationship: "spawn"` with a `parentSessionId`, the stamp
- * `managesSession` in pinSubmission.ts reads) and this node does not know the
- * parent to be gone or inactive. `getParent` answers what this node knows of
- * the parent (its own session cache, then a hub's or peer's cache of remote
- * sessions), or null when it finds none; a parent found nowhere leaves the
- * session managed. A parent deleted here needs no test: its delete clears the
- * child's stamp. A `"branch"` session is not managed. A read that throws reads
+ * `isManagedPeer` over the session, its parent and the turn's opener (#6738,
+ * R12; the expert review's ruling RV-3; #7225). The session-level line is
+ * `isManagedPeerSession` (shared/src/managedPeer.ts): the spawn parent stamp
+ * (`parentRelationship: "spawn"` with a `parentSessionId`), no operator-facing
+ * mark, and a parent this node does not know to be gone or inactive.
+ * `getParent` answers what this node knows of the parent (its own session
+ * cache, then a hub's or peer's cache of remote sessions), or null when it
+ * finds none; a parent found nowhere leaves the session managed, and a marked
+ * session's parent is never read. A parent deleted here needs no test: its
+ * delete clears the child's stamp. A session or parent read that throws reads
  * as not managed, so the turn gets today's nudge.
+ *
+ * #7225 (R3): only when that says managed and `turnStartedAt` is a number, the
+ * turn's opener is read once (`getTurnOpener`, a bounded walk to
+ * `turnStartedAt + 2000`); a turn the operator opened by typing in the web app
+ * is not managed. That read has its own catch, which keeps "managed" (today's
+ * answer), so a busy store never nudges every PM lane at once. An unmanaged
+ * session costs no read.
  */
 export function managedPeerCheck(deps: {
   getSession: (sessionId: string) =>
     | {
         parentSessionId?: string | null;
         parentRelationship?: string | null;
+        operatorFacing?: boolean | null;
       }
     | null
     | undefined;
   getParent: (parentSessionId: string) => ParentSessionState | null | undefined;
-}): (sessionId: string) => boolean {
-  return sessionId => {
+  getTurnOpener?: (
+    sessionId: string,
+    options: { atOrBeforeMs: number; turnStartedAt: number }
+  ) => TurnOpenerRead | null;
+}): (sessionId: string, turnStartedAt: number | undefined) => boolean {
+  return (sessionId, turnStartedAt) => {
+    let managed: boolean;
     try {
       const session = deps.getSession(sessionId);
-      if (!session || session.parentRelationship !== "spawn") return false;
+      if (!session) return false;
       const parentId = session.parentSessionId;
-      if (typeof parentId !== "string" || parentId === "") return false;
-      const parent = deps.getParent(parentId);
-      if (!parent) return true;
-      return parent.active === true && parent.lifecycleState !== "archived";
+      // The shared rule's own guard, so a session it answers false for (no
+      // stamp, or marked) costs no parent read. The `typeof` only narrows the
+      // type: the guard already requires a non-empty string parent id.
+      const needsParent =
+        managedPeerParentDecides(session) && typeof parentId === "string";
+      managed = isManagedPeerSession({
+        parentRelationship: session.parentRelationship,
+        parentSessionId: parentId,
+        operatorFacing: session.operatorFacing,
+        parent: needsParent ? (deps.getParent(parentId) ?? null) : null,
+      });
     } catch {
       return false;
+    }
+    if (!managed) return false;
+    if (turnStartedAt === undefined || !deps.getTurnOpener) return true;
+    try {
+      const opener = deps.getTurnOpener(sessionId, {
+        atOrBeforeMs: turnStartedAt + TURN_OPENER_SKEW_MS,
+        turnStartedAt,
+      });
+      return !turnOpenedByOperator(opener);
+    } catch {
+      return true;
     }
   };
 }
@@ -388,7 +455,8 @@ export class PinTurnCheck {
     session: PinSessionRef,
     text: string,
     signals: DecisionSignals,
-    turnStartedAt?: number
+    turnStartedAt?: number,
+    precomputedKeys?: AnswerKeyBlock[]
   ): boolean {
     if (scanPinFences(text, { maxBlocks: 1 }).blocks.length > 0) return true;
     // Posted or revised this turn: the agent's own pins only, so a Detected pin
@@ -418,7 +486,10 @@ export class PinTurnCheck {
     // #6456 (R3): an answer key also counts as covered when every code of its
     // own fence is an option ID of an open agent pin of the session. Read from
     // the text, never from `excerpt` (the last block only, cut at 1,200).
-    const keyed = signals.verdict === "decision" ? answerKeyBlocks(text) : [];
+    const keyed =
+      signals.verdict === "decision"
+        ? (precomputedKeys ?? answerKeyBlocks(text))
+        : [];
     let optionIds: Set<string> | null = null;
     const openOptionIds = (): Set<string> => {
       if (optionIds) return optionIds;
@@ -447,13 +518,20 @@ export class PinTurnCheck {
 
   /** The Stop hook's question: block the turn end once, or let it end. */
   checkNudge(session: PinSessionRef, input: TurnCheckInput): NudgeResult {
-    if (this.options.isManagedPeer(session.id)) {
-      return { action: "none", why: "managed_peer" };
+    // #7225 (R12, ruling XD6): a managed turn whose message carries an answer
+    // key is checked like an unmanaged one; the blocks are computed once and
+    // handed to `matched`, which would otherwise compute them again.
+    let keyed: AnswerKeyBlock[] | undefined;
+    if (this.options.isManagedPeer(session.id, input.turnStartedAt)) {
+      keyed = answerKeyBlocks(input.text);
+      if (keyed.length === 0) return { action: "none", why: "managed_peer" };
     }
     const signals = classifyDecisionSignals(input.text);
     if (signals.verdict === "none")
       return { action: "none", why: "no_signals" };
-    if (this.matched(session, input.text, signals, input.turnStartedAt)) {
+    if (
+      this.matched(session, input.text, signals, input.turnStartedAt, keyed)
+    ) {
       return { action: "none", why: "matched" };
     }
     const first = signals.signals[0] ?? "ask_question";
@@ -498,9 +576,14 @@ export class PinTurnCheck {
     session: PinSessionRef,
     input: { turnStartedAt?: number } = {}
   ): DetectResult {
-    if (this.options.isManagedPeer(session.id)) {
-      return { action: "none", why: "managed_peer" };
-    }
+    // #7225 (R12): a managed session's decision waits until the message this
+    // detection judges is known, because a judged message that carries an
+    // answer key makes the turn unmanaged; only when that misses too does the
+    // turn answer `managed_peer` (today's answer).
+    const managed = this.options.isManagedPeer(session.id, input.turnStartedAt);
+    const MANAGED: DetectResult = { action: "none", why: "managed_peer" };
+    const keyless = (row: TextRow): boolean =>
+      answerKeyBlocks(row.text).length === 0;
     const turn = currentTurn(
       this.options.getRecentMessages(session.id, {
         limit: DETECT_MESSAGE_WINDOW,
@@ -527,7 +610,9 @@ export class PinTurnCheck {
       if (text.trim()) texts.push({ at, id: row.id, text });
     });
     const final = texts[0];
-    if (!final) return { action: "none", why: "no_unpinned_ask" };
+    if (!final) {
+      return managed ? MANAGED : { action: "none", why: "no_unpinned_ask" };
+    }
     const classified = new Map<TextRow, DecisionSignals>();
     const signalsOf = (row: TextRow): DecisionSignals => {
       let signals = classified.get(row);
@@ -539,6 +624,7 @@ export class PinTurnCheck {
     };
     const finalSignals = signalsOf(final);
     if (finalSignals.verdict === "decision") {
+      if (managed && keyless(final)) return MANAGED;
       return this.pinUnlessMatched(session, final, finalSignals, input);
     }
     // Each record's judged message is the first text row older than it; a
@@ -552,6 +638,7 @@ export class PinTurnCheck {
       .sort(([a], [b]) => a.at - b.at)
       .find(([row]) => signalsOf(row).verdict === "decision");
     if (!ask) {
+      if (managed) return MANAGED;
       if (records.some(record => record > final.at)) {
         return { action: "none", why: "reply_stands" };
       }
@@ -564,6 +651,7 @@ export class PinTurnCheck {
       };
     }
     const [askRow, askRecord] = ask;
+    if (managed && keyless(askRow)) return MANAGED;
     // The agent's plain "nothing is asked" after the nudge stands (ruling Q1-1).
     if (texts.some(t => t.at < askRecord && signalsOf(t).nothingAsked)) {
       return { action: "none", why: "nothing_asked" };

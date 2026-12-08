@@ -13,6 +13,8 @@
  * can never disagree about which senders count as "not real user input".
  */
 
+import { APPROVAL_TOKEN_PATTERN } from "@hapi/protocol";
+import type { TurnOpenerRead } from "../store/messageStore";
 import type {
   ForwardedVia,
   OriginClass,
@@ -157,4 +159,93 @@ export function isOperatorUserMessage(content: unknown): boolean {
     return false;
   }
   return true;
+}
+
+/** An origin whose door and evidence both read `browser`, on itself or on its `via`. */
+function browserOrigin(origin: unknown): boolean {
+  if (!origin || typeof origin !== "object") return false;
+  const o = origin as {
+    door?: unknown;
+    evidence?: unknown;
+    via?: { door?: unknown; evidence?: unknown };
+  };
+  if (o.door === "browser" && o.evidence === "browser") return true;
+  const via = o.via;
+  return (
+    !!via &&
+    typeof via === "object" &&
+    via.door === "browser" &&
+    via.evidence === "browser"
+  );
+}
+
+/**
+ * A stored message the operator typed in the web app (#6456 R4, the Pins PM's
+ * stricter reading): an operator message whose door and evidence both read
+ * `browser`, on its own origin or, forwarded, on the origin's `via`. A Pins
+ * Submit (`pins-submit`), a shell send (`unattributed`), a capability-invoker
+ * send, a Telegram or terminal message, and a row with no origin are none.
+ * Moved here from pinRouteHelpers.ts by #7225 (the sync layer must not import a
+ * routes module); pinRouteHelpers re-exports it.
+ */
+export function isTypedInWebApp(content: unknown): boolean {
+  if (!isOperatorUserMessage(content)) return false;
+  const meta = (content as { meta?: { origin?: unknown } }).meta;
+  return browserOrigin(meta?.origin);
+}
+
+/**
+ * Issue #7225 (R3, ruling XD2): a turn opener typed in the web app. Either
+ * {@link isTypedInWebApp}, or a drained queued prompt, which is stored at drain
+ * time with `meta.queuedOrigin` and no `meta.origin`
+ * (queueDrainObserver.ts, messageService.ts): it counts when its queued origin
+ * reads `browser` (door and evidence, on itself or its `via`) and carries no
+ * session id. The `browser` reading is a hint a hand-built request can carry;
+ * it only adds nudges.
+ */
+export function isWebTypedOpener(content: unknown): boolean {
+  if (isTypedInWebApp(content)) return true;
+  if (!isOperatorUserMessage(content)) return false;
+  const meta = (
+    content as { meta?: { origin?: unknown; queuedOrigin?: unknown } }
+  ).meta;
+  if (!meta || meta.origin !== undefined) return false;
+  const queued = meta.queuedOrigin;
+  if (!queued || typeof queued !== "object") return false;
+  const sessionId = (queued as { sessionId?: unknown }).sessionId;
+  if (typeof sessionId === "string" && sessionId.length > 0) return false;
+  return browserOrigin(queued);
+}
+
+/** A GLOBAL copy of the approval-token pattern (the shared one has no `g` flag). */
+const APPROVAL_TOKENS = new RegExp(APPROVAL_TOKEN_PATTERN.source, "g");
+
+/**
+ * Issue #7225 (XF17): whether `text` holds anything besides approval tokens and
+ * whitespace. Strips EVERY token with a global copy of the pattern, as
+ * `shared/src/pinAnswers.ts` does (`.replace` with the shared pattern removes
+ * only the first, and `.replaceAll` throws on a non-global pattern).
+ */
+export function hasTextBesidesApprovalTokens(text: string): boolean {
+  return text.replace(APPROVAL_TOKENS, "").replace(/\s+/g, "") !== "";
+}
+
+/**
+ * Issue #7225 (R3): did the operator open this turn? True only when the walk
+ * found an opener, no agent row lies between it and the turn start, no
+ * Claude-side turn-opening record was stored after it, it was typed in the web
+ * app (or drained from the queue on browser evidence), and its text is not only
+ * approval tokens. Anything else, a miss included, answers false (today's rule).
+ */
+export function turnOpenedByOperator(opener: TurnOpenerRead | null): boolean {
+  if (!opener || opener.agentRowBeforeTurn || opener.claudeOpenerAfter) {
+    return false;
+  }
+  if (!isWebTypedOpener(opener.content)) return false;
+  const inner = (opener.content as { content?: unknown }).content;
+  const text =
+    inner && typeof inner === "object"
+      ? (inner as { text?: unknown }).text
+      : undefined;
+  return typeof text === "string" && hasTextBesidesApprovalTokens(text);
 }

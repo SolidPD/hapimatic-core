@@ -92,6 +92,7 @@ export type SpawnSessionArgs = {
   modelMode?: string;
   effort?: EffortLevel;
   mcpSet?: McpSet;
+  operatorFacing?: boolean;
 };
 
 export const spawnSessionTool: OrchestrationToolSpec<SpawnSessionArgs> = {
@@ -172,15 +173,25 @@ export const spawnSessionTool: OrchestrationToolSpec<SpawnSessionArgs> = {
     mcpSet: McpSetSchema.optional().describe(
       'Claude sessions only. The MCP servers the peer starts with: {"mode":"only","servers":["name", ...]} (names as `claude mcp list` prints them; an empty list keeps only hapi) or {"mode":"all"}. Omit it to use the project\'s default set, else every server. hapi is always on. A server that is off for the project is refused unless listed in enableForProject, which turns it on for the whole project.'
     ),
+    // Issue #7225 (R8): this zod object strips unknown keys, so the mark must be
+    // declared here to reach the route.
+    operatorFacing: z
+      .boolean()
+      .optional()
+      .describe(
+        "true when the operator will work with the new session directly, so Pins treats its asks as his (it is nudged to pin them, and an unpinned strong ask becomes a Detected pin). Omit it for a lane that reports to you."
+      ),
   }) as z.ZodType<SpawnSessionArgs>,
   segments: ["machineId"],
-  build: ({ machineId, ...rest }, selfSessionId) => ({
+  build: ({ machineId, operatorFacing, ...rest }, selfSessionId) => ({
     method: "POST",
     path: `/api/machines/${machineId}/spawn`,
     // The wrapper, not the agent, stamps the parent link (the `hapi api`
     // default): #4450 R4 lets a spawner remove its peer's idle worktree by it.
     body: {
       ...defined(rest),
+      // Issue #7225 (R4): only `true` is sent; `defined` would forward a false.
+      ...(operatorFacing === true ? { operatorFacing: true } : {}),
       // Issue #6218: a named mode travels with the yolo it implies, so a server
       // older than #6218 (which drops permissionMode and reads a missing yolo
       // as YOLO) starts the peer in default, never YOLO.

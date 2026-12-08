@@ -344,6 +344,20 @@ export const cliCatalogEntries = [
     riskTier: "mutating",
     availability: { scope: "operator", gate: "billable-switch" },
   }),
+  // #7225 (R8): the later operator-facing mark through the CLI-token route.
+  defineCapability({
+    id: "session-lifecycle.api-sessions-operator-facing",
+    domain: "session-lifecycle",
+    surface: "cli",
+    description:
+      "Mark a session operator-facing, or clear the mark, so the Pins turn check treats its asks as the operator's. Anyone sets; only the session's starting PM clears.",
+    whenToUse:
+      "When a session you spawned works with the operator directly, or your own session finds it does: `hapi api sessions operator-facing` with the id or tag and on.",
+    invocation: { kind: "cli", command: "api sessions operator-facing" },
+    auth: "cli-token",
+    riskTier: "mutating",
+    availability: { scope: "operator" },
+  }),
   defineCapability({
     id: "session-introspection.api-sessions-messages",
     domain: "session-introspection",

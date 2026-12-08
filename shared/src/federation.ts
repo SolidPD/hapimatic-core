@@ -368,6 +368,13 @@ export const FederationSpawnBodySchema = z.object({
     })
     .optional()
     .catch(undefined),
+  /** Issue #7225: the operator-facing mark for the spawned session (only
+   *  `true` is ever sent). Plain `.optional()` like the local field, so a
+   *  malformed value answers 400. An older receiver strips the key, which is
+   *  why the hub forward refuses a marked spawn with 409
+   *  `operator_facing_node_unsupported` unless the target advertises
+   *  `OPERATOR_FACING_CAPABILITY`. */
+  operatorFacing: z.boolean().optional(),
   /** Issue #1633: launch the claude child with --safe-mode (scaffolding
    *  disabled) on the receiving node. Mirrors the local spawnBodySchema. */
   safeMode: z.boolean().optional(),

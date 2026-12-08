@@ -38,6 +38,7 @@ import {
 import { trackingCopyNotSentNotification } from "../../../notifications/producerNotifications";
 import { cataloged } from "../../../capabilities/cataloged";
 import { createRateLimiter } from "../../middleware/rateLimit";
+import { operatorFacingNodeRefusal } from "../cliOperatorFacing";
 import {
   addFederationPendingSpawn,
   dismissPendingSpawn,
@@ -380,6 +381,17 @@ export function createWebClientRoutes(
             409
           );
         }
+      }
+
+      // Issue #7225 (R5): a marked spawn goes only to a node that can store the
+      // mark (an older peer strips the field and reports success); a node not
+      // polled yet answers 503, never a 409 that asks for an update.
+      if (parsed.data.operatorFacing === true) {
+        const refusal = operatorFacingNodeRefusal(
+          registry,
+          c.req.param("nodeId")
+        );
+        if (refusal) return c.json(refusal.body, refusal.status);
       }
 
       // Issue #2822 (epic #2478 D2a): resolve the managed-peer parent HERE, on

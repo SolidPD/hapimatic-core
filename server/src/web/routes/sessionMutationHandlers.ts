@@ -155,6 +155,13 @@ export interface SessionFieldDescriptor<V> {
    * would emit a duplicate index id).
    */
   readonly catalogEntry?: CatalogEntry;
+  /**
+   * Issue #7225: true for a PUT field whose peer-incoming receiver is
+   * hand-written (it checks the forwarded caller), so the generic receiver
+   * loop skips it as it skips rename. Its `catalogEntry` then names the JWT
+   * client route instead, because the hand-written receiver carries its own.
+   */
+  readonly handWrittenReceiver?: boolean;
   /** HTTP method — `PUT` for all fields except rename (`PATCH`). */
   readonly method: "PUT" | "PATCH";
   /** Shared Zod schema — validates the body on BOTH the client route and the receiver. */
@@ -205,6 +212,7 @@ function defineFieldMutation<S extends z.ZodTypeAny, V>(d: {
   name: string;
   pathSuffix: string;
   catalogEntry?: CatalogEntry;
+  handWrittenReceiver?: boolean;
   method: "PUT" | "PATCH";
   schema: S;
   extractValue: (parsed: z.infer<S>) => V;
@@ -265,6 +273,17 @@ const parentSchema = z.object({
 });
 type ParentValue = z.infer<typeof parentSchema>;
 const needsReviewOverrideSchema = z.enum(["read", "unread"]).nullable();
+/**
+ * Issue #7225: the later mark's body on every route (CLI, JWT, receiver).
+ * Strict and with a required key, so a garbled or empty body answers 400 on
+ * every route and is never read as a clear (`null`).
+ */
+export const operatorFacingBodySchema = z.strictObject({
+  operatorFacing: z.boolean().nullable(),
+});
+/** Issue #7225: the 400 text of every later-mark route and the receiver. */
+export const OPERATOR_FACING_INVALID_BODY =
+  'Invalid body: expected {"operatorFacing": true, false or null}';
 const autoRecoverFromApiErrorSchema = z.boolean().nullable();
 // #3275: reuse the canonical shared schema (was a second inline Zod that
 // listed only promptCollapsed/notesCollapsed — Zod .object() strips unknown
@@ -521,6 +540,69 @@ export const AUTO_RECOVER_MUTATION = defineFieldMutation({
   federationErrorFallback: "Failed to update session auto-recover override",
 });
 
+/**
+ * Issue #7225 (R6): the catalog entry of the JWT client route
+ * `PUT /api/sessions/:id/operator-facing` (the operator's later mark and, with
+ * no session header, his clear). Not promoted (`promoted.ts`), so `hapi_call`
+ * cannot reach it.
+ */
+export const OPERATOR_FACING_JWT_CATALOG_ENTRY = defineCapability({
+  id: "session-lifecycle.operator-facing",
+  domain: "session-lifecycle",
+  surface: "rest",
+  description:
+    "Mark a spawned session operator-facing, or clear the mark, so the Pins turn check nudges and Detected-pins its asks like an unmanaged session's. A clear with no session header is the operator's.",
+  whenToUse:
+    "When the operator works with a PM-spawned session directly and its asks must reach the Pins tab, or to clear a mark set by mistake.",
+  invocation: {
+    kind: "rest",
+    method: "PUT",
+    path: "/api/sessions/:id/operator-facing",
+  },
+  auth: "jwt",
+  riskTier: "mutating",
+  availability: { scope: "user" },
+});
+
+/**
+ * Issue #7225: the operator-facing mark. Its peer-incoming receiver is
+ * hand-written (`federation/sessionMutations.ts`), because a clear is decided
+ * on the owning node against the forwarded caller (R7) and the generic
+ * receiver has no caller to check and reads a garbled body as a clear. The
+ * routes use this descriptor's schema, path, proxy body and cache update; its
+ * `applyLocal` only ever SETS the mark, so the table can never clear one
+ * around the caller check.
+ */
+export const OPERATOR_FACING_MUTATION = defineFieldMutation({
+  name: "operator-facing",
+  pathSuffix: "/operator-facing",
+  catalogEntry: OPERATOR_FACING_JWT_CATALOG_ENTRY,
+  handWrittenReceiver: true,
+  method: "PUT",
+  schema: operatorFacingBodySchema,
+  extractValue: p => p.operatorFacing,
+  applyLocal: async (engine, id, value: boolean | null) => {
+    if (value !== true) {
+      throw new Error(
+        "Clearing the operator-facing mark goes through the caller-checked routes"
+      );
+    }
+    const result = engine.updateSessionOperatorFacing(id, true, {
+      route: "session-field-mutation",
+      caller: { id: null, name: "unknown" },
+    });
+    if (result.status === "failed" || result.status === "not_found") {
+      throw new Error("Failed to set the operator-facing mark");
+    }
+  },
+  proxyBody: (value: boolean | null) => ({ operatorFacing: value }),
+  applyCache: (registry, id, value: boolean | null) =>
+    registry.updateCachedSessionOperatorFacing(id, value),
+  clientInvalidBodyMessage: OPERATOR_FACING_INVALID_BODY,
+  federationErrorCategory: "federation-update-operator-facing",
+  federationErrorFallback: "Failed to update the operator-facing mark",
+});
+
 export const UI_COLLAPSE_STATE_MUTATION = defineFieldMutation({
   name: "ui-collapse-state",
   pathSuffix: "/ui-collapse-state",
@@ -741,6 +823,7 @@ export const SESSION_FIELD_MUTATIONS: readonly SessionFieldDescriptor<unknown>[]
     PARENT_MUTATION,
     NEEDS_REVIEW_OVERRIDE_MUTATION,
     AUTO_RECOVER_MUTATION,
+    OPERATOR_FACING_MUTATION,
     UI_COLLAPSE_STATE_MUTATION,
     NOTES_MUTATION,
     VIEW_MUTATION,

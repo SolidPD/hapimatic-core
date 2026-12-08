@@ -21,7 +21,7 @@ import { SESSION_ROLES } from "@hapi/protocol/schemas";
 
 /** The usage text `hapi api sessions spawn` prints (moved from `api.ts`). */
 export const SPAWN_USAGE =
-  "Usage: hapi api sessions spawn --dir <path> [--machine <id>] [--name <display-name>] [--session-role <role>] [--model-mode <mode>] [--effort <level>] [--yolo | --permission-mode <mode>] [--mcp <name>]... [--mcp-none | --mcp-all] [--mcp-enable-for-project] [--parent-session-id <id>]";
+  "Usage: hapi api sessions spawn --dir <path> [--machine <id>] [--name <display-name>] [--session-role <role>] [--model-mode <mode>] [--effort <level>] [--yolo | --permission-mode <mode>] [--mcp <name>]... [--mcp-none | --mcp-all] [--mcp-enable-for-project] [--parent-session-id <id>] [--operator-facing]";
 
 /** Flags that take exactly one value. */
 export const SPAWN_VALUE_FLAGS = [
@@ -44,6 +44,7 @@ export const SPAWN_BOOLEAN_FLAGS = [
   "--mcp-none",
   "--mcp-all",
   "--mcp-enable-for-project",
+  "--operator-facing",
 ] as const;
 
 /** The scanned spawn flags. */

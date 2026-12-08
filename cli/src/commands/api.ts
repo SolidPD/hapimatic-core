@@ -34,6 +34,7 @@ import { writeStdout } from "@/utils/stdout";
 import { handleErrorLogs } from "./apiErrorLogs";
 import { handleApiCall } from "./apiCall";
 import { handleSessionsBillable } from "./apiSessionsBillable";
+import { handleSessionsOperatorFacing } from "./apiSessionsOperatorFacing";
 import { authenticateCli, cliApiTokenSourcesNote } from "./cliAuth";
 import {
   SPAWN_CLIENT_TIMEOUT_MS,
@@ -110,6 +111,8 @@ export type ResolvedSpawnArgs = {
    *  {@link mcpSetFromScan}). Absent → the project's default, else every
    *  server, and the request body is byte-identical to before. */
   mcpSet?: McpSet;
+  /** Issue #7225 (R8): mark the session operator-facing (`--operator-facing`). */
+  operatorFacing?: true;
 };
 export type SpawnArgsError = { error: string };
 
@@ -291,6 +294,9 @@ export async function resolveSpawnArgs(
     ...(permissionModeRaw ? { permissionMode: permissionModeRaw } : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(mcp.mcpSet ? { mcpSet: mcp.mcpSet } : {}),
+    ...(scan.booleans.has("--operator-facing")
+      ? { operatorFacing: true as const }
+      : {}),
   };
 }
 
@@ -313,6 +319,7 @@ export function buildSpawnBody(
     permissionMode,
     parentSessionId,
     mcpSet,
+    operatorFacing,
   } = resolved;
   return {
     directory: dir,
@@ -335,6 +342,8 @@ export function buildSpawnBody(
     // Issue #6171: the MCP set; without one the target's project default
     // applies, else every server.
     ...(mcpSet ? { mcpSet } : {}),
+    // Issue #7225 (R8): the operator-facing mark, only when the flag was given.
+    ...(operatorFacing ? { operatorFacing } : {}),
   };
 }
 
@@ -783,6 +792,8 @@ async function handleSessions(args: string[]): Promise<void> {
   }
 
   if (action === "billable") return handleSessionsBillable(args.slice(1));
+  if (action === "operator-facing")
+    return handleSessionsOperatorFacing(args.slice(1));
   if (action === "messages") {
     const sessionId = args[1];
     if (!sessionId) {
@@ -961,8 +972,10 @@ ${chalk.bold("Usage:")}
                           --mcp-none                   Start with no MCP servers but hapi
                           --mcp-all                    Start with every MCP server, ignoring the project's default
                           --mcp-enable-for-project     Turn a named server that is off for the project on for the whole project
+                          --operator-facing            The operator works with it directly: Pins treats its asks as his
   hapi api sessions send <id> "<message>"              Send a message to a session
   hapi api sessions billable <id> off                  Switch a session not billable (on is the app's)
+  hapi api sessions operator-facing <id> on|off        Mark a session operator-facing (off: its starting PM only)
   hapi api sessions messages <id>                      Get message history
   hapi api sessions capabilities <id>                  List a session's live RPC capabilities (name + meta)
   hapi api sessions wait-until <id> --state <state>    Block until the session reaches a state, or the timeout
@@ -1283,6 +1296,7 @@ export const API_RESOURCE_ACTIONS: Record<string, readonly string[]> = {
     "spawn",
     "send",
     "billable",
+    "operator-facing",
     "messages",
     "capabilities",
     "wait-until",

@@ -20,6 +20,7 @@ import type {
 } from "@hapi/protocol/types";
 import type { EffortLevel } from "@hapi/protocol/effort";
 import type { Store } from "../store";
+import type { ErrorLogger } from "../logging/errorLogger";
 import type { StoredSession, StoredMessage } from "../store/types";
 import type { BillableIntervalTracker } from "../billable/intervalTracker";
 import type {
@@ -122,7 +123,48 @@ type PendingParentLink = {
   parentSessionId?: string;
   parentRelationship?: "branch" | "spawn";
   stamp?: ManagerStampWrite;
+  /**
+   * Issue #7225: the spawn's operator-facing mark (only `true` is queued). It
+   * rides the same ONE entry per id as the link and the stamp, and is applied
+   * on any registration of the id (no `rowCreated` rule: it is add-only).
+   */
+  operatorFacing?: true;
 };
+
+/**
+ * Issue #7225: who changed an operator-facing mark and through which door, for
+ * the one change log line the owning node writes per applied change.
+ */
+export type OperatorFacingChange = {
+  /** e.g. `spawn`, `PUT /cli/sessions/:id/operator-facing`. */
+  route: string;
+  /** `operator` for a headerless JWT call; otherwise the caller session. */
+  caller: "operator" | { id: string | null; name: string | null };
+};
+
+/** Issue #7225: what a mark write did. */
+export type OperatorFacingWriteResult =
+  | { status: "applied"; old: boolean | null; value: boolean | null }
+  | { status: "unchanged"; value: boolean | null }
+  | { status: "queued" }
+  | { status: "not_found" }
+  | { status: "failed" };
+
+/** Issue #7225: the change a spawn's mark is logged with. */
+const SPAWN_OPERATOR_FACING_CHANGE: OperatorFacingChange = {
+  route: "spawn",
+  caller: { id: null, name: "spawner" },
+};
+
+/** Keep a queued operator-facing mark when a later queue call for the same id omits it. */
+function mergeQueuedMark(
+  existing: PendingParentLink | undefined,
+  entry: PendingParentLink
+): PendingParentLink {
+  return existing?.operatorFacing === true && entry.operatorFacing !== true
+    ? { ...entry, operatorFacing: true }
+    : entry;
+}
 
 export class SessionCache {
   private readonly sessions: Map<string, Session> = new Map();
@@ -218,6 +260,8 @@ export class SessionCache {
   private readonly billableMode: BillableMode;
   private readonly billableTracker?: BillableIntervalTracker;
   private readonly billableWrites?: IntervalWriteService;
+  /** Issue #7225: where the operator-facing change log is written (persisted). */
+  private readonly errorLogger: ErrorLogger | null;
   /**
    * #6586 (`shadow` only): per session, the ids of the requests that are no wait
    * of the turn now running — a request still pending at a no-turn keepAlive, or
@@ -263,8 +307,11 @@ export class SessionCache {
       onStallReset?: (gapMs: number, inactiveSessions: number) => void;
       billableTracker?: BillableIntervalTracker;
       billableWrites?: IntervalWriteService;
+      /** Issue #7225: the operator-facing change log's writer. */
+      errorLogger?: ErrorLogger | null;
     }
   ) {
+    this.errorLogger = options?.errorLogger ?? null;
     this.onForceKill = options?.onForceKill;
     this.onHeldArchivedHeartbeat = options?.onHeldArchivedHeartbeat;
     this.onStallReset = options?.onStallReset;
@@ -813,6 +860,16 @@ export class SessionCache {
     if (pending.stamp && rowCreated) {
       changed = this.applyManagerStamp(session, pending.stamp) || changed;
     }
+    // Issue #7225: the mark on ANY registration of the queued tag, outside the
+    // parent guard and without the stamp's `rowCreated` rule: it is add-only and
+    // true-only, and no client can name an existing tag at spawn. Gated by
+    // `rowCreated` it would never apply with HAPI_MANAGER_STAMP off (the default),
+    // because the row lookup runs only when a stamp is queued.
+    if (pending.operatorFacing === true) {
+      changed =
+        this.writeOperatorFacing(session, true, SPAWN_OPERATOR_FACING_CHANGE) ||
+        changed;
+    }
     if (changed) {
       this.publisher.emit({
         type: "session-updated",
@@ -967,6 +1024,10 @@ export class SessionCache {
       // Issue #6918: the stamp in its own guarded statement (set once).
       if (pendingParent.stamp) {
         this.applyManagerStamp(session, pendingParent.stamp);
+      }
+      // Issue #7225: the queued mark, whatever the link and the stamp did.
+      if (pendingParent.operatorFacing === true) {
+        this.writeOperatorFacing(session, true, SPAWN_OPERATOR_FACING_CHANGE);
       }
     }
 
@@ -2496,13 +2557,26 @@ export class SessionCache {
     tag: string,
     parentSessionId: string,
     parentRelationship: "branch" | "spawn",
-    stamp?: ManagerStampWrite
+    stamp?: ManagerStampWrite,
+    operatorFacing?: true
   ): void {
     this.queuePendingByTag(tag, {
       parentSessionId,
       parentRelationship,
       ...(stamp ? { stamp } : {}),
+      ...(operatorFacing === true ? { operatorFacing: true as const } : {}),
     });
+  }
+
+  /**
+   * Issue #7225: queue a spawn's operator-facing mark by TAG, into the tag's ONE
+   * entry beside any link and stamp already queued (a spawn whose parent did not
+   * resolve queues a mark-only entry, so a later orphan heal through `PUT
+   * /parent` cannot make it managed without the mark).
+   */
+  queuePendingOperatorFacingByTag(tag: string): void {
+    const existing = this.pendingParentInfoByTag.get(tag);
+    this.queuePendingByTag(tag, { ...(existing ?? {}), operatorFacing: true });
   }
 
   /**
@@ -2512,7 +2586,11 @@ export class SessionCache {
    */
   private queuePendingByTag(tag: string, entry: PendingParentLink): void {
     this.sweepPendingByTag();
-    this.pendingParentInfoByTag.set(tag, entry);
+    // Issue #7225: one entry per tag; a later call never drops a queued mark.
+    this.pendingParentInfoByTag.set(
+      tag,
+      mergeQueuedMark(this.pendingParentInfoByTag.get(tag), entry)
+    );
     this.pendingParentQueuedAt.set(tag, Date.now());
   }
 
@@ -2525,7 +2603,11 @@ export class SessionCache {
     sessionId: string,
     entry: PendingParentLink
   ): void {
-    this.pendingParentInfo.set(sessionId, entry);
+    // Issue #7225: one entry per id; a later call never drops a queued mark.
+    this.pendingParentInfo.set(
+      sessionId,
+      mergeQueuedMark(this.pendingParentInfo.get(sessionId), entry)
+    );
     this.pendingParentInfoQueuedAt.set(sessionId, Date.now());
   }
 
@@ -2557,6 +2639,7 @@ export class SessionCache {
       return;
     }
 
+    const oldParentSessionId = session.parentSessionId ?? null;
     const updated = this.store.sessions.updateSessionParentRelationship(
       session.id,
       parentSessionId,
@@ -2570,6 +2653,23 @@ export class SessionCache {
       if (updated) {
         session.parentSessionId = parentSessionId;
         session.parentRelationship = parentRelationship;
+        // Issue #7225 (L7): a re-parent of a marked session moves who may clear
+        // its mark, so it is logged in the clear category with the old parent.
+        if (
+          session.operatorFacing === true &&
+          oldParentSessionId !== parentSessionId
+        ) {
+          this.logOperatorFacing(
+            session,
+            "operator-facing-clear",
+            `re-parented a marked session from ${oldParentSessionId ?? "none"}`,
+            {
+              route: "parent-link",
+              caller: { id: null, name: "unknown" },
+              oldParentSessionId,
+            }
+          );
+        }
       }
       this.publisher.emit({
         type: "session-updated",
@@ -2586,6 +2686,123 @@ export class SessionCache {
    */
   queuePendingManagerStampByTag(tag: string, stamp: ManagerStampWrite): void {
     this.queuePendingByTag(tag, { stamp });
+  }
+
+  /**
+   * Issue #7225: write a session's operator-facing mark, the one cache writer
+   * (the spawn path, the later-mark routes and the federation receiver all end
+   * here, so every applied change is logged on the owning node). Never throws:
+   * a missing session answers `not_found`, or, on the spawn path
+   * (`queueIfMissing`), queues the mark by uuid for its registration; a failed
+   * store write (a node whose migration failed) answers `failed`.
+   */
+  updateSessionOperatorFacing(
+    sessionId: string,
+    value: boolean | null,
+    change: OperatorFacingChange,
+    options?: { queueIfMissing?: boolean }
+  ): OperatorFacingWriteResult {
+    const session =
+      this.sessions.get(sessionId) ?? this.refreshSession(sessionId);
+    if (!session) {
+      if (options?.queueIfMissing && value === true) {
+        const existing = this.pendingParentInfo.get(sessionId);
+        this.queuePendingParentInfo(sessionId, {
+          ...(existing ?? {}),
+          operatorFacing: true,
+        });
+        return { status: "queued" };
+      }
+      return { status: "not_found" };
+    }
+    const old = session.operatorFacing ?? null;
+    if (old === value) return { status: "unchanged", value };
+    if (!this.writeOperatorFacing(session, value, change)) {
+      return { status: "failed" };
+    }
+    this.publisher.emit({
+      type: "session-updated",
+      sessionId: session.id,
+      data: session,
+    });
+    return { status: "applied", old, value };
+  }
+
+  /**
+   * Issue #7225: write the mark through the guarded store writer, mirror it on
+   * the cached record, and log the change once. A no-op write is skipped and
+   * not logged. Never throws. Returns true only when it wrote.
+   */
+  private writeOperatorFacing(
+    session: Session,
+    value: boolean | null,
+    change: OperatorFacingChange
+  ): boolean {
+    const old = session.operatorFacing ?? null;
+    if (old === value) return false;
+    const written = this.store.sessions.updateSessionOperatorFacing(
+      session.id,
+      value,
+      session.namespace
+    );
+    if (!written) return false;
+    session.operatorFacing = value;
+    this.logOperatorFacing(
+      session,
+      value === true ? "operator-facing-set" : "operator-facing-clear",
+      `mark ${String(old)} -> ${String(value)}`,
+      {
+        route: change.route,
+        caller: change.caller,
+        old,
+        value,
+      }
+    );
+    return true;
+  }
+
+  /**
+   * Issue #7225: one persisted `info` line per applied change, in its own
+   * category (sets never exhaust the clears' per-category rate limit). When the
+   * logger drops it (rate limit) or there is none, the same line goes to
+   * `console.warn`, so a change is never unrecorded.
+   */
+  private logOperatorFacing(
+    session: Session,
+    category: "operator-facing-set" | "operator-facing-clear",
+    what: string,
+    fields: {
+      route: string;
+      caller: OperatorFacingChange["caller"];
+      old?: boolean | null;
+      value?: boolean | null;
+      oldParentSessionId?: string | null;
+    }
+  ): void {
+    const callerText =
+      fields.caller === "operator"
+        ? "operator"
+        : `${fields.caller.name ?? "unnamed"} (${fields.caller.id ?? "no id"})`;
+    const message = `[operator-facing] session ${session.id}: ${what} by ${callerText} via ${fields.route} (parent ${session.parentSessionId ?? "none"})`;
+    const logged =
+      this.errorLogger?.log("info", message, {
+        category,
+        context: {
+          target: session.id,
+          caller:
+            fields.caller === "operator"
+              ? "operator"
+              : { id: fields.caller.id, name: fields.caller.name },
+          route: fields.route,
+          ...(fields.old !== undefined ? { old: fields.old } : {}),
+          ...(fields.value !== undefined ? { new: fields.value } : {}),
+          ...(fields.oldParentSessionId !== undefined
+            ? { oldParentSessionId: fields.oldParentSessionId }
+            : {}),
+          parentSessionId: session.parentSessionId ?? null,
+        },
+      }) ?? false;
+    if (!logged) console.warn(message);
   }
 
   /**

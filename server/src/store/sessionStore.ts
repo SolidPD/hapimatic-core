@@ -34,6 +34,7 @@ import {
   updateSessionBranchInfo,
   updateSessionParentRelationship,
   setManagerStamp,
+  updateSessionOperatorFacing,
   type ManagerStampWrite,
   getChildBranchCount,
   getChildBranchCounts,
@@ -322,6 +323,15 @@ export class SessionStore {
     namespace: string
   ): boolean {
     return setManagerStamp(this.db, id, stamp, namespace);
+  }
+
+  /** Issue #7225: write the operator-facing mark. See store fn docs. */
+  updateSessionOperatorFacing(
+    id: string,
+    value: boolean | null,
+    namespace: string
+  ): boolean {
+    return updateSessionOperatorFacing(this.db, id, value, namespace);
   }
 
   getChildBranchCount(parentSessionId: string): number {

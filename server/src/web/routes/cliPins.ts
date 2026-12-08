@@ -770,7 +770,9 @@ export function createCliPinRoutes(
   // messages, because `detected` is a kind only the server creates and the agent
   // holds this token. Since #6738 `detect` pins only a strong ask the agent
   // neither pinned nor answered with a plain "nothing is asked", and neither mode
-  // acts for a PM-managed peer (`managed_peer`). Under `/pins/*` for the bearer
+  // acts for a PM-managed peer (`managed_peer`), unless it is marked
+  // operator-facing or this turn was opened by the operator's web-typed prompt
+  // or its message carries an answer key (#7225). Under `/pins/*` for the bearer
   // middleware; no POST exists on `/pins/:key`, so a pin keyed `turn-end` stays
   // readable and writable.
   app.post(

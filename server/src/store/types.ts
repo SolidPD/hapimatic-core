@@ -57,6 +57,8 @@ export type StoredSession = {
   managerSessionId: string | null;
   /** Issue #6918: the decision marker (null: undecided). */
   managerStampReason: ManagerStampReason | null;
+  /** Issue #7225: the operator-facing mark (null: not marked). */
+  operatorFacing: boolean | null;
 };
 
 export type StoredMachine = {

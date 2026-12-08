@@ -57,6 +57,8 @@ type DbSessionRow = {
   // Issue #6918: absent on a database whose manager-stamp migration failed.
   manager_session_id?: string | null;
   manager_stamp_reason?: string | null;
+  // Issue #7225: absent on a database whose operator-facing migration failed.
+  operator_facing?: number | null;
   // Issue #6646: absent on a database whose billable migration failed.
   billable?: number | null;
   billable_confirm?: string | null;
@@ -137,6 +139,10 @@ function toStoredSession(
     // and an unknown reason string reads as undecided, never as a decision.
     managerSessionId: row.manager_session_id ?? null,
     managerStampReason: parseManagerStampReason(row.manager_stamp_reason),
+    // Issue #7225: read defensively like the stamp; null and absent both mean
+    // "not marked", exactly as auto_recover_from_api_error maps.
+    operatorFacing:
+      row.operator_facing == null ? null : row.operator_facing === 1,
   };
 }
 
@@ -942,6 +948,46 @@ export function setManagerStamp(
   } catch (error) {
     console.warn(
       `[manager-stamp] could not write the stamp of session ${id}: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+    return false;
+  }
+}
+
+/**
+ * Issue #7225: write a session's operator-facing mark (`true` marks it,
+ * `false` or `null` clears it). Its own guarded statement in the #6918 shape,
+ * never folded into the parent-link UPDATE, because it also runs inside a
+ * child's registration and spawn: on a node whose migration failed it returns
+ * false and never throws. A parent delete does not touch the mark.
+ */
+export function updateSessionOperatorFacing(
+  db: Database,
+  id: string,
+  value: boolean | null,
+  namespace: string
+): boolean {
+  try {
+    if (!sessionsColumnExists(db, "operator_facing")) return false;
+    const result = db
+      .prepare(
+        `
+          UPDATE sessions
+          SET operator_facing = @operator_facing,
+              seq = seq + 1
+          WHERE id = @id AND namespace = @namespace
+      `
+      )
+      .run({
+        id,
+        namespace,
+        operator_facing: value == null ? null : value ? 1 : 0,
+      });
+    return result.changes === 1;
+  } catch (error) {
+    console.warn(
+      `[operator-facing] could not write the mark of session ${id}: ${
         error instanceof Error ? error.message : String(error)
       }`
     );

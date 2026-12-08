@@ -956,6 +956,16 @@ export const SessionSchema = z
     managerSessionId: z.string().nullable().optional(),
     /** Issue #6918: the decision marker; absent or null means undecided. */
     managerStampReason: ManagerStampReasonSchema.nullable().optional(),
+    /**
+     * Issue #7225: the operator-facing mark, stored in the owning node's
+     * `sessions` row. `true` says the operator works with this session
+     * directly, so the Pins turn check treats it as not managed even under a
+     * live spawn parent (`isManagedPeerSession`). Set by the spawner at spawn
+     * or by anyone in the namespace later; cleared only by the session's
+     * starting PM (CLI token) or the operator (JWT, no session header).
+     * Absent and `null` both mean "not marked" (today's managed-peer rule).
+     */
+    operatorFacing: z.boolean().nullable().optional(),
   })
   .passthrough();
 

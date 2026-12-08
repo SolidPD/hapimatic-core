@@ -11164,6 +11164,26 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "operator"
     },
+    "description": "Set or clear a session's operator-facing mark on the node that owns it, deciding a clear against this node's record and the caller the hub forwarded. Peer-incoming receiver.",
+    "domain": "session-lifecycle",
+    "id": "session-lifecycle.api-federation-sessions-operator-facing",
+    "invocation": {
+      "kind": "rest",
+      "method": "PUT",
+      "path": "/api/federation/sessions/:id/operator-facing"
+    },
+    "probe": "safe",
+    "riskTier": "mutating",
+    "surface": "rest",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "When the operator-facing mark of a session whose process lives on a remote federation node is set or cleared."
+  },
+  {
+    "auth": "federation-token",
+    "availability": {
+      "scope": "operator"
+    },
     "description": "Set a session's managed-peer parent link (parentSessionId + spawn relationship) on the node that owns it. Peer-incoming PUT field receiver for a remote-owned session.",
     "domain": "session-lifecycle",
     "id": "session-lifecycle.api-federation-sessions-parent",
@@ -11491,6 +11511,25 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "telemetry": "sampled",
     "trusted": true,
     "whenToUse": "To delete a session via `hapi api sessions delete`."
+  },
+  {
+    "auth": "cli-token",
+    "availability": {
+      "scope": "operator"
+    },
+    "description": "Mark a session operator-facing, or clear the mark, so the Pins turn check treats its asks as the operator's. Anyone sets; only the session's starting PM clears.",
+    "domain": "session-lifecycle",
+    "id": "session-lifecycle.api-sessions-operator-facing",
+    "invocation": {
+      "command": "api sessions operator-facing",
+      "kind": "cli"
+    },
+    "probe": "safe",
+    "riskTier": "mutating",
+    "surface": "cli",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "When a session you spawned works with the operator directly, or your own session finds it does: `hapi api sessions operator-facing` with the id or tag and on."
   },
   {
     "auth": "cli-token",
@@ -12092,6 +12131,26 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "user"
     },
+    "description": "Mark a spawned session operator-facing (any caller), or clear the mark (only its starting PM, named by X-Hapi-Session-Id), so the Pins turn check treats its asks as the operator's.",
+    "domain": "session-lifecycle",
+    "id": "session-lifecycle.cli-operator-facing",
+    "invocation": {
+      "kind": "rest",
+      "method": "PUT",
+      "path": "/cli/sessions/:id/operator-facing"
+    },
+    "probe": "safe",
+    "riskTier": "mutating",
+    "surface": "rest",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "When a PM spawned a session the operator works with directly, or a session finds it is talking to the operator, so its asks reach the Pins tab."
+  },
+  {
+    "auth": "cli-token",
+    "availability": {
+      "scope": "user"
+    },
     "description": "Register a CLI/daemon-spawned session into the namespace over the CLI-token surface.",
     "domain": "session-lifecycle",
     "id": "session-lifecycle.cli-register-session",
@@ -12585,6 +12644,26 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "telemetry": "sampled",
     "trusted": true,
     "whenToUse": "When the user asks the in-app assistant for help."
+  },
+  {
+    "auth": "jwt",
+    "availability": {
+      "scope": "user"
+    },
+    "description": "Mark a spawned session operator-facing, or clear the mark, so the Pins turn check nudges and Detected-pins its asks like an unmanaged session's. A clear with no session header is the operator's.",
+    "domain": "session-lifecycle",
+    "id": "session-lifecycle.operator-facing",
+    "invocation": {
+      "kind": "rest",
+      "method": "PUT",
+      "path": "/api/sessions/:id/operator-facing"
+    },
+    "probe": "safe",
+    "riskTier": "mutating",
+    "surface": "rest",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "When the operator works with a PM-spawned session directly and its asks must reach the Pins tab, or to clear a mark set by mistake."
   },
   {
     "auth": "jwt",

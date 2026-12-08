@@ -550,6 +550,10 @@ export class Store {
     // NULL; manager_stamp_reason = the decision marker (NULL = undecided).
     this.migrateAddColumn("sessions", "manager_session_id", "TEXT");
     this.migrateAddColumn("sessions", "manager_stamp_reason", "TEXT");
+    // Issue #7225: the operator-facing mark (NULL = not marked; 1 = marked;
+    // 0 = cleared). Read and written defensively (sessionsColumnExists), so a
+    // failed ALTER never fails a registration or a spawn.
+    this.migrateAddColumn("sessions", "operator_facing", "INTEGER");
 
     // Denormalized user-message counter (#1032): removes the O(messages)
     // json_extract scan from /api/sessions. Maintained by MessageStore.addMessage.
@@ -2632,6 +2636,7 @@ export class Store {
                 branch_created_at INTEGER,
                 manager_session_id TEXT,
                 manager_stamp_reason TEXT,
+                operator_facing INTEGER,
                 user_message_count INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_sessions_tag ON sessions(tag);

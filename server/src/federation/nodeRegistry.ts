@@ -1552,6 +1552,24 @@ export class NodeRegistry {
   }
 
   /**
+   * Issue #7225: update a cached session's operator-facing mark after a
+   * successful proxied later mark, so the hub's copy follows at once instead of
+   * a poll later (the federation development rule for proxy mutations).
+   */
+  updateCachedSessionOperatorFacing(
+    sessionId: string,
+    operatorFacing: boolean | null
+  ): void {
+    for (const cached of this.sessionCache.values()) {
+      const session = cached.sessions.find(s => s.id === sessionId);
+      if (session) {
+        session.operatorFacing = operatorFacing;
+        return;
+      }
+    }
+  }
+
+  /**
    * Issue #6646: update a cached session's switch after a successful proxied
    * write, and stamp it so a poll that started earlier keeps this value.
    */
@@ -1903,6 +1921,13 @@ export class NodeRegistry {
       const reason = parseManagerStampReason(data.managerStampReason);
       if (reason) session.managerStampReason = reason;
       else delete session.managerStampReason;
+    }
+    // Issue #7225: the operator-facing mark, by the same `in` guard, so a later
+    // mark on the owning node reaches the hub's copy within an SSE cycle. Only a
+    // boolean is kept; anything else reads as "not marked".
+    if ("operatorFacing" in data) {
+      session.operatorFacing =
+        typeof data.operatorFacing === "boolean" ? data.operatorFacing : null;
     }
     // Issue #6646: the billable switch, by the same `in` guard. A malformed value
     // drops the field to "unknown", never to "off"; a change stamps the session so
@@ -3121,6 +3146,15 @@ export class NodeRegistry {
       kind: "error",
       message: "The home node sent an unexpected answer",
     };
+  }
+
+  /**
+   * Issue #7225: true once a poll of the node's `/federation/info` has
+   * answered, so a caller can tell "not polled yet" (where `nodeSupports`
+   * also answers false) from "polled, and the capability is absent".
+   */
+  hasPolledInfo(nodeId: string): boolean {
+    return this.nodeStates.get(nodeId)?.info != null;
   }
 
   /** True when the node's last polled `/federation/info` advertises `capability`. */
