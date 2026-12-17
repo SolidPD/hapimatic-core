@@ -195,6 +195,10 @@ export type PinAnswerInput = {
   /** #6456 (R7): a Project Manager's ruling: its session and name. */
   bySession?: string;
   byName?: string;
+  /** #6994 (R5, D4): typed words the answer did not carry, counted. */
+  wordsNotSent?: { chars: number; from: string[] };
+  /** #6994 (round 12): the after-pick note's marker, the pin's status then. */
+  afterClose?: string;
   now?: number;
 };
 
@@ -836,6 +840,10 @@ export class PinStore {
       ...(input.dismisses === true ? { dismissed: true as const } : {}),
       ...(input.bySession ? { bySession: input.bySession } : {}),
       ...(input.byName ? { byName: input.byName.slice(0, 200) } : {}),
+      ...(input.wordsNotSent ? { wordsNotSent: input.wordsNotSent } : {}),
+      ...(input.afterClose !== undefined
+        ? { afterClose: input.afterClose }
+        : {}),
       // A dismissal never resolves, whatever the caller passed: `settlingAnswer`
       // and `answerOnRecord` must not read it as an answer (#6539).
       resolves: input.dismisses === true ? false : resolves,

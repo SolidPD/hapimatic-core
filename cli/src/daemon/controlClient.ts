@@ -5,7 +5,12 @@
  */
 
 import { logger } from "@/ui/logger";
-import { clearDaemonState, readDaemonState } from "@/persistence";
+import { configuration } from "@/configuration";
+import {
+  clearDaemonState,
+  describeErrorKind,
+  readDaemonState,
+} from "@/persistence";
 import { Metadata } from "@/api/types";
 import { CLI_VERSION, describeDaemonBuildSkew } from "@/version";
 import { existsSync, statSync } from "node:fs";
@@ -170,8 +175,10 @@ export async function checkIfDaemonRunningAndCleanupStaleState(): Promise<boolea
     return true;
   }
 
-  logger.debug("[DAEMON RUN] Daemon PID not running, cleaning up state");
-  await cleanupDaemonState();
+  // #4196 (R2): caller-neutral prefix: the CLI (`daemon start`, `hapi claude`)
+  // and the daemon's start-sync both reach this.
+  logger.debug("[DAEMON STATE] Daemon PID not running, cleaning up state");
+  await cleanupDaemonState("stale-state cleanup");
   return false;
 }
 
@@ -218,12 +225,43 @@ export async function readDaemonBuildSkew(): Promise<DaemonBuildSkew> {
   };
 }
 
-export async function cleanupDaemonState(): Promise<void> {
+/**
+ * Remove this HAPI_HOME's stale daemon state and lock, and log what actually
+ * happened (#4196 R2): "removed", or "kept (left in place)" with the live pid or
+ * the error code. Every line is path + pid/code only, because both files hold the
+ * daemon's controlToken. `caller` names who asked ("daemon shutdown",
+ * "stale-state cleanup"), because both the CLI and the daemon call this.
+ */
+export async function cleanupDaemonState(caller: string): Promise<void> {
+  const prefix = `[DAEMON STATE] (${caller})`;
   try {
-    await clearDaemonState();
-    logger.debug("[DAEMON RUN] Daemon state file removed");
+    const result = await clearDaemonState();
+    if (result.stateRemoved) {
+      logger.debug(
+        `${prefix} Daemon state file removed: ${configuration.daemonStateFile}`
+      );
+    }
+    if (result.lockRemoved) {
+      logger.debug(
+        `${prefix} Daemon lock file removed: ${configuration.daemonLockFile}`
+      );
+    }
+    for (const note of result.notes) {
+      logger.debug(`${prefix} ${note}`);
+    }
+    for (const path of result.raceLeft) {
+      logger.error(
+        `${prefix} Daemon file race: a concurrent starter's file was left under a stale name next to ${path}`
+      );
+      logger.reportCaught(
+        new Error(`daemon file race left a stale-named file next to ${path}`),
+        { category: "daemon-lock-race", severity: "error" }
+      );
+    }
   } catch (error) {
-    logger.debug("[DAEMON RUN] Error cleaning up daemon metadata", error);
+    logger.debug(
+      `${prefix} Error cleaning up daemon metadata (${describeErrorKind(error)})`
+    );
   }
 }
 

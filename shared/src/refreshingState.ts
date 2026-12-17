@@ -34,7 +34,14 @@
  * `2 * HOLD_REFRESH_MS` reads `deferred` (something is deliberately holding it);
  * any other copy, including a stale hold, reads `stalled` (nothing will refresh
  * it here, so sign in again if it stays).
+ *
+ * Issue #7206 (R1, R2): a current hold whose cause is a FAULT (this node's own
+ * view degraded, its own copy unreadable, its own check erroring;
+ * `holdCauseKind`) reads `stalled`, carrying the fault, once
+ * `FAULT_HOLD_LIMIT_MS` has passed since the hold's `since`; a deliberate hold,
+ * a fault under the limit, or a hold with no finite `since` reads `deferred`.
  */
+import { FAULT_HOLD_LIMIT_MS, holdCauseKind } from "./refreshHoldCauses";
 import type { AccountUsageStatus } from "./usage";
 
 /** How long past its expiry a `refreshing` copy stays `transient`. */
@@ -59,6 +66,12 @@ export interface RefreshingStateInput {
   refreshHoldCause?: string | null;
   refreshHoldHolders?: string[];
   refreshHoldSeenAt?: number | null;
+  /**
+   * Issue #7206 (R4): when the current hold's run began. A fault hold reads
+   * `stalled` once `FAULT_HOLD_LIMIT_MS` has passed since it; absent or null
+   * (an older node) reads as 1.6.4 did.
+   */
+  refreshHoldSince?: number | null;
 }
 
 export type RefreshingState =
@@ -77,8 +90,18 @@ export type RefreshingState =
       cause: string;
       holders: string[];
     }
-  /** Past the window and nothing holds it (#6162 PR 2). */
-  | { state: "stalled"; expiredAt: number; overdueMs: number };
+  /**
+   * Past the window and nothing holds it (#6162 PR 2), or a fault has held it
+   * for `FAULT_HOLD_LIMIT_MS` (#7206 R1): then, and only then, `cause` and
+   * `holders` name the fault.
+   */
+  | {
+      state: "stalled";
+      expiredAt: number;
+      overdueMs: number;
+      cause?: string;
+      holders?: string[];
+    };
 
 /**
  * The state of one `refreshing` copy at `nowMs`, or null when the rule does not
@@ -112,12 +135,20 @@ export function classifyRefreshingState(
     Number.isFinite(seenAt) &&
     nowMs - seenAt <= 2 * HOLD_REFRESH_MS
   ) {
-    return {
-      state: "deferred",
-      ...past,
-      cause: input.refreshHoldCause,
-      holders: input.refreshHoldHolders ?? [],
-    };
+    const cause = input.refreshHoldCause;
+    const holders = input.refreshHoldHolders ?? [];
+    const since = input.refreshHoldSince;
+    // #7206 (R1): a fault that has lasted the limit is not a hold any more. A
+    // `since` later than now (clock skew) reads deferred (L3).
+    if (
+      holdCauseKind(cause) === "fault" &&
+      typeof since === "number" &&
+      Number.isFinite(since) &&
+      nowMs - since >= FAULT_HOLD_LIMIT_MS
+    ) {
+      return { state: "stalled", ...past, cause, holders };
+    }
+    return { state: "deferred", ...past, cause, holders };
   }
   return { state: "stalled", ...past };
 }

@@ -15,6 +15,8 @@ import {
   MCP_SET_CAPABILITY,
   carriedCopyOf,
   defineCapability,
+  nativeSelectionPresent,
+  nativeSelectionProblem,
   type BillableSwitchStartChoice,
   type SpawnWarning,
   type TrackingSettingsInput,
@@ -38,7 +40,11 @@ import {
 import { trackingCopyNotSentNotification } from "../../../notifications/producerNotifications";
 import { cataloged } from "../../../capabilities/cataloged";
 import { createRateLimiter } from "../../middleware/rateLimit";
-import { operatorFacingNodeRefusal } from "../cliOperatorFacing";
+import {
+  NATIVE_SELECTION_INVALID_CODE,
+  nativeSelectionNodeRefusal,
+  operatorFacingNodeRefusal,
+} from "../cliOperatorFacing";
 import {
   addFederationPendingSpawn,
   dismissPendingSpawn,
@@ -357,6 +363,28 @@ export function createWebClientRoutes(
         return c.json({ type: "error", message }, 400);
       }
 
+      // Issue #7281 (ruling D2): the shared guard the local spawn route and the
+      // peer receiver also call, so a body the target would refuse is refused
+      // here, naming the field, before anything is forwarded.
+      const modelProblem = nativeSelectionProblem({
+        agent: parsed.data.agent,
+        model: parsed.data.model,
+        modelRouting: parsed.data.modelRouting,
+        nativeModelSelection: parsed.data.nativeModelSelection,
+        modelMode: parsed.data.modelMode,
+      });
+      if (modelProblem) {
+        return c.json(
+          {
+            type: "error",
+            message: modelProblem.error,
+            code: NATIVE_SELECTION_INVALID_CODE,
+            field: modelProblem.field,
+          },
+          400
+        );
+      }
+
       // Issue #6171: an explicit MCP set. `enableForProject` writes the target
       // project's config, so a non-bypass agent caller may not send it; and a
       // peer built before #6171 would strip the field and start every server,
@@ -388,6 +416,21 @@ export function createWebClientRoutes(
       // polled yet answers 503, never a 409 that asks for an update.
       if (parsed.data.operatorFacing === true) {
         const refusal = operatorFacingNodeRefusal(
+          registry,
+          c.req.param("nodeId")
+        );
+        if (refusal) return c.json(refusal.body, refusal.status);
+      }
+
+      // Issue #7281 (ruling D6): a Codex model or effort goes only to a node
+      // whose daemon conveys it on every branch (an older peer drops it with no
+      // message and reports success). Gated on a PRESENT selection, so an empty
+      // object passes, and on Codex: an older peer conveys a Gemini model.
+      if (
+        parsed.data.agent === "codex" &&
+        nativeSelectionPresent(parsed.data.nativeModelSelection)
+      ) {
+        const refusal = nativeSelectionNodeRefusal(
           registry,
           c.req.param("nodeId")
         );

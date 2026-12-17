@@ -25,6 +25,7 @@ import {
   resolveCallerSession,
   type CallerSessionLookup,
 } from "./agentEscalation";
+import { refuseWorkingFolderGoneSend } from "./workingFolderRefusal";
 
 const querySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).optional(),
@@ -241,6 +242,14 @@ export function createMessagesRoutes(
         if (!parsed.success) {
           return c.json({ error: "Invalid body" }, 400);
         }
+
+        // #7083 (R3): a session whose working folder is gone gets the one plain
+        // sentence naming the folder; nothing is stored or emitted.
+        const folderGone = await refuseWorkingFolderGoneSend(
+          engine,
+          sessionResult.sessionId
+        );
+        if (folderGone) return c.json(folderGone);
 
         const result = await engine.sendMessage(sessionResult.sessionId, {
           text: parsed.data.text,

@@ -130,10 +130,12 @@ const DECISION_TO_VERDICT: Record<string, LoopCronVerdict> = {
   "send-failed": "send-failed",
 };
 
-/** last_status (config.json) → R4 verdict. Nine values; lifecycle ones map to unknown. */
+/** last_status (config.json) → R4 verdict. Ten values; lifecycle ones map to unknown. */
 const LAST_STATUS_TO_VERDICT: Record<string, LoopCronVerdict> = {
   armed: "unknown",
   paused: "skipped:paused",
+  // #6550 (S5): loop-cron's compaction guard pauses the loop (rp1-home#3093).
+  "compaction-storm": "skipped:paused",
   resumed: "unknown",
   stopped: "unknown",
   done: "done",

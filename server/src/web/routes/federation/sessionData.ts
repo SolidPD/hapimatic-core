@@ -27,6 +27,7 @@ import type { MessageOrigin } from "../../../sync/sentFrom";
 import { computeApprovalState } from "../../../services/approvalTokens";
 import { loadApprovalHygieneConfig } from "../../../config/approvalHygieneConfig";
 import { loadApprovalTokensConfig } from "../../../config/approvalTokensConfig";
+import { refuseWorkingFolderGoneSend } from "../workingFolderRefusal";
 
 export function createSessionDataRoutes(deps: FederationDeps): Hono<WebAppEnv> {
   const app = new Hono<WebAppEnv>();
@@ -362,6 +363,11 @@ export function createSessionDataRoutes(deps: FederationDeps): Hono<WebAppEnv> {
       // sessionId stay on top. A forward without a valid verdict reads `none`.
       const federationOrigin: MessageOrigin | undefined =
         receiveForwardedOrigin(body.origin, "send");
+
+      // #7083 (R3): this owning node reads the session's folder; a gone folder
+      // answers the 200 denial body, which the hub relays unchanged.
+      const folderGone = await refuseWorkingFolderGoneSend(engine, sessionId);
+      if (folderGone) return c.json(folderGone);
 
       const result = await engine.sendMessage(sessionId, {
         text: body.text,

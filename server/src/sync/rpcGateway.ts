@@ -13,6 +13,7 @@ import type { ApplySessionConfig } from "@hapi/protocol/schemas";
 import {
   CACHE_KEEPALIVE_RPC_METHOD,
   type CacheKeepaliveResponse,
+  type InterruptOrigin,
 } from "@hapi/protocol";
 import { cacheKeepaliveRpc } from "./cacheKeepaliveRpc";
 import type { GatewaySpawnOptions } from "./syncEngine";
@@ -200,10 +201,9 @@ export class RpcGateway {
     });
   }
 
-  async abortSession(sessionId: string): Promise<void> {
-    await this.sessionRpc(sessionId, "abort", {
-      reason: "User aborted",
-    });
+  async abortSession(id: string, origin?: InterruptOrigin): Promise<void> {
+    const params = { reason: "User aborted", origin: origin ?? "user" }; // #4193
+    await this.sessionRpc(id, "abort", params);
   }
 
   async switchSession(

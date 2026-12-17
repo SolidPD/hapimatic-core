@@ -10,6 +10,7 @@ import {
   setOptimisticBubbleStatus,
 } from "@/lib/messages";
 import { queryKeys } from "@/lib/query-keys";
+import { CHAT_SEND_MUTATION_KEY } from "@/lib/chatSendInFlight";
 
 /**
  * Issue #1325: server-backed queue hook.
@@ -90,6 +91,9 @@ export function useQueuedMessages(
   }, [queryClient, resolvedSessionId]);
 
   const enqueueMutation = useMutation({
+    // #7310 Task 11: the send path while a session responds; a worker swap's
+    // reload waits while it is pending.
+    mutationKey: CHAT_SEND_MUTATION_KEY,
     mutationFn: async (body: string) => {
       if (!api || !sessionId) throw new Error("Session unavailable");
       const trimmed = body.trim();

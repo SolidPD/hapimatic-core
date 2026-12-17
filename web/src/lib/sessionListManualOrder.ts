@@ -53,8 +53,8 @@ export function getStoredProjectOrder(): string[] {
 }
 
 /** Persist the project order (groupKey array). Swallows storage errors. */
-export function persistProjectOrder(groupKeys: string[]): void {
-  writeJson(PROJECT_ORDER_KEY, groupKeys);
+export function persistProjectOrder(groupKeys: string[]): boolean {
+  return writeJson(PROJECT_ORDER_KEY, groupKeys);
 }
 
 /** Read the persisted per-group root-session order map, or `{}` when absent/invalid. */
@@ -83,8 +83,8 @@ export function getStoredSessionOrder(): Record<string, string[]> {
 }
 
 /** Persist the per-group root-session order map. Swallows storage errors. */
-export function persistSessionOrder(order: Record<string, string[]>): void {
-  writeJson(SESSION_ORDER_KEY, order);
+export function persistSessionOrder(order: Record<string, string[]>): boolean {
+  return writeJson(SESSION_ORDER_KEY, order);
 }
 
 /**
@@ -108,6 +108,26 @@ export function orderByCustom<T>(
   }
   known.sort((a, b) => rank.get(getKey(a))! - rank.get(getKey(b))!);
   return [...known, ...unknown];
+}
+
+/**
+ * The order a group's root sessions are SHOWN in: the stored custom order
+ * while Manual governs, else the order given (the active sort's). A drag reads
+ * its positions from this, so the order saved at the drop is the one on screen.
+ *
+ * Leaving Manual keeps the stored order for a later return. A drag started
+ * under another sort used to read that stale order for its positions while the
+ * list showed the sort's order, so the drop saved an arrangement the operator
+ * never saw (#7260 review).
+ */
+export function shownRootOrder(
+  rootIds: string[],
+  stored: string[] | undefined,
+  manualActive: boolean
+): string[] {
+  return manualActive
+    ? orderByCustom(rootIds, stored ?? [], id => id)
+    : rootIds;
 }
 
 /**
@@ -144,10 +164,11 @@ function readStringArray(baseKey: string): string[] {
   return [];
 }
 
-function writeJson(baseKey: string, value: unknown): void {
+function writeJson(baseKey: string, value: unknown): boolean {
   try {
     localStorage.setItem(getStorageKey(baseKey), JSON.stringify(value));
+    return true;
   } catch {
-    /* ignore storage errors */
+    return false; // storage is full or off: never thrown, the caller says so
   }
 }

@@ -99,8 +99,9 @@ export class SessionRelaunch {
   /**
    * #3087: thin delegate to the SHARED gracefulTurnInterruptBeforeKill free
    * function (extracted from the byte-identical AccountRestart copy). Passes the
-   * "relaunch" log label; any failure is swallowed and the caller proceeds to the
-   * hard kill (Fallback Preservation Rule).
+   * "relaunch" interrupt origin (#4193: the abort RPC carries it, so the thread
+   * says a relaunch interrupted the turn); any failure is swallowed and the
+   * caller proceeds to the hard kill (Fallback Preservation Rule).
    */
   private async gracefulTurnInterruptBeforeKill(
     sessionId: string

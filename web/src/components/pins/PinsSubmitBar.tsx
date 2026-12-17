@@ -9,7 +9,10 @@ import {
   PinsSubmitDialog,
   type SubmitDialogSession,
 } from "@/components/pins/PinsSubmitDialog";
+import { WithPromptToggle } from "@/components/pins/WithPromptToggle";
 import { usePins } from "@/hooks/queries/usePins";
+import { usePinsAttached } from "@/hooks/usePinsPromptSend";
+import { clearPromptDraftIfEquals } from "@/hooks/usePromptDraft";
 import {
   ACTION_COLLAPSE_RANK,
   ACTION_ICON_ONLY_PADDING_PX,
@@ -23,6 +26,11 @@ import {
   stageRecommendations,
   useStagedPins,
 } from "@/lib/pins/staging";
+import {
+  attachToPrompt,
+  markPromptWordsDelivered,
+  useSubmitWithPrompt,
+} from "@/lib/pins/promptAttach";
 import { countSubmittable } from "@/lib/pins/submission";
 import { useStagingFailureToast } from "@/lib/pins/useStagingFailureToast";
 
@@ -33,6 +41,9 @@ const ICON_ONLY_STYLE = {
   paddingRight: `${ACTION_ICON_ONLY_PADDING_PX}px`,
 } as const;
 const USE_ALL = "Use all recommendations";
+/** Said when Submit puts the answers on the prompt field and opens the chat. */
+export const ADDED_TO_PROMPT =
+  "Added to your next message. Type what you have to say, then Send";
 
 /**
  * The bar's one line, in a component of its own so the row exists whenever the
@@ -58,16 +69,30 @@ function BarRow(props: { children: (iconOnly: boolean) => ReactNode }) {
  * open pin has a recommendation not yet chosen. E (#6451) owns the top toolbar.
  * #6539 (R13): when the bar is short of room, Use all recommendations gives way
  * to its check icon before the count ("1 ready") is cut.
+ *
+ * With "With prompt" on, Submit attaches the staged answers to the session's
+ * prompt field and opens the chat, where one Send delivers them with what the
+ * operator types (`@/lib/pins/promptAttach`); with it off, Submit opens the
+ * dialog and sends them as a message of their own, as before.
  */
 export function PinsSubmitBar(props: {
   api: ApiClient | null;
   session: SubmitDialogSession & { metadata?: { name?: string | null } | null };
+  /**
+   * Submit attached the answers to the prompt field ("With prompt" on): the
+   * page opens the chat, where the operator types and sends. The bar itself
+   * knows no routes.
+   */
+  onAttached?: () => void;
 }) {
   const { api, session } = props;
   const sessionId = session.id;
   const { data } = usePins(api, sessionId, true);
   const staged = useStagedPins(sessionId);
   const { showToast } = useToast();
+  const withPrompt = useSubmitWithPrompt();
+  // Read here so the attachment ends when nothing is left staged, on this tab too.
+  const attached = usePinsAttached(sessionId);
   const [open, setOpen] = useState(false);
   useStagingFailureToast();
 
@@ -130,6 +155,7 @@ export function PinsSubmitBar(props: {
                 {count === 1 ? "pin" : "pins"} with updates ready
               </span>
             </span>
+            <WithPromptToggle />
             <Button
               type="button"
               variant="accent"
@@ -138,12 +164,24 @@ export function PinsSubmitBar(props: {
               title={
                 count === 0
                   ? "Nothing staged to send"
-                  : inactive
-                    ? "The session is not running. Submit offers to resume it, or to send your answers to its Project Manager when one runs on this node"
-                    : "Review and send your answers to the session"
+                  : withPrompt
+                    ? attached
+                      ? "Your answers are on the prompt field. Open the chat to send them with your message"
+                      : "Add your answers to the prompt field and open the chat. They go with your next message"
+                    : inactive
+                      ? "The session is not running. Submit offers to resume it, or to send your answers to its Project Manager when one runs on this node"
+                      : "Review and send your answers to the session"
               }
               disabled={count === 0}
-              onClick={() => setOpen(true)}
+              onClick={() => {
+                if (!withPrompt) {
+                  setOpen(true);
+                  return;
+                }
+                attachToPrompt(sessionId);
+                showToast(ADDED_TO_PROMPT, { type: "info" });
+                props.onAttached?.();
+              }}
               className="shrink-0"
             >
               Submit
@@ -160,6 +198,12 @@ export function PinsSubmitBar(props: {
           }}
           open={open}
           onOpenChange={setOpen}
+          // An earlier Submit this dialog finishes can carry the prompt
+          // field's words: once delivered, the field and its draft drop them.
+          onMessageDelivered={text => {
+            markPromptWordsDelivered(session.id, text);
+            clearPromptDraftIfEquals(session.id, text, api);
+          }}
         />
       ) : null}
     </div>

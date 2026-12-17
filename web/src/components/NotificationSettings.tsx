@@ -175,10 +175,24 @@ const EVENT_KIND_ROWS: Record<
     label: "Sign-in Ending",
     description: "When an account's sign-in on a node is about to end",
   },
+  apiKeyCredit: {
+    label: "API Key Credit",
+    description:
+      "When an API key on one of your nodes is running low or is out of credit",
+  },
   trackingNotApplied: {
     label: "Tracking Not Applied",
     description:
       "When a new session starts untracked instead of with its tracking settings",
+  },
+  modelErrors: {
+    label: "Model Errors",
+    description:
+      "When Claude Code does not recognize a session's model, or starts on another one",
+  },
+  compactionStorms: {
+    label: "Compaction Storms",
+    description: "When a session compacts automatically again within minutes",
   },
 };
 

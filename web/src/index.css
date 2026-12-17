@@ -67,6 +67,64 @@
   }
 }
 
+/* === iOS 26+ top-edge blur ("scroll edge effect") ===
+ *
+ * Since iOS 26 an installed web app gets a progressive blur over the top of the
+ * screen, about 105pt deep: past the status bar, so it softened the title bar.
+ * A page has no switch for it. WebKit leaves the blur off only while it can
+ * paint a solid "colour extension" behind the status bar, and it does that when
+ * BOTH hold:
+ *
+ *   1. the status bar belongs to the system (the Home Screen icon was added
+ *      WITHOUT `apple-mobile-web-app-status-bar-style: black-translucent`;
+ *      index.html no longer asks for it on these versions), and
+ *   2. the top centre of the page, 4px down, hit-tests to a fixed or sticky box
+ *      that is at least 90% of the window wide, more than 10px tall, and has a
+ *      background colour and no backdrop-filter. `.ios-status-edge` is that box.
+ *
+ * The status-bar style is read when the icon is added, so an icon added before
+ * this change keeps drawing under the status bar and keeps the blur whatever
+ * the page does. For those, `--ios-top-blur-extra` moves everything anchored to
+ * the top of the screen down past the blurred band instead.
+ *
+ * Sources: WebKit `LocalFrameView::fixedContainerEdges` and
+ * `WKWebView _shouldHideTopScrollPocket`; WebKit bug 317153 comment 2 (Apple:
+ * black-translucent is deprecated); github.com/rexdotsh/ios-pwa-top-blur. */
+:root {
+  /* Extra top offset for an icon added with black-translucent on iOS 26+. */
+  --ios-top-blur-extra: 0px;
+  /* The top offset of everything anchored to the top of the screen. Use this,
+   * never a bare `env(safe-area-inset-top)`, so the offset above reaches it. */
+  --safe-top: calc(env(safe-area-inset-top, 0px) + var(--ios-top-blur-extra));
+}
+
+/* `ios-top-edge-blur` is set in index.html, before first paint, for an installed
+ * web app on iOS 26 or later. An icon added without black-translucent reports a
+ * top inset of 0 (the system keeps the status bar), so the product below is 0
+ * and nothing moves; an older icon reports the status bar's height, and gets
+ * the blurred band's remaining depth (about 43pt past the status bar). */
+html.ios-top-edge-blur {
+  --ios-top-blur-extra: calc(min(env(safe-area-inset-top, 0px), 1px) * 44);
+}
+
+/* The box WebKit takes the status bar's colour from. It declares the brand
+ * colour but paints nothing (`background-clip: text` on an empty box), so it
+ * can sit over the title bar without covering it; WebKit reads the computed
+ * colour of a box this tall, never its pixels. Window-wide by design: it is
+ * the status bar's band, not content. */
+.ios-status-edge {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: max(env(safe-area-inset-top, 0px), 12px);
+  z-index: 2147483647;
+  pointer-events: none;
+  background-color: var(--brand-primary);
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+
 /* === iOS PWA Layout & Rubber-Band Prevention === */
 /* Source: https://pqina.nl/blog/how-to-prevent-scrolling-the-page-on-ios-safari */
 

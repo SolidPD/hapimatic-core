@@ -45,6 +45,10 @@ export function buildSessionRecord(input: {
     blockedOnTuiPrompt: existing?.blockedOnTuiPrompt ?? null,
     // Issue #1647: ephemeral rate-limited state (same lifetime as `thinking`).
     rateLimited: existing?.rateLimited ?? null,
+    // Issue #7083: ephemeral folder-gone state (set by the working-folder sweep
+    // and the prompt check). Carried so a store write (rename, notes, drafts)
+    // does not wipe it until the next sweep.
+    workingFolderMissing: existing?.workingFolderMissing ?? null,
     // Issue #4383: ephemeral background-agents snapshot. K11 contract — carried as
     // ABSENT (undefined), NOT null: a rebuild (refreshSession emits the whole
     // record) must not CLEAR the hub's cached count, and the whole-record emit

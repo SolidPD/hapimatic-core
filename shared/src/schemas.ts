@@ -17,6 +17,8 @@ import {
   PERMISSION_MODES,
 } from "./modes";
 import { EFFORT_LEVELS } from "./effort";
+import { INTERRUPT_ORIGINS } from "./interruptOrigin";
+import { CodexReasoningEffortSchema } from "./codexModelCatalog";
 import { isSpawnModelArgValue } from "./spawnArgValues";
 import { ClaudeRemoteLauncherKindSchema } from "./launcherResolver";
 import { FileClaimSyncSnapshotSchema } from "./fileClaims";
@@ -46,6 +48,8 @@ export const ClaudePermissionModeSchema = z.enum(CLAUDE_PERMISSION_MODES);
 export const ModelModeSchema = z.enum(MODEL_MODES);
 /** Issue #2456: reasoning-effort level for a Claude session (`--effort`). */
 export const EffortLevelSchema = z.enum(EFFORT_LEVELS);
+/** Issue #4193: who interrupted a running turn (the `abort` RPC's `origin`). */
+export const InterruptOriginSchema = z.enum(INTERRUPT_ORIGINS);
 
 /**
  * Issue #3348: the bundled non-claude native model selection carried on the
@@ -90,6 +94,20 @@ export const ModelRoutingSchema = z.enum(MODEL_ROUTINGS);
 export type ModelRouting = z.infer<typeof ModelRoutingSchema>;
 
 /**
+ * Issue #3962: a Codex native model id. A free string (#7281 E13: the static
+ * catalog is dated, so an id outside it stays selectable), held to the #5348
+ * argument rule and the same 200-character cap as `rawModel`.
+ */
+export const NativeModelIdSchema = z
+  .string()
+  .min(1)
+  .max(200)
+  .refine(v => isSpawnModelArgValue(v), {
+    message:
+      "must start with a letter or a digit and hold no whitespace (#5348)",
+  });
+
+/**
  * Issue #3083: shared partial live-plane config for the four §4.2 routes
  * (permission-mode / model / effort / raw-model). The client route,
  * `SessionService.applySessionConfig`, and the `/federation/sessions/:id/apply-config`
@@ -113,11 +131,57 @@ export const ApplySessionConfigSchema = z
           "must start with a letter or a digit and hold no whitespace (#5348)",
       })
       .optional(),
+    // Issue #3962: a living Codex session's native (ChatGPT-sign-in) model and
+    // reasoning effort, applied from the next turn. The model is a free string
+    // (#7281 E13: the static catalog is dated, so an id outside it stays
+    // selectable) held to the #5348 argument rule; the effort is the Codex
+    // vocabulary. Separate keys: the Claude `effort` above is never reused.
+    nativeModel: NativeModelIdSchema.optional(),
+    nativeReasoningEffort: CodexReasoningEffortSchema.optional(),
   })
   .refine(v => Object.values(v).some(x => x !== undefined), {
     message: "At least one config field required",
   });
 export type ApplySessionConfig = z.infer<typeof ApplySessionConfigSchema>;
+
+/**
+ * Issue #3962: a live Codex native change's body (the hub's `/effort` and
+ * `/raw-model` routes take it for a session whose manifest is live on the
+ * codex-native catalog). At least one field.
+ */
+export const NativeSessionConfigBodySchema = z
+  .object({
+    nativeModel: NativeModelIdSchema.optional(),
+    nativeReasoningEffort: CodexReasoningEffortSchema.optional(),
+  })
+  .strict()
+  .refine(
+    v => v.nativeModel !== undefined || v.nativeReasoningEffort !== undefined,
+    { message: "nativeModel or nativeReasoningEffort required" }
+  );
+
+/**
+ * Issue #3962 (R13): what a Codex runner's `set-session-config` reply names as
+ * applied for the native fields. The hub answers a change as applied only when
+ * this names every native field it sent; a runner started before #3962 replies
+ * `{ applied: { permissionMode } }` alone. `nativeEffortRefit` names an effort
+ * the new model does not offer and the one it was fitted to (R14).
+ */
+export const NativeSessionConfigAppliedSchema = z
+  .object({
+    nativeModel: z.string().optional(),
+    nativeReasoningEffort: CodexReasoningEffortSchema.optional(),
+    nativeEffortRefit: z
+      .object({
+        from: CodexReasoningEffortSchema,
+        to: CodexReasoningEffortSchema.nullable(),
+      })
+      .optional(),
+  })
+  .passthrough();
+export type NativeSessionConfigApplied = z.infer<
+  typeof NativeSessionConfigAppliedSchema
+>;
 
 /**
  * Issue #2155: the session's ROLE, selected at spawn and FROZEN for the
@@ -533,13 +597,27 @@ export const MetadataSchema = z
      *  decides. `.catch` so a malformed stamp never fails the whole metadata. */
     mcpSet: McpSetSchema.optional().catch(undefined),
     /** Issue #3348: the non-claude native model SELECTED at spawn (a gemini model
-     *  id or a codex ChatGPT-token model id), recorded SERVER-SIDE from the spawn
-     *  body so the in-session UI can DISPLAY the active model for a flavor whose
-     *  CLI does not report `resolvedModel` to Hapimatic. DISPLAY-ONLY: a codex
-     *  model change recreates the session (ruling D2(a)), so this is never mutated
-     *  in place. Absent for claude (uses `modelMode`/`rawModel`) / OpenRouter /
+     *  id or a codex ChatGPT-sign-in model id). Stamped CLI-side: a codex child
+     *  from its own `--hapi-native-model` argument (#7281), every other flavor
+     *  from the daemon's `HAPI_NATIVE_MODEL` env. A codex child that starts with a
+     *  selection rewrites it, so a respawn with another selection replaces it.
+     *  A selection, never a reported value (`resolvedModel` holds what the agent
+     *  reports). Absent for claude (uses `modelMode`/`rawModel`) / OpenRouter /
      *  opencode. */
     nativeModel: z.string().optional(),
+    /** Issue #7281: the Codex reasoning effort SELECTED at spawn (the Codex
+     *  vocabulary, `ultra` included). Stamped CLI-side from the child's own
+     *  `--hapi-reasoning-effort` argument; a respawn re-sends it. A selection,
+     *  never a reported value. Absent when no effort was chosen. */
+    nativeReasoningEffort: z.string().optional(),
+    /** Issue #3962 (round 2): the OpenRouter (gateway) model a codex runner was
+     *  started on, stamped CLI-side from its own `--hapi-model` argument and
+     *  removed by a runner started without one. `authBinding` cannot say it: a
+     *  codex spawn bound to an OpenAI account is stamped that account's binding
+     *  ahead of the OpenRouter arm (#3808). While set, the hub refuses a native
+     *  model or effort change (`nativeConfigProblem`), which such a runner would
+     *  not carry. */
+    gatewayModel: z.string().optional(),
     /** Issue #3351 (epic #3345 Sub-Issue F): WHICH auth identity this session is
      *  bound to at spawn — subscription-account vs api-key vs gateway-key vs
      *  inherited, plus a label-only display identity (NEVER a secret — R4).
@@ -848,6 +926,18 @@ export const SessionSchema = z
         resetAt: z.number().nullable(),
         since: z.number(),
       })
+      .nullable()
+      .optional(),
+    /**
+     * Issue #7083: the session's working folder (`metadata.path`, the folder
+     * Claude is spawned in) read as missing by the OWNING node's server, for its
+     * own host's sessions only. `null` = present or never read; `{ path, since }`
+     * = missing, `since` being when this server process first saw it missing.
+     * Ephemeral (no DB persistence), same as `rateLimited`; `.optional()` so
+     * mixed-version federation peers do not fail validation.
+     */
+    workingFolderMissing: z
+      .object({ path: z.string(), since: z.number() })
       .nullable()
       .optional(),
     /**

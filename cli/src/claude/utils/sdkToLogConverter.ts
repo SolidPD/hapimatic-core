@@ -16,6 +16,8 @@ import type {
 import type { RawJSONLines } from "@/claude/types";
 import type { ClaudePermissionMode } from "@hapi/protocol/types";
 import { CLI_VERSION } from "@/version";
+import type { InterruptOrigin } from "@hapi/protocol";
+import { formatInterruptedToolNotice } from "./abortNotice";
 
 /**
  * Extended log message type that includes extra fields added during SDK→log conversion.
@@ -367,17 +369,20 @@ export class SDKToLogConverter {
 
   /**
    * Generate an interrupted tool result message
-   * Used when a tool call is interrupted by the user
+   * Used when a tool call is interrupted by the user, or since #4193 by the hub
    * @param toolUseId - The ID of the tool that was interrupted
    * @param parentToolUseId - Optional parent tool ID if this is a sidechain tool
+   * @param origin - Who interrupted it (#4193); `user` keeps Claude Code's own
+   *   wording, a hub origin names Hapimatic and why
    */
   generateInterruptedToolResult(
     toolUseId: string,
-    parentToolUseId?: string | null
+    parentToolUseId?: string | null,
+    origin: InterruptOrigin = "user"
   ): RawJSONLines {
     const uuid = randomUUID();
     const timestamp = new Date().toISOString();
-    const errorMessage = "[Request interrupted by user for tool use]";
+    const errorMessage = formatInterruptedToolNotice(origin);
 
     // Determine if this is a sidechain and get parent UUID
     let isSidechain = false;

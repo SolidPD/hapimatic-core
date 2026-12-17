@@ -7,6 +7,7 @@ import type {
   GitBranchListing,
 } from "@hapi/protocol/gitBranches";
 import { errorReporter } from "@/lib/error-reporter";
+import { pinsTabId } from "@/lib/pins/pinsTab";
 import {
   isNodeUnavailableCode,
   NetworkError,
@@ -42,6 +43,7 @@ import type {
   OnboardingState,
   OnboardingStatePatch,
   BackupPromptPreference,
+  NativeSessionConfigApplied,
 } from "@hapi/protocol/schemas";
 import {
   feedbackInboxFiltersToQuery,
@@ -63,6 +65,7 @@ import type {
   Pin,
   PinDashboardsResponse,
   PinDeadlineRequest,
+  PinUnsentWordsRequest,
   PinGetResponse,
   PinListResponse,
   PinMutationResponse,
@@ -122,6 +125,7 @@ import {
   serializeNotes,
   type ParsedContextUsageDetail,
 } from "@hapi/protocol";
+import { PINS_TAB_HEADER } from "@hapi/protocol";
 import {
   BillingCategoryHistorySchema,
   BillingCategoryListSchema,
@@ -494,18 +498,49 @@ export type PinByIdResponse = {
   };
 };
 
+/** Issue #3962: what the modal shows for a `runner_too_old` refusal. */
+export const CODEX_RUNNER_TOO_OLD_HINT =
+  "Reconnect this session once to change its model here: it started before a Codex model could change in place.";
+
 export class ApiError extends Error {
   status: number;
   code?: string;
   body?: string;
+  /**
+   * #6994 PR-C round 13 (E1): the answer's `Retry-After`, in ms, when it sent
+   * one (a rate limiter's 429 does). Set only then, so an error built without
+   * it compares equal to one built before the field existed.
+   */
+  retryAfterMs?: number;
 
-  constructor(message: string, status: number, code?: string, body?: string) {
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    body?: string,
+    retryAfterMs?: number
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.body = body;
+    if (retryAfterMs !== undefined) this.retryAfterMs = retryAfterMs;
   }
+}
+
+/**
+ * A `Retry-After` value in ms: delay-seconds, or an HTTP date from `now`.
+ * Undefined when absent, unreadable, or not in the future.
+ */
+export function parseRetryAfterMs(
+  value: string | null | undefined,
+  now: number = Date.now()
+): number | undefined {
+  const text = value?.trim();
+  if (!text) return undefined;
+  const ms = /^\d+$/.test(text) ? Number(text) * 1000 : Date.parse(text) - now;
+  return Number.isFinite(ms) && ms > 0 ? ms : undefined;
 }
 
 /**
@@ -834,6 +869,25 @@ export type SessionTrackingHistory = {
   events: SessionTrackingHistoryEvent[];
 };
 
+/**
+ * #7310 Task 6 (FX-17): the largest encoded body sent with `keepalive`. A
+ * browser refuses keepalive bodies past 64 KiB in flight per page, a budget
+ * shared with the Pins marks sent at the same page hide (#6994), so a larger
+ * body is sent without `keepalive` even when asked. Known limit: a 401 on a
+ * keepalive PUT sent at unload cannot run its sign-in refresh retry.
+ */
+export const KEEPALIVE_MAX_BODY_BYTES = 32 * 1024;
+
+function keepaliveInit(
+  body: string,
+  keepalive: boolean | undefined
+): { keepalive?: true } {
+  if (!keepalive) return {};
+  return new TextEncoder().encode(body).length <= KEEPALIVE_MAX_BODY_BYTES
+    ? { keepalive: true }
+    : {};
+}
+
 export class ApiClient {
   private token: string;
   private readonly baseUrl: string | null;
@@ -994,11 +1048,20 @@ export class ApiClient {
       // read .status/.code/.body, while the .message text stays byte-for-byte
       // identical — `toggleMcpServer`/`setMcpDesired`/`AccountSelectorModal`
       // regex-parse the body out of .message and MUST keep working (R3).
+      // #6994 PR-C round 13: the retry hint, read defensively (a test's stub
+      // answer may carry no headers).
+      let retryAfter: string | null = null;
+      try {
+        retryAfter = res.headers.get("retry-after");
+      } catch {
+        // no headers to read
+      }
       throw new ApiError(
         `HTTP ${res.status} ${res.statusText}: ${body}`,
         res.status,
         parseErrorCode(body),
-        body || undefined
+        body || undefined,
+        parseRetryAfterMs(retryAfter)
       );
     }
 
@@ -1570,6 +1633,44 @@ export class ApiClient {
       `/api/sessions/${encodeURIComponent(sessionId)}/effort`,
       { method: "POST", body: JSON.stringify({ effort }) }
     );
+  }
+
+  /**
+   * Issue #3962: change a living Codex session's native model and reasoning
+   * effort in place (the hub's `/effort` route takes the Codex body for a
+   * session whose manifest is live on the codex-native catalog). The change
+   * applies from the next turn. A runner started before #3962 answers
+   * `runner_too_old`, shown as the reconnect hint. Resolves to the applied
+   * set the hub passes on (parsed there), with any effort re-fit (L1, R14).
+   */
+  async setCodexNativeSelection(
+    sessionId: string,
+    selection: { nativeModel?: string; nativeReasoningEffort?: string }
+  ): Promise<NativeSessionConfigApplied | undefined> {
+    console.debug(
+      `[client #3962] setCodexNativeSelection session=${sessionId} model=${selection.nativeModel ?? "-"} effort=${selection.nativeReasoningEffort ?? "-"}`
+    );
+    try {
+      const reply = await this.request<{ applied?: unknown }>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/effort`,
+        { method: "POST", body: JSON.stringify(selection) }
+      );
+      const applied = reply?.applied;
+      return applied && typeof applied === "object"
+        ? (applied as NativeSessionConfigApplied)
+        : undefined;
+    } catch (e) {
+      if (e instanceof ApiError && e.code === "runner_too_old") {
+        const hint = CODEX_RUNNER_TOO_OLD_HINT;
+        throw new ApiError(
+          hint,
+          e.status,
+          e.code,
+          JSON.stringify({ error: hint, code: e.code })
+        );
+      }
+      throw e;
+    }
   }
 
   /** Issue #2456: pin a specific raw Claude model id in-session ("More models"). */
@@ -2595,7 +2696,8 @@ export class ApiClient {
 
   async updateSessionNotes(
     sessionId: string,
-    notes: NotesContent | string | null
+    notes: NotesContent | string | null,
+    opts: { keepalive?: boolean } = {}
   ): Promise<void> {
     // Issue #1075: a NotesContent object is serialized to the JSON envelope wire
     // string; a legacy plain string / null passes through unchanged (preserves
@@ -2604,9 +2706,12 @@ export class ApiClient {
       notes !== null && typeof notes === "object"
         ? serializeNotes(notes)
         : notes;
+    const body = JSON.stringify({ notes: serialized });
     await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/notes`, {
       method: "PUT",
-      body: JSON.stringify({ notes: serialized }),
+      body,
+      // #7310 Task 6: the save sent at page hide outlives the page (R6).
+      ...keepaliveInit(body, opts.keepalive),
     });
   }
 
@@ -2752,6 +2857,32 @@ export class ApiClient {
   }
 
   /**
+   * #6994 (PR-C, Task 18, R16): this tab's count-only mark of unsent words on a
+   * pin, never the words. `keepalive` lets the mark sent at page hide outlive
+   * the page (N3). A 501 `pin_words_mark_unsupported` is a node without marks.
+   */
+  async setSessionPinUnsentWords(
+    sessionId: string,
+    key: string,
+    body: PinUnsentWordsRequest,
+    opts: { keepalive?: boolean } = {}
+  ): Promise<PinMutationResponse> {
+    return await this.request<PinMutationResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/pins/${encodeURIComponent(key)}/unsent-words`,
+      {
+        method: "PUT",
+        body: JSON.stringify(body),
+        ...(opts.keepalive ? { keepalive: true } : {}),
+      },
+      0,
+      undefined,
+      ApiClient.DEFAULT_TIMEOUT_MS,
+      // A closed pin, a gone pin, or a node without marks: the guard stops, quietly.
+      { expectedStatuses: [404, 409, 501] }
+    );
+  }
+
+  /**
    * #6450: send the operator's staged answers to a session as one user message
    * and record them on its pins. The caller validates the response. Its refusals
    * are expected outcomes the Submit dialog explains (400 nothing to send, 409
@@ -2764,7 +2895,13 @@ export class ApiClient {
   ): Promise<PinSubmissionResponse> {
     return await this.request<PinSubmissionResponse>(
       `/api/sessions/${encodeURIComponent(sessionId)}/pin-answers`,
-      { method: "POST", body: JSON.stringify(request) },
+      {
+        method: "POST",
+        body: JSON.stringify(request),
+        // #6994 (PR-C, R16): the sending tab on every send, a frozen
+        // replay's included; a header, because the request schema is strict.
+        headers: { [PINS_TAB_HEADER]: pinsTabId() },
+      },
       0,
       undefined,
       ApiClient.DEFAULT_TIMEOUT_MS,
@@ -2865,13 +3002,17 @@ export class ApiClient {
 
   async updateSessionPromptDraft(
     sessionId: string,
-    promptDraft: string | null
+    promptDraft: string | null,
+    opts: { keepalive?: boolean } = {}
   ): Promise<void> {
+    const body = JSON.stringify({ promptDraft });
     await this.request(
       `/api/sessions/${encodeURIComponent(sessionId)}/prompt-draft`,
       {
         method: "PUT",
-        body: JSON.stringify({ promptDraft }),
+        body,
+        // #7310 Task 6: the save sent at page hide outlives the page (R6).
+        ...keepaliveInit(body, opts.keepalive),
       }
     );
   }

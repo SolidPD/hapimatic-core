@@ -26,6 +26,7 @@ import type {
   SpawnSessionResult,
 } from "../modules/common/rpcTypes";
 import { applyVersionedAck } from "./versionedUpdate";
+import { withAccountConfigsLayout } from "@/accounts/refreshHold";
 import {
   stopTmuxSession,
   renameTmuxWindow,
@@ -235,6 +236,25 @@ function hasClaudeConversation(cwd: string, claudeSessionId: string): boolean {
   );
 }
 
+/**
+ * Issue #7251 (XR-7251-A3): the facts a daemon reports about itself, taken
+ * from its own state: each kept only when it is a boolean, so a machine built
+ * without a role adds no `machineRotator` key.
+ */
+function ownDaemonFacts(
+  state: DaemonState | null
+): Pick<DaemonState, "machineRotator" | "accountConfigsShared"> {
+  const facts: Pick<DaemonState, "machineRotator" | "accountConfigsShared"> =
+    {};
+  if (typeof state?.machineRotator === "boolean") {
+    facts.machineRotator = state.machineRotator;
+  }
+  if (typeof state?.accountConfigsShared === "boolean") {
+    facts.accountConfigsShared = state.accountConfigsShared;
+  }
+  return facts;
+}
+
 export class ApiMachineClient {
   private socket!: Socket<ServerToDaemonEvents, DaemonToServerEvents>;
   private keepAliveInterval: NodeJS.Timeout | null = null;
@@ -243,11 +263,31 @@ export class ApiMachineClient {
   private consecutiveDisconnectedChecks = 0;
   private consecutiveUnackedHeartbeats = 0;
   private rpcHandlerManager: RpcHandlerManager;
+  /**
+   * Issue #7251 (XR-7251-A3): this daemon's own reported facts, kept from the
+   * machine it was built with. The connect-time update spreads the cached
+   * daemon state, which a version-mismatch ack or an `update` broadcast can
+   * replace with the hub's stored copy (an earlier daemon run's layout or
+   * role); the update lays these back on top, so the hub never stores a stale
+   * layout or role for this daemon.
+   */
+  private readonly ownDaemonFacts: Pick<
+    DaemonState,
+    "machineRotator" | "accountConfigsShared"
+  >;
 
   constructor(
     private readonly token: string,
     private readonly machine: Machine
   ) {
+    // Issue #7251 (R4, ruling T3-7251): stamp this daemon's account-configs
+    // layout once, here rather than beside withRotatorRole in daemon/run.ts
+    // (that file sits at the max-lines limit). The daemon's env decides the
+    // folder its sessions read, so the hub writes a sign-in where this says.
+    this.machine.daemonState = withAccountConfigsLayout(this.machine, {
+      shared: configuration.accountConfigsShared,
+    }).daemonState;
+    this.ownDaemonFacts = ownDaemonFacts(this.machine.daemonState);
     this.rpcHandlerManager = new RpcHandlerManager({
       scopePrefix: this.machine.id,
       logger: (msg, data) => logger.debug(msg, data),
@@ -1066,6 +1106,9 @@ export class ApiMachineClient {
         pid: process.pid,
         httpPort: this.machine.daemonState?.httpPort,
         startedAt: Date.now(),
+        // Issue #7251 (XR-7251-A3): the daemon's own layout and role, never a
+        // stored copy's, on the first send and on every retry.
+        ...this.ownDaemonFacts,
       })).catch(error => {
         logger.debug(
           "[API MACHINE] Failed to update daemon state on connect",

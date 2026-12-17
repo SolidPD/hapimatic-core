@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { McpStatusUpdateSchema, MetadataSchema } from "@hapi/protocol/schemas";
 import { registerCliMcpCostsRoute } from "./cliMcpCosts";
+import { registerCliHarnessSignalsRoute } from "./cliHarnessSignals";
 import {
   sessionNameSchema,
   defineCapability,
@@ -886,6 +887,7 @@ export function createCliRoutes(
 
   // Issue #6171: MCP cost reports for the New Session picker.
   registerCliMcpCostsRoute(app, store);
+  registerCliHarnessSignalsRoute(app, getSyncEngine); // #6550
   registerCliRunnerIdentityRoute(app, getSyncEngine, store); // #6647
 
   if (store) {

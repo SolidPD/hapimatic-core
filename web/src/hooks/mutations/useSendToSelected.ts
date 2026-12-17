@@ -51,11 +51,16 @@ async function sendOne(
     // another node this result is the only sign of the denial.
     const result = await api.sendMessage(id, text);
     if (result.ok) return { id, ok: true };
+    // #7083: show the server-resolved sentence (for a folder-gone session it
+    // names the folder); the raw reason code is the fallback for an older peer.
     return {
       id,
       ok: false,
       code: "denied",
-      error: result.denied?.reason ?? "Refused by a message hook",
+      error:
+        result.denied?.outcome?.title ??
+        result.denied?.reason ??
+        "Refused by a message hook",
     };
   } catch (err) {
     // 409: the session went inactive between the list read and the send.

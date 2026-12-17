@@ -32,6 +32,9 @@ export const NOTIFICATION_KINDS = [
   "model-reverted",
   "sign-in-ending",
   "tracking-not-applied",
+  "model-error",
+  "compaction-storm",
+  "api-key-credit",
 ] as const;
 
 export type NotificationKind = (typeof NOTIFICATION_KINDS)[number];
@@ -104,6 +107,23 @@ export const NOTIFICATION_KIND_DEFAULTS: Record<
   // the target did not apply. One row per occurrence, never pushed; the web
   // keeps its settings row and its pop-up out of sight while the gate is off.
   "tracking-not-applied": { severity: "warn", dedupe: "none", pushType: null },
+  // #6550: Claude Code does not recognize the session's model, or started on
+  // another model than the one asked for. The server dedupes per session and
+  // model, so the kind never coalesces; a bell row, never a push.
+  "model-error": { severity: "error", dedupe: "none", pushType: null },
+  // #6550: one row per compaction-storm episode. Its push stays on type
+  // `error`, gated by the existing "errors" toggle (pushDisplayGate.ts).
+  "compaction-storm": {
+    severity: "warn",
+    dedupe: "session",
+    pushType: "error",
+  },
+  // #6978 (R7): an API key's credit estimate fell under 30 % or 10 % of its
+  // period's start balance, or the provider refused it as out of credit. One
+  // row per level and window, never coalesced; written by the key's home
+  // node, whose producer sends its own push, gated by the `apiKeyCredit`
+  // toggle (pushDisplayGate.ts), as `sign-in-ending` does.
+  "api-key-credit": { severity: "warn", dedupe: "none", pushType: null },
 };
 
 /** A repeat within this window of an open row's `last_at` coalesces into it. */

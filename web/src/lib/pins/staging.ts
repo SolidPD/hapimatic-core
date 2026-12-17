@@ -1,6 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import type { Pin, PinSubmissionRequest } from "@hapi/protocol";
+import {
+  isStagedPin,
+  liveRemovals,
+  mergeEdits,
+  newVersionId,
+  parseStoredRecord,
+  provenBase,
+  removedVersion,
+  sameVersion,
+  stillSent,
+  versionHash,
+  type Removal,
+  type StoredRecord,
+  type Sync,
+} from "./stagingMerge";
+// The operator's-words tests, moved unchanged to stay under #2077's line cap.
+import {
+  hasChosenWriteIn,
+  hasOwnWords,
+  unsentWords,
+  type UnsentSource,
+} from "./stagingWords";
+export { hasChosenWriteIn, hasOwnWords, unsentWords } from "./stagingWords";
+export type { UnsentSource, UnsentWords } from "./stagingWords";
 
 /**
  * The operator's staged pin answers (#6450), per session, on this device.
@@ -74,6 +98,10 @@ export type StagedPin = {
    */
   questionDraft?: string;
   updatedAt: number;
+  /** Round 18 (RULE K): this version's random id (`newVersionId`); identity, never an order. */
+  vid?: string;
+  /** Round 18 (RULE K): on a pending Submit's stamp-only record, the hash sent. */
+  sentHash?: string;
 };
 
 export type StagedPins = Readonly<Record<string, Readonly<StagedPin>>>;
@@ -137,83 +165,6 @@ export function isReservedKey(key: string): boolean {
   return RESERVED_KEY_PREFIXES.some(prefix => key.startsWith(prefix));
 }
 
-/**
- * #6803: a chosen write-in with words, the only write-in a Submit sends. The
- * one test for it, so the pin's row, its moot notice and the Submit agree.
- */
-export function hasChosenWriteIn(
-  entry: Pick<StagedPin, "writeIn" | "writeInChosen"> | undefined
-): boolean {
-  return entry?.writeInChosen === true && Boolean(entry.writeIn?.trim());
-}
-
-/**
- * #6969 (R-2): the operator's own words on a staged pin: a note, write-in words
- * (chosen or a draft), a question, or a question draft. The one test every path
- * that keeps, shows, or forgets a pin's words uses, so none of them loses a
- * draft the others keep.
- */
-export function hasOwnWords(
-  entry:
-    | Pick<StagedPin, "note" | "writeIn" | "questions" | "questionDraft">
-    | undefined
-): boolean {
-  return (
-    Boolean(entry?.note?.trim()) ||
-    Boolean(entry?.writeIn?.trim()) ||
-    (entry?.questions?.length ?? 0) > 0 ||
-    Boolean(entry?.questionDraft?.trim())
-  );
-}
-
-/** #6994: where unsent words were typed: the "Something else" row, or the Ask box. */
-export type UnsentSource = "own-answer" | "question";
-
-/** #6994: a pin's unsent words, each draft whole. */
-export type UnsentWords = {
-  /** The drafts joined by a blank line, the write-in first: what Copy copies. */
-  text: string;
-  /** Their length, the separator left out. */
-  chars: number;
-  from: UnsentSource[];
-  writeIn?: string;
-  questionDraft?: string;
-};
-
-/**
- * #6994 (R1, R7, R8): the words typed on a pin that no Submit sends: write-in
- * words not chosen as the answer, and a question typed but not added. Null when
- * there are none. The one test the Submit hold, the card, the completed pin and
- * Clear use, beside {@link hasOwnWords}, so they agree on what is unsent.
- */
-export function unsentWords(
-  entry:
-    | Pick<StagedPin, "writeIn" | "writeInChosen" | "questionDraft">
-    | undefined
-): UnsentWords | null {
-  const writeIn =
-    entry?.writeInChosen !== true && entry?.writeIn?.trim()
-      ? entry.writeIn
-      : undefined;
-  const questionDraft = entry?.questionDraft?.trim()
-    ? entry.questionDraft
-    : undefined;
-  if (writeIn === undefined && questionDraft === undefined) return null;
-  const parts = [writeIn, questionDraft].filter(
-    (text): text is string => text !== undefined
-  );
-  return {
-    text: parts.join("\n\n"),
-    chars: parts.reduce((n, text) => n + text.length, 0),
-    from: [
-      ...(writeIn !== undefined ? (["own-answer"] as const) : []),
-      ...(questionDraft !== undefined ? (["question"] as const) : []),
-    ],
-    ...(writeIn !== undefined ? { writeIn } : {}),
-    ...(questionDraft !== undefined ? { questionDraft } : {}),
-  };
-}
-
 /** True when a staged pin has something a Submit would send. */
 export function hasUpdates(entry: StagedPin | undefined): boolean {
   if (!entry) return false;
@@ -235,6 +186,19 @@ const sessions = new Map<string, StagedPins>();
 const sessionListeners = new Map<string, Set<() => void>>();
 const keyListeners = new Map<string, Set<() => void>>();
 const dirty = new Set<string>();
+/**
+ * #7310 (F1): sessions whose last write the store refused, until a later flush
+ * saves them. Read only by {@link stagingOnlyInMemory}.
+ */
+const refused = new Set<string>();
+/** #6994 (Task 16, RM2; round 18, RULE K): this tab's removals, by session and pin ({@link Removal}). */
+const removedAt = new Map<string, Map<string, Removal[]>>();
+/**
+ * #6994 (PR-C, R6b, R19; round 18, the lineage rule): per session, what this tab last
+ * read from storage or wrote there, with its lineage: the merge base, and
+ * proof only while the store holds that lineage (`provenBase`).
+ */
+const synced = new Map<string, Sync>();
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let lifecycleInstalled = false;
 let pruned = false;
@@ -286,47 +250,81 @@ export function pinsClientId(): string {
   return (pinsClient = id);
 }
 
-function isStagedPin(value: unknown): value is StagedPin {
-  if (!value || typeof value !== "object") return false;
-  const v = value as Record<string, unknown>;
-  const strings = (x: unknown) =>
-    x === undefined ||
-    (Array.isArray(x) && x.every(s => typeof s === "string"));
-  return (
-    typeof v.rev === "number" &&
-    typeof v.kind === "string" &&
-    (v.via === "pins" || v.via === "chat") &&
-    typeof v.updatedAt === "number" &&
-    (v.choice === undefined || typeof v.choice === "string") &&
-    (v.label === undefined || typeof v.label === "string") &&
-    (v.note === undefined || typeof v.note === "string") &&
-    (v.ticksSent === undefined || typeof v.ticksSent === "number") &&
-    (v.saved === undefined || v.saved === true) &&
-    (v.dismiss === undefined || v.dismiss === true) &&
-    (v.pickAt === undefined || typeof v.pickAt === "number") &&
-    (v.writeIn === undefined || typeof v.writeIn === "string") &&
-    (v.writeInChosen === undefined || v.writeInChosen === true) &&
-    (v.questionDraft === undefined || typeof v.questionDraft === "string") &&
-    strings(v.questions) &&
-    strings(v.ticks)
-  );
+/** A session's stored record (`parseStoredRecord`). */
+function readStoredRecord(sessionId: string): StoredRecord {
+  const raw = storage()?.getItem(STAGING_KEY_PREFIX + sessionId);
+  return parseStoredRecord(raw, isStagedPin, EMPTY);
 }
 
-/** A session's stored entries; anything unreadable reads as nothing staged. */
-function readStored(sessionId: string): StagedPins {
-  const raw = storage()?.getItem(STAGING_KEY_PREFIX + sessionId);
-  if (!raw) return EMPTY;
-  try {
-    const parsed = JSON.parse(raw) as { pins?: unknown };
-    if (!parsed.pins || typeof parsed.pins !== "object") return EMPTY;
-    const out: Record<string, StagedPin> = {};
-    for (const [key, entry] of Object.entries(parsed.pins)) {
-      if (isStagedPin(entry)) out[key] = Object.freeze({ ...entry });
+/**
+ * #6994 (Task 16, RM2): this tab's map merged per pin with another tab's stored
+ * one, by the order known without stamps (round 18, RULE K): a copy this tab
+ * has not changed since it last synced (`base`) yields to the stored one, a
+ * stored copy unchanged since then yields to this tab's, and both changed is
+ * R6b's merge. A removal drops a copy only when it IS the removed version: this
+ * tab's when the other tab removed it and this tab has not changed it since,
+ * the stored one when this tab removed it, or saw it and then removed the pin.
+ * Any other copy is kept. Returns `mine` itself when nothing changes, so
+ * nothing re-renders.
+ */
+function mergeStored(
+  sessionId: string,
+  mine: StagedPins,
+  stored: StoredRecord
+): StagedPins {
+  const removedHere = removedAt.get(sessionId);
+  const seen =
+    provenBase(synced.get(sessionId), stored.lineage, stored.stamped) ?? EMPTY;
+  const out: Record<string, Readonly<StagedPin>> = {};
+  let same = true;
+  for (const key of new Set([
+    ...Object.keys(mine),
+    ...Object.keys(stored.pins),
+  ])) {
+    const here = mine[key];
+    const there = stored.pins[key];
+    const base = seen[key];
+    const hereSynced = sameVersion(here, base);
+    let kept: Readonly<StagedPin> | undefined;
+    if (here && there && !sameVersion(here, there)) {
+      // #6994 (R6b): both changed since this tab last synced, so neither saw
+      // the other's edit; the newer stamp alone would drop this tab's words.
+      kept = hereSynced
+        ? there
+        : sameVersion(there, base)
+          ? here
+          : mergeEdits(here, there, base);
+    } else if (here) {
+      kept =
+        hereSynced && removedVersion(stored.removed[key], here)
+          ? undefined
+          : here;
+    } else {
+      const removedHereNow = removedHere?.get(key);
+      kept =
+        there &&
+        !(
+          removedHereNow?.length &&
+          (removedVersion(removedHereNow, there) || sameVersion(there, base))
+        )
+          ? there
+          : undefined;
     }
-    return Object.keys(out).length > 0 ? Object.freeze(out) : EMPTY;
-  } catch {
-    return EMPTY;
+    if (kept !== here) same = false;
+    if (kept) out[key] = kept;
   }
+  if (same) return mine;
+  return Object.keys(out).length > 0 ? Object.freeze(out) : EMPTY;
+}
+
+/** Put a merged map in place, telling the keys whose entry changed. */
+function adopt(sessionId: string, before: StagedPins, after: StagedPins): void {
+  if (after === before) return;
+  sessions.set(sessionId, after);
+  const changed = [
+    ...new Set([...Object.keys(before), ...Object.keys(after)]),
+  ].filter(key => before[key] !== after[key]);
+  notify(sessionId, changed);
 }
 
 /**
@@ -383,8 +381,14 @@ function load(sessionId: string): StagedPins {
   if (loaded === undefined) {
     schedulePrune();
     installLifecycle();
-    loaded = readStored(sessionId);
+    const record = readStoredRecord(sessionId);
+    loaded = record.pins;
     sessions.set(sessionId, loaded);
+    synced.set(sessionId, {
+      pins: loaded,
+      lineage: record.lineage,
+      stamped: record.stamped,
+    });
   }
   return loaded;
 }
@@ -426,6 +430,53 @@ function setFailed(): void {
   for (const listener of failureListeners) listener();
 }
 
+/**
+ * #7310 (F1): some session's staged answers or typed words exist only in this
+ * page's memory: the store refused its last write, it is still unsaved, and an
+ * entry holds something a Submit sends or the operator's own words. A reload
+ * now would drop them, so the update's reload waits (sw-update.ts). Read only.
+ */
+export function stagingOnlyInMemory(): boolean {
+  for (const sessionId of refused) {
+    if (!dirty.has(sessionId)) continue;
+    const pins = sessions.get(sessionId) ?? EMPTY;
+    for (const entry of Object.values(pins)) {
+      if (hasUpdates(entry) || hasOwnWords(entry)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * #6994 (PR-C, round 23, B): this pin's entry in this tab is not yet the one
+ * this address's storage holds (its session is unsaved, and the pin changed
+ * since this tab last read or wrote it), so another tab of this browser
+ * cannot have taken it in.
+ */
+export function stagingUnsaved(sessionId: string, key: string): boolean {
+  if (!dirty.has(sessionId)) return false;
+  return !sameVersion(
+    sessions.get(sessionId)?.[key],
+    synced.get(sessionId)?.pins[key]
+  );
+}
+
+const savedListeners = new Set<(sessionId: string) => void>();
+
+/**
+ * #6994 (PR-C, round 23, B): told of each session a flush wrote, after the
+ * write, so the words guard sends its marks again once the words reached
+ * storage.
+ */
+export function subscribeStagingSaved(
+  listener: (sessionId: string) => void
+): () => void {
+  savedListeners.add(listener);
+  return () => {
+    savedListeners.delete(listener);
+  };
+}
+
 /** Write every changed session now; called by the debounce and on page hide. */
 export function flushStaging(): void {
   if (persistTimer) {
@@ -433,18 +484,52 @@ export function flushStaging(): void {
     persistTimer = null;
   }
   const store = storage();
-  for (const sessionId of dirty) {
-    const pins = sessions.get(sessionId) ?? EMPTY;
+  // A copy: a merge below can notify a listener that stages again, which marks
+  // its session for the next flush rather than this one.
+  const ids = [...dirty];
+  dirty.clear();
+  const saved: string[] = [];
+  for (const sessionId of ids) {
+    let pins = sessions.get(sessionId) ?? EMPTY;
+    let read: StoredRecord | undefined;
     try {
       if (!store) throw new Error("no storage");
-      if (Object.keys(pins).length === 0) {
+      // #6994 (Task 16, RM2): another tab may have written this session since
+      // this tab read it, so merge per pin rather than overwrite its words.
+      const stored = (read = readStoredRecord(sessionId));
+      const merged = mergeStored(sessionId, pins, stored);
+      adopt(sessionId, pins, merged);
+      pins = merged;
+      const now = Date.now();
+      const removed = liveRemovals(
+        removedAt.get(sessionId),
+        stored.removed,
+        pins,
+        now
+      );
+      const hasRemoved = Object.keys(removed).length > 0;
+      // The lineage rule: a write keeps the lineage it merged; over an absent store, anew.
+      const lineage = stored.lineage ?? newVersionId();
+      const hasEntries = Object.keys(pins).length > 0 || hasRemoved;
+      if (!hasEntries) {
         store.removeItem(STAGING_KEY_PREFIX + sessionId);
       } else {
         store.setItem(
           STAGING_KEY_PREFIX + sessionId,
-          JSON.stringify({ updatedAt: Date.now(), pins })
+          JSON.stringify({
+            updatedAt: now,
+            pins,
+            ...(hasRemoved ? { removed } : {}),
+            lineage,
+          })
         );
       }
+      synced.set(sessionId, {
+        pins,
+        lineage: hasEntries ? lineage : undefined,
+      });
+      saved.push(sessionId);
+      refused.delete(sessionId);
     } catch {
       // Full or disabled storage: staging keeps working in memory for this
       // page, and the bars say so once. #6521 S4: remove the session's older
@@ -455,10 +540,23 @@ export function flushStaging(): void {
       } catch {
         // Disabled storage: nothing stored to remove.
       }
+      // Round 18 (RULE K, the lineage rule): the words stay unsaved; the record read is
+      // the base, proof only while the store keeps its lineage (none if gone).
+      dirty.add(sessionId);
+      refused.add(sessionId);
+      if (read)
+        synced.set(sessionId, {
+          pins: read.pins,
+          lineage: read.lineage,
+          stamped: read.stamped,
+        });
+      else synced.delete(sessionId);
       setFailed();
     }
   }
-  dirty.clear();
+  for (const sessionId of saved) {
+    for (const listener of [...savedListeners]) listener(sessionId);
+  }
 }
 
 function schedulePersist(sessionId: string): void {
@@ -486,9 +584,25 @@ function installLifecycle(): void {
 }
 
 function reload(sessionId: string): void {
-  if (dirty.has(sessionId)) return; // this tab's unsaved edits win
   const before = sessions.get(sessionId) ?? EMPTY;
-  const after = readStored(sessionId);
+  const stored = readStoredRecord(sessionId);
+  // #6994 (Task 16, RM2): this tab's unsaved edits merge per pin with what
+  // another tab wrote, instead of hiding it until this tab's next flush.
+  if (dirty.has(sessionId)) {
+    adopt(sessionId, before, mergeStored(sessionId, before, stored));
+    synced.set(sessionId, {
+      pins: stored.pins,
+      lineage: stored.lineage,
+      stamped: stored.stamped,
+    });
+    return;
+  }
+  const after = stored.pins;
+  synced.set(sessionId, {
+    pins: after,
+    lineage: stored.lineage,
+    stamped: stored.stamped,
+  });
   const changed = new Set([...Object.keys(before), ...Object.keys(after)]);
   sessions.set(sessionId, after);
   notify(sessionId, changed);
@@ -517,8 +631,35 @@ function mutate(
     const kept = updated && isEmptyEntry(updated) ? undefined : updated;
     if (kept === undefined && before === undefined) continue;
     next ??= { ...current };
-    if (kept === undefined) delete next[key];
-    else next[key] = Object.freeze({ ...kept, updatedAt: Date.now() });
+    const now = Date.now();
+    const removals = removedAt.get(sessionId);
+    // #6994 (Task 16): a removal is remembered, so a merge keeps it.
+    if (kept === undefined) {
+      delete next[key];
+      let removed = removals;
+      if (!removed) removedAt.set(sessionId, (removed = new Map()));
+      // `before` is defined here: an absent entry never reaches this branch.
+      if (before) {
+        const r = { v: before.updatedAt, at: now, h: versionHash(before) };
+        removed.set(key, [r, ...(removed.get(key) ?? [])]);
+      }
+    } else {
+      // Round 18 (RULE K): a new version's stamp is above every version this
+      // tab holds, synced or removed for the pin, so its own versions keep
+      // their order; its identity is its random `vid`, since another tab's
+      // version may share both the stamp and the words.
+      const floor = Math.max(
+        before?.updatedAt ?? -Infinity,
+        synced.get(sessionId)?.pins[key]?.updatedAt ?? -Infinity,
+        ...(removals?.get(key) ?? []).map(r => r.v)
+      );
+      next[key] = Object.freeze({
+        ...kept,
+        updatedAt: Math.max(now, floor + 1),
+        vid: newVersionId(),
+      });
+      removals?.delete(key);
+    }
     changed.push(key);
   }
   if (!next) return;
@@ -891,20 +1032,33 @@ export function stageRecommendations(
  * #6803: write-in words that were never chosen were not sent, so they stay as
  * a draft; a chosen write-in that was sent lives on the pin's record instead.
  * #6969 (D7): a question draft was never sent either, so it stays too.
+ * #6994 (round 10): a key in `keepQuestions` was delivered after the automatic
+ * pick, which carries only its note and write-in words, so its added questions
+ * stay here as words not sent; its note and option still clear.
  */
 export function clearSubmitted(
   sessionId: string,
-  submitted: Readonly<Record<string, Readonly<StagedPin>>>
+  submitted: Readonly<Record<string, Readonly<StagedPin>>>,
+  keepQuestions: ReadonlySet<string> = new Set()
 ): void {
   mutate(sessionId, Object.keys(submitted), (entry, key) => {
     const sent = submitted[key];
-    if (!entry || !sent || entry.updatedAt !== sent.updatedAt) return entry;
+    // Round 18 (RULE K): only the version sent is cleared, by its identity, not
+    // its stamp alone (a pending Submit's record: its stamp and hash).
+    const isSent =
+      sent?.kind === undefined
+        ? stillSent(entry, sent?.updatedAt ?? NaN, sent?.sentHash)
+        : sameVersion(entry, sent);
+    if (!entry || !isSent) return entry;
     // #6994: the drafts no Submit sends, by the one test the hold uses.
     const unsent = unsentWords(entry);
     const draft = {
       ...(unsent?.writeIn !== undefined ? { writeIn: unsent.writeIn } : {}),
       ...(unsent?.questionDraft !== undefined
         ? { questionDraft: unsent.questionDraft }
+        : {}),
+      ...(keepQuestions.has(key) && (entry.questions?.length ?? 0) > 0
+        ? { questions: entry.questions }
         : {}),
     };
     const ticks = entry.ticks ?? [];
@@ -1046,6 +1200,9 @@ export function pruneStaging(validIds: ReadonlySet<string>): void {
     const keys = Object.keys(sessions.get(sessionId) ?? EMPTY);
     sessions.delete(sessionId);
     dirty.delete(sessionId);
+    refused.delete(sessionId);
+    removedAt.delete(sessionId);
+    synced.delete(sessionId);
     notify(sessionId, keys);
   }
 }
@@ -1058,6 +1215,9 @@ export function removeSessionStaging(sessionId: string): void {
   const keys = Object.keys(sessions.get(sessionId) ?? EMPTY);
   sessions.delete(sessionId);
   dirty.delete(sessionId);
+  refused.delete(sessionId);
+  removedAt.delete(sessionId);
+  synced.delete(sessionId);
   try {
     storage()?.removeItem(STAGING_KEY_PREFIX + sessionId);
     storage()?.removeItem(PENDING_KEY_PREFIX + sessionId);
@@ -1084,6 +1244,12 @@ export type PendingSubmission = {
   submissionId: string;
   request: PinSubmissionRequest;
   stamps: Record<string, number>;
+  /**
+   * Round 18 (RULE K): the hash of each entry the request was built from
+   * (`sentVersions`, at the Submit), so a version sharing its stamp is not
+   * taken for it; a record an older bundle saved has none.
+   */
+  versions?: Record<string, string>;
   at: number;
   uncertain?: boolean;
 };
@@ -1135,8 +1301,8 @@ export function pendingStillStaged(
   pending: PendingSubmission,
   staged: StagedPins
 ): boolean {
-  return Object.entries(pending.stamps).every(
-    ([key, at]) => staged[key]?.updatedAt === at
+  return Object.entries(pending.stamps).every(([key, at]) =>
+    stillSent(staged[key], at, pending.versions?.[key])
   );
 }
 
@@ -1270,6 +1436,15 @@ export function useStagingFailure(): boolean {
   return useSyncExternalStore(subscribeFailure, read, read);
 }
 
+/**
+ * #7310 (F1): told when staging first fails to save on this page (the same
+ * moment {@link useStagingFailure} turns true), so the Submit path's code can be
+ * loaded before an update removes it.
+ */
+export function subscribeStagingFailure(listener: () => void): () => void {
+  return subscribeFailure(listener);
+}
+
 export function markStagingFailureReported(): void {
   if (!failure.failed || failure.reported) return;
   failure = { failed: true, reported: true };
@@ -1281,6 +1456,9 @@ export function __resetStaging(): void {
   if (persistTimer) clearTimeout(persistTimer);
   persistTimer = null;
   dirty.clear();
+  refused.clear();
+  removedAt.clear();
+  synced.clear();
   const loaded = [...sessions.entries()];
   sessions.clear();
   pruned = false;

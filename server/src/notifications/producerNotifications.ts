@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {
   ACCOUNT_UNREFRESHABLE_MESSAGE,
+  budgetFraction,
   formatReloginMessage,
+  formatUsd,
   type NotifyInput,
   type TrackingLostCause,
 } from "@hapi/protocol";
@@ -380,6 +382,89 @@ export function signInEndingNotification(args: {
   };
 }
 
+/** #6978 (R7): the low-credit notice's levels, mildest first. */
+export type ApiKeyCreditLevel = "low-30" | "low-10" | "out-of-credit";
+
+/**
+ * Issue #6978 (R7, DN3 = A): an API key on this node fell under 30 % or 10 % of
+ * its period's start balance (an estimate), or the provider refused it as out
+ * of credit (`error`). One row per level and window. The title says "estimate"
+ * and gives a percentage; the body gives the dollars, a negative remaining
+ * shown as $0.00. The key's label is optional; the masked key and the key value
+ * are never used. The caller passes `mirror: false`, as the title can hold the
+ * label.
+ */
+export function apiKeyCreditNotification(args: {
+  level: ApiKeyCreditLevel;
+  keyId: string;
+  keyLabel?: string;
+  nodeId: string;
+  nodeLabel: string;
+  remainingUsd?: number;
+  periodStartBalanceUsd?: number;
+}): ProducerNotification {
+  const label = args.keyLabel?.trim();
+  const subject = label
+    ? `API key "${label}" on ${args.nodeLabel}`
+    : `An API key on ${args.nodeLabel}`;
+  const context = {
+    keyId: args.keyId,
+    nodeId: args.nodeId,
+    nodeLabel: args.nodeLabel,
+    level: args.level,
+  };
+  const next = "Top it up or move sessions to another key.";
+  if (args.level === "out-of-credit") {
+    return {
+      kind: "api-key-credit",
+      severity: "error",
+      title: `${subject} is out of credit`,
+      body: `The provider refused it for lack of credit. ${next}`,
+      context,
+    };
+  }
+  const remaining = Math.max(0, args.remainingUsd ?? 0);
+  const start = args.periodStartBalanceUsd ?? 0;
+  const pct = Math.min(
+    100,
+    Math.max(
+      0,
+      Math.floor(
+        budgetFraction({
+          remainingUsd: remaining,
+          periodStartBalanceUsd: start,
+        }) * 100
+      )
+    )
+  );
+  return {
+    kind: "api-key-credit",
+    title: `${subject} is down to about ${pct}% of its credit (estimate)`,
+    body: `About ${formatUsd(remaining)} of ${formatUsd(start)} left this period. ${next}`,
+    context,
+  };
+}
+
+/**
+ * #6978: the one push a tick sends for its new `api-key-credit` rows. One row is
+ * pushed as itself; several are grouped, and the title says "need attention"
+ * when any row is out of credit.
+ */
+export function apiKeyCreditPushText(
+  rows: ReadonlyArray<Pick<ProducerNotification, "title" | "body" | "context">>
+): { title: string; body: string } {
+  if (rows.length === 1) {
+    return { title: rows[0].title, body: rows[0].body ?? "" };
+  }
+  const anyOut = rows.some(r => r.context?.level === "out-of-credit");
+  return {
+    title: anyOut
+      ? `${rows.length} API keys need attention`
+      : `${rows.length} API keys are low on credit`,
+    body: "Open Account usage to see them.",
+  };
+}
+
 /**
  * A token-refresh restart whose respawn and rollback both failed: the session is
  * disconnected but reconnectable. Never coalesced.
@@ -562,5 +647,116 @@ export function trackingCopyNotSentNotification(args: {
       reason: args.reason,
       spawnCorrelationId: args.spawnCorrelationId,
     }),
+  };
+}
+
+/**
+ * #6550: one compaction for the storm text, as `HH:MM:SSZ (pre->post tokens)`;
+ * `?` stands for a count the compaction did not report.
+ */
+export function formatStormCompaction(c: {
+  at: number;
+  preTokens?: number | null;
+  postTokens?: number | null;
+}): string {
+  const time = new Date(c.at).toISOString().slice(11, 19) + "Z";
+  const count = (n: number | null | undefined) =>
+    typeof n === "number" ? String(n) : "?";
+  return `${time} (${count(c.preTokens)}->${count(c.postTokens)} tokens)`;
+}
+
+/** #6550: the storm warning's one-line text, shared by the chat notice and the bell row. */
+export function compactionStormText(args: {
+  compactions: readonly {
+    at: number;
+    preTokens?: number | null;
+    postTokens?: number | null;
+  }[];
+  windowMs: number;
+}): string {
+  const minutes = Math.round(args.windowMs / 60_000);
+  return (
+    `Compaction storm: ${args.compactions.length} automatic compactions within ` +
+    `${minutes} min: ${args.compactions.map(formatStormCompaction).join(", ")}.`
+  );
+}
+
+/** #6550: Claude Code does not recognize the session's model (one row per session and model). */
+export function unrecognizedModelNotification(args: {
+  sessionId: string;
+  text: string;
+  model: string;
+  querySource?: string;
+  launcher?: string;
+}): ProducerNotification {
+  return {
+    kind: "model-error",
+    title: args.text,
+    body: null,
+    sessionId: args.sessionId,
+    dedupe: "none",
+    mirror: false,
+    context: defined({
+      variant: "unrecognized-model",
+      model: args.model,
+      querySource: args.querySource,
+      launcher: args.launcher,
+    }),
+  };
+}
+
+/** #6550: Claude Code started the session on another model than the one asked for. */
+export function modelMismatchNotification(args: {
+  sessionId: string;
+  text: string;
+  launchedModel: string;
+  reportedModel: string;
+  launcher?: string;
+}): ProducerNotification {
+  return {
+    kind: "model-error",
+    title: args.text,
+    body: null,
+    sessionId: args.sessionId,
+    dedupe: "none",
+    mirror: false,
+    context: defined({
+      variant: "model-mismatch",
+      launchedModel: args.launchedModel,
+      reportedModel: args.reportedModel,
+      launcher: args.launcher,
+    }),
+  };
+}
+
+/** #6550: one row per compaction-storm episode, listing each compaction. */
+export function compactionStormNotification(args: {
+  sessionId: string;
+  compactions: readonly {
+    at: number;
+    preTokens?: number | null;
+    postTokens?: number | null;
+  }[];
+  windowMs: number;
+}): ProducerNotification {
+  const minutes = Math.round(args.windowMs / 60_000);
+  return {
+    kind: "compaction-storm",
+    title: `Compaction storm: ${args.compactions.length} automatic compactions within ${minutes} min`,
+    body: args.compactions
+      .map(formatStormCompaction)
+      .join("\n")
+      .slice(0, MAX_BODY),
+    sessionId: args.sessionId,
+    mirror: false,
+    context: {
+      count: args.compactions.length,
+      windowMs: args.windowMs,
+      compactions: args.compactions.map(c => ({
+        at: c.at,
+        preTokens: c.preTokens ?? null,
+        postTokens: c.postTokens ?? null,
+      })),
+    },
   };
 }

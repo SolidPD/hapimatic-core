@@ -1,9 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type {
   ApiKeyBudgetRecurrence,
-  ApiKeyBudgetStatus,
   RedactedApiKey,
 } from "@hapi/protocol/schemas";
+import { formatUsd } from "@hapi/protocol";
+
+// #6978 Task 9: the meter's fraction, colour and formatter live in `shared/`,
+// so the low-credit notice on the server reads the same levels.
+export {
+  budgetFraction,
+  budgetLevel,
+  formatUsd,
+  type BudgetLevel,
+} from "@hapi/protocol";
 
 /**
  * API key budgets — the pure helpers behind a key card's credit column. The
@@ -16,24 +25,6 @@ export function providerHasBudget(provider: string): boolean {
   return provider === "anthropic" || provider === "openai";
 }
 
-/** Share of the period's starting balance still left, clamped to [0, 1]. */
-export function budgetFraction(status: ApiKeyBudgetStatus): number {
-  if (!(status.periodStartBalanceUsd > 0)) return 0;
-  return Math.min(
-    1,
-    Math.max(0, status.remainingUsd / status.periodStartBalanceUsd)
-  );
-}
-
-export type BudgetLevel = "mint" | "amber" | "red";
-
-/** The meter colour: 30 % and up is healthy, under 10 % is nearly gone. */
-export function budgetLevel(fraction: number): BudgetLevel {
-  if (fraction >= 0.3) return "mint";
-  if (fraction >= 0.1) return "amber";
-  return "red";
-}
-
 /** Whole days until `iso`, rounded up (0 once it has passed); null when unset. */
 export function daysUntil(
   iso: string | undefined,
@@ -43,12 +34,6 @@ export function daysUntil(
   const at = Date.parse(iso);
   if (!Number.isFinite(at)) return null;
   return Math.max(0, Math.ceil((at - nowMs) / 86_400_000));
-}
-
-/** "$71.20"; a negative estimate reads "-$2.25". */
-export function formatUsd(usd: number): string {
-  const sign = usd < 0 ? "-" : "";
-  return `${sign}$${Math.abs(usd).toFixed(2)}`;
 }
 
 /** "Nov 14" in the viewer's own zone. */

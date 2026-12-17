@@ -54,6 +54,11 @@ export default function PinsPage() {
     });
   }, [navigate, sessionId]);
 
+  // Submit put the answers on the prompt field: go to it.
+  const openChat = useCallback(() => {
+    void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
+  }, [navigate, sessionId]);
+
   useEffect(() => {
     if (settled && !pinsEnabled) {
       void navigate({
@@ -115,7 +120,9 @@ export default function PinsPage() {
         </div>
       </div>
       {/* #6450: pinned below the scroll box, so it never scrolls away. */}
-      {pinCountKnown ? <PinsSubmitBar api={api} session={session} /> : null}
+      {pinCountKnown ? (
+        <PinsSubmitBar api={api} session={session} onAttached={openChat} />
+      ) : null}
     </div>
   );
 }

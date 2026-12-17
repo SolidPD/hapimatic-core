@@ -34,7 +34,9 @@ export type SpawnArgValueField =
   | "model"
   | "outputStyle"
   | "resumeSessionId"
-  | "sessionRole";
+  | "sessionRole"
+  | "nativeModelSelection.modelId"
+  | "nativeModelSelection.reasoningEffort";
 
 export type SpawnArgValueFailure = {
   field: SpawnArgValueField;
@@ -93,6 +95,15 @@ function plainTokenProblem(value: string): string | null {
   return null;
 }
 
+/**
+ * A reasoning effort (a codex `--hapi-reasoning-effort`), already trimmed: the problem,
+ * or null. The plain-token rule: not empty, not dash-led, no whitespace or control
+ * character, at most 200 characters (#7281).
+ */
+export function reasoningEffortArgValueProblem(value: string): string | null {
+  return plainTokenProblem(value);
+}
+
 /** True when a model id passes once trimmed (empty after the trim: nothing is emitted). */
 export function isSpawnModelArgValue(value: string): boolean {
   const trimmed = value.trim();
@@ -124,13 +135,19 @@ export type SpawnArgValues = {
   outputStyle?: unknown;
   resumeSessionId?: unknown;
   sessionRole?: unknown;
+  /** A codex `nativeModelSelection.modelId`, emitted as `--hapi-native-model` (#7281). */
+  nativeModelId?: unknown;
+  /** A codex `nativeModelSelection.reasoningEffort`, emitted as `--hapi-reasoning-effort`. */
+  nativeReasoningEffort?: unknown;
 };
 
 /**
  * The first value of a spawn that fails its rule, or null. Each value is judged as the
  * daemon emits it: `rawModel` and the codex `model` after the daemon's trim (a value
  * that trims to nothing is not emitted); a non-empty `outputStyle`; a resume id (a UUID
- * for claude, a plain token for any other agent); a session role from the schema.
+ * for claude, a plain token for any other agent); a session role from the schema; and a
+ * codex native model id and reasoning effort after the daemon's trim (a gemini model
+ * rides an environment variable, never an argument, so it is not judged here).
  */
 export function checkSpawnArgValues(
   values: SpawnArgValues
@@ -161,6 +178,30 @@ export function checkSpawnArgValues(
     const trimmed = values.model.trim();
     const problem = trimmed ? modelArgValueProblem(trimmed) : null;
     if (problem) return failure("model", values.model, problem);
+  }
+
+  if (agent === "codex") {
+    const native = [
+      [
+        "nativeModelSelection.modelId",
+        values.nativeModelId,
+        modelArgValueProblem,
+      ],
+      [
+        "nativeModelSelection.reasoningEffort",
+        values.nativeReasoningEffort,
+        reasoningEffortArgValueProblem,
+      ],
+    ] as const;
+    for (const [field, value, rule] of native) {
+      if (value == null) continue;
+      if (typeof value !== "string") {
+        return failure(field, String(value), "must be a string");
+      }
+      const trimmed = value.trim();
+      const problem = trimmed ? rule(trimmed) : null;
+      if (problem) return failure(field, value, problem);
+    }
   }
 
   if (typeof values.outputStyle === "string" && values.outputStyle) {

@@ -133,7 +133,7 @@ export function IssueInfoModal({
         <DialogPrimitive.Content
           className="fixed z-50 flex flex-col bg-[var(--app-secondary-bg)] rounded-xl overflow-hidden"
           style={{
-            top: "max(5%, env(safe-area-inset-top, 5%))",
+            top: "max(5%, var(--safe-top, env(safe-area-inset-top, 0px)))",
             bottom: "max(3%, env(safe-area-inset-bottom, 3%))",
             left: "max(2%, env(safe-area-inset-left, 2%))",
             right: "max(2%, env(safe-area-inset-right, 2%))",

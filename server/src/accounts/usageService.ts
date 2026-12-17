@@ -42,7 +42,8 @@ import {
  *      `${XDG_CONFIG_HOME:-~/.config}/hapimatic/account-configs/<uuid>/.credentials.json`
  *      (the live source for non-host accounts — native Claude Code rotates it),
  *      with the per-instance `<dataDir>/account-configs/<uuid>/...` as a
- *      kill-switch-layout fallback,
+ *      kill-switch-layout fallback (read FIRST when this node's sessions read
+ *      that layout, #7251 R8),
  *   2. the store record `<dataDir>/accounts/<uuid>.json` (via `AccountService`),
  *      except a record quarantined `host-chain-shared` (#6800), whose token is
  *      the `~/.claude` chain.
@@ -173,6 +174,12 @@ export interface UsageServiceOptions {
   /** Per-instance isolated-config base (kill-switch layout; test seam). */
   perInstanceConfigsDir?: string;
   /**
+   * Issue #7251 (R8): the account-configs layout this node's sessions read
+   * (`resolveAccountConfigsLayout`); false reads the per-instance folder
+   * first. Resolved once per refresh pass. Absent or throwing: today's order.
+   */
+  accountConfigsShared?: () => boolean;
+  /**
    * Issue #4349 (ruling D10): the tenant predicate (test seam; defaults to `isTenantVm`). On a
    * tenant the usage read uses only the credential the binary keeps in the account's own dir —
    * never the account store — and `HAPI_TENANT_USAGE_READ=0` turns
@@ -214,6 +221,7 @@ export class UsageService {
   private readonly now: () => number;
   private readonly accountConfigsDir: string;
   private readonly perInstanceConfigsDir: string;
+  private readonly accountConfigsShared?: () => boolean;
   private readonly nicknameLookup?: (uuid: string) => string | undefined;
   /** #4349: the tenant predicate (D10). */
   private readonly tenantVm: () => boolean;
@@ -249,6 +257,7 @@ export class UsageService {
       opts.accountConfigsDir ?? join(xdgBase, "hapimatic", "account-configs");
     this.perInstanceConfigsDir =
       opts.perInstanceConfigsDir ?? join(opts.dataDir, "account-configs");
+    this.accountConfigsShared = opts.accountConfigsShared;
     this.nicknameLookup = opts.nicknameLookup;
     this.tenantVm = opts.tenantVm ?? isTenantVm;
     this.staleAfterMs = opts.staleAfterMs ?? DEFAULT_USAGE_STALE_AFTER_MS;
@@ -371,8 +380,12 @@ export class UsageService {
       // never be probed against api.anthropic.com. The per-provider usage signal is
       // #3809's `providerUsage[]` (D5 = C), out of scope here.
       const accounts = this.anthropicAccounts();
+      // #7251 (R8): the Tier 1 order, from ONE layout read for the whole pass.
+      const tier1 = this.tier1Bases();
       const rows = await Promise.all(
-        accounts.map(a => this.classify(a).catch(() => this.errorResult(a)))
+        accounts.map(a =>
+          this.classify(a, tier1).catch(() => this.errorResult(a))
+        )
       );
       const merged = this.preserveLastGoodAcrossTransientError(rows, prev);
       if (generation === this.generation) {
@@ -457,7 +470,10 @@ export class UsageService {
   }
 
   /** The classification state machine (mirrors CC's `fetchUtilization`). */
-  private async classify(account: RedactedAccount): Promise<AccountUsage> {
+  private async classify(
+    account: RedactedAccount,
+    tier1: readonly string[]
+  ): Promise<AccountUsage> {
     const uuid = account.accountUuid;
     // #4349 (D10): the tenant kill switch — no credential is read at all; "usage unavailable".
     const tenant = this.tenantVm();
@@ -476,7 +492,7 @@ export class UsageService {
     ) {
       return this.buildUsage(account, "expired", {});
     }
-    const token = this.resolveToken(uuid, rec);
+    const token = this.resolveToken(uuid, rec, tier1);
 
     // Cannot resolve any token → error (nothing to call the endpoint with).
     if (!token) {
@@ -609,15 +625,33 @@ export class UsageService {
   }
 
   /**
+   * Issue #7251 (R8): the isolated bases Tier 1 reads, in order: the
+   * machine-global dir first, unless this node's sessions read the per-instance
+   * layout. A layout read that throws keeps today's order (never fails a pass).
+   */
+  private tier1Bases(): string[] {
+    let shared: boolean | undefined;
+    try {
+      shared = this.accountConfigsShared?.();
+    } catch {
+      shared = undefined;
+    }
+    return shared === false
+      ? [this.perInstanceConfigsDir, this.accountConfigsDir]
+      : [this.accountConfigsDir, this.perInstanceConfigsDir];
+  }
+
+  /**
    * Resolve the access token to use for this account, by priority (R2):
    * isolated dir → store record. (#6800: never the `~/.claude` login.)
    */
   private resolveToken(
     uuid: string,
-    rec: StoredAccount | null
+    rec: StoredAccount | null,
+    tier1: readonly string[]
   ): ResolvedToken | null {
-    // Tier 1: machine-global isolated dir, then the per-instance fallback layout.
-    for (const base of [this.accountConfigsDir, this.perInstanceConfigsDir]) {
+    // Tier 1: the two isolated layouts, in this pass's order (`tier1Bases`).
+    for (const base of tier1) {
       const isolated = this.readClaudeAiOauth(
         join(base, uuid, ".credentials.json")
       );

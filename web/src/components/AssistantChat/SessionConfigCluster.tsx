@@ -17,6 +17,10 @@ import {
   EFFORT_LEVEL_LABELS,
   DEFAULT_EFFORT_LEVEL,
   clampEffortToModel,
+  isCodexReasoningEffort,
+  takesLiveCodexNativeChange,
+  tryResolveHarnessManifest,
+  CODEX_REASONING_EFFORT_LABELS,
   type PermissionMode,
   type PermissionModeTone,
   type ModelMode,
@@ -175,6 +179,9 @@ export interface SessionConfigClusterProps {
    *  whose CLI does not report resolvedModel. Takes precedence in the chip label
    *  for a non-claude flavor; undefined for claude. */
   nativeModel?: string;
+  /** Issue #3962: a Codex session's recorded reasoning effort
+   *  (metadata.nativeReasoningEffort), shown instead of a Claude effort. */
+  nativeReasoningEffort?: string;
   effort?: EffortLevel;
   /** Issue #6166: the effort the Claude process applies (`null` = none; absent =
    *  not measured), the model the read-back reported, and the effort that
@@ -462,6 +469,7 @@ export function SessionConfigCluster(props: SessionConfigClusterProps) {
     resolvedModel,
     rawModel,
     nativeModel,
+    nativeReasoningEffort,
     effort,
     appliedEffort,
     appliedModel,
@@ -499,15 +507,25 @@ export function SessionConfigCluster(props: SessionConfigClusterProps) {
       : "default";
   const permissionLabel = getPermissionModeLabel(displayPermissionMode);
   const permissionTone = getPermissionModeTone(displayPermissionMode);
-  const modelLabel = rawModel
-    ? formatModelName(rawModel)
-    : resolvedModel
-      ? formatModelName(resolvedModel)
-      : // #3348: a non-claude session's active model (gemini/codex) comes from
-        // the recorded spawn selection; shown raw (the ids aren't claude-pattern).
-        nativeModel
-        ? nativeModel
-        : (MODEL_MODE_LABELS[modelMode] ?? modelMode ?? "default");
+  // Issue #3962 (R7, E25): a session live on the codex-native catalog shows its
+  // recorded model ahead of `resolvedModel` (which still says the spawn model,
+  // or "codex", after a live change) and its Codex effort, never a Claude one.
+  const liveCodex = takesLiveCodexNativeChange(
+    tryResolveHarnessManifest(agentFlavor ?? "claude")?.modelSelection,
+    undefined
+  );
+  const modelLabel =
+    liveCodex && nativeModel
+      ? nativeModel
+      : rawModel
+        ? formatModelName(rawModel)
+        : resolvedModel
+          ? formatModelName(resolvedModel)
+          : // #3348: a non-claude session's active model (gemini/codex) comes from
+            // the recorded spawn selection; shown raw (the ids aren't claude-pattern).
+            nativeModel
+            ? nativeModel
+            : (MODEL_MODE_LABELS[modelMode] ?? modelMode ?? "default");
   // Issue #2506 F2 — the effort suffix must never simply vanish. When no effort
   // is pinned, fall back to Hapimatic's asserted default effort (DISPLAY-ONLY,
   // D1a) so the chip reads e.g. "Opus 4.8 · High" instead of dropping the suffix
@@ -560,8 +578,11 @@ export function SessionConfigCluster(props: SessionConfigClusterProps) {
   // The suffix names the APPLIED level once it is measured (never "(default)":
   // it is what runs); `null` means the process sends none, so no suffix.
   // Otherwise today's label: the request, else the model default.
-  const effortLabel =
-    applied !== undefined
+  const effortLabel = liveCodex
+    ? isCodexReasoningEffort(nativeReasoningEffort)
+      ? CODEX_REASONING_EFFORT_LABELS[nativeReasoningEffort]
+      : undefined
+    : applied !== undefined
       ? applied === null
         ? undefined
         : COMPACT_EFFORT_LABELS[applied]
@@ -575,6 +596,7 @@ export function SessionConfigCluster(props: SessionConfigClusterProps) {
   // one muted word with an aria hint — never a fabricated pinned "· High"
   // (#2506 D1a binds: the default must be shown, but marked AS a default).
   const effortIsDefault =
+    !liveCodex &&
     applied === undefined &&
     requestedEffort === undefined &&
     modelSupportsEffort;

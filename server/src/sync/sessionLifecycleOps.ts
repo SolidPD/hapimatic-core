@@ -43,6 +43,12 @@ import type {
 import type { SessionCache } from "./sessionCache";
 import { inheritedSessionPins } from "./respawnBase";
 import type { RpcGateway } from "./rpcGateway";
+import {
+  applyNativeSessionConfig,
+  pickNativeConfig,
+  type NativeConfigFields,
+  type SessionConfigApplyResult,
+} from "./nativeSessionConfig";
 import type { ErrorLogger } from "../logging/errorLogger";
 import {
   ARCHIVE_KILL_RESEND_MS,
@@ -1155,8 +1161,18 @@ export class SessionLifecycleOps {
       modelMode?: ModelMode;
       effort?: EffortLevel;
       rawModel?: string;
+    } & Partial<NativeConfigFields>
+  ): Promise<SessionConfigApplyResult> {
+    // Issue #3962: a Codex native model or effort change never reaches the
+    // Claude restart below (nativeSessionConfig.ts).
+    if (pickNativeConfig(config)) {
+      const { sessionCache, rpcGateway } = this;
+      return applyNativeSessionConfig(
+        { sessionCache, rpcGateway },
+        sessionId,
+        config
+      );
     }
-  ): Promise<{ method: "sdk" | "config" }> {
     // Round 11 (epic #3285): a disconnected session STAGES the change instead
     // of failing — see stageSessionConfig. Live sessions take the RPC path.
     const target = this.sessionCache.getSession(sessionId);

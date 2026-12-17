@@ -239,7 +239,8 @@ export function buildSpawnInput(sel: SpawnSelections): SpawnInput {
     // (minimal #1262 threading). `modelId` = at most one of gemini/codex (they are
     // mutually exclusive upstream in deriveFormState); `reasoningEffort` = codex
     // effort. The daemon interprets `modelId` by AGENT (gemini → GEMINI_MODEL env;
-    // codex → config.toml bake). Omitted entirely when neither is set, so a
+    // codex → the child's --hapi-native-model / --hapi-reasoning-effort, #7281).
+    // Omitted entirely when neither is set, so a
     // claude / OpenRouter / opencode spawn stays byte-identical.
     nativeModelSelection:
       sel.geminiModel || sel.codexModel || sel.codexReasoningEffort
@@ -358,11 +359,15 @@ export function assembleSpawnCommand(
   if (input.rawModel) lines.push(`--model ${shellQuote(input.rawModel)}`);
   if (input.effort) lines.push(`--effort ${input.effort}`);
   // #3348: gemini / codex native model + codex reasoning effort (bundled wire
-  // field). Only one flavor's axis is populated per spawn, so at most one --model
-  // line renders. The daemon conveys these via GEMINI_MODEL (gemini) or a codex
-  // config.toml bake — the preview shows the selection, not the mechanism.
+  // field). The daemon conveys these via GEMINI_MODEL (gemini) or the codex
+  // child's --hapi-native-model / --hapi-reasoning-effort (#7281); the preview
+  // shows the selection, not the mechanism. #7281 (ruling D5): printed as
+  // --native-model, so one preview never shows --model with three meanings
+  // (the gateway model and the Claude model above use --model).
   if (input.nativeModelSelection?.modelId)
-    lines.push(`--model ${shellQuote(input.nativeModelSelection.modelId)}`);
+    lines.push(
+      `--native-model ${shellQuote(input.nativeModelSelection.modelId)}`
+    );
   if (input.nativeModelSelection?.reasoningEffort)
     lines.push(
       `--reasoning-effort ${input.nativeModelSelection.reasoningEffort}`

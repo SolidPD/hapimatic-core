@@ -9,6 +9,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./accountConfigDims": "./src/accountConfigDims.ts",
+    "./accountConfigLayout": "./src/accountConfigLayout.ts",
     "./accounts": "./src/accounts.ts",
     "./moneyTestVectors": "./src/moneyTestVectors.ts",
     "./deterministicJson": "./src/deterministicJson.ts",

@@ -131,7 +131,8 @@ export function TextFileViewerModal({
           <div
             className="flex items-center justify-between px-4 py-2 bg-black/50 text-white"
             style={{
-              paddingTop: "max(0.5rem, env(safe-area-inset-top, 0.5rem))",
+              paddingTop:
+                "max(0.5rem, var(--safe-top, env(safe-area-inset-top, 0px)))",
             }}
           >
             <span className="text-sm truncate flex-1 mr-2">{filename}</span>

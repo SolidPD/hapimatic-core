@@ -8,11 +8,17 @@
  * successor's record; the successor later read a foreign pid and shut down too.
  *
  * The rule here: only a DIFFERENT, LIVE pid means "this daemon was replaced" — the
- * newest daemon (whose boot write asserted ownership) wins. A missing, unreadable,
- * pid-less or dead-pid record is stale and is reclaimed instead of killing the
- * live daemon. Pure: all I/O is injected. Reasons never carry a token value.
+ * newest daemon (whose boot write asserted ownership) wins. A missing,
+ * unparseable, pid-less or dead-pid record is stale and is reclaimed instead of
+ * killing the live daemon. A record that cannot be READ (EIO, EMFILE, EACCES,
+ * ...) is neither: it may be a live successor's, so it is left alone and this
+ * daemon neither writes nor shuts down until it can read it again (#4196).
+ * Pure: all I/O is injected. Reasons never carry a token value or file content.
  */
-import type { DaemonLocallyPersistedState } from "@/persistence";
+import type {
+  DaemonLocallyPersistedState,
+  DaemonStateReadResult,
+} from "@/persistence";
 
 /** This daemon's identity, compared against the on-disk record. */
 export interface DaemonSelf {
@@ -25,6 +31,7 @@ export type DaemonStateOwnership =
   | { kind: "own" }
   | { kind: "own-divergent"; reason: string }
   | { kind: "unowned"; reason: string }
+  | { kind: "unreadable"; reason: string; errorKind: string }
   | { kind: "stale-foreign"; pid: number; reason: string }
   | { kind: "live-foreign"; pid: number };
 
@@ -68,12 +75,41 @@ export function classifyDaemonStateOwnership(
   };
 }
 
+/**
+ * Issue #4196 (R1/R3): classify a READ of the state file. Only a missing or
+ * unparseable file is reclaimable (`unowned`, with the error class); any other
+ * read error is `unreadable` and nothing may be written or shut down on it.
+ */
+export function classifyDaemonStateRead(
+  read: DaemonStateReadResult,
+  self: DaemonSelf,
+  isAlive: (pid: number) => boolean
+): DaemonStateOwnership {
+  switch (read.kind) {
+    case "missing":
+      return { kind: "unowned", reason: "the state file is missing (ENOENT)" };
+    case "invalid":
+      return {
+        kind: "unowned",
+        reason: `the state file is not valid JSON (${read.errorKind})`,
+      };
+    case "io-error":
+      return {
+        kind: "unreadable",
+        reason: `the state file cannot be read (${read.errorKind})`,
+        errorKind: read.errorKind,
+      };
+    case "ok":
+      return classifyDaemonStateOwnership(read.record, self, isAlive);
+  }
+}
+
 /** Injected collaborators for {@link createOwnStateWriter}. */
 export interface OwnStateWriterDeps {
   self: DaemonSelf;
   isAlive: (pid: number) => boolean;
-  /** Synchronous read of the record (`readDaemonStateSync`). */
-  readState: () => unknown;
+  /** Synchronous read of the record (`readDaemonStateResultSync`). */
+  readState: () => DaemonStateReadResult;
   /** The raw file write (`writeDaemonState`). */
   writeState: (state: DaemonLocallyPersistedState) => void;
   isShutdownRequested: () => boolean;
@@ -84,16 +120,26 @@ export interface OwnStateWriterDeps {
 /** The single path for every post-boot daemon write of `daemon.state.json`. */
 export interface OwnStateWriter {
   /**
-   * False (after requesting shutdown) when another LIVE daemon owns the record;
-   * true otherwise. Never writes and never warns except on replacement.
+   * `"replaced"` (after requesting shutdown) when another LIVE daemon owns the
+   * record; `"unknown"` when the record cannot be read (#4196: no shutdown, and
+   * the caller skips its ownership-gated work); `"owner"` otherwise. Never
+   * writes; warns on replacement and once per unreadable streak.
    */
-  stillOwner(): boolean;
+  stillOwner(): "owner" | "replaced" | "unknown";
   /**
-   * Compare-and-write: re-reads and re-classifies SYNCHRONOUSLY right before
-   * writing, so no `await` separates the check from the write. Returns true iff
-   * the record was written.
+   * Compare-and-write within this process: re-reads and re-classifies
+   * SYNCHRONOUSLY right before writing, so no `await` separates the check from
+   * the write. Across processes it is check-then-write with a sub-ms window:
+   * ownership is re-checked every tick, and the structural close is #4161.
+   * Writes nothing on an unreadable record. Returns true iff the record was
+   * written.
    */
   persist(state: DaemonLocallyPersistedState): boolean;
+  /**
+   * The error code of the current unreadable streak, or `undefined` when the
+   * last read was readable. For the caller's escalation (path + code only).
+   */
+  unreadableErrorKind(): string | undefined;
 }
 
 /** The pre-#4155 shutdown message, kept verbatim for journal continuity. */
@@ -108,23 +154,50 @@ export function createOwnStateWriter(deps: OwnStateWriterDeps): OwnStateWriter {
     deps.requestShutdown("exception", REPLACED_DAEMON_MESSAGE);
     return false;
   };
-  const classify = (): DaemonStateOwnership =>
-    classifyDaemonStateOwnership(deps.readState(), deps.self, deps.isAlive);
+  // #4196: the error code while the record stays unreadable; one warning per
+  // streak, reset by the first readable record.
+  let unreadable: string | undefined;
+  const classify = (): DaemonStateOwnership => {
+    const ownership = classifyDaemonStateRead(
+      deps.readState(),
+      deps.self,
+      deps.isAlive
+    );
+    if (ownership.kind !== "unreadable") {
+      unreadable = undefined;
+      return ownership;
+    }
+    if (unreadable === undefined) {
+      deps.warn(
+        `Leaving daemon.state.json untouched: ${ownership.reason}; this daemon neither writes it nor shuts down until it can read it again (#4196)`
+      );
+    }
+    unreadable = ownership.errorKind;
+    return ownership;
+  };
 
   return {
-    stillOwner(): boolean {
+    stillOwner(): "owner" | "replaced" | "unknown" {
       const ownership = classify();
-      return ownership.kind === "live-foreign" ? yieldTo(ownership.pid) : true;
+      if (ownership.kind === "live-foreign") {
+        yieldTo(ownership.pid);
+        return "replaced";
+      }
+      return ownership.kind === "unreadable" ? "unknown" : "owner";
     },
     persist(state: DaemonLocallyPersistedState): boolean {
       if (deps.isShutdownRequested()) return false;
       const ownership = classify();
       if (ownership.kind === "live-foreign") return yieldTo(ownership.pid);
+      if (ownership.kind === "unreadable") return false;
       if (ownership.kind !== "own") {
         deps.warn(`Reclaiming daemon.state.json: ${ownership.reason} (#4155)`);
       }
       deps.writeState(state);
       return true;
+    },
+    unreadableErrorKind(): string | undefined {
+      return unreadable;
     },
   };
 }

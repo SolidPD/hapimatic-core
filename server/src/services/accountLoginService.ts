@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   NativeAnthropicStoredAccountSchema,
@@ -34,6 +33,11 @@ import {
   type FreshOauthToken,
   type IsolatedCredentialsSyncOptions,
 } from "./isolatedCredentialsSync";
+import {
+  resolveInVmAccountConfigsDir,
+  signInLayoutOptions,
+} from "./accountConfigsLayout";
+import type { DaemonLayoutReport } from "./accountHealth";
 import {
   NOT_AN_AUTHORIZATION_CODE_MSG,
   startClaudeNativeSignIn,
@@ -265,8 +269,10 @@ export class AccountLoginService {
     accountUuid: string,
     refreshToken: string,
     opts: IsolatedCredentialsSyncOptions,
-    now: () => number
+    now: () => number,
+    updatedPaths?: readonly string[]
   ) => string[];
+  private readonly readDaemonLayout?: () => DaemonLayoutReport;
   private readonly readFolderDeadline: (
     accountUuid: string,
     opts: IsolatedCredentialsSyncOptions
@@ -298,8 +304,14 @@ export class AccountLoginService {
         accountUuid: string,
         refreshToken: string,
         opts: IsolatedCredentialsSyncOptions,
-        now: () => number
+        now: () => number,
+        updatedPaths?: readonly string[]
       ) => string[];
+      /**
+       * #7251 (R4): this server's own daemon's account-configs layout report
+       * (`localDaemonAccountConfigsShared`); absent, the env decides.
+       */
+      readDaemonLayout?: () => DaemonLayoutReport;
       /**
        * #6161 (Task 3): the account folder's deadline and sign-in marker time,
        * read to predict the replaced login's deadline (test seams; default to
@@ -337,6 +349,7 @@ export class AccountLoginService {
       opts.accountConfigsDir ??
       resolveInVmAccountConfigsDir({
         dataDir: opts.isolatedSyncOptions?.dataDir,
+        env: opts.env,
       });
     this.fetchImpl = opts.fetchImpl;
     this.now = opts.now ?? Date.now;
@@ -345,6 +358,7 @@ export class AccountLoginService {
     this.writeMarker = opts.writeSignInMarker ?? writeSignInMarker;
     this.readFolderDeadline = opts.readFolderDeadline ?? readFolderDeadline;
     this.readFolderSignInAt = opts.readFolderSignInAt ?? readFolderSignInAt;
+    this.readDaemonLayout = opts.readDaemonLayout;
   }
 
   /** Number of in-flight login attempts (test/diagnostic visibility). */
@@ -539,9 +553,17 @@ export class AccountLoginService {
     // recorded death carries the prediction it can be checked against.
     // Issue #6998 (Task 6, R4): the folder facts, read ONCE, feed both the
     // prediction and the death's sign-in time (readReplacedFolderFacts).
+    // Issue #7251 (R4, R8): the layout this instance's sessions read, resolved
+    // ONCE for these readers, the write-through and the marker; null writes no folder.
+    const layout = signInLayoutOptions(
+      this.isolatedSyncOptions,
+      { readDaemonLayout: this.readDaemonLayout, env: this.env },
+      accountUuid
+    );
+    const readOpts = layout ?? this.isolatedSyncOptions;
     const folder = readReplacedFolderFacts(replaced, accountUuid, {
-      deadline: uuid => this.readFolderDeadline(uuid, this.isolatedSyncOptions),
-      signInAt: uuid => this.readFolderSignInAt(uuid, this.isolatedSyncOptions),
+      deadline: uuid => this.readFolderDeadline(uuid, readOpts),
+      signInAt: uuid => this.readFolderSignInAt(uuid, readOpts),
     });
     const signInDeaths = carrySignInDeaths(
       replaced,
@@ -585,7 +607,7 @@ export class AccountLoginService {
     }
 
     this.accountService.add(parsed.data);
-    // Write the fresh token THROUGH to any existing isolated credentials file.
+    // Write the fresh token THROUGH to the one isolated file of its layout (#7251).
     // Every token reader resolves the isolated dir before the store, so without
     // this a successful re-login stays invisible to `UsageService` and to the
     // cli spawn path — they keep serving the dead token and the account still
@@ -593,18 +615,20 @@ export class AccountLoginService {
     // note in `isolatedCredentialsSync.ts` (creating a dir would remove the
     // account from proactive refresh coverage, #3541). Best-effort by
     // contract — it never throws, so it cannot fail an otherwise-good login.
+    let updated: string[] = [];
     try {
-      this.syncIsolated(
-        accountUuid,
-        {
-          accessToken: tokens.accessToken,
-          refreshToken: tokens.refreshToken,
-          expiresAt: tokens.expiresAt,
-          scopes: tokens.scopes,
-          refreshTokenExpiresAt: deadline.at,
-        },
-        this.isolatedSyncOptions
-      );
+      if (layout)
+        updated = this.syncIsolated(
+          accountUuid,
+          {
+            accessToken: tokens.accessToken,
+            refreshToken: tokens.refreshToken,
+            expiresAt: tokens.expiresAt,
+            scopes: tokens.scopes,
+            refreshTokenExpiresAt: deadline.at,
+          },
+          layout
+        );
     } catch {
       // The store write already succeeded and is authoritative for a
       // non-isolated account, so a secondary-cache failure must never turn a
@@ -617,12 +641,14 @@ export class AccountLoginService {
     // this machine may lift a `host-chain-shared` flag for this token and no
     // other. Best-effort, like the write-through above.
     try {
-      this.writeMarker(
-        accountUuid,
-        tokens.refreshToken,
-        this.isolatedSyncOptions,
-        this.now
-      );
+      if (layout)
+        this.writeMarker(
+          accountUuid,
+          tokens.refreshToken,
+          layout,
+          this.now,
+          updated
+        );
     } catch {
       // A missing marker only keeps the flag on the other instances.
     }
@@ -1419,34 +1445,8 @@ export function inVmExchangeFailureMessage({
   }
 }
 
-/**
- * #4349: the base the in-VM sign-in creates `<base>/<uuid>` under — the same base the cli spawn
- * path binds `CLAUDE_CONFIG_DIR` from (`resolveAccountConfigsDir` in `cli/src/configuration.ts`,
- * #1643). By default it is the machine-global `${XDG_CONFIG_HOME:-~/.config}/hapimatic/account-configs`.
- * Under the `HAPI_ACCOUNT_CONFIG_SHARED` ∈ {0,false,no,off} kill switch it is the per-instance
- * `<dataDir>/account-configs`. This reads the SERVER's env: the VM env file
- * `~/.config/hapimatic/env` feeds both the server and the daemon unit, so the switch set there
- * reaches both. Without a `dataDir` the per-instance layout cannot be named, so the shared base is
- * kept.
- */
-export function resolveInVmAccountConfigsDir(opts: {
-  dataDir?: string;
-  env?: NodeJS.ProcessEnv;
-  homeDir?: string;
-}): string {
-  const env = opts.env ?? process.env;
-  const flag = (env.HAPI_ACCOUNT_CONFIG_SHARED ?? "").toLowerCase();
-  const shared = !(
-    flag === "0" ||
-    flag === "false" ||
-    flag === "no" ||
-    flag === "off"
-  );
-  if (!shared && opts.dataDir) return join(opts.dataDir, "account-configs");
-  const xdgConfigBase =
-    env.XDG_CONFIG_HOME?.trim() || join(opts.homeDir ?? homedir(), ".config");
-  return join(xdgConfigBase, "hapimatic", "account-configs");
-}
+/** #4349: moved to `accountConfigsLayout.ts` by #7251; re-exported for its importers. */
+export { resolveInVmAccountConfigsDir };
 
 /**
  * #4349: the in-VM sign-in command for a fresh config dir. The dir is `<base>/<uuid>`, so it is

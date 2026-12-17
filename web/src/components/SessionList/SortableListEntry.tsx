@@ -88,6 +88,29 @@ export function splitDragHandle(handle?: SortableDragHandle): {
   return { attributes, rowListeners, keyDown };
 }
 
+/** How much a lifted entry grows, to read as raised above the list (#3114 R5). */
+export const LIFT_SCALE = 1.02;
+
+/**
+ * The CSS `transform` of a sortable entry: its move, and for the lifted entry
+ * the lift's enlargement AFTER the move, inside the same `transform`.
+ *
+ * The enlargement used to be the separate `scale` property, which CSS applies
+ * outside `transform`, so it enlarged the move as well: the lifted entry
+ * travelled 2% further than the finger. That is 6 px on a short drag, 30 px
+ * after a 1,500 px carry down an auto-scrolling list of sessions, and it grows
+ * until the entry leaves the screen ahead of the finger. Inside `transform`
+ * the move is exact, and dnd-kit, which measures entries with `transform`
+ * undone, sees the entry at its true size.
+ */
+export function entryTransform(
+  moved: string | undefined,
+  lifted: boolean
+): string | undefined {
+  if (!lifted) return moved;
+  return `${moved ?? ""} scale(${LIFT_SCALE})`.trim();
+}
+
 export function SortableListEntry(props: {
   id: string;
   children: (handle: {
@@ -111,14 +134,13 @@ export function SortableListEntry(props: {
   } = useSortable({ id: props.id });
 
   // #3114 (R5): a dragged entry reads as "raised above the list" — an opaque row with a
-  // drop-shadow and a small scale lift, above its siblings. (Was opacity:0.85; zIndex:10.)
+  // drop-shadow and a small scale lift (`entryTransform`), above its siblings.
   const style: React.CSSProperties = {
-    transform: CSS.Transform.toString(transform),
+    transform: entryTransform(CSS.Transform.toString(transform), isDragging),
     transition,
     zIndex: isDragging ? 20 : undefined,
     opacity: isDragging ? 1 : undefined,
     boxShadow: isDragging ? "0 8px 24px rgba(0, 0, 0, 0.35)" : undefined,
-    scale: isDragging ? "1.02" : undefined,
     position: isDragging ? "relative" : undefined,
   };
 

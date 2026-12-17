@@ -521,6 +521,7 @@ export function ScheduleListRow({
   isExpanded,
   onToggleExpanded,
   spawnedSessionCount,
+  totalSpawnedSessionCount,
   isSpawnedCollapsed,
   onToggleSpawnedCollapsed,
   renderSpawnedSessions,
@@ -531,7 +532,14 @@ export function ScheduleListRow({
   onEdit: (task: ScheduledTask) => void;
   isExpanded: boolean;
   onToggleExpanded: () => void;
+  /** Spawned sessions this row shows (the session-list filter applies). */
   spawnedSessionCount?: number;
+  /**
+   * #4472: EVERY session this schedule spawned, with no filter applied. Only the
+   * delete dialog reads it, because "Delete schedule and N sessions" deletes all
+   * of them on the server. Absent → `spawnedSessionCount`.
+   */
+  totalSpawnedSessionCount?: number;
   isSpawnedCollapsed?: boolean;
   onToggleSpawnedCollapsed?: () => void;
   renderSpawnedSessions?: () => React.ReactNode;
@@ -543,6 +551,7 @@ export function ScheduleListRow({
   statusBreakdown?: StatusBreakdown;
 }) {
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const deleteChildCount = totalSpawnedSessionCount ?? spawnedSessionCount ?? 0;
   const [showHistory, setShowHistory] = useState(false);
   const { updateSchedule, toggleSchedule, runNow, deleteSchedule, isPending } =
     useScheduleMutations(api, task.id);
@@ -801,12 +810,14 @@ export function ScheduleListRow({
       {/* #3172: a schedule with spawned sessions asks what happens to them
           (mirrors #2479/#2480's managed-peer delete); a childless one keeps the
           plain confirm — there is nothing to decide. */}
-      {(spawnedSessionCount ?? 0) > 0 ? (
+      {/* #4472: the dialog counts every spawned session, including those a
+          filter hides from this row. */}
+      {deleteChildCount > 0 ? (
         <ScheduleDeleteDialog
           isOpen={deleteOpen}
           onClose={() => setDeleteOpen(false)}
           scheduleName={task.name}
-          childCount={spawnedSessionCount ?? 0}
+          childCount={deleteChildCount}
           onDelete={handleDelete}
           isPending={isPending}
         />

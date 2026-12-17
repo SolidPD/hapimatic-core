@@ -13,7 +13,14 @@ export type PermissionMode = CodexPermissionMode;
 
 export interface EnhancedMode {
   permissionMode: PermissionMode;
+  /** Issue #1733: the OpenRouter gateway model. */
   model?: string;
+  /** Issue #7281: the native model chosen at spawn (`--hapi-native-model`);
+   *  #3962: or the one a live change applied (part of the mode hash). */
+  nativeModel?: string;
+  /** Issue #7281: the reasoning effort chosen at spawn (`--hapi-reasoning-effort`);
+   *  #3962: or the one a live change applied (part of the mode hash). */
+  nativeReasoningEffort?: string;
 }
 
 interface LoopOptions {

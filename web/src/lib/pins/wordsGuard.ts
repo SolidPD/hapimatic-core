@@ -376,12 +376,65 @@ export function useFieldWords(
   );
 }
 
+/** A field on this pin in this tab holds text it has not staged yet. */
+export function pinFieldHoldsWords(sessionId: string, key: string): boolean {
+  return (fields.get(keyId(sessionId, key))?.size ?? 0) > 0;
+}
+
 /** The operator's words on a pin in this tab: staged, or held in a field not yet staged. */
 export function pinHasOwnWords(sessionId: string, key: string): boolean {
   return (
     hasOwnWords(getStagedPins(sessionId)[key]) ||
-    (fields.get(keyId(sessionId, key))?.size ?? 0) > 0
+    pinFieldHoldsWords(sessionId, key)
   );
+}
+
+// ── This tab's unsent-words marks (#6994 PR-C, R16, ER4) ────────────────────
+
+/** `PIN_UNSENT_MARK_RENEW_MS`, copied (Zod-free); wordsGuard.test.ts keeps them equal. */
+export const UNSENT_MARK_RENEW_MS = 300_000;
+
+/**
+ * The length of a staged pin's own words ({@link hasOwnWords}): a note, write-in
+ * words, each question and a question draft, blank ones left out. A mark sends
+ * this count, never the words.
+ */
+export function stagedWordChars(
+  entry:
+    | Pick<StagedPin, "note" | "writeIn" | "questions" | "questionDraft">
+    | undefined
+): number {
+  const nonBlank = (text: string | undefined) =>
+    text?.trim() ? text.length : 0;
+  return (
+    nonBlank(entry?.note) +
+    nonBlank(entry?.writeIn) +
+    (entry?.questions ?? []).reduce((n, text) => n + nonBlank(text), 0) +
+    nonBlank(entry?.questionDraft)
+  );
+}
+
+/**
+ * Sessions whose node answered a mark 501 `pin_words_mark_unsupported` (a node
+ * before PR-C), with when the request it answered went, on the page's
+ * monotonic clock (round 18, RULE T: the guard's `performance.now()`, the same
+ * in every guard of the page). Round 17 (the Pins
+ * PM's ruling, 2026-12-10): trusted for the bound from that request, like a
+ * 409 or 404. Until then the session's marks wait and nothing shows, because
+ * the device's own hold (R1) still applies there; then they go again, so a
+ * node that still answers 501 gets one request per worded pin per bound.
+ */
+const marksUnsupported = new Map<string, number>();
+
+export function markWordsUnsupported(sessionId: string, at: number): void {
+  if ((marksUnsupported.get(sessionId) ?? -Infinity) < at) {
+    marksUnsupported.set(sessionId, at);
+  }
+}
+
+/** When the request the session's latest 501 answered went, if one came. */
+export function wordsMarkUnsupportedAt(sessionId: string): number | undefined {
+  return marksUnsupported.get(sessionId);
 }
 
 // ── Words in other tabs of this device (round 4, ilv-F2) ────────────────────
@@ -655,12 +708,13 @@ export function usePickOffFailure(
   return useSyncExternalStore(subscribe, read, read);
 }
 
-/** Test-only: forget the fields, failures, tab marks, links and memory map; storage is kept. */
+/** Test-only: forget the fields, failures, tab marks, links, the marks' 501s and memory map; storage is kept. */
 export function __resetWordsGuard(): void {
   memoryHeld.clear();
   wordsLinks.clear();
   fields.clear();
   tabPins.clear();
+  marksUnsupported.clear();
   const failed = [...failures.keys()];
   failures.clear();
   for (const id of failed) notifyFailure(id);

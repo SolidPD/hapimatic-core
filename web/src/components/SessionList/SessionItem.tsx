@@ -35,6 +35,7 @@ import { useBillableSessionSwitch } from "@/hooks/useBillableSwitch";
 import { SpawnStatusBadge } from "@/components/SpawnStatusBadge";
 import { Spinner } from "@/components/Spinner";
 import { StatusDotPopover } from "@/components/StatusDotPopover";
+import { WorkingFolderMissingChip } from "@/components/WorkingFolderMissingChip";
 import { useToast } from "@/components/Toast";
 import { Button } from "@/components/ui/button";
 import { HoverTooltip } from "@/components/ui/tooltip";
@@ -679,6 +680,7 @@ export function SessionItem(props: {
                   isWaitingForUserQuestion={s.isWaitingForUserQuestion}
                   staleness={staleness}
                   rateLimited={!!s.rateLimited}
+                  workingFolderMissing={s.workingFolderMissing}
                   onToggle={async action => {
                     try {
                       await setNeedsReviewOverride(action);
@@ -755,6 +757,10 @@ export function SessionItem(props: {
                     <PencilIcon className="h-2.5 w-2.5" />
                   </Button>
                 )}
+                {/* Issue #7083 (R2): "folder gone" on row 1, after the name. */}
+                <WorkingFolderMissingChip
+                  workingFolderMissing={s.workingFolderMissing}
+                />
                 {/* Child branch indicator moved to right side for vertical alignment with parent indicator */}
               </div>
 

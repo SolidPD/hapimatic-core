@@ -128,11 +128,11 @@ export function SettingsDrawer() {
               : `max(0px, calc((100vw - ${CONTENT_MAX_WIDTH}px) / 2))`,
           // Offset from the top so the dimmed backdrop is visible above the panel,
           // accounting for the iOS safe-area inset (notch / Dynamic Island).
-          top: "calc(env(safe-area-inset-top) + 3.5rem)",
+          top: "calc(var(--safe-top, env(safe-area-inset-top, 0px)) + 3.5rem)",
           // Content-height up to the available space — no excess blank fill. The inner
           // SettingsLandingPage scrolls if the menu is taller than this cap.
           maxHeight:
-            "calc(100dvh - env(safe-area-inset-top) - 4.5rem - env(safe-area-inset-bottom))",
+            "calc(100dvh - var(--safe-top, env(safe-area-inset-top, 0px)) - 4.5rem - env(safe-area-inset-bottom))",
           paddingBottom: "env(safe-area-inset-bottom)",
         }}
         {...swipeBackHandlers}

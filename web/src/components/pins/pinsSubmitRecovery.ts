@@ -3,9 +3,11 @@
  * The Submit dialog's recovery rules for a Submit whose outcome is unknown
  * (#6521 S2/S3, ER-D2, #6458 review): one id belongs to one frozen request,
  * which refusals prove it undelivered, and how the edits made since go as a new
- * Submit. Pure helpers, moved out of `PinsSubmitDialog.tsx` so the component
- * stays under the `max-lines` guard (#2077); the dialog's tests cover them
- * through the component, `pinsSubmitRecovery.test.ts` directly.
+ * Submit. Helpers moved out of `PinsSubmitDialog.tsx` so the component stays
+ * under the `max-lines` guard (#2077). All are pure but the ones that say they
+ * write (`settleStaging`, `withoutDelivered`, `applyHeldAct`,
+ * `clearOutdatedPending`). The dialog's tests cover them through the
+ * component, `pinsSubmitRecovery.test.ts` directly.
  */
 import type {
   PinSubmissionEntry,
@@ -13,15 +15,26 @@ import type {
   PinSubmissionResponse,
   PinSubmissionResult,
 } from "@hapi/protocol";
+import {
+  PIN_WORDS_ELSEWHERE_CODE,
+  PIN_WORDS_UNATTRIBUTED_CODE,
+} from "@hapi/protocol";
 import { ApiError } from "@/api/client";
-import { makeSubmissionId, type BuiltSubmission } from "@/lib/pins/submission";
+import {
+  makeSubmissionId,
+  elsewhereReleaseKey,
+  unsentReleaseKey,
+  type BuiltSubmission,
+} from "@/lib/pins/submission";
 import {
   addQuestion,
   clearPendingSubmission,
   clearSubmitted,
   clearUnsent,
   clearWords,
+  dropPins,
   getStagedPins,
+  hasOwnWords,
   hasUpdates,
   loadPendingSubmission,
   moveUnsentToNote,
@@ -34,6 +47,25 @@ import {
   type StagedPins,
   type StagingPin,
 } from "@/lib/pins/staging";
+import { stillSent } from "@/lib/pins/stagingMerge";
+import { settleHeldPicks } from "@/lib/pins/wordsGuard";
+
+/** The refusals of a relay that delivered nothing: the session takes the answers instead. */
+export function isRelayRefusal(code: string | undefined): boolean {
+  return (
+    code === "session_active" ||
+    code === "parent_unavailable" ||
+    code === "parent_mismatch"
+  );
+}
+
+/** #6539: dropped keys. A sent row under one is the pin's save (#6453), not its
+ *  dismissal or answer. */
+export function droppedKeysOf(
+  entries: readonly { key: string; outcome: string }[]
+): Set<string> {
+  return new Set(entries.filter(e => e.outcome === "dropped").map(e => e.key));
+}
 
 /** A server refusal, read from an `ApiError`'s body. */
 export type Refusal = {
@@ -52,15 +84,23 @@ export type Refusal = {
 
 /**
  * #6803: the request fields an older node may refuse, each its own extension.
- * #6969 (D2): `longNote`, a note longer than an older node takes.
+ * #6969 (D2): `longNote`, a note longer than an older node takes. #6994 (R6,
+ * PR-B): `wordsNotSent`, checked by presence, so such an entry is left out
+ * whole and never sent stripped of it.
  */
-export const REFUSABLE_FIELDS = ["dismiss", "writeIn", "longNote"] as const;
+export const REFUSABLE_FIELDS = [
+  "dismiss",
+  "writeIn",
+  "wordsNotSent",
+  "longNote",
+] as const;
 export type RefusableField = (typeof REFUSABLE_FIELDS)[number];
 
 /** Each refusal code, and what it means when its 501 lists nothing. */
 const REFUSAL_CODES: Record<string, RefusableField> = {
   pin_dismiss_unsupported: "dismiss",
   pin_writein_unsupported: "writeIn",
+  pin_words_not_sent_unsupported: "wordsNotSent",
   pin_long_note_unsupported: "longNote",
 };
 
@@ -145,14 +185,18 @@ export function carriesAny(
 
 /**
  * #6803, #6969: the entries the older-node phase lists with their words when
- * nothing else can go: each carrying a refused write-in or long note.
+ * nothing else can go: each carrying a refused write-in or long note. #6994
+ * (SR8): an entry refused only for `wordsNotSent` is `refusedUnsentKeys`'s,
+ * because its Clear forgets only the unsent words.
  */
 export function refusedWordKeys(
   entries: readonly PinSubmissionEntry[],
   fields: readonly RefusableField[],
   maxNoteChars: number
 ): string[] {
-  const withWords = fields.filter(field => field !== "dismiss");
+  const withWords = fields.filter(
+    field => field !== "dismiss" && field !== "wordsNotSent"
+  );
   return entries
     .filter(entry => carriesAny(entry, withWords, maxNoteChars))
     .map(entry => entry.key);
@@ -175,12 +219,25 @@ export const NOT_IN_SUBMISSION = "pin_not_in_submission";
 export const STALE_DISMISS = "pin_dismiss_stale";
 
 /**
+ * #6994 (Task 14): a sent row's code for a pin an automatic pick answered.
+ * Only the entry's note and write-in's words went (ER3), never its questions.
+ */
+export const AFTER_PICK_CODE = "pin_after_automatic_pick";
+
+/**
  * A dropped entry the Submit keeps staged, so it goes again with its note: a
  * stale dismissal (#6539 R1) and a replay's entry not in the message already
- * sent (#6521 S2/N). #6768: its row offers nothing to clear.
+ * sent (#6521 S2/N). #6768: its row offers nothing to clear. #6994 (PR-C,
+ * SR7): and an entry the owning node held for words typed elsewhere, whose
+ * staged choice must survive a real Send on a device that holds no words.
  */
 export function keepsStaged(entry: Pick<PinSubmissionResult, "code">): boolean {
-  return entry.code === STALE_DISMISS || entry.code === NOT_IN_SUBMISSION;
+  return (
+    entry.code === STALE_DISMISS ||
+    entry.code === NOT_IN_SUBMISSION ||
+    entry.code === PIN_WORDS_ELSEWHERE_CODE ||
+    entry.code === PIN_WORDS_UNATTRIBUTED_CODE
+  );
 }
 
 /** #6521 S2: what the dialog says after a lost response or a 5xx. */
@@ -210,6 +267,8 @@ const UNDELIVERED_CODES: ReadonlySet<string> = new Set([
   // #6994 (R13): the hub answers it to a request without `pinsClient` only
   // after its dry run found the id undelivered.
   PINS_CLIENT_OUTDATED,
+  // #6994 (PR-C): refused whole, before anything was composed.
+  PIN_WORDS_UNATTRIBUTED_CODE,
 ]);
 
 export function provesUndelivered(error: unknown): boolean {
@@ -221,16 +280,18 @@ export function provesUndelivered(error: unknown): boolean {
  * #6994 (R13, ER1): a pending Submit an older copy of the app saved carries no
  * `pinsClient`, so the hub refuses its replay once it finds the id undelivered.
  * Nothing of it arrived, so its pending record goes and the dialog builds the
- * staging again under a new id, where the unsent-words hold applies. True when
- * that happened.
+ * staging again under a new id, where the unsent-words hold applies. True for
+ * every such refusal: #6994 PR-B (PR-A2 errors-F2, step4-F1) a record another
+ * tab or a prune already removed still proves this page's request came from
+ * that older copy, so this current page rebuilds instead of showing the
+ * out-of-date text it does not need.
  */
 export function clearOutdatedPending(
   error: unknown,
   sessionId: string
 ): boolean {
   if (refusalOf(error)?.code !== PINS_CLIENT_OUTDATED) return false;
-  if (!loadPendingSubmission(sessionId)) return false;
-  clearPendingSubmission(sessionId);
+  if (loadPendingSubmission(sessionId)) clearPendingSubmission(sessionId);
   return true;
 }
 
@@ -260,27 +321,34 @@ export function uncertainOf(error: unknown): { uncertain?: true } {
   return { uncertain: true };
 }
 
-/** #6521 S2: the entries a frozen Submit was built from, by their stamps. */
+/** #6521 S2: the entries a frozen Submit was built from, by their stamps and (round 18) hashes. */
 export function stampedSubmitted(
   pending: PendingSubmission
 ): Record<string, Readonly<StagedPin>> {
   return Object.fromEntries(
-    Object.entries(pending.stamps).map(([key, updatedAt]) => [
-      key,
-      { updatedAt } as StagedPin,
-    ])
+    Object.entries(pending.stamps).map(([key, updatedAt]) => {
+      // Round 18 (RULE K): the hash the request went with, where kept.
+      const sentHash = pending.versions?.[key];
+      return [key, { updatedAt, sentHash } as StagedPin];
+    })
   );
 }
 
-/** The staged entries a pending Submit names, as staged now. */
+/**
+ * The staged entries a pending Submit names that are still the version it
+ * sent (round 18, RULE K: its stamp and hash), so a Retry of the frozen
+ * request clears only those, and an entry edited since stays staged.
+ */
 export function subsetOf(
   staged: StagedPins,
   pending: PendingSubmission
 ): Record<string, StagedPin> {
   return Object.fromEntries(
-    Object.keys(pending.stamps)
-      .filter(key => staged[key] !== undefined)
-      .map(key => [key, staged[key] as StagedPin])
+    Object.entries(pending.stamps)
+      .filter(([key, at]) =>
+        stillSent(staged[key], at, pending.versions?.[key])
+      )
+      .map(([key]) => [key, staged[key] as StagedPin])
   );
 }
 
@@ -288,7 +356,10 @@ export function subsetOf(
  * #6521 S2/S3 (ER-D2): a new Submit for the edits made after `delivered` went
  * out, without the questions and the identical notes the agent already has. An
  * entry left with nothing to say is cleared from staging, because the message
- * already delivered carried all of it.
+ * already delivered carried all of it. #6994 (round 12): a row with
+ * `AFTER_PICK_CODE` keeps its questions, which that message did not carry.
+ * #6994 (round 18): a question goes out as often as it is staged past the
+ * copies the message carried, so one asked again after it is not stripped.
  */
 export function withoutDelivered(
   next: BuiltSubmission,
@@ -302,6 +373,11 @@ export function withoutDelivered(
   const carried = new Set(
     result.entries.filter(e => e.outcome === "sent").map(e => e.key)
   );
+  // #6994 (round 12): a row the automatic pick had already answered carried
+  // only its note and write-in's words, so its questions are not the agent's.
+  const afterPick = new Set(
+    result.entries.filter(e => e.code === AFTER_PICK_CODE).map(e => e.key)
+  );
   const sentByKey = new Map(
     delivered.entries.filter(e => carried.has(e.key)).map(e => [e.key, e])
   );
@@ -309,9 +385,18 @@ export function withoutDelivered(
   const entries = next.request.entries.flatMap(entry => {
     const sent = sentByKey.get(entry.key);
     if (!sent) return [entry];
-    const questions = (entry.questions ?? []).filter(
-      q => !(sent.questions ?? []).includes(q)
-    );
+    // #6994 (round 18): strip only as many copies of a question as the
+    // delivered request carried, so one asked again after it still goes.
+    const carriedCopies = new Map<string, number>();
+    for (const q of sent.questions ?? [])
+      carriedCopies.set(q, (carriedCopies.get(q) ?? 0) + 1);
+    const questions = afterPick.has(entry.key)
+      ? (entry.questions ?? [])
+      : (entry.questions ?? []).filter(q => {
+          const left = carriedCopies.get(q) ?? 0;
+          carriedCopies.set(q, left - 1);
+          return left <= 0;
+        });
     const note =
       entry.note !== undefined && entry.note === sent.note
         ? undefined
@@ -378,8 +463,17 @@ export function stagingMovedSince(
  * #6969 (B2) `words` forgets the words a note-too-long or message-full row
  * names; #6994 (R2, R3) `note` adds the unsent words as the note, `question`
  * adds a question draft as a question, and `drafts` forgets only the drafts.
+ * #6994 (PR-B, Task 6) `release` is Send without them: it changes no staging,
+ * and lets this opening send the pin with its `wordsNotSent`, words kept.
  */
-export type HeldAct = "words" | "note" | "question" | "drafts";
+export type HeldAct =
+  | "words"
+  | "note"
+  | "question"
+  | "drafts"
+  | "release"
+  /** #6994 (PR-C): Send without the words typed elsewhere, with their count. */
+  | `elsewhere:${number}`;
 
 /**
  * #6994 (S2): a question draft can go as a question when it fits one (1,000
@@ -400,13 +494,25 @@ export function draftFitsQuestion(
 
 /**
  * Apply a held row's action. Built from the staged entry's own revision, kind
- * and via, because the dialog may not hold the pin (RM14).
+ * and via, because the dialog may not hold the pin (RM14). `release` adds the
+ * pin's words, as they read now, to the opening's `released` set, so words
+ * changed after it hold the pin again.
  */
 export function applyHeldAct(
   sessionId: string,
   key: string,
-  act: HeldAct
+  act: HeldAct,
+  released?: Set<string>
 ): void {
+  if (act.startsWith("elsewhere:")) {
+    released?.add(elsewhereReleaseKey(key, Number(act.slice(10))));
+    return;
+  }
+  if (act === "release") {
+    const unsent = unsentWords(getStagedPins(sessionId)[key]);
+    if (unsent) released?.add(unsentReleaseKey(key, unsent.text));
+    return;
+  }
   if (act === "words") return clearWords(sessionId, key);
   if (act === "drafts") return clearUnsent(sessionId, key);
   if (act === "note") return moveUnsentToNote(sessionId, key);
@@ -422,4 +528,91 @@ export function applyHeldAct(
   if (!addQuestion(sessionId, pin, draft, entry.via)) {
     moveUnsentToNote(sessionId, key, ["question"]);
   }
+}
+
+/**
+ * #6994 (R6, RM7, SR8): the entries the older-node phase lists because the
+ * node refused `wordsNotSent` and no refused write-in or long note lists them
+ * already; their Clear calls `clearUnsent`, which keeps the note.
+ */
+export function refusedUnsentKeys(
+  entries: readonly PinSubmissionEntry[],
+  fields: readonly RefusableField[],
+  maxNoteChars: number
+): string[] {
+  if (!fields.includes("wordsNotSent")) return [];
+  const listed = new Set(refusedWordKeys(entries, fields, maxNoteChars));
+  return entries
+    .filter(entry => entry.wordsNotSent !== undefined && !listed.has(entry.key))
+    .map(entry => entry.key);
+}
+
+/** True when every entry the session received is on record. */
+export function allRecorded(result: PinSubmissionResponse): boolean {
+  return result.entries.every(
+    e => e.outcome !== "sent" || e.recorded !== false
+  );
+}
+
+/**
+ * What was sent and recorded leaves staging, and what the server dropped is
+ * forgotten, except a stale dismissal (#6539 R1), whose pin is still open, and
+ * an entry that carries a note or questions (#6768 R5), which stays until the
+ * operator clears it; an entry delivered but not yet recorded stays staged, so
+ * closing before Retry loses nothing. A sent row the automatic pick had already
+ * answered (code `pin_after_automatic_pick`, first sent or replayed) keeps its
+ * added questions, because only its note and write-in's words went (#6994).
+ * Writes to the staging store.
+ */
+export function settleStaging(
+  sessionId: string,
+  result: PinSubmissionResponse,
+  submitted: Readonly<Record<string, Readonly<StagedPin>>>,
+  stamps?: Readonly<Record<string, number>>
+): void {
+  // #6539 R1: a stale dismissal stays staged, even when the pin's save went.
+  // #6521 S2/N: on a replay, an entry "not in the message already sent" was
+  // never delivered, so it is still staged (a stale dismissal N keeps among
+  // them), never forgotten.
+  const keep = new Set(result.entries.filter(keepsStaged).map(e => e.key));
+  // #6521 S2: an entry edited since the request was built is the operator's
+  // newer answer and is never dropped. #6768 (review H1): on every path, so the
+  // stamps come from what was submitted when no frozen Submit gives them.
+  const current = getStagedPins(sessionId);
+  const unchanged = (key: string): boolean =>
+    current[key]?.updatedAt ===
+    (stamps ? stamps[key] : submitted[key]?.updatedAt);
+  // #6768 R5: a dropped pin's note and questions never reached the agent, so
+  // they stay, even when its save went as a sent row under the same key.
+  // #6803 (R11): so do its write-in words, chosen or a draft, and #6969
+  // (R-2) a question draft.
+  for (const e of result.entries) {
+    if (e.outcome === "dropped" && hasOwnWords(current[e.key])) {
+      keep.add(e.key);
+    }
+  }
+  const done: Record<string, Readonly<StagedPin>> = {};
+  for (const entry of result.entries) {
+    const staged = submitted[entry.key];
+    if (
+      entry.outcome === "sent" &&
+      entry.recorded !== false &&
+      staged &&
+      !keep.has(entry.key)
+    ) {
+      done[entry.key] = staged;
+    }
+  }
+  settleHeldPicks(sessionId, done); // #6994 (RM1): words sent keep the pick off
+  // #6994 (round 10): an after-pick send delivers no questions, so they stay.
+  const afterPick = result.entries.filter(e => e.code === AFTER_PICK_CODE);
+  clearSubmitted(sessionId, done, new Set(afterPick.map(e => e.key)));
+  dropPins(
+    sessionId,
+    result.entries
+      .filter(
+        e => e.outcome === "dropped" && !keep.has(e.key) && unchanged(e.key)
+      )
+      .map(e => e.key)
+  );
 }

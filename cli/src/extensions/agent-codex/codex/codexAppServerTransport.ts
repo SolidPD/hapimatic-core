@@ -65,6 +65,8 @@ export const INTERRUPTED_TURN_WAIT_MS = 10_000;
 interface CachedThreadParams {
   cwd: string;
   model?: string;
+  /** Issue #3962: the reasoning effort, sent on every turn/start with `model`. */
+  effort?: string;
   approvalPolicy?: ApprovalPolicy;
   sandbox?: SandboxMode;
   config: Record<string, unknown>;
@@ -246,9 +248,19 @@ export class CodexAppServerTransport implements CodexTransport {
     } else {
       // Step 3: a new thread (with the transcript summary when resuming).
       if (resume) {
+        // #3962 (R12): a resume of a loaded thread (a model or effort change)
+        // carries no transcript summary, so the notice says what was lost.
+        const p = this.requireParams();
+        const withSummary =
+          (p.startDeveloperInstructions ?? "") !==
+          (p.resumeDeveloperInstructions ?? "");
         this.notice(
-          `Codex could not resume the previous thread natively ` +
-            `(${this.lastResumeError}); continuing from a transcript summary.`
+          withSummary
+            ? `Codex could not resume the previous thread natively ` +
+                `(${this.lastResumeError}); continuing from a transcript summary.`
+            : `Codex could not resume the previous thread ` +
+                `(${this.lastResumeError}); started a new thread without the ` +
+                `earlier conversation.`
         );
       }
       await this.startThread(signal);
@@ -301,6 +313,15 @@ export class CodexAppServerTransport implements CodexTransport {
 
   hasActiveSession(): boolean {
     return this.threadId !== null;
+  }
+
+  /**
+   * Issue #3962 (R1): whether `threadId` is the thread this app-server process
+   * has loaded. The launcher keeps such a thread across a model or effort
+   * change whether or not its rollout file can be found (step 2).
+   */
+  isLoadedThread(threadId: string | null): boolean {
+    return threadId !== null && threadId === this.loadedThreadId;
   }
 
   storeSessionForResume(): string | null {
@@ -372,6 +393,13 @@ export class CodexAppServerTransport implements CodexTransport {
         resumeDeveloperInstructions ?? startDeveloperInstructions,
     };
     if (config.model) params.model = config.model;
+    // Issue #3962: the effort rides the thread config (codexStartConfig) for
+    // thread/start and thread/resume, and goes on every turn/start beside the
+    // model, so a live change and the first turn after a resume carry both
+    // (a resume that names a model does not restore the stored effort).
+    if (typeof raw.model_reasoning_effort === "string") {
+      params.effort = raw.model_reasoning_effort;
+    }
     if (config["approval-policy"]) {
       params.approvalPolicy = config["approval-policy"];
     }
@@ -628,6 +656,7 @@ export class CodexAppServerTransport implements CodexTransport {
         approvalPolicy: p.approvalPolicy,
         sandboxPolicy: this.turnSandboxPolicy(p.sandbox),
         ...(p.model ? { model: p.model } : {}),
+        ...(p.effort ? { effort: p.effort } : {}),
       });
     } catch (error) {
       if (turn.settled) return; // aborted, or the child exited

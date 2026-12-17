@@ -74,13 +74,17 @@ export class UsageAlertStore {
    * (accountUuid, limitKey, threshold) at the given reset window — i.e. either
    * no row exists, or the stored `window_key` names a different reset window
    * (`isSameResetWindow`). A current key of `NO_RESET_WINDOW` never re-arms an
-   * existing row (#4836).
+   * existing row (#4836). With `exact` (#6978, R-21) the window keys must be
+   * the identical string: the API key credit notice keys a window on a budget
+   * period start or a stamp's UTC date, where the 5-minute tolerance made for
+   * usage-API jitter does not apply.
    */
   shouldAlert(
     accountUuid: string,
     limitKey: string,
     threshold: number,
-    windowKey: string
+    windowKey: string,
+    opts: { exact?: boolean } = {}
   ): boolean {
     const row = this.db
       .prepare(
@@ -89,6 +93,7 @@ export class UsageAlertStore {
       )
       .get(accountUuid, limitKey, threshold) as DbUsageAlertRow | undefined;
     if (!row) return true;
+    if (opts.exact === true) return row.window_key !== windowKey;
     if (windowKey === NO_RESET_WINDOW) return false;
     return !isSameResetWindow(row.window_key, windowKey);
   }

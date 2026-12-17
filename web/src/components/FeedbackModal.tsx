@@ -162,6 +162,11 @@ export function FeedbackModal({
   // drops its result, so a late screenshot never lands in the next feedback.
   const generationRef = useRef(0);
   const capturingRef = useRef(false);
+  // Issue #7244: the running capture's abort switch, and its promise until it
+  // settles. A reopened form starts no second capture while the first is
+  // still settling, because two library pipelines at once froze the page.
+  const captureAbortRef = useRef<AbortController | null>(null);
+  const captureInFlightRef = useRef<Promise<void> | null>(null);
   const [capturing, setCapturing] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // Monotonic local id source. NOT crypto.randomUUID() — that requires a secure
@@ -284,8 +289,11 @@ export function FeedbackModal({
       // #6190: a clean close deletes the open trace.
       endFeedbackOpenTrace();
       generationRef.current += 1;
-      // A capture still running belongs to the closed form; the next opening
-      // must not inherit its busy button.
+      // A capture still running belongs to the closed form: stop it at its
+      // next phase boundary (#7244), and the next opening must not inherit
+      // its busy button.
+      captureAbortRef.current?.abort();
+      captureAbortRef.current = null;
       capturingRef.current = false;
       setCapturing(false);
       setDescription("");
@@ -294,6 +302,16 @@ export function FeedbackModal({
       resetAssist();
     }
   }, [open, resetAssist, replaceAttachments]);
+
+  // An unmount closes the form too: stop a capture still running (#7244), and
+  // move the generation on, as a close does, so it reports no failure.
+  useEffect(
+    () => () => {
+      generationRef.current += 1;
+      captureAbortRef.current?.abort();
+    },
+    []
+  );
 
   const trimmed = description.trim();
   // Send stays enabled while a screenshot is capturing, because a capture
@@ -422,7 +440,9 @@ export function FeedbackModal({
   // only ever runs from this explicit tap, and the result joins the attachment
   // list (thumbnail + remove) like any picked file — never sent unseen (R3).
   const handleCaptureScreenshot = useCallback(async () => {
-    if (capturingRef.current) return;
+    // A capture from a closed form may still be settling (#7244): ignore the
+    // press rather than start a second pipeline beside it.
+    if (capturingRef.current || captureInFlightRef.current) return;
     const root = document.getElementById("root");
     if (!root) {
       showToast(SCREENSHOT_FAILED_MESSAGE, { type: "error" });
@@ -440,11 +460,25 @@ export function FeedbackModal({
     const generation = generationRef.current;
     capturingRef.current = true;
     setCapturing(true);
+    const controller = new AbortController();
+    captureAbortRef.current = controller;
     try {
       const used = attachmentsRef.current.reduce((sum, a) => sum + a.size, 0);
-      const file = await captureViewportPng(root, {
+      const capture = captureViewportPng(root, {
         maxBytes: FEEDBACK_MAX_ATTACHMENT_TOTAL_BYTES - used,
+        signal: controller.signal,
       });
+      const inFlight = capture.then(
+        () => undefined,
+        () => undefined
+      );
+      captureInFlightRef.current = inFlight;
+      void inFlight.then(() => {
+        if (captureInFlightRef.current === inFlight) {
+          captureInFlightRef.current = null;
+        }
+      });
+      const file = await capture;
       if (generation !== generationRef.current) return;
       await addFiles([file]);
     } catch (err) {
@@ -460,6 +494,9 @@ export function FeedbackModal({
         showToast(SCREENSHOT_FAILED_MESSAGE, { type: "error" });
       }
     } finally {
+      if (captureAbortRef.current === controller) {
+        captureAbortRef.current = null;
+      }
       // After a close, the reset already cleared the busy state, and a capture
       // started in the reopened form owns it now.
       if (generation === generationRef.current) {

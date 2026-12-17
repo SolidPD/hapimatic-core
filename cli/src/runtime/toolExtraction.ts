@@ -12,6 +12,7 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -36,13 +37,21 @@ export const RUNTIME_MANIFEST = ".runtime-manifest.json";
  * instead of leaving a truncated file behind; `noMtime` skips restoring the
  * archive's timestamps, a step that strict mode would otherwise turn into a
  * failed start on a filesystem that refuses utimes (nothing reads tool mtimes).
+ *
+ * #7324: `strict` is also what turns `tar` 8's notice for an absolute link
+ * target into a throw (8.1.8 `unpack.js:193-197`). The extraction is
+ * `tar.extractSync` (unpackTools): `tar` 8 removed the `sync` option, and
+ * `tar.extract` is async and ignores it, so the manifest check would run before
+ * the files exist. The `satisfies` makes the compiler check every option
+ * against `tar`'s own type, so a removed option such as `sync` is a compile
+ * error rather than an option `tar` silently drops. `preservePaths` stays unset:
+ * the link refusals that close the advisories hold only without it.
  */
 export const TOOL_EXTRACT_OPTIONS = {
-  sync: true,
   preserveOwner: false,
   strict: true,
   noMtime: true,
-} as const;
+} as const satisfies Partial<Parameters<typeof tar.extractSync>[0]>;
 
 export function getPlatformDir(): string {
   const platformName = platform();
@@ -66,6 +75,24 @@ export function getPlatformDir(): string {
  * session's PATH (`addBundledGitLfsToPath`) and `rg` and `difft` should not.
  */
 export const GIT_LFS_DIR = "git-lfs-bin";
+
+/** #7324: whether `path` is a regular file, without following a final link. */
+function isRegularFile(path: string): boolean {
+  try {
+    return lstatSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** #7324: whether `path` is a directory, and not a link to one. */
+function isRealDirectory(path: string): boolean {
+  try {
+    return lstatSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
 
 /** The tool binaries every runtime directory must carry. */
 function requiredToolNames(): string[] {
@@ -171,11 +198,14 @@ export function unpackTools(runtimeRoot: string): void {
     if (!existsSync(archivePath)) {
       throw new Error(`Archive not found: ${archivePath}`);
     }
-    tar.extract({
+    tar.extractSync({
       ...TOOL_EXTRACT_OPTIONS,
       file: archivePath,
       cwd: unpackedPath,
-      onReadEntry: entry => {
+      // Reads only the entry's type, path and size. `tar` 8 calls this before it
+      // writes the entry, and skips writing an entry whose body the callback
+      // read (8.1.8 `unpack.js:765-766`).
+      onEntry: entry => {
         if (
           entry.type === "File" ||
           entry.type === "OldFile" ||
@@ -188,20 +218,24 @@ export function unpackTools(runtimeRoot: string): void {
   }
 
   if (platform() !== "win32") {
+    // #7324: lstat, never stat, and chmod only a regular file. chmod follows a
+    // link, so a link that reached this folder would carry the mode change to
+    // its target outside it.
     const files = readdirSync(unpackedPath);
     for (const file of files) {
       if (file.endsWith(".node")) {
         continue;
       }
       const filePath = join(unpackedPath, file);
-      const stats = statSync(filePath);
-      if (stats.isFile()) {
+      if (isRegularFile(filePath)) {
         chmodSync(filePath, 0o755);
       }
     }
-    // In its own folder, so the loop above does not reach it.
-    const gitLfs = join(unpackedPath, GIT_LFS_DIR, "git-lfs");
-    if (existsSync(gitLfs)) {
+    // In its own folder, so the loop above does not reach it. The folder is
+    // lstat'ed too: a link in its place would lead the path outside.
+    const gitLfsDir = join(unpackedPath, GIT_LFS_DIR);
+    const gitLfs = join(gitLfsDir, "git-lfs");
+    if (isRealDirectory(gitLfsDir) && isRegularFile(gitLfs)) {
       chmodSync(gitLfs, 0o755);
     }
   }

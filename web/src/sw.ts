@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /// <reference lib="webworker" />
-import { precacheAndRoute } from "workbox-precaching";
+import { getCacheKeyForURL, precacheAndRoute } from "workbox-precaching";
 import { registerRoute } from "workbox-routing";
 import { CacheFirst, NetworkFirst } from "workbox-strategies";
 import { ExpirationPlugin } from "workbox-expiration";
@@ -12,6 +12,7 @@ import {
   boundedFetchPlugin,
   unlessReplacementWaiting,
 } from "@/lib/swRouteGuards";
+import { handleActivate, handleInstall } from "@/lib/swTakeover";
 // Type-only (erased at build): the app module itself is window-bound and must
 // never be bundled into the service worker — see pushDisplayGate.ts.
 import type { NotificationPreferences } from "@/lib/notificationPreferences";
@@ -20,16 +21,35 @@ declare const self: ServiceWorkerGlobalScope & {
   __WB_MANIFEST: Array<string | { url: string; revision?: string }>;
 };
 
-// Issue #1793: do NOT force skipWaiting() on install. A freshly-deployed SW
-// (when a controller already exists) now parks in the "waiting" state instead
-// of taking over immediately — that is what lets "prompt" mode surface the
-// user-controlled "tap to reload" affordance (surfaced by the update banner in
-// the settings drawer and the gear badge, #3057/#3277). The waiting SW activates only when the user taps
-// reload, which posts { type: "SKIP_WAITING" } below. First install (no existing
-// controller) still activates immediately — skipWaiting only matters on update.
+// Issue #1793 and #7310: when a new worker takes over. A freshly deployed
+// worker (when a controller already exists) waits in the "waiting" state for
+// the update tap (the update banner in the settings drawer and the gear badge,
+// #3057/#3277, which posts { type: "SKIP_WAITING" } below) or #3491's automatic
+// activation, UNLESS the worker it replaces is of a different takeover
+// generation, names this build's own index.html key, names a key the precache
+// no longer holds, or cannot be read: then it takes over at once, calling
+// skipWaiting() in its own install event (web/src/lib/swTakeover.ts). Either way
+// the page reloads each tab through its one controllerchange listener and
+// reloadWhenVisible (web/src/lib/sw-update.ts). A first install (no existing
+// controller) activates by itself, as before.
 //
-// precacheAndRoute() installs its own workbox install handler for precaching, so
-// removing our explicit skipWaiting install listener does not affect precaching.
+// precacheAndRoute() installs its own workbox install handler for precaching;
+// the install listener below only decides the takeover and never rejects.
+const ownIndexKey = (): string | null =>
+  getCacheKeyForURL(new URL("index.html", self.registration.scope).href) ??
+  null;
+
+self.addEventListener("install", event => {
+  event.waitUntil(
+    handleInstall({
+      cacheStorage: caches,
+      hasPredecessor: self.registration.active !== null,
+      ownIndexKey: ownIndexKey(),
+      skipWaiting: () => self.skipWaiting(),
+    })
+  );
+});
+
 self.addEventListener("message", event => {
   if (event.data && event.data.type === "SKIP_WAITING") {
     self.skipWaiting();
@@ -37,7 +57,13 @@ self.addEventListener("message", event => {
 });
 
 self.addEventListener("activate", event => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    handleActivate({
+      cacheStorage: caches,
+      ownIndexKey: ownIndexKey(),
+      clientsClaim: () => self.clients.claim(),
+    })
+  );
 });
 
 type PushPayload = {
@@ -83,7 +109,10 @@ async function getNotificationPreferences(): Promise<NotificationPreferences> {
     loopsResuming: true,
     modelReverted: true,
     signInEnding: true,
+    apiKeyCredit: true,
     trackingNotApplied: true,
+    modelErrors: true,
+    compactionStorms: true,
     mutedSessions: [],
     globalOptOut: false,
   };

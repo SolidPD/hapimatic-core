@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { logger } from "@/ui/logger";
+import { normalizeCompactBoundary } from "./utils/harnessSignals";
+import { harnessReporterFor } from "./utils/harnessReporterFor";
 import { Session } from "./session";
 import { Future } from "@/utils/future";
 import { createSessionScanner } from "./utils/sessionScanner";
@@ -57,6 +59,11 @@ import {
 } from "./utils/activePtyRegistry";
 import { wrapBracketedPaste } from "./utils/bracketedPaste";
 import { NO_META_TEARDOWN } from "@/api/rpc/types";
+import { formatAbortNotice } from "./utils/abortNotice";
+import {
+  WorkingFolderMissingError,
+  workingFolderMessage,
+} from "@/utils/workingFolder";
 
 const PTY_INITIAL_COLS = 100;
 const PTY_INITIAL_ROWS = 30;
@@ -253,6 +260,12 @@ export async function claudePtyLauncher(
     webEchoSuppressor,
   });
 
+  // Issue #6550: compactions from the scanner's raw-line tap, posted to this
+  // node's server (the storm is counted there). A --fork-session copy or a
+  // re-read from byte 0 replays old lines; the reporter's age filter and uuid
+  // dedupe drop them.
+  const harnessReporter = harnessReporterFor("pty", () => session);
+
   const scanner = await createSessionScanner({
     sessionId: session.sessionId,
     // Issue #6088 (SINK-1): a fresh `--resume` process seeds the scanner from
@@ -286,7 +299,12 @@ export async function claudePtyLauncher(
       turnEndDetector.processMessage(message, session.sessionId);
     },
     // Issue #4383: feed the background-Agent tracker every raw transcript line.
-    onRawLine: raw => session.backgroundAgentTracker.onTranscriptLine(raw),
+    onRawLine: raw => {
+      session.backgroundAgentTracker.onTranscriptLine(raw);
+      harnessReporter.reportCompaction(
+        normalizeCompactBoundary(raw, Date.now())
+      );
+    },
   });
 
   // Issue #4383: hand the tracker this session's reconcile context (the same
@@ -406,16 +424,26 @@ export async function claudePtyLauncher(
         },
         debounceMs: ABORT_INTERRUPT_DEBOUNCE_MS,
         log: message => logger.debug(`[pty]: ${message}`),
+        // #4193: a hub interrupt says so before the ESC byte, as the tmux
+        // launcher does; Claude Code's own interrupt line still follows.
+        onServerInitiated: origin =>
+          session.client.sendSessionEvent({
+            type: "message",
+            message: formatAbortNotice(origin),
+          }),
         // Interrupted turns get no Stop hook — release the thinking dot so
         // the web client doesn't queue follow-ups behind thinking=true.
-        onInterrupted: () => {
+        onInterrupted: origin => {
           session.onThinkingChange(false);
           // Issue #1664 (Sub B): web-stop fires Escape (\x1b) → no Stop hook
           // (#1611 R4 / #1654). Finalize the open turn as interrupted here.
           // "switch" below uses doAbort (teardown) and is NOT finalized — a
           // turn left open by teardown/kill is the orphan case (server sweep,
           // KD-4). The reporter's idempotency guard makes a race safe.
-          session.turnReporter?.finalize("interrupted");
+          // #4193: the finalize carries who interrupted the turn.
+          session.turnReporter?.finalize("interrupted", {
+            interruptOrigin: origin,
+          });
         },
       }),
       NO_META_TEARDOWN
@@ -555,7 +583,11 @@ export async function claudePtyLauncher(
     try {
       session.client.sendSessionEvent({
         type: "message",
-        message: `PTY launcher failed: ${message}`,
+        // Issue #7083 (R4): a missing working folder gets the plain folder line.
+        message:
+          error instanceof WorkingFolderMissingError
+            ? workingFolderMessage(error.path)
+            : `PTY launcher failed: ${message}`,
       });
     } catch {
       // ignore

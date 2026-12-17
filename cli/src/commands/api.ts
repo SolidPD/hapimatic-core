@@ -1,9 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import axios from "axios";
 import chalk from "chalk";
-import { PmSpawnReconciliationStatusSchema, type McpSet } from "@hapi/protocol";
+import { PmSpawnReconciliationStatusSchema } from "@hapi/protocol";
+import { type ModelMode } from "@hapi/protocol/modes";
 import { mcpSetFromScan } from "./apiSpawnMcpFlags";
-import { SPAWN_USAGE, scanSpawnFlags } from "./apiSpawnFlags";
+import {
+  SPAWN_USAGE,
+  resolveSpawnModelFlags,
+  scanSpawnFlags,
+  type ResolvedSpawnArgs,
+  type SpawnArgsError,
+} from "./apiSpawnFlags";
+import { buildSpawnBody } from "./apiSpawnBody";
+export { buildSpawnBody, spawnPostureBody } from "./apiSpawnBody";
 import {
   BULK_SESSIONS_TIMEOUT_MS,
   bulkResultsHaveFailure,
@@ -18,12 +27,7 @@ import {
   SESSION_ROLES,
 } from "@hapi/protocol/schemas";
 import { EFFORT_LEVELS, type EffortLevel } from "@hapi/protocol/effort";
-import {
-  MODEL_MODES,
-  PERMISSION_MODES,
-  isPermissionMode,
-  isYoloEquivalentMode,
-} from "@hapi/protocol/modes";
+import { MODEL_MODES, PERMISSION_MODES } from "@hapi/protocol/modes";
 import { configuration } from "@/configuration";
 import {
   readSettings,
@@ -34,6 +38,7 @@ import { writeStdout } from "@/utils/stdout";
 import { handleErrorLogs } from "./apiErrorLogs";
 import { handleApiCall } from "./apiCall";
 import { handleSessionsBillable } from "./apiSessionsBillable";
+import { handleSessionsFolderGone } from "./apiSessionsFolderGone";
 import { handleSessionsOperatorFacing } from "./apiSessionsOperatorFacing";
 import { authenticateCli, cliApiTokenSourcesNote } from "./cliAuth";
 import {
@@ -74,47 +79,7 @@ function parseFlag(args: string[], flag: string): string | undefined {
   return args[idx + 1];
 }
 
-/**
- * Parsed result of `hapi api sessions spawn` flags. `--dir` is required;
- * `machineId` defaults to the local machine when `--machine` is omitted
- * (issue #994); `name` is the optional session display name.
- */
-export type ResolvedSpawnArgs = {
-  dir: string;
-  machineId: string;
-  name?: string;
-  /** Issue #2155: role-scoped `@`-include profile (pm/worker/researcher/closer/
-   *  interactive). Validated strictly here (clear CLI error on a typo); absent
-   *  → the spawned session loads the FULL stack. */
-  sessionRole?: string;
-  /** Issue #2434: Claude model-mode pin (default/sonnet/opus/fable). Validated
-   *  strictly here (clear CLI error on a typo); absent → the session follows
-   *  the normal default-mode resolution, byte-identical to pre-#2434. */
-  modelMode?: string;
-  /** Issue #6166: Claude reasoning-effort pin (low/medium/high/xhigh/max).
-   *  Validated strictly here; absent → the target node's default (xhigh unless
-   *  the node sets HAPI_DEFAULT_EFFORT or settings.json defaultEffort), and the
-   *  request body is byte-identical to before. */
-  effort?: EffortLevel;
-  /** Issue #2479: link the spawned session to a parent (managed peer). Defaults
-   *  to the caller's HAPI_SESSION_ID when the flag is omitted, so a spawn from
-   *  inside a session auto-links to it. May be a tag; the server resolves it. */
-  parentSessionId?: string;
-  /** Issue #6218: `--yolo` asks for a peer that bypasses permission prompts.
-   *  Absent → the node's default spawn permission mode (not YOLO unless the
-   *  operator set it). */
-  yolo?: true;
-  /** Issue #6218: `--permission-mode <mode>` — the peer's starting permission
-   *  mode, validated strictly here; the server checks it against the harness. */
-  permissionMode?: string;
-  /** Issue #6171: the MCP servers the session starts with (see
-   *  {@link mcpSetFromScan}). Absent → the project's default, else every
-   *  server, and the request body is byte-identical to before. */
-  mcpSet?: McpSet;
-  /** Issue #7225 (R8): mark the session operator-facing (`--operator-facing`). */
-  operatorFacing?: true;
-};
-export type SpawnArgsError = { error: string };
+export type { ResolvedSpawnArgs, SpawnArgsError } from "./apiSpawnFlags";
 
 /**
  * #6778 PR-C (Task 15b; ruling 5): the headers of `hapi api sessions branch`.
@@ -205,7 +170,7 @@ export async function resolveSpawnArgs(
   // surface) so a typo gets a clear error naming the valid modes, mirroring
   // --session-role above. The server's flavor guard (machines.ts) is the
   // AUTHORITATIVE check — it also rejects a Claude mode on a non-Claude spawn,
-  // which the CLI cannot know here (the spawn's agent is server-side default).
+  // which the shared guard below refuses here too when --agent names one.
   const modelModeRaw = scan.values.get("--model-mode");
   if (
     modelModeRaw !== undefined &&
@@ -217,8 +182,8 @@ export async function resolveSpawnArgs(
   }
 
   // Issue #6166: validate --effort strictly at the CLI, like --model-mode. It
-  // applies to Claude sessions only — the server ignores an effort on another
-  // agent's spawn.
+  // applies to Claude sessions only; issue #7281 (ruling N2) refuses it below
+  // for another --agent, where the server would accept and ignore it.
   const effortRaw = scan.values.get("--effort");
   let effort: EffortLevel | undefined;
   if (effortRaw !== undefined) {
@@ -230,6 +195,17 @@ export async function resolveSpawnArgs(
     }
     effort = parsed.data;
   }
+
+  // Issue #7281 (ruling D5): --agent, --model, --native-model and
+  // --reasoning-effort mirror the wire, judged together with --effort and
+  // --model-mode by the shared guard the spawn routes call.
+  const modelFlags = resolveSpawnModelFlags(scan, {
+    effort,
+    // Validated against ModelModeSchema above.
+    modelMode: modelModeRaw as ModelMode | undefined,
+  });
+  if ("error" in modelFlags) return modelFlags;
+  const { agent, model, nativeModelSelection } = modelFlags;
 
   // Issue #6218: the spawn's permission posture. An omitted posture gets the
   // node's default spawn permission mode server-side, so a PM lane that needs a
@@ -297,75 +273,9 @@ export async function resolveSpawnArgs(
     ...(scan.booleans.has("--operator-facing")
       ? { operatorFacing: true as const }
       : {}),
-  };
-}
-
-/**
- * The `POST /api/machines/:id/spawn` body for `hapi api sessions spawn`, built
- * from the parsed flags. Pure, so a test catches a flag the body drops (the
- * #1262 trap; issue #6166). Each optional field is spread-guarded: an omitted
- * flag keeps the body byte-identical to a request without it.
- */
-export function buildSpawnBody(
-  resolved: ResolvedSpawnArgs
-): Record<string, unknown> {
-  const {
-    dir,
-    name,
-    sessionRole,
-    modelMode,
-    effort,
-    yolo,
-    permissionMode,
-    parentSessionId,
-    mcpSet,
-    operatorFacing,
-  } = resolved;
-  return {
-    directory: dir,
-    earlyReturn: true,
-    ...(name ? { name } : {}),
-    ...(sessionRole ? { sessionRole } : {}),
-    // Issue #2434: forward the Claude model-mode pin so the session starts on
-    // the intended model atomically — no post-spawn `POST /sessions/:id/model`
-    // correction.
-    ...(modelMode ? { modelMode } : {}),
-    // Issue #6166: forward an explicit effort pick; without one the target
-    // node's default applies.
-    ...(effort ? { effort } : {}),
-    // Issue #6218: the permission posture. Omitted → the node's default spawn
-    // permission mode, applied server-side.
-    ...spawnPostureBody(yolo, permissionMode),
-    // Issue #2479: forward the parent link so the spawned session groups under
-    // its spawner as a managed peer. May be a tag — the server resolves it.
-    ...(parentSessionId ? { parentSessionId } : {}),
-    // Issue #6171: the MCP set; without one the target's project default
-    // applies, else every server.
-    ...(mcpSet ? { mcpSet } : {}),
-    // Issue #7225 (R8): the operator-facing mark, only when the flag was given.
-    ...(operatorFacing ? { operatorFacing } : {}),
-  };
-}
-
-/**
- * Issue #6218: the spawn request's posture fields. A named mode travels with
- * the `yolo` it implies, so a server older than #6218 (which drops the unknown
- * `permissionMode` and reads a missing `yolo` as YOLO) starts the peer in
- * `default`, never YOLO. With neither flag the posture stays omitted and the
- * server applies the node's default spawn permission mode.
- */
-export function spawnPostureBody(
-  yolo: boolean | undefined,
-  permissionMode: string | undefined
-): { yolo?: boolean; permissionMode?: string } {
-  if (yolo) {
-    return { yolo: true, ...(permissionMode ? { permissionMode } : {}) };
-  }
-  if (!permissionMode) return {};
-  return {
-    yolo:
-      isPermissionMode(permissionMode) && isYoloEquivalentMode(permissionMode),
-    permissionMode,
+    ...(agent ? { agent } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(nativeModelSelection ? { nativeModelSelection } : {}),
   };
 }
 
@@ -616,6 +526,8 @@ export function resolveWaitUntilRequest(
 async function handleSessions(args: string[]): Promise<void> {
   const action = args[0];
 
+  if (action === "folder-gone") return handleSessionsFolderGone(args.slice(1));
+
   if (action === "list") {
     const jwt = await authenticateCli();
     const headers = authHeaders(jwt);
@@ -788,6 +700,8 @@ async function handleSessions(args: string[]): Promise<void> {
       { headers: sendHeaders, timeout: 30_000 }
     );
     writeStdout(JSON.stringify(resp.data, null, 2));
+    // #7083 D4: a refused send (folder gone, #3124 denial) is ok:false: exit 2.
+    if (resp.data?.ok === false) process.exit(2);
     return;
   }
 
@@ -965,7 +879,11 @@ ${chalk.bold("Usage:")}
                           --machine <id>               Override local machine (optional)
                           --name <display-name>        Set session display name (optional)
                           --session-role <role>        Role-scoped @-include profile: pm|worker|researcher|closer|interactive (optional)
+                          --agent <agent>              claude|codex|gemini|opencode (optional; default: claude)
                           --effort <level>             Claude reasoning effort: low|medium|high|xhigh|max (optional; default: the node's)
+                          --model <gateway-model>      OpenRouter gateway model of a Codex or OpenCode session (optional)
+                          --native-model <id>          Codex (ChatGPT sign-in) or Gemini model (optional; default: the agent's own)
+                          --reasoning-effort <level>   Codex reasoning effort: low|medium|high|xhigh|max|ultra (optional)
                           --yolo                       Peer bypasses permission prompts (omitted: the node's default spawn permission mode)
                           --permission-mode <mode>     Starting permission mode, e.g. acceptEdits|plan|default (optional)
                           --mcp <name>                 Start with only these MCP servers (repeatable; Claude only; hapi stays on)
@@ -973,7 +891,9 @@ ${chalk.bold("Usage:")}
                           --mcp-all                    Start with every MCP server, ignoring the project's default
                           --mcp-enable-for-project     Turn a named server that is off for the project on for the whole project
                           --operator-facing            The operator works with it directly: Pins treats its asks as his
-  hapi api sessions send <id> "<message>"              Send a message to a session
+  hapi api sessions send <id> "<message>"              Send a message to a session (exit 2 when the server refuses it: ok:false)
+  hapi api sessions folder-gone [--all-nodes]          Sessions whose working folder is gone, read on this node
+                                                       (local: caller's namespace; --all-nodes: every peer, all namespaces)
   hapi api sessions billable <id> off                  Switch a session not billable (on is the app's)
   hapi api sessions operator-facing <id> on|off        Mark a session operator-facing (off: its starting PM only)
   hapi api sessions messages <id>                      Get message history
@@ -1293,6 +1213,7 @@ ${chalk.bold("Run")} ${chalk.cyan("hapi api sessions")} ${chalk.bold("for sessio
 export const API_RESOURCE_ACTIONS: Record<string, readonly string[]> = {
   sessions: [
     "list",
+    "folder-gone",
     "spawn",
     "send",
     "billable",

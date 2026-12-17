@@ -8,7 +8,10 @@ import {
 } from "@tanstack/react-query";
 import { isPermissionModeAllowedForFlavor } from "@hapi/protocol";
 import type { EffortLevel } from "@hapi/protocol";
-import type { RelaunchRequest } from "@hapi/protocol/schemas";
+import type {
+  NativeSessionConfigApplied,
+  RelaunchRequest,
+} from "@hapi/protocol/schemas";
 import type { ApiClient } from "@/api/client";
 import type {
   FederationAllSessionsResponse,
@@ -138,6 +141,12 @@ export function useSessionActions(
   setSessionEffort: (effort: EffortLevel) => Promise<void>;
   /** Issue #2456: pin a specific raw Claude model id ("More models"). */
   setSessionRawModel: (rawModel: string) => Promise<void>;
+  /** Issue #3962: change a living Codex session's native model and effort;
+   *  resolves to the applied set, with any effort re-fit (L1). */
+  setCodexNativeSelection: (selection: {
+    nativeModel?: string;
+    nativeReasoningEffort?: string;
+  }) => Promise<NativeSessionConfigApplied | undefined>;
   /** Issue #2149: apply a full desired MCP set to the running session (live, no respawn). */
   setMcpDesired: (desired: Record<string, boolean>) => Promise<void>;
   /** Issue #2149: relaunch with new spawn-frozen params (launcher / safeMode). */
@@ -455,6 +464,28 @@ export function useSessionActions(
       ],
       settle: { invalidateSession: true, await: false },
     }),
+  });
+
+  // Issue #3962: a Codex native model and effort change. The runner stamps the
+  // record when it applies the pair, so the session read that follows shows it;
+  // a refusal (runner_too_old) leaves the cache untouched.
+  const codexNativeMutation = useMutation({
+    mutationFn: async (selection: {
+      nativeModel?: string;
+      nativeReasoningEffort?: string;
+    }) => {
+      if (!api || !sessionId) {
+        throw new Error("Session unavailable");
+      }
+      return api.setCodexNativeSelection(sessionId, selection);
+    },
+    onSettled: () => {
+      if (sessionId) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.session(sessionId),
+        });
+      }
+    },
   });
 
   const rawModelMutation = useMutation({
@@ -992,6 +1023,7 @@ export function useSessionActions(
     setModelMode: modelMutation.mutateAsync,
     setSessionEffort: effortMutation.mutateAsync,
     setSessionRawModel: rawModelMutation.mutateAsync,
+    setCodexNativeSelection: codexNativeMutation.mutateAsync,
     setMcpDesired: mcpMutation.mutateAsync,
     relaunchSession: relaunchMutation.mutateAsync,
     renameSession: renameMutation.mutateAsync,
@@ -1009,6 +1041,7 @@ export function useSessionActions(
       switchMutation.isPending ||
       permissionMutation.isPending ||
       modelMutation.isPending ||
+      codexNativeMutation.isPending ||
       mcpMutation.isPending ||
       relaunchMutation.isPending ||
       renameMutation.isPending ||

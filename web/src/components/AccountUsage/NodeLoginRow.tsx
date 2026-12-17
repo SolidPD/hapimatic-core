@@ -57,9 +57,10 @@ function accountStatusText(
     };
   }
   const member = accountState(a, now);
-  // #6162 PR 2: nothing holds a stalled copy, so it asks for a sign-in if it
-  // stays; a held copy says why it waits (a holder it cannot name reads
-  // "another node", never its id: NA-6162).
+  // #6162 PR 2: a stalled copy (nothing holds it, or a fault has held it for
+  // an hour, #7206) keeps its short "not refreshing since" line; a held copy
+  // says why it waits (a holder it cannot name reads "another node", never its
+  // id: NA-6162).
   if (member.state === "stalled" && member.overdue) {
     return {
       text: `not refreshing since ${formatRefreshUtc(member.overdue.expiredAt, { compact })}`,

@@ -3,6 +3,7 @@ import { useCallback, useMemo, type ReactElement, type ReactNode } from "react";
 import {
   normalizePinId,
   parsePinAnswersMessage,
+  splitOperatorMessage,
   type PinAnswersEntry,
 } from "@hapi/protocol";
 import { PinIdControl } from "@/components/pins/PinIdControl";
@@ -50,10 +51,15 @@ export default function PinAnswersBody(props: {
   copyText?: string;
   fallback: ReactNode;
 }): ReactElement {
-  const parsed = useMemo(
-    () => parsePinAnswersMessage(props.text),
+  // The operator's own words can ride the message, after the block (they go
+  // last on the wire so the message still begins as a Pins answers message).
+  // The chat shows them first: they are what the operator said, and the
+  // answers are what they attached to it.
+  const { answers, message } = useMemo(
+    () => splitOperatorMessage(props.text),
     [props.text]
   );
+  const parsed = useMemo(() => parsePinAnswersMessage(answers), [answers]);
   // #6662: a copy from inside the message carries the whole message, marker
   // included (`@/lib/pinAnswersCopy`). React 19's ref-callback cleanup form;
   // a hook, so it sits above the early return.
@@ -64,13 +70,27 @@ export default function PinAnswersBody(props: {
     [copyText]
   );
   if (!parsed.ok) return <>{props.fallback}</>;
-  const summary = props.text.split("\n", 1)[0] ?? "";
-  const start = props.text.indexOf("```hapi_pin_answers");
-  const raw = start >= 0 ? props.text.slice(start) : props.text;
+  const summary = answers.split("\n", 1)[0] ?? "";
+  const start = answers.indexOf("```hapi_pin_answers");
+  const raw = start >= 0 ? answers.slice(start) : answers;
   const pins = parsed.block.pins;
   return (
     <div data-pin-answers ref={registerCopy}>
-      <p className="whitespace-pre-wrap break-words">{summary}</p>
+      {message !== undefined ? (
+        <p
+          data-pin-answers-message
+          className="mb-1.5 whitespace-pre-wrap break-words"
+        >
+          {message}
+        </p>
+      ) : null}
+      <p
+        className={`whitespace-pre-wrap break-words ${
+          message !== undefined ? "text-[var(--app-hint)]" : ""
+        }`}
+      >
+        {summary}
+      </p>
       <details className="mt-1">
         <summary className="cursor-pointer text-[var(--app-hint)]">
           Answers ({pins.length})

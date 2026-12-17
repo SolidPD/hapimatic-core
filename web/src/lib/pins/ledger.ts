@@ -407,9 +407,34 @@ export function recommendedOption(model: PinViewModel): PinOption | undefined {
 // rule the server's 409 text and the agent tools use (#6448), so a pin answered,
 // re-opened and then dismissed shows no answer, no note and no channel.
 
-/** The note the operator attached to the answer on record, if any. */
+/**
+ * #6994 (PR-C, PR-B types-F2): the words Submits delivered after the automatic
+ * pick settled the pin (round 12's `afterClose` record, recorded moot), each
+ * after the answer on record, so a pick's earlier records are not read.
+ */
+function afterPickRecords(pin: Pin, settling: PinAnswer): PinAnswer[] {
+  const from = pin.answers.indexOf(settling);
+  return pin.status === "auto-answered" && from >= 0
+    ? pin.answers
+        .slice(from + 1)
+        .filter(entry => entry.afterClose === "auto-answered")
+    : [];
+}
+
+/**
+ * The note the operator attached to the answer on record, if any, or #6994
+ * (PR-C) the notes delivered after the automatic pick answered the pin.
+ */
 export function settlingAnswerNote(pin: Pin): string | undefined {
-  const note = answerOnRecord(pin)?.note;
+  const answer = answerOnRecord(pin);
+  const note =
+    answer?.note ??
+    (answer
+      ? afterPickRecords(pin, answer)
+          .map(entry => entry.note ?? "")
+          .filter(text => text.trim())
+          .join("\n\n")
+      : undefined);
   return note && note.trim() ? note : undefined;
 }
 
@@ -424,6 +449,31 @@ export function settlingAnswerWords(pin: Pin): string | undefined {
   return answer && isOwnWordsAnswer(answer) && answer.text?.trim()
     ? answer.text
     : undefined;
+}
+
+/**
+ * #6994 (PR-B, Task 9, RM16, SR6): the stored note that words typed on the pin
+ * did not reach the agent (`wordsNotSent`), the same on every device. It is on
+ * the answer that settled the pin, or, for a pin the operator dismissed (a
+ * dismissal settles nothing, so `answerOnRecord` has none), on his last
+ * dismissal still on record.
+ */
+export function settlingAnswerWordsNotSent(
+  pin: Pin
+): PinAnswer["wordsNotSent"] {
+  const answer = answerOnRecord(pin);
+  // #6994 (PR-C): or the mark a Submit after the automatic pick recorded.
+  if (answer) {
+    return (
+      answer.wordsNotSent ??
+      afterPickRecords(pin, answer).findLast(entry => entry.wordsNotSent)
+        ?.wordsNotSent
+    );
+  }
+  if (pin.status !== "dismissed" && !dismissedByOperator(pin)) return undefined;
+  return pin.answers.findLast(
+    entry => entry.dismissed === true && entry.by === "operator" && !entry.moot
+  )?.wordsNotSent;
 }
 
 /** A Completed row's answer cell: "A. Ship it", the free text, or "—". */

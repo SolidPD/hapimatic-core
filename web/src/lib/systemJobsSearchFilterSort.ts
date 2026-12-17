@@ -89,7 +89,7 @@ export function isLoopOrphaned(
  * Classify a job's health onto the Healthy / Warning / Unhealthy triad (+ neutral).
  * Per-kind mapping (directive D2, corrected 2026-08-15 expert review):
  * - systemd-timer: unsupported host → neutral; else enabled → healthy, disabled → warning.
- * - in-process-loop: LOCKED enum {ok,stalled,dead,stopped}; only `ok` is healthy.
+ * - in-process-loop: LOCKED enum {ok,stalled,dead,stopped}; `ok` is healthy, warning when degraded (#5795).
  * - os-cron: no health signal → neutral.
  * - loop-cron: orphaned → unhealthy; state stalled → unhealthy; paused or degraded
  *   → warning; live → healthy.
@@ -103,7 +103,9 @@ export function jobHealth(
       if (view.liveState.code !== "ok") return "neutral"; // unsupported host
       return view.liveState.enabled ? "healthy" : "warning"; // disabled → warning
     case "in-process-loop":
-      return view.loop.status === "ok" ? "healthy" : "unhealthy";
+      if (view.loop.status !== "ok") return "unhealthy";
+      // #5795: an alive loop whose work failed is a warning, as loop-cron's.
+      return view.loop.degraded === true ? "warning" : "healthy";
     case "os-cron":
       return "neutral";
     case "loop-cron":

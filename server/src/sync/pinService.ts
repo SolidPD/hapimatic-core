@@ -25,6 +25,12 @@ import type {
   PinUpsertOptions,
 } from "../store/pinStore";
 import type { OpenDetectedPin, PinDetectedLink } from "../store/pinClosures";
+import type {
+  PinUnsentMarks,
+  SetUnsentMarkInput,
+  SetUnsentMarkResult,
+  UnsentMark,
+} from "../store/pinUnsentMarks";
 
 /** #6456: the Detected key prefix (`DETECTED_PIN_PREFIX`, pinTurnCheck.ts). */
 const DETECTED_PREFIX = "detected:";
@@ -97,8 +103,49 @@ export class PinService {
   constructor(
     private readonly store: PinStore,
     private readonly publisher: { emit(event: SyncEvent): void },
-    private readonly getMaxSeq: (sessionId: string) => number
+    private readonly getMaxSeq: (sessionId: string) => number,
+    /** #6994 (PR-C, R16): each tab's unsent-words marks (`pinUnsentMarks.ts`). */
+    private readonly marks: PinUnsentMarks
   ) {}
+
+  /** #6994 (PR-C, R16): set, renew or (`chars: 0`) clear one tab's mark. */
+  setUnsentMark(
+    sessionId: string,
+    key: string,
+    input: SetUnsentMarkInput
+  ): SetUnsentMarkResult {
+    return this.marks.setUnsentMark(sessionId, key, input);
+  }
+
+  /**
+   * #6994 (PR-C, R16): a tab's mark through the routes, answered as `/seen` is
+   * (`PinMutationResponseSchema`), so the hub's proxy takes it unchanged. It
+   * publishes nothing: `changed` is false.
+   */
+  markUnsentWords(
+    session: PinSessionRef,
+    key: string,
+    input: SetUnsentMarkInput
+  ): PinWriteResult | "not_open" | null {
+    const pin = this.store.get(session.id, key);
+    if (!pin) return null;
+    if (!this.marks.setUnsentMark(session.id, key, input).ok) return "not_open";
+    return {
+      pin,
+      changed: false,
+      openPinCount: this.store.countOpen(session.id),
+    };
+  }
+
+  /** #6994 (PR-C, R16): an open pin's live marks, other than `exceptTab`'s. */
+  liveUnsentMarks(
+    sessionId: string,
+    key: string,
+    now: number,
+    options: { exceptTab?: string } = {}
+  ): UnsentMark[] {
+    return this.marks.liveUnsentMarks(sessionId, key, now, options);
+  }
 
   private claimKey(sessionId: string, key: string): string {
     return `${sessionId}\u0000${key}`;

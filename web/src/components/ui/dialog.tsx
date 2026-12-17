@@ -159,7 +159,7 @@ export const DialogContent = React.forwardRef<
     const mergedStyle = fullscreen
       ? {
           height: viewportHeight,
-          paddingTop: "env(safe-area-inset-top)",
+          paddingTop: "var(--safe-top, env(safe-area-inset-top, 0px))",
           paddingBottom: "env(safe-area-inset-bottom)",
           paddingLeft: "env(safe-area-inset-left)",
           paddingRight: "env(safe-area-inset-right)",

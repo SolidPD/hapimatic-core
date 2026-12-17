@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { QueryClient } from "@tanstack/react-query";
 import { queryKeys } from "@/lib/query-keys";
+import { detachFromPrompt } from "@/lib/pins/promptAttach";
 import { removeSessionStaging } from "@/lib/pins/staging";
 import { forgetHeldPicksOf } from "@/lib/pins/wordsGuard";
 import type {
@@ -254,7 +255,8 @@ export function patchOpenPinCount(
 
 /**
  * Drop a removed session's pins caches, and its staged answers (#6450) and
- * held pick times (#6994 PR-A2, types-F1: memory too).
+ * held pick times (#6994 PR-A2, types-F1: memory too). Its answers go with no
+ * next message either (#7266).
  */
 export function removePinQueries(
   queryClient: QueryClient,
@@ -264,4 +266,5 @@ export function removePinQueries(
   queryClient.removeQueries({ queryKey: ["pin-evidence", sessionId] });
   removeSessionStaging(sessionId);
   forgetHeldPicksOf(sessionId);
+  detachFromPrompt(sessionId);
 }

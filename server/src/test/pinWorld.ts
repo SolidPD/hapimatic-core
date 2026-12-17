@@ -56,7 +56,8 @@ export function makePinWorld(dbPath = ":memory:") {
   const pins = new PinService(
     store.pins,
     { emit: event => events.push(event) },
-    id => store.messages.getMaxSeq(id)
+    id => store.messages.getMaxSeq(id),
+    store.pinUnsentMarks
   );
   const sessions: Session[] = [];
   const addSession = (tag: string, namespace: string): Session => {

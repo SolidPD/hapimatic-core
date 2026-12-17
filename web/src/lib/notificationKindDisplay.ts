@@ -9,6 +9,7 @@ import {
   CircleX,
   CalendarClock,
   Clock,
+  Cpu,
   Gauge,
   Hourglass,
   MessageCircleQuestion,
@@ -16,9 +17,11 @@ import {
   RotateCcw,
   ServerCrash,
   ShieldQuestion,
+  Shrink,
   TimerOff,
   Undo2,
   UserX,
+  Wallet,
   Wrench,
   type LucideIcon,
 } from "lucide-react";
@@ -46,7 +49,12 @@ export const NOTIFICATION_KIND_DISPLAY = {
   "loops-resuming": { icon: Repeat, label: "Scheduled jobs resuming" },
   "model-reverted": { icon: Undo2, label: "Model reverted" },
   "sign-in-ending": { icon: CalendarClock, label: "Sign-in ending" },
+  // #6978: an API key on one of the user's nodes is low on or out of credit.
+  "api-key-credit": { icon: Wallet, label: "Key credit" },
   "tracking-not-applied": { icon: TimerOff, label: "Tracking not applied" },
+  // #6550
+  "model-error": { icon: Cpu, label: "Model error" },
+  "compaction-storm": { icon: Shrink, label: "Compaction storm" },
 } as const satisfies Record<NotificationKind, NotificationKindDisplay>;
 
 /**

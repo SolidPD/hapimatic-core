@@ -9,7 +9,7 @@ import { UnsentNote } from "@/components/pins/PinsSubmitNotes";
 import { HoverTooltipButton } from "@/components/ui/tooltip";
 import { pinReopenErrorMessage } from "@/hooks/queries/usePins";
 import { ACTION_COLLAPSE_RANK } from "@/lib/pins/actionRowFit";
-import { clearUnsent, unsentWords, useStagedPin } from "@/lib/pins/staging";
+import { clearWords, hasOwnWords, useStagedPin } from "@/lib/pins/staging";
 import {
   PIN_BOX_CLASS,
   PinDetailsToggle,
@@ -30,6 +30,7 @@ import {
   settledAt,
   settlingAnswerNote,
   settlingAnswerWords,
+  settlingAnswerWordsNotSent,
   supersededView,
   type PinViewModel,
 } from "@/lib/pins/ledger";
@@ -38,8 +39,10 @@ const RECEIPT_ICON: CSSProperties = { width: "11px", height: "11px" };
 const ACTION_ICON: CSSProperties = { width: "14px", height: "14px" };
 /** #6456 (R8): the operator's Reopen on a superseded pin. */
 export const REOPEN_TOOLTIP = "Put this pin back in Action Items";
-/** #6994 (R8): the footer of a closed pin's kept drafts. */
+/** #6994 (R8, item 2c): the footer of a closed pin's kept words. */
 export const KEPT_DRAFTS_LABEL = "Kept on this device, not sent";
+/** #6994 (PR-B, Task 9, RM16): a stored `wordsNotSent`, on every device. */
+export const WORDS_NOT_SENT_LINE = "Words were typed on this pin and not sent";
 /** #6994 (R8): the collapsed row's marker for those drafts. */
 export const KEPT_DRAFTS_TOOLTIP =
   "Words you typed on this pin are kept on this device and were not sent; open the pin to see them";
@@ -192,7 +195,12 @@ function useReopenAction(
  * line below it (`pins-completed-row[data-title-wraps]` in index.css).
  * #6994 (R8): drafts typed on the pin and kept on this device show whole in the
  * expanded detail, with Copy and a Clear that forgets only them, and a dot
- * marks the collapsed row.
+ * marks the collapsed row. Item 2c (Matt's AD1, PR-B): so do the other words
+ * no Submit sent (an own answer, chosen or not, the note, and the questions),
+ * because a pin can close with none of them sent (withdrawn, closed by the
+ * agent, or superseded); after a Submit only its drafts stay staged, and after
+ * one the automatic pick had already answered its added questions stay too
+ * (#6994 round 10), because only its note and write-in's words went.
  */
 export const CompletedPinRow = memo(function CompletedPinRow(
   props: CompletedPinRowProps
@@ -210,11 +218,11 @@ export const CompletedPinRow = memo(function CompletedPinRow(
     [observe, pin.key]
   );
   const { sessionId, timeZone } = usePinsContext();
-  // #6994 (R8): drafts typed on the pin that no Submit sent (an own answer not
-  // chosen, a question not added) stay on this device after the pin closed.
-  const kept = unsentWords(useStagedPin(sessionId, pin.key)) !== null;
+  // #6994 (R8, item 2c): words typed on the pin that no Submit sent stay on
+  // this device after the pin closed; Clear forgets only the words.
+  const kept = hasOwnWords(useStagedPin(sessionId, pin.key));
   const clearKept = useCallback(
-    (key: string) => clearUnsent(sessionId, key),
+    (key: string) => clearWords(sessionId, key),
     [sessionId]
   );
   const answer = completedAnswerText(pin);
@@ -226,6 +234,7 @@ export const CompletedPinRow = memo(function CompletedPinRow(
   const channel = completedChannel(pin);
   const note = settlingAnswerNote(pin);
   const words = settlingAnswerWords(pin);
+  const notSent = settlingAnswerWordsNotSent(pin) !== undefined;
   // Keyed on the title and `expanded` only: the row is memoized and gets no clock.
   const { cellRef, wraps } = useTitleWraps<HTMLSpanElement>(
     expanded,
@@ -356,14 +365,21 @@ export const CompletedPinRow = memo(function CompletedPinRow(
                   {note}
                 </p>
               ) : null}
-              {/* #6994 (R8, RM5): only the drafts, and Clear forgets only them;
-                  a staged note or a chosen own answer is not this row's. */}
+              {notSent ? (
+                <p
+                  data-testid="pin-words-not-sent"
+                  className="mt-1 text-[length:var(--text-body-dense)] text-[var(--status-warn)]"
+                >
+                  {WORDS_NOT_SENT_LINE}
+                </p>
+              ) : null}
+              {/* #6994 (R8, item 2c): every word kept on this device for the
+                  pin, and Clear forgets only the words (`clearWords`). */}
               {kept ? (
                 <div className="mt-1">
                   <UnsentNote
                     sessionId={sessionId}
                     pinKey={pin.key}
-                    drafts
                     label={KEPT_DRAFTS_LABEL}
                     onClear={clearKept}
                   />

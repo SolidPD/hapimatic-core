@@ -38,6 +38,17 @@ import {
  *     (`thresholdMs`), and a stalled or dead loop that completes a run emits one
  *     `ok` event, so a consumer can tell a stall that cleared by itself from one
  *     that did not.
+ *  5. **Degraded outcome and the stop() gate (#5795).** A tick may return
+ *     `{ degraded: "<reason>" }`: the run completed (status `"ok"`, the crash
+ *     counter reset, a stalled or dead loop recovers with its one `ok` event)
+ *     but its work failed, so the row carries `degraded: true` and the reason in
+ *     `lastError`. It emits no failure event and never counts toward `"dead"`.
+ *     The flag is written only when true: a healthy row carries no `degraded`
+ *     key on the wire, so it stays byte-identical to what older versions send
+ *     (the fleet parity probe's daemon `/jobs` fixtures, #6776).
+ *     Every write and event of a run is skipped when `stop()` ran since the run
+ *     began, so a tick that finishes after `stop()` cannot report a stopped loop
+ *     `ok`; a run abandoned by a watchdog restart still records its completion.
  *
  * Scheduling is drift-free `setTimeout`-reschedule (R5): the next tick is armed
  * `intervalMs` AFTER the previous one completes, so ticks never overlap and
@@ -66,8 +77,12 @@ export interface SupervisedLoopOptions {
    * watchdog's lower bound.
    */
   getIntervalMs?: () => number;
-  /** The work to run each tick. May be sync or async; may throw — the loop survives. */
-  tick: () => void | Promise<void>;
+  /**
+   * The work to run each tick. May be sync or async; may throw — the loop
+   * survives. May return a {@link TickOutcome} to report that it ran but its work
+   * failed (#5795).
+   */
+  tick: () => void | TickOutcome | Promise<void | TickOutcome>;
   /** Registry to register/update into. Omit to run without telemetry (rare). */
   registry?: JobRegistry;
   /** Injectable clock (defaults to `Date.now`). Tests pass a controllable clock. */
@@ -121,11 +136,27 @@ export interface SupervisedLoopOptions {
   immediate?: boolean;
 }
 
+/**
+ * What a tick may return (#5795): `degraded` names why the run's work failed
+ * while the loop itself is alive. An empty string is a plain success.
+ */
+export type TickOutcome = { degraded: string };
+
+/** The reason a tick's return value reports, or `null` for a plain success. */
+function degradedReasonOf(result: unknown): string | null {
+  if (result === null || typeof result !== "object") return null;
+  const reason = (result as { degraded?: unknown }).degraded;
+  return typeof reason === "string" && reason !== "" ? reason : null;
+}
+
 export class SupervisedLoop {
   private readonly name: string;
   private readonly node: string;
   private readonly intervalMs: number;
-  private readonly tickFn: () => void | Promise<void>;
+  private readonly tickFn: () =>
+    | void
+    | TickOutcome
+    | Promise<void | TickOutcome>;
   private readonly registry: JobRegistry | null;
   private readonly now: () => number;
   private readonly setTimeoutFn: (
@@ -153,8 +184,15 @@ export class SupervisedLoop {
    * superseded cannot resurrect a second concurrent loop.
    */
   private generation = 0;
+  /**
+   * Bumped by `stop()` only, never by a watchdog restart (#5795 R7). A run that
+   * began before a stop() applies none of its writes or events.
+   */
+  private stopCount = 0;
   private status: JobHealthStatus = "stopped";
   private lastError: string | null = null;
+  /** #5795: the last completed run reported `{ degraded }`. */
+  private degraded = false;
   private lastTickEndAt: number | null = null;
   private startedAt = 0;
   private lastDelayMs = 0;
@@ -199,6 +237,7 @@ export class SupervisedLoop {
   start(): void {
     if (!this.enabled) {
       this.status = "stopped";
+      this.degraded = false;
       this.registerRow();
       return;
     }
@@ -206,6 +245,7 @@ export class SupervisedLoop {
     this.running = true;
     this.status = "ok";
     this.lastError = null;
+    this.degraded = false;
     this.consecutiveThrows = 0;
     this.lastTickEndAt = null;
     this.startedAt = this.now();
@@ -228,6 +268,7 @@ export class SupervisedLoop {
     const wasUnhealthy = this.status === "stalled" || this.status === "dead";
     this.running = false;
     this.generation++; // invalidate any in-flight tick's reschedule
+    this.stopCount++; // and every write and event of a tick still in flight (#5795)
     this.inFlight.clear();
     if (this.tickTimer !== null) {
       this.clearTimeoutFn(this.tickTimer);
@@ -238,7 +279,12 @@ export class SupervisedLoop {
       this.watchdogTimer = null;
     }
     this.status = "stopped";
-    this.safeUpdate({ status: "stopped", lastError: this.lastError });
+    this.degraded = false;
+    this.safeUpdate({
+      status: "stopped",
+      lastError: this.lastError,
+      degraded: this.degradedField(),
+    });
     if (wasUnhealthy) {
       this.safeEvent({
         name: this.name,
@@ -276,16 +322,27 @@ export class SupervisedLoop {
         lastTickAt: this.lastTickEndAt,
         status: this.status,
         lastError: this.lastError,
+        degraded: this.degradedField(),
       });
     } catch {
       // Registry must never crash the loop.
     }
   }
 
+  /**
+   * The row's `degraded` value (#5795): `true`, or `undefined` so a healthy row
+   * serializes with no `degraded` key. An `undefined` patch value still clears
+   * an earlier `true` in the registry, whose update spreads the patch.
+   */
+  private degradedField(): true | undefined {
+    return this.degraded ? true : undefined;
+  }
+
   private safeUpdate(patch: {
     lastTickAt?: number | null;
     status?: JobHealthStatus;
     lastError?: string | null;
+    degraded?: boolean;
   }): void {
     if (!this.registry) return;
     try {
@@ -315,6 +372,9 @@ export class SupervisedLoop {
       ? Math.max(1, this.getIntervalMs())
       : this.intervalMs;
     this.lastDelayMs = delay;
+    // #6978 R14: a triggerNow() over an in-flight scheduled tick re-arms twice
+    // (once per finished run); clear the armed timer so one chain remains.
+    if (this.tickTimer !== null) this.clearTimeoutFn(this.tickTimer);
     this.tickTimer = this.setTimeoutFn(() => {
       this.tickTimer = null;
       // A stop() or watchdog restart between arming and firing invalidates this tick.
@@ -326,21 +386,31 @@ export class SupervisedLoop {
   private async runTick(): Promise<void> {
     if (!this.running) return;
     const gen = this.generation;
+    // #5795 R7: a stop() since this run began voids its writes and events.
+    const stops = this.stopCount;
     const token = ++this.tickSeq;
     this.inFlight.set(token, this.now());
     // #6245: the status as it stood when this run settled, so the recovery
-    // event below fires only on the stalled/dead -> ok edge.
+    // event below fires only on the stalled/dead -> ok edge. It stays null for
+    // a run that a stop() voided, so no event fires for it either.
     let settledFrom: JobHealthStatus | null = null;
     try {
-      await this.tickFn();
-      settledFrom = this.status;
-      // A successful tick clears any prior error, resets the crash-loop
-      // counter, and recovers a stalled/dead status.
-      this.lastError = null;
-      this.consecutiveThrows = 0;
-      this.status = "ok";
+      const result = await this.tickFn();
+      if (stops === this.stopCount) {
+        settledFrom = this.status;
+        // A completed tick clears any prior error, resets the crash-loop
+        // counter, and recovers a stalled/dead status. A degraded tick (#5795)
+        // is a completed run too, and keeps its reason as the error.
+        const reason = degradedReasonOf(result);
+        this.lastError = reason;
+        this.degraded = reason !== null;
+        this.consecutiveThrows = 0;
+        this.status = "ok";
+      }
     } catch (error) {
+      if (stops !== this.stopCount) return;
       settledFrom = this.status;
+      this.degraded = false;
       this.lastError = error instanceof Error ? error.message : String(error);
       this.consecutiveThrows++;
       if (this.consecutiveThrows >= this.failureThreshold) {
@@ -365,14 +435,17 @@ export class SupervisedLoop {
       }
     } finally {
       this.inFlight.delete(token);
-      this.lastTickEndAt = this.now();
-      // Update telemetry in its OWN try (inside safeUpdate) so a registry throw
-      // cannot reach the reschedule line below.
-      this.safeUpdate({
-        lastTickAt: this.lastTickEndAt,
-        status: this.status,
-        lastError: this.lastError,
-      });
+      if (stops === this.stopCount) {
+        this.lastTickEndAt = this.now();
+        // Update telemetry in its OWN try (inside safeUpdate) so a registry
+        // throw cannot reach the reschedule line below.
+        this.safeUpdate({
+          lastTickAt: this.lastTickEndAt,
+          status: this.status,
+          lastError: this.lastError,
+          degraded: this.degradedField(),
+        });
+      }
       // R1: re-arm unconditionally on the live generation — survives ANY throw
       // above (including in the catch handler) because it is in `finally`.
       if (this.running && gen === this.generation) {

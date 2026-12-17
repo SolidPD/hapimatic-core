@@ -57,6 +57,12 @@ import {
 import type { DaemonContext, ClockSeams } from "./daemonContext";
 
 /**
+ * Issue #4196 (R1): consecutive maintenance ticks with an unreadable
+ * daemon.state.json (about 5 min at the 60 s tick) before one escalation.
+ */
+export const DAEMON_STATE_UNREADABLE_ESCALATE_TICKS = 5;
+
+/**
  * Build + start the daemon-maintenance `SupervisedLoop` bound to `ctx`. Call
  * once during daemon init after `api` / `tokenRefreshService` / the job registry
  * exist in `ctx`; the returned `maintenanceLoop` is wired into the `onReady`
@@ -164,14 +170,36 @@ export function createHealthScheduler(
   // its generation guard replaces the former heartbeatRunning reentrancy flag,
   // and it self-heals + reports status into the daemon job registry (visible in
   // the System Jobs portal). The maintenance body below is unchanged.
+  // #4196: ticks in a row whose ownership read was "unknown" (unreadable file).
+  let unreadableTicks = 0;
   const maintenanceTick = async () => {
     try {
       // Issue #4155 (R3/R4): a daemon that is shutting down, or that another LIVE
       // daemon has replaced, does no maintenance. Its tracked-session and
       // in-flight-spawn state no longer describes this HAPI_HOME, so the reaper,
       // the tmux-socket sweep and the heartbeat must not act on it.
+      // Issue #4196 (R1): an UNREADABLE record (any error but ENOENT, or not
+      // JSON) is "unknown": the tick skips all of its maintenance (never a
+      // write, never a shutdown), and a streak of them is escalated once.
       if (isShutdownRequested()) return;
-      if (!ownStateWriter.stillOwner()) return;
+      const ownership = ownStateWriter.stillOwner();
+      if (ownership !== "owner") {
+        if (ownership === "unknown") {
+          unreadableTicks += 1;
+          if (unreadableTicks === DAEMON_STATE_UNREADABLE_ESCALATE_TICKS) {
+            // Built from the path and the code only, never the caught error,
+            // whose message can quote the file (it holds the controlToken).
+            logger.reportCaught(
+              new Error(
+                `daemon.state.json has been unreadable for ${unreadableTicks} consecutive maintenance ticks; this daemon is doing no maintenance: ${configuration.daemonStateFile} (${ownStateWriter.unreadableErrorKind() ?? "unknown"})`
+              ),
+              { category: "daemon-state-unreadable", severity: "error" }
+            );
+          }
+        }
+        return;
+      }
+      unreadableTicks = 0;
 
       if (process.env.DEBUG) {
         logger.debug(
@@ -522,7 +550,9 @@ export function createHealthScheduler(
         // socket path / accounts dir / epochs — rides every heartbeat. The
         // explicit-list form lost each new field in turn (#1738 OR-1, #3731 F1/F2).
         // The identity fields stay explicit: they are what the compare-and-write
-        // below matches against, and the control token must survive every
+        // below matches against (within this process; across processes it is
+        // check-then-write with a sub-ms window, re-checked every tick; the
+        // structural close is #4161), and the control token must survive every
         // heartbeat or the client 401s mid-run (#1738 OR-1).
         const updatedState: DaemonLocallyPersistedState = {
           ...fileState,
@@ -534,10 +564,13 @@ export function createHealthScheduler(
           lastHeartbeat: new Date().toLocaleString(),
           lastHeartbeatAt: Date.now(),
         };
-        // Issue #4155 (R3/R11): compare-and-write — re-checks the shutdown latch
-        // and ownership SYNCHRONOUSLY right before writing. A tick in flight when
-        // shutdown began, or overlapping a watchdog restart, cannot resurrect or
-        // overwrite the file; on replacement it requests shutdown and ends the tick.
+        // Issue #4155 (R3/R11): compare-and-write within this process: re-checks
+        // the shutdown latch and ownership SYNCHRONOUSLY right before writing. A
+        // tick in flight when shutdown began, or overlapping a watchdog restart,
+        // cannot resurrect or overwrite the file; on replacement it requests
+        // shutdown and ends the tick. Across processes it is check-then-write
+        // with a sub-ms window, re-checked every tick; the structural close is
+        // #4161. An unreadable record is never written (#4196).
         if (!ownStateWriter.persist(updatedState)) return;
         // #4153: keep the heartbeat on the shared record, so a later disposition
         // write (which persists `fileState`) never erases it.

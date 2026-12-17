@@ -13,6 +13,7 @@ import {
   toCodexStartError,
   type CodexTransport,
 } from "./codexTransport";
+import type { CodexAppServerTransport } from "./codexAppServerTransport";
 import { readCodexVersion, resolveCodexBin } from "./codexVersion";
 import { readSettings } from "@/persistence";
 import { CodexPermissionHandler } from "./utils/permissionHandler";
@@ -45,6 +46,8 @@ import {
   type RemoteLauncherDisplayContext,
   type RemoteLauncherExitReason,
 } from "@/modules/common/remote/RemoteLauncherBase";
+import type { InterruptOrigin } from "@hapi/protocol";
+import { formatAbortNotice, readAbortOrigin } from "@/claude/utils/abortNotice";
 
 type HappyServer = Awaited<ReturnType<typeof buildHapiMcpBridge>>["server"];
 
@@ -61,24 +64,61 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null;
 }
 
+/**
+ * Issue #3962 (R1): whether the transport has `threadId` loaded in its own
+ * process. Only the app-server transport answers; it keeps such a thread across
+ * a model or effort change whether or not the rollout file can be found.
+ */
+function keepsLoadedThread(
+  client: CodexTransport,
+  threadId: string | null
+): boolean {
+  const probe = (
+    client as Partial<Pick<CodexAppServerTransport, "isLoadedThread">>
+  ).isLoadedThread;
+  return typeof probe === "function" && probe.call(client, threadId);
+}
+
 /** Finite non-negative number, else undefined (rejects NaN/negatives/non-number). */
 function nonNegNum(v: unknown): number | undefined {
   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
 }
 
 /**
+ * #7280: codex-rs's filled-to-window token_count. After a context-window-
+ * exceeded error, codex rewrites total_token_usage to {total_tokens: window,
+ * every other count 0} and last_token_usage to (window - old running sum),
+ * which is 0 on a long thread (codex-rs protocol.rs fill_to_context_window,
+ * rust-v0.167.0). The context is full at that moment.
+ */
+function isFilledToWindow(
+  total: Record<string, unknown> | undefined,
+  windowTokens: number
+): boolean {
+  return (
+    total !== undefined &&
+    nonNegNum(total.total_tokens) === windowTokens &&
+    !nonNegNum(total.input_tokens) &&
+    !nonNegNum(total.output_tokens)
+  );
+}
+
+/**
  * Issue #3352: extract per-turn usage from a codex `token_count` event and feed
  * the turn reporter (per-turn stats, R5/R8) + `onContextUsage` (context window,
- * R6). Verified against codex-cli 0.147.0: usage nests under `info`, with
- * `last_token_usage` = the current turn's delta, `total_token_usage` = the
- * session-cumulative occupancy, and `model_context_window` = the window size.
+ * R6). Usage nests under `info`: `last_token_usage` = the NEWEST request's
+ * usage, whose `total_tokens` is the context in use (#7280); `total_token_usage`
+ * = the running sum over every request in the thread (codex-rs
+ * `TokenUsageInfo::new_or_append` adds each `last` into `total`), never the
+ * context; `model_context_window` = the window size. Read in codex-rs at
+ * 0.144.6, 0.147.0 and 0.167.0.
  * Each usage carries `{ input_tokens, cached_input_tokens, output_tokens,
  * reasoning_output_tokens, total_tokens }` — a cache-READ count but NO
  * cache-write split, so `tokCacheWrite` stays absent (R4). Defensive against
  * codex protocol volatility (#2196/#3060/#3216): a missing/renamed field is
  * simply skipped (tolerates a flat OR `info`-nested shape); never throws.
  */
-function recordCodexTokenUsage(
+export function recordCodexTokenUsage(
   msg: CodexEvent,
   turnReporter: AgentTurnReporter,
   session: CodexSession,
@@ -93,8 +133,21 @@ function recordCodexTokenUsage(
     ? info.total_token_usage
     : undefined;
   const windowTokens = nonNegNum(info.model_context_window);
+  // #7280: codex's filled-to-window event and its post-compaction recount
+  // (codex-rs recompute_token_usage, core/src/session/mod.rs, rust-v0.167.0)
+  // are no requests of their own: their `last` carries no input or output
+  // count, and mergeUsage would write those zeros over the turn's real ones.
+  const filled =
+    windowTokens !== undefined &&
+    windowTokens > 0 &&
+    isFilledToWindow(total, windowTokens);
+  const synthetic =
+    filled ||
+    (last !== undefined &&
+      !nonNegNum(last.input_tokens) &&
+      !nonNegNum(last.output_tokens));
 
-  if (last) {
+  if (last && !synthetic) {
     turnReporter.recordUsage({
       tokIn: nonNegNum(last.input_tokens),
       tokOut: nonNegNum(last.output_tokens),
@@ -105,21 +158,34 @@ function recordCodexTokenUsage(
     });
   }
 
-  // R6: derive context occupancy from the session-cumulative total against the
-  // window. Feeds keepAlive (the web context tier) AND the per-turn row.
-  const used = total ? nonNegNum(total.total_tokens) : undefined;
-  if (windowTokens !== undefined && windowTokens > 0 && used !== undefined) {
-    session.onContextUsage({
-      resolvedModel: modelId ?? "codex",
-      contextWindowTokens: windowTokens,
-      contextUsedTokens: used,
-      contextPercentage: Math.min(100, Math.round((used / windowTokens) * 100)),
-    });
-    turnReporter.recordUsage({
-      contextWindowTokens: windowTokens,
-      contextUsedTokens: used,
-    });
+  // #7280: the context in use is the NEWEST request's size,
+  // last_token_usage.total_tokens, as codex's own TUI reads it (codex-rs
+  // tui/src/chatwidget.rs context_remaining_percent). total_token_usage is the
+  // thread's running sum and climbs past the window, so it is never the context
+  // figure. Raw against the full window, no baseline, matching the web meter.
+  // Feeds keepAlive (the web meter) AND the per-turn row.
+  if (windowTokens === undefined || windowTokens <= 0) return;
+  const used = filled
+    ? windowTokens
+    : last
+      ? nonNegNum(last.total_tokens)
+      : undefined;
+  if (used === undefined) {
+    logger.debug(
+      "[Codex] token_count without last_token_usage.total_tokens; context not updated (#7280)"
+    );
+    return;
   }
+  session.onContextUsage({
+    resolvedModel: modelId ?? "codex",
+    contextWindowTokens: windowTokens,
+    contextUsedTokens: used,
+    contextPercentage: Math.min(100, Math.round((used / windowTokens) * 100)),
+  });
+  turnReporter.recordUsage({
+    contextWindowTokens: windowTokens,
+    contextUsedTokens: used,
+  });
 }
 
 /**
@@ -179,6 +245,13 @@ export class CodexRemoteLauncher extends RemoteLauncherBase {
   private abortController: AbortController = new AbortController();
   private storedSessionIdForResume: string | null = null;
   private readonly openMcpCalls = new OpenMcpCalls();
+  /**
+   * #4193: who asked for the latest stop. The abort RPC records the hub's
+   * origin (an account switch, a token refresh, a relaunch, the session-fatal
+   * auto-abort); every other stop (exit, switch) records `user`. Read once by
+   * {@link takeAbortNotice} when the interrupted turn renders its notice.
+   */
+  private interruptOrigin: InterruptOrigin = "user";
 
   constructor(session: CodexSession) {
     super(process.env.DEBUG ? session.logPath : undefined);
@@ -191,8 +264,29 @@ export class CodexRemoteLauncher extends RemoteLauncherBase {
     return React.createElement(CodexDisplay, context);
   }
 
-  private async handleAbort(): Promise<void> {
-    logger.debug("[Codex] Abort requested - stopping current task");
+  /**
+   * #4193: the abort RPC. Its params carry the hub's interrupt origin; an
+   * absent or unknown one is the user's (an older hub sends none).
+   */
+  private async handleAbortRequest(params?: unknown): Promise<void> {
+    await this.handleAbort(readAbortOrigin(params));
+  }
+
+  /**
+   * #4193: the notice for the turn the latest stop interrupted, then back to
+   * `user`, so a later stop never inherits a hub origin.
+   */
+  private takeAbortNotice(): string {
+    const notice = formatAbortNotice(this.interruptOrigin);
+    this.interruptOrigin = "user";
+    return notice;
+  }
+
+  private async handleAbort(origin: InterruptOrigin = "user"): Promise<void> {
+    this.interruptOrigin = origin;
+    logger.debug(
+      `[Codex] Abort requested - stopping current task (origin: ${origin})`
+    );
     try {
       if (this.client?.hasActiveSession()) {
         this.storedSessionIdForResume = this.client.storeSessionForResume();
@@ -528,7 +622,15 @@ export class CodexRemoteLauncher extends RemoteLauncherBase {
       emit: payload => session.client.sendTurnEvent(payload),
       launcher: "codex",
     });
-    const codexModelId = session.client.getMetadata()?.nativeModel ?? undefined;
+    // #3962 (A11): one launcher-held effective model, read per turn by the
+    // usage rows and the context report. Seeded from the record and replaced by
+    // each message's mode, so the turn after a live change reports the new
+    // model (#7281 PR-C names this holder for the reported model).
+    let effectiveModel: string | undefined =
+      session.client.getMetadata()?.nativeModel ?? undefined;
+    // #3962 (L11): the model a turn opened on. A stopped turn's late usage,
+    // which can arrive after the next message switched effectiveModel, keeps it.
+    let turnModel: string | undefined;
 
     // Fail-open (sendProviderUsageSnapshot swallows) — a pacing signal must
     // never disturb the codex session.
@@ -595,9 +697,10 @@ export class CodexRemoteLauncher extends RemoteLauncherBase {
       if (msg.type === "task_started") {
         // Issue #3352: open the turn boundary; record a base attribution (R8)
         // so even a zero-token turn row carries a provider.
+        turnModel = effectiveModel;
         turnReporter.open();
         turnReporter.recordUsage({
-          modelId: codexModelId,
+          modelId: turnModel,
           modelProvider: "openai",
         });
         if (!session.thinking) {
@@ -666,8 +769,14 @@ export class CodexRemoteLauncher extends RemoteLauncherBase {
       }
       if (msg.type === "token_count") {
         // Issue #3352: extract per-turn usage (last_token_usage) + context
-        // occupancy (total_token_usage / model_context_window) onto the turn.
-        recordCodexTokenUsage(msg, turnReporter, session, codexModelId);
+        // occupancy (last_token_usage.total_tokens / model_context_window,
+        // #7280) onto the turn.
+        recordCodexTokenUsage(
+          msg,
+          turnReporter,
+          session,
+          turnModel ?? effectiveModel
+        );
         session.sendCodexMessage({
           ...msg,
           id: randomUUID(),
@@ -756,7 +865,7 @@ export class CodexRemoteLauncher extends RemoteLauncherBase {
     this.setupAbortHandlers(
       session.client.rpcHandlerManager,
       {
-        onAbort: () => this.handleAbort(),
+        onAbort: (params?: unknown) => this.handleAbortRequest(params),
         onSwitch: () => this.handleSwitchRequest(),
       },
       // issue #3742: setupAbortHandlers' abortMeta is now required — codex passes
@@ -854,6 +963,12 @@ export class CodexRemoteLauncher extends RemoteLauncherBase {
     let nextExperimentalResume: string | null = null;
     // #6263 R10: the session id whose resume file was found, for nativeResume.
     let nextExperimentalResumeId: string | null = null;
+    // #3962 (R1): a mode change on a thread the app-server process has loaded
+    // keeps that thread, with or without a rollout file Hapimatic can find.
+    let nextKeepLoadedThreadId: string | null = null;
+    // #3962 (R12): the thread a mode change expected to continue, so a new
+    // thread started in its place is announced in the chat.
+    let nextExpectedResumeId: string | null = null;
     let first = true;
 
     while (!this.shouldExit) {
@@ -897,6 +1012,10 @@ export class CodexRemoteLauncher extends RemoteLauncherBase {
         );
         try {
           const prevSessionId = client.getSessionId();
+          nextExpectedResumeId = prevSessionId;
+          nextKeepLoadedThreadId = keepsLoadedThread(client, prevSessionId)
+            ? prevSessionId
+            : null;
           nextExperimentalResume = findCodexResumeFile(prevSessionId);
           nextExperimentalResumeId = nextExperimentalResume
             ? prevSessionId
@@ -929,11 +1048,30 @@ export class CodexRemoteLauncher extends RemoteLauncherBase {
 
       messageBuffer.addMessage(message.message, "user");
       currentModeHash = message.hash;
+      // #3962 (A11): the model this turn runs on, for its usage row.
+      effectiveModel = message.mode.nativeModel ?? effectiveModel;
 
       try {
         if (!wasCreated) {
           let resumeFile: string | null = null;
           let resumeId: string | null = null;
+          // #3962 (R12): the thread this start was expected to continue, if any.
+          let expectedResumeId: string | null = null;
+          const keepLoadedThreadId = nextKeepLoadedThreadId;
+          nextKeepLoadedThreadId = null;
+          if (nextExpectedResumeId) {
+            expectedResumeId = nextExpectedResumeId;
+            nextExpectedResumeId = null;
+          } else if (this.storedSessionIdForResume) {
+            expectedResumeId = this.storedSessionIdForResume;
+          } else if (first) {
+            // A respawn: the tmux arm seeds the thread id (#1082); the direct
+            // arm carries none, but the record still names it (E21).
+            expectedResumeId =
+              session.sessionId ??
+              session.client.getMetadata()?.codexSessionId ??
+              null;
+          }
           if (nextExperimentalResume) {
             resumeFile = nextExperimentalResume;
             resumeId = nextExperimentalResumeId;
@@ -1000,22 +1138,34 @@ export class CodexRemoteLauncher extends RemoteLauncherBase {
           // with the system prompt alone (taken from buildCodexStartConfig, so
           // a later change there reaches this path); the transcript summary in
           // startConfig stays the fallback and the MCP transport's behavior.
-          const nativeResume =
-            resumeFile && resumeId
-              ? {
-                  threadId: resumeId,
-                  developerInstructions: String(
-                    buildCodexStartConfig({
-                      message: message.message,
-                      mode: message.mode,
-                      first,
-                      mcpServers,
-                      pinsEnabled,
-                      cliOverrides: session.codexCliOverrides,
-                    }).config?.developer_instructions ?? ""
-                  ),
-                }
-              : undefined;
+          const resumeThreadId =
+            resumeFile && resumeId ? resumeId : keepLoadedThreadId;
+          const nativeResume = resumeThreadId
+            ? {
+                threadId: resumeThreadId,
+                developerInstructions: String(
+                  buildCodexStartConfig({
+                    message: message.message,
+                    mode: message.mode,
+                    first,
+                    mcpServers,
+                    pinsEnabled,
+                    cliOverrides: session.codexCliOverrides,
+                  }).config?.developer_instructions ?? ""
+                ),
+              }
+            : undefined;
+          if (expectedResumeId && !nativeResume && !resumeFile) {
+            // #3962 (R12): never a silent new thread where a resume was
+            // expected. The status line above reaches the terminal view only.
+            const notice =
+              `Codex started a new thread: the previous conversation ` +
+              `(thread ${expectedResumeId}) could not be resumed on this ` +
+              `node, so the new thread does not have it.`;
+            logger.warn(`[Codex] ${notice}`);
+            messageBuffer.addMessage(notice, "status");
+            session.sendSessionEvent({ type: "message", message: notice });
+          }
           await client.startSession(startConfig, {
             signal: this.abortController.signal,
             nativeResume,
@@ -1035,10 +1185,13 @@ export class CodexRemoteLauncher extends RemoteLauncherBase {
           error instanceof Error && error.name === "AbortError";
 
         if (isAbortError) {
-          messageBuffer.addMessage("Aborted by user", "status");
+          // #4193: "Aborted by user" only for a user Stop; a hub interrupt
+          // names Hapimatic and why.
+          const abortNotice = this.takeAbortNotice();
+          messageBuffer.addMessage(abortNotice, "status");
           session.sendSessionEvent({
             type: "message",
-            message: "Aborted by user",
+            message: abortNotice,
           });
           wasCreated = false;
           currentModeHash = null;

@@ -22,7 +22,11 @@ import { configuration } from "@/configuration";
 import { getAuthToken } from "@/api/auth";
 import { ApiMachineClient } from "./apiMachine";
 import { ApiSessionClient, type ApiSessionClientOptions } from "./apiSession";
-import { RUNNER_REFUSED, type RunnerAttachInfo } from "@hapi/protocol";
+import {
+  RUNNER_REFUSED,
+  type HarnessSignal,
+  type RunnerAttachInfo,
+} from "@hapi/protocol";
 
 /**
  * Issue #6647 (R3): the hub refused this runner's attach (`409
@@ -235,5 +239,41 @@ export class ApiClient {
       },
       timeout: 10_000,
     });
+  }
+
+  /**
+   * Issue #6550: post one harness signal for a session. `sessionId` is the
+   * Hapimatic session id (`session.client.sessionId`), never the Claude id. It
+   * never throws and never retries (the reporter retries): it returns the HTTP
+   * status and the body's `code`, or `{status: 0}` on a network error.
+   */
+  async postHarnessSignal(
+    sessionId: string,
+    body: HarnessSignal
+  ): Promise<{ status: number; code?: string }> {
+    try {
+      const response = await axios.post(
+        `${configuration.serverUrl}/cli/sessions/${encodeURIComponent(sessionId)}/harness-signals`,
+        body,
+        {
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+            "Content-Type": "application/json",
+          },
+          timeout: 5_000,
+          validateStatus: () => true,
+        }
+      );
+      const data: unknown = response.data;
+      const code =
+        data && typeof data === "object" && "code" in data
+          ? (data as { code?: unknown }).code
+          : undefined;
+      return typeof code === "string"
+        ? { status: response.status, code }
+        : { status: response.status };
+    } catch {
+      return { status: 0 };
+    }
   }
 }

@@ -81,6 +81,10 @@ export interface TurnStartParams {
   approvalPolicy?: ApprovalPolicy;
   sandboxPolicy?: SandboxPolicy;
   model?: string;
+  /** Issue #3962: "for this turn and subsequent turns" (codex-rs
+   *  app-server-protocol v2/turn.rs:273-275, rust-v0.167.0). Absent means
+   *  unchanged; Hapimatic never sends `effort: null`. */
+  effort?: string;
 }
 
 export interface TurnStartResponse {

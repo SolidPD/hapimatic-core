@@ -314,7 +314,11 @@ export async function ensureRuntimeDir(
   return finalDir;
 }
 
-async function populateFromEmbeddedAssets(dir: string): Promise<void> {
+/**
+ * Copies the binary's embedded files into `dir` and unpacks the tools. Also used
+ * by `hapi selftest tool-extraction` (#7324), on a scratch folder.
+ */
+export async function populateFromEmbeddedAssets(dir: string): Promise<void> {
   const { loadEmbeddedAssets } = await import("#embedded-assets");
   for (const asset of await loadEmbeddedAssets()) {
     await copyAssetFile(asset, join(dir, asset.relativePath));

@@ -39,10 +39,20 @@ export function createAuthMiddleware(
     // can re-fetch it to run its recipient consistency check. EXACT-match (not a
     // prefix) — this exempts ONLY this one path; the prompt-serving
     // `GET /api/porter/recipient` stays JWT-gated (see routes/porterKey.ts).
+    //
+    // Issue #4491: the single-use login link, `/api/auth/link`. The one-time
+    // code is the auth, and the match is EXACT (not a prefix). The exchange
+    // routes are mounted BEFORE this gate (buildWebApp.ts), so GET, HEAD and
+    // POST never reach this line; the entry's only live effect is that PUT,
+    // PATCH and DELETE on the exact path answer 404 instead of 401. It is kept
+    // for parity with the Google handoff entry and is NOT defence in depth: a
+    // mount moved after the gate would stay open through it. The route-order
+    // assertion in buildWebApp.test.ts (T10) is what pins the mount.
     if (
       path === "/api/auth" ||
       path === "/api/bind" ||
       path === "/api/auth/google/handoff" ||
+      path === "/api/auth/link" ||
       path === "/api/porter/recipient/public"
     ) {
       await next();

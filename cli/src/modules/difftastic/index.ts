@@ -37,8 +37,20 @@ export function run(
   args: string[],
   options?: DifftasticOptions
 ): Promise<DifftasticResult> {
-  const binaryPath = getBinaryPath();
+  return runWithBinary(getBinaryPath(), args, options);
+}
 
+/**
+ * Run the difft binary at `binaryPath`. Tests call it with stand-in binaries;
+ * production calls `run`, which passes the unpacked difft. The path is its own
+ * argument, never a field of `DifftasticOptions`, because those options sit
+ * next to an RPC input and a path to an executable must never ride in one.
+ */
+export function runWithBinary(
+  binaryPath: string,
+  args: string[],
+  options?: DifftasticOptions
+): Promise<DifftasticResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(binaryPath, args, {
       stdio: ["pipe", "pipe", "pipe"],
@@ -61,15 +73,32 @@ export function run(
       stderr += data.toString();
     });
 
-    child.on("close", code => {
-      resolve({
-        exitCode: code || 0,
-        stdout,
-        stderr,
-      });
+    // Settle once: an `error` may follow `close`, or the reverse.
+    let settled = false;
+
+    // A child ended by a signal gets `code === null`, so check the signal
+    // first: a signal death is a failure that names the signal (#7352 R4),
+    // never success with exit code 0 (on a Pi 5, jemalloc's page-size abort).
+    child.on("close", (code, signal) => {
+      if (settled) return;
+      settled = true;
+      if (signal) {
+        const why = stderr.trim().slice(0, 200);
+        reject(
+          new Error(`difft ended by signal ${signal}${why ? `: ${why}` : ""}`)
+        );
+        return;
+      }
+      if (code === null) {
+        reject(new Error("difft ended without an exit code"));
+        return;
+      }
+      resolve({ exitCode: code, stdout, stderr });
     });
 
     child.on("error", err => {
+      if (settled) return;
+      settled = true;
       reject(err);
     });
   });

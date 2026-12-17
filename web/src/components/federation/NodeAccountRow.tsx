@@ -11,9 +11,10 @@
  * count, and a node with one account shows that account's chip and age.
  *
  * The chevron expands the line in place to tiles, each its own rounded box 4 px
- * apart (R10-a): the accounts that need attention as full-width rows (chip,
- * age or countdown, the state, "Sign in again"), then the running accounts as
- * a grid of two per row on a phone and three at 1280 (Matt's V1 = C: no "set
+ * apart (R10-a): the accounts that need attention, then the held ones
+ * (`isWideMember`, #6997 PR 3), as full-width rows (chip, age or countdown,
+ * the state, "Sign in again"), then the others as a grid of two per row on a
+ * phone and three at 1280 (Matt's V1 = C: no "set
  * default" on a tile; the default account keeps its mint ring and the card's
  * Active Account Switch stays the way to change it).
  *
@@ -26,9 +27,12 @@
  *   its hover title; there is no tap bubble on touch. Its full nickname stays
  *   readable on touch in its own full-width row, where the chip gets the
  *   row's width.
- * - every other chip (running, quarantined without a re-login) opens a tap
- *   bubble on touch (hover on a mouse) whose sentence starts with the account's
- *   full nickname, so a nickname cut in the grid is one tap from readable.
+ * - every other chip (running, held, quarantined without a re-login) opens a
+ *   tap bubble on touch (hover on a mouse) whose sentence starts with the
+ *   account's full nickname, so a nickname cut in the grid is one tap from
+ *   readable. A held chip's sentence also carries the hint keyed on its cause;
+ *   a held account signs in only through its tile's "Sign in again" (#6997
+ *   PR 3, KD-P3-3 B: `tapOpensRelogin`).
  *
  * No control here opens the node: each stops `click` and `pointerdown`, and the
  * card ignores a key that is not on the card itself.
@@ -61,8 +65,10 @@ import { useNodeActiveAccount } from "@/hooks/queries/useNodeActiveAccount";
 import type { AttentionRing } from "@/lib/attentionRing";
 import {
   attentionBuckets,
+  attentionRingFor,
   bucketMembers,
-  isAttentionState,
+  heldSignInHint,
+  isWideMember,
   MEMBER_BUCKET_TEXT_CLASS,
   memberHealthTone,
   memberHealthTooltipLines,
@@ -74,7 +80,9 @@ import {
   pickRefreshHold,
   signInMemberState,
   sortWorstFirst,
+  stalledFault,
   stalledSentence,
+  tapOpensRelogin,
   type SignInMemberState,
 } from "@/lib/memberHealth";
 import { useMinuteNow } from "@/lib/pins/useMinuteNow";
@@ -90,9 +98,18 @@ export type NodeAccountMember = SignInMemberState & {
   label: string;
   monogram?: AccountMonogram;
   signIn: SignInAgeInput;
-  /** A `deferred` member's hold words and sentence (#6162 PR 2). */
+  /**
+   * A `deferred` member's hold words and sentence (#6162 PR 2), and the hint
+   * keyed on its cause (#6997 PR 3, `heldSignInHint`).
+   */
   holdText?: string;
   holdTitle?: string;
+  holdHint?: string;
+  /**
+   * A `stalled` member a fault produced (#7206 R2): the fault its sentence and
+   * title name after the sign-in action (`stalledFault`).
+   */
+  faultText?: string;
 };
 
 /** How a hold names its holder nodes (#6162 PR 2, M-12), and this node's label. */
@@ -148,6 +165,13 @@ export function nodeAccountMember(
         labelOf,
         naming?.nodeLabel ?? ""
       ),
+      holdHint: heldSignInHint(m.hold, labelOf),
+    };
+  }
+  if (m.state === "stalled" && m.hold) {
+    return {
+      ...m,
+      faultText: stalledFault(m.hold, naming?.labelOf ?? (() => undefined)),
     };
   }
   return m;
@@ -174,29 +198,22 @@ function pastGraceTitle(
   nodeLabel: string
 ): string | undefined {
   if (!m.overdue) return undefined;
-  if (m.state === "stalled") return stalledSentence(m.overdue, nodeLabel);
+  if (m.state === "stalled")
+    return stalledSentence(m.overdue, nodeLabel, m.faultText);
   if (m.state === "deferred") return m.holdTitle;
   if (m.state === "overdue") return overdueSentence(m.overdue, nodeLabel);
   return undefined;
 }
 
-/** The chip's ring: its attention state, else mint for the node's default. */
+/**
+ * The chip's ring: its attention state (`attentionRingFor`, shared with the
+ * account card's node pill, #7206 R11), else mint for the node's default.
+ */
 function memberRing(
   m: NodeAccountMember,
   isDefault: boolean
 ): AttentionRing | undefined {
-  switch (m.state) {
-    case "relogin":
-      return "alert";
-    case "stalled":
-    case "due":
-    case "ending":
-      return "warn";
-    case "quarantined":
-      return "held";
-    default:
-      return isDefault ? "default" : undefined;
-  }
+  return attentionRingFor(m.state) ?? (isDefault ? "default" : undefined);
 }
 
 /**
@@ -208,7 +225,8 @@ export function memberSentence(
   nodeLabel: string,
   isDefault: boolean
 ): string {
-  const tap = m.canRelogin ? " · tap to sign in again" : "";
+  // #6997 KD-P3-3 B: a held chip's tap reveals, so it never says "tap".
+  const tap = tapOpensRelogin(m) ? " · tap to sign in again" : "";
   const email = m.entry.emailAddress ? ` · ${m.entry.emailAddress}` : "";
   switch (m.state) {
     case "relogin":
@@ -220,11 +238,13 @@ export function memberSentence(
     case "quarantined":
       return `${m.label}: quarantined on ${nodeLabel}; its login was shared with a host's ~/.claude, so Hapimatic holds it until a new sign-in${tap}${email}`;
     case "stalled":
-      // #6162 PR 2: nothing holds it and nothing will refresh it.
-      return `${m.label}: not refreshing on ${nodeLabel}${m.overdue ? ` ${overduePhrase(m.overdue)}` : ""}; sign in again if it stays${tap}${email}`;
+      // #6162 PR 2: nothing holds it and nothing will refresh it; #7206: or a
+      // fault has held it for an hour, named after the action.
+      return `${m.label}: not refreshing on ${nodeLabel}${m.overdue ? ` ${overduePhrase(m.overdue)}` : ""}; sign in again if it stays${m.faultText ? ` (${m.faultText})` : ""}${tap}${email}`;
     case "deferred":
-      // #6162 PR 2: the backstop holds it for a recorded cause.
-      return `${m.label}: held on ${nodeLabel}${m.holdText ? `, ${m.holdText}` : ""}${isDefault ? " · the default account" : ""}${email}`;
+      // #6162 PR 2: the backstop holds it for a recorded cause; #6997 PR 3
+      // adds the hint keyed on that cause, readable on a phone by a tap.
+      return `${m.label}: held on ${nodeLabel}${m.holdText ? `, ${m.holdText}` : ""}${m.holdHint ? ` · ${m.holdHint}` : ""}${isDefault ? " · the default account" : ""}${email}`;
     case "overdue":
       // #6162: never "running", because nothing has rotated this copy.
       return `${m.label}: not refreshed on ${nodeLabel}${m.overdue ? ` ${overduePhrase(m.overdue)}` : ""}${isDefault ? " · the default account" : ""}${email}`;
@@ -237,7 +257,8 @@ const stop = (e: SyntheticEvent) => e.stopPropagation();
 
 /**
  * The account chip in its tap target (ruling NAME-2): a re-login button when
- * the account can sign in again, else a tap-bubble button. `fill` (a
+ * its tap opens the sign-in (`tapOpensRelogin`; never a held account, #6997
+ * KD-P3-3 B), else a tap-bubble button. `fill` (a
  * full-width attention row) lets the chip take the row's width.
  */
 function MemberChip(props: {
@@ -260,7 +281,7 @@ function MemberChip(props: {
     />
   );
   const wrapClass = `inline-flex min-w-0 ${fill ? "" : "max-w-full "}items-center rounded-md p-0.5 align-middle`;
-  if (m.canRelogin) {
+  if (tapOpensRelogin(m)) {
     return (
       // An enabled `Button` with a `title` stays a plain button (no tap
       // bubble on touch): the hover title only, as the #6161 node pill.
@@ -300,10 +321,12 @@ function MemberChip(props: {
 }
 
 /**
- * One account's tile, its own rounded box. `wide` (an account that needs
- * attention): full width, the chip, its age or countdown, its state, and
- * "Sign in again"; the state words take only the space left, so the chip keeps
- * the full nickname. Otherwise a grid tile: the chip and its age on one row.
+ * One account's tile, its own rounded box. `wide` (`isWideMember`: an account
+ * that needs attention, or a held one, #6997 PR 3): full width, the chip, its
+ * age or countdown, its state (titled on a past-grace tile, as in the grid),
+ * and "Sign in again" (on a held tile its title carries the hint); the state
+ * words take only the space left, so the chip keeps the full nickname.
+ * Otherwise a grid tile: the chip and its age on one row.
  */
 function AccountTile(props: {
   m: NodeAccountMember;
@@ -339,8 +362,10 @@ function AccountTile(props: {
         />
       </span>
       {wide ? (
+        // #6997 F7: a wide held or stalled tile keeps its since-when title.
         <span
           data-testid="node-account-state-words"
+          title={graceTitle}
           className={`min-w-0 flex-1 basis-0 truncate text-[length:var(--text-caption-xs)] ${words.className}`}
         >
           <span className={words.phoneHidden ? "max-sm:hidden" : undefined}>
@@ -364,6 +389,8 @@ function AccountTile(props: {
           nodeLabel={nodeLabel}
           accountUuid={m.key}
           accountLabel={m.label}
+          // Keyed on the state: after #7206 a stalled member can carry a hold.
+          hint={m.state === "deferred" ? m.holdHint : undefined}
           data-testid="node-account-sign-in-again"
         />
       ) : null}
@@ -548,7 +575,8 @@ export type NodeAccountRowProps = {
   labels?: ReadonlyMap<string, AccountLabelSource>;
   /**
    * Node labels by node id, so a hold names its holder nodes (#6162 PR 2,
-   * M-12). Absent: the recorded ids show as they are.
+   * M-12). Absent (the node card today, `FederationNodeCard`): every holder
+   * reads "another node", never its raw id (NA-6162).
    */
   nodeLabels?: ReadonlyMap<string, string>;
 };
@@ -641,8 +669,10 @@ export function NodeAccountRow(props: NodeAccountRowProps) {
     `${nodeLabel} · ${members.length} ${word}`
   );
   if (rejected > 0) tipLines.push(`${rejected} not read`);
-  const attention = members.filter(m => isAttentionState(m.state));
-  const rest = members.filter(m => !isAttentionState(m.state));
+  // #6997 PR 3: a held account leaves the grid with the attention states, so
+  // its "Sign in again" can render; worst first puts attention first.
+  const wideMembers = members.filter(m => isWideMember(m));
+  const gridMembers = members.filter(m => !isWideMember(m));
   return (
     <div
       data-testid="node-account-row"
@@ -709,7 +739,7 @@ export function NodeAccountRow(props: NodeAccountRowProps) {
           // A tap between tiles is still inside the accounts, not the card.
           onClick={stop}
         >
-          {attention.map(m => (
+          {wideMembers.map(m => (
             <AccountTile
               key={m.key}
               m={m}
@@ -719,12 +749,12 @@ export function NodeAccountRow(props: NodeAccountRowProps) {
               wide
             />
           ))}
-          {rest.length > 0 ? (
+          {gridMembers.length > 0 ? (
             <div
               data-testid="node-account-grid"
               className="grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-1" /* design-tokens-allow: the running-tile column width (Matt's V1 = C, #6884): two tiles per row in a phone's card, three at 1280, a nickname and its age on one row */
             >
-              {rest.map(m => (
+              {gridMembers.map(m => (
                 <AccountTile
                   key={m.key}
                   m={m}

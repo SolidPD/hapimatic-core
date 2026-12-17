@@ -299,3 +299,20 @@ export function projectPinTotalTitle(total: number): string {
     ? "1 pin waiting in this project"
     : `${total} pins waiting in this project`;
 }
+
+/**
+ * #6550 (R11, rp1-home#3093 D10): the reason loop-cron stopped a loop, for the
+ * chip's tooltip and the loop modal's row, or `null` when the loop was not
+ * stopped on a compaction storm. "Stopped: compaction storm, N automatic
+ * compactions in S s" (the count and span from loop-cron's stop record).
+ */
+export function formatLoopStopReason(loop: {
+  pausedOrigin?: string | null;
+  compactionStop?: { count: number; spanS: number | null } | null;
+}): string | null {
+  if (loop.pausedOrigin !== "compaction-storm") return null;
+  const stop = loop.compactionStop;
+  if (!stop) return "Stopped: compaction storm";
+  const span = stop.spanS === null ? "" : ` in ${Math.round(stop.spanS)} s`;
+  return `Stopped: compaction storm, ${stop.count} automatic compactions${span}`;
+}

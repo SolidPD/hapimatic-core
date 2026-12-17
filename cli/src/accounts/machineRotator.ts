@@ -62,6 +62,7 @@ import {
   type RotatedWriteResult,
 } from "@/accounts/accountConfigDir";
 import { UUID_REGEX } from "@/accounts/accountStore";
+import { isTenantVm } from "@/accounts/tenantMode";
 import {
   NATIVE_LOCK_BUDGETS,
   POST_REFRESH_WRITE_DEADLINE_MS,
@@ -187,6 +188,11 @@ export interface MachineRotatorRoleInputs {
   serverUrl: string;
   /** `configuration.idleRefreshEnabled` (HAPI_IDLE_REFRESH). */
   idleRefreshEnabled: boolean;
+  /**
+   * Issue #7206 (R10): this daemon runs on a tenant VM, whose idle backstop
+   * never runs. Absent reads this machine's tenant markers (`isTenantVm()`).
+   */
+  tenantVm?: boolean;
 }
 
 export interface MachineRotatorRole {
@@ -214,7 +220,13 @@ function isWorktreeServerUrl(serverUrl: string): boolean {
  * out with its permanent `HAPI_IDLE_REFRESH=off` drop-in, and the node's primary
  * daemon rotates. A worktree daemon is recognized by EITHER signal: its systemd
  * unit name, or its server port (which catches one started outside its unit by
- * `hapi` / `hapi daemon start`). Pure: every input arrives as an argument.
+ * `hapi` / `hapi daemon start`). Every input arrives as an argument except one:
+ * an absent `tenantVm` reads this machine's tenant markers (`isTenantVm()`).
+ *
+ * Issue #7206 (R10): a tenant VM is never the rotator, because its idle
+ * backstop never runs there (`healthScheduler.ts`); the daemon then reports
+ * `machineRotator: false` and its past-grace copies read the neutral overdue
+ * instead of a false stalled.
  *
  * Accepted consequence: a second NON-worktree instance without the opt-out is a
  * second proactive rotator, bounded only by the compare-and-swap rotation and
@@ -225,8 +237,9 @@ export function resolveMachineRotatorRole(
 ): MachineRotatorRole {
   const worktreeInstance =
     inputs.selfIsWorktreeDaemonUnit || isWorktreeServerUrl(inputs.serverUrl);
+  const tenantVm = inputs.tenantVm ?? isTenantVm();
   return {
-    rotator: !worktreeInstance && inputs.idleRefreshEnabled,
+    rotator: !worktreeInstance && !tenantVm && inputs.idleRefreshEnabled,
     worktreeInstance,
   };
 }

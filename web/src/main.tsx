@@ -13,8 +13,8 @@ import {
 import { queryClient } from "./lib/query-client";
 import { createAppRouter } from "./router";
 import { errorReporter } from "./lib/error-reporter";
-import { reloadWhenVisible } from "./lib/safe-reload";
-import { registerServiceWorker } from "./lib/sw-update";
+import { registerServiceWorker, reloadWhenPinsSaved } from "./lib/sw-update";
+import { restoreUnsentBubbles } from "./lib/unsentBubbles";
 import { getLastRoute, saveLastRoute } from "./lib/route-persistence";
 import { SplitViewProvider } from "./lib/split-view-context";
 import { ThemeProvider } from "./design/ThemeProvider";
@@ -33,6 +33,12 @@ declare global {
 // Issue #1793 (R3): sessionStorage one-shot flag so a persistently-bad chunk
 // cannot infinite-loop the recovery reload. Cleared on a successful mount.
 const CHUNK_RELOAD_FLAG = "hapi:chunk-reload-once";
+
+// #7310 (4d): index.html's mount-failure detector sets this one-shot flag
+// (SELF_HEAL_FLAG there) before its self-heal reload. Cleared on a successful
+// mount, so a second mount failure in the same tab session (a later takeover
+// over a booting page) still self-heals instead of staying on the purple shell.
+const MOUNT_RELOAD_FLAG = "hapi:mount-reload-once";
 
 function getStartParam(): string | null {
   const query = new URLSearchParams(window.location.search);
@@ -154,6 +160,11 @@ async function bootstrap() {
   // stored choice / storage unavailable) makes C1 fall back to DEFAULT_THEME_ID.
   const initialThemeId = getStoredThemeId();
 
+  // #7310 Task 12 (PP-1): message bubbles a worker swap's reload saved (failed,
+  // or never accepted by the server) come back as failed bubbles with Retry,
+  // before the first render. One-shot: the saved record is deleted at once.
+  restoreUnsentBubbles(queryClient);
+
   ReactDOM.createRoot(document.getElementById("root")!).render(
     <React.StrictMode>
       <QueryClientProvider client={queryClient}>
@@ -186,6 +197,7 @@ async function bootstrap() {
   window.__hapiReactMounted = true;
   try {
     sessionStorage.removeItem(CHUNK_RELOAD_FLAG);
+    sessionStorage.removeItem(MOUNT_RELOAD_FLAG);
   } catch {
     // sessionStorage unavailable — nothing to reset.
   }
@@ -235,6 +247,9 @@ async function loadExtensionsBeforeBootstrap(): Promise<void> {
  * import, and lazy routes all use `import()`), then perform at most ONE clean
  * reload — visibility-guarded (R2, via reloadWhenVisible) and one-shot-guarded
  * via sessionStorage so a persistently-bad chunk cannot infinite-loop.
+ * #7310 (F1): while staged Pins answers exist only in memory, the reload waits
+ * until they are submitted, cleared, or saved (a page held past an update has
+ * lost the chunks it never loaded).
  */
 function installChunkLoadRecovery(): void {
   window.addEventListener("vite:preloadError", event => {
@@ -254,7 +269,7 @@ function installChunkLoadRecovery(): void {
       // visibility gate still applies; only the loop guard is lost).
     }
     if (!alreadyReloaded) {
-      reloadWhenVisible("chunk-load");
+      reloadWhenPinsSaved("chunk-load");
     }
   });
 }

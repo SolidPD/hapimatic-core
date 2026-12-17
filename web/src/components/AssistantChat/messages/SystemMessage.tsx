@@ -94,6 +94,49 @@ function SpendLimitNotice({ event }: { event: SpendLimitNoticeEvent }) {
   );
 }
 
+/**
+ * #6550: a harness notice: Claude Code does not recognize the session's model or
+ * started on another one (red, pointing to Settings > Harness Updates), or the
+ * session is in a compaction storm (amber; the text lists each compaction). The
+ * wording is the server's `text`, kept in one place.
+ */
+export function HarnessNotice({
+  variant,
+  text,
+  at,
+}: {
+  variant: string;
+  text: string;
+  at?: string;
+}) {
+  const storm = variant === "compaction-storm";
+  const when = formatNoticeTimestamp(at);
+  const tone = storm
+    ? "border-[var(--app-badge-warning-text)]/40 text-[var(--app-badge-warning-text)]"
+    : "border-[var(--app-badge-error-text)]/40 text-[var(--app-badge-error-text)]";
+  return (
+    <div className="py-2" data-testid="harness-notice" data-variant={variant}>
+      <div
+        className={`mx-auto w-full max-w-[92%] rounded-lg border bg-[var(--app-secondary-bg)] px-3 py-2 ${tone}`}
+      >
+        <div className="flex items-start gap-1.5 text-sm font-medium">
+          <span aria-hidden="true">{storm ? "⚠️" : "⛔"}</span>
+          <span className="min-w-0 break-words text-[var(--app-fg)]">
+            {text}
+          </span>
+        </div>
+        {!storm || when ? (
+          <p className="mt-1 text-xs text-[var(--app-hint)]">
+            {!storm ? "Settings > Harness Updates" : null}
+            {!storm && when ? " · " : null}
+            {when}
+          </p>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 export function HappySystemMessage() {
   const role = useAssistantState(({ message }) => message.role);
   const text = useAssistantState(({ message }) => {
@@ -129,6 +172,22 @@ export function HappySystemMessage() {
   // #4936: the durable spend-limit stop notice — a distinct card.
   if (event && event.type === "spend-limit-reached") {
     return <SpendLimitNotice event={event as SpendLimitNoticeEvent} />;
+  }
+
+  // #6550: the harness notice, a distinct card.
+  if (event && event.type === "harness-notice") {
+    const hn = event as { variant?: unknown; text?: unknown; at?: unknown };
+    return (
+      <HarnessNotice
+        variant={typeof hn.variant === "string" ? hn.variant : ""}
+        text={
+          typeof hn.text === "string" && hn.text.length > 0
+            ? hn.text
+            : "Harness notice"
+        }
+        at={typeof hn.at === "string" ? hn.at : undefined}
+      />
+    );
   }
 
   if (isBranchPoint) {

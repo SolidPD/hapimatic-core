@@ -4,6 +4,55 @@ import type { ErrorLogger } from "../logging/errorLogger";
 import type { SyncEngine } from "./syncEngine";
 
 /**
+ * The sources the server's dispatch hold reads. Each may be null while the
+ * service it names is not built yet (index.ts builds the observer before them).
+ */
+export type DispatchHoldSources = {
+  /** Issue #2158: a successor handoff in flight. */
+  watermark: { isHeld(sessionId: string): boolean } | null;
+  /** Issue #6559 (R13, one hold): a context reset pending or firing. */
+  contextReset: { isPending(sessionId: string): boolean } | null;
+  /** Issue #7083 (R3a): the session's cached `workingFolderMissing` field. */
+  engine: Pick<SyncEngine, "getSession"> | null;
+};
+
+/**
+ * The dispatch HOLD predicate the server passes to {@link QueueDrainObserver}
+ * (index.ts). True while a successor handoff is in flight (#2158), while a
+ * context reset is pending or firing (#6559), or while the session's working
+ * folder is gone (#7083, ruling D7: read from the CACHED field, because this
+ * predicate is synchronous and reads no disk; held rows stay queued and the
+ * sweep wakes the drain when the folder returns). Exported so the queue-hold
+ * tests run this line rather than a copy of it (#7083, ruling T14-R).
+ */
+export function shouldHoldDispatch(
+  sessionId: string,
+  sources: DispatchHoldSources
+): boolean {
+  return (
+    (sources.watermark?.isHeld(sessionId) ?? false) ||
+    (sources.contextReset?.isPending(sessionId) ?? false) ||
+    sources.engine?.getSession(sessionId)?.workingFolderMissing != null
+  );
+}
+
+/**
+ * The folder read the server passes to {@link QueueDrainObserver} (#7083,
+ * ruling D7-A1): the check a send takes. Exported so the drain tests run this
+ * line rather than a copy of it (the T14-R pattern). No engine yet: delivers,
+ * as an unknown read does.
+ */
+export function readFolderForDispatch(
+  sessionId: string,
+  engine: Pick<SyncEngine, "checkWorkingFolderForSend"> | null
+): Promise<{ missing: boolean }> {
+  return (
+    engine?.checkWorkingFolderForSend(sessionId) ??
+    Promise.resolve({ missing: false })
+  );
+}
+
+/**
  * Issue #1325: server-driven queue drain.
  *
  * Subscribes to the SyncEngine's event stream and watches for session-state
@@ -61,6 +110,17 @@ export class QueueDrainObserver {
      */
     private readonly isDispatchHeld:
       | ((sessionId: string) => boolean)
+      | null = null,
+    /**
+     * Issue #7083 (ruling D7-A1): the send-time folder read
+     * (`SyncEngine.checkWorkingFolderForSend`), taken in `drainOnce` before the
+     * pop, because the cached hold above can still read present for up to one
+     * sweep after the folder went, and the wrapper checks the folder only when a
+     * Claude process starts. Missing: the row stays queued (the read sets the
+     * field). Absent: no read (byte-identical to before D7-A1).
+     */
+    private readonly readFolderBeforeDispatch:
+      | ((sessionId: string) => Promise<{ missing: boolean }>)
       | null = null
   ) {}
 
@@ -209,6 +269,31 @@ export class QueueDrainObserver {
     // not start a second concurrent drain for this session. Released in finally.
     this.inFlight.add(sessionId);
     try {
+      // Issue #7083 (ruling D7-A1): read the folder inside this single-flight
+      // section, before the pop. A trigger arriving during the read sees
+      // inFlight and skips, as during the send below.
+      if (this.readFolderBeforeDispatch) {
+        const folder = await this.readFolderBeforeDispatch(sessionId);
+        // The trigger's gates (idle, active, the hold) are read again, so they
+        // still hold at the pop with no await between, as before the read.
+        const current = this.engine.getSession(sessionId);
+        if (
+          folder.missing ||
+          !current ||
+          current.thinking ||
+          !current.active ||
+          this.isDispatchHeld?.(sessionId)
+        ) {
+          // Not a dispatch: the row stays queued. A missing folder's field
+          // holds it until the sweep or a send-time read clears the field and
+          // wakes the drain; thinking and inactive end on their own edge; a
+          // context reset that ends with no turn wakes the drain (#6559), but a
+          // successor handoff that fails wakes nothing, so its row waits for
+          // the next enqueue or edge.
+          this.dispatchedSinceIdle.delete(sessionId);
+          return;
+        }
+      }
       const row = this.engine.popHeadQueuedMessage(sessionId);
       if (!row) {
         // Issue #3235: nothing dispatched — clear the one-per-cycle latch so a

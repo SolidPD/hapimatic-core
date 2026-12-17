@@ -13,8 +13,10 @@
  * node, or the read still loading): it is never painted as running, because
  * nothing says it runs. Past the `refreshing` grace period
  * (`classifyRefreshingState`, #6162) a copy is `deferred` when the node's idle
- * backstop holds it for a recorded cause (shown, never alarmed on), `stalled`
- * when nothing holds it (an attention state with a sign-in action), and the
+ * backstop holds it for a recorded cause (shown, never alarmed on; its tile
+ * offers the in-app sign-in, #6997 PR 3), `stalled`
+ * when nothing holds it or a fault has held it for an hour (#7206; an
+ * attention state with a sign-in action, naming the fault), and the
  * neutral `overdue` when the node sends no hold facts (an older node, or an
  * instance that is not the machine rotator).
  *
@@ -32,6 +34,7 @@ import {
   type SignInEnding,
 } from "@hapi/protocol";
 import type { HealthTone } from "@/components/ui/HealthStrip";
+import type { AttentionRing } from "@/lib/attentionRing";
 
 export type MemberHealthState =
   | "relogin"
@@ -77,7 +80,10 @@ export function memberHealthTone(state: MemberHealthState): HealthTone {
   }
 }
 
-/** A state that needs attention: shown in the summary text, and as a wide tile. */
+/**
+ * A state that needs attention: shown in the summary text. Which members get a
+ * wide tile is `isWideMember`, which also takes a held member (#6997 PR 3).
+ */
 export function isAttentionState(state: MemberHealthState): boolean {
   return (
     state === "relogin" ||
@@ -89,35 +95,162 @@ export function isAttentionState(state: MemberHealthState): boolean {
 }
 
 /**
+ * A member drawn as a full-width tile (#6997 PR 3, KD-P3-2): an attention
+ * state, or a member with a sign-in action, because "Sign in again" renders
+ * only on a wide tile, never in the grid. Today that is the attention states
+ * plus `deferred` ("Held"), which stays out of the summary's attention text.
+ */
+export function isWideMember(m: {
+  state: MemberHealthState;
+  canRelogin: boolean;
+}): boolean {
+  return isAttentionState(m.state) || m.canRelogin;
+}
+
+/**
+ * Whether a member's chip or pill tap opens the sign-in (#6997 PR 3, KD-P3-3
+ * ruled B): a held member keeps today's tap (the node card's chip reveals its
+ * sentence, the account card's pill opens Node Health), and signs in only
+ * through its labelled "Sign in again" button.
+ */
+export function tapOpensRelogin(m: {
+  state: MemberHealthState;
+  canRelogin: boolean;
+}): boolean {
+  return m.canRelogin && m.state !== "deferred";
+}
+
+/** A hold's holder nodes by label: "ms2", "ms2, RP1", else "another node". */
+function holderNames(
+  holders: string[],
+  labelOf: (nodeId: string) => string | undefined
+): string {
+  const names: string[] = [];
+  let unnamed = 0;
+  for (const id of holders) {
+    const label = labelOf(id);
+    if (label) names.push(label);
+    else unnamed += 1;
+  }
+  if (unnamed === 1) names.push("another node");
+  if (unnamed > 1) names.push(`${unnamed} other nodes`);
+  return names.length > 0 ? names.join(", ") : "another node";
+}
+
+/** The `remote-session:` causes a sign-in here resolves (#6997 F5). */
+const SIGN_IN_RESOLVES = new Set([
+  "no-provenance",
+  "copy-collision",
+  "same-sign-in",
+]);
+
+/**
+ * A held member's one hint line, keyed on its hold's cause (#6997 R12): what
+ * the sign-in on its tile does for that cause, never presenting it as the cure
+ * where it is not. This node is "this node" (its label is already in every
+ * string the hint is joined to); a holder is named as `holdWords` names it.
+ * The `remote-session:degraded` line names the peer this node could not reach
+ * when the entry carries it (#7206 R13, the Lead PM's condition b), else no
+ * node, and never presents the sign-in as the cure. A `degraded:` line names
+ * each lost view in `holdCausePlain`'s words (#7206 R8).
+ */
+export function heldSignInHint(
+  hold: HoldFacts,
+  labelOf: (nodeId: string) => string | undefined
+): string {
+  const { cause } = hold;
+  const renews =
+    "a sign-in here renews this copy for some hours, then it is held again.";
+  const unreadable =
+    "This node cannot read its copy of this sign-in; signing in here rewrites it unless the file is missing or damaged.";
+  if (cause.startsWith("remote-session:")) {
+    const sub = cause.slice("remote-session:".length);
+    if (SIGN_IN_RESOLVES.has(sub))
+      return `Signing in here gives this node its own sign-in; it does not touch the sign-in on ${holderNames(hold.holders, labelOf)}.`;
+    if (sub === "holder-uncovered")
+      return `This node cannot check the sign-in in use on ${holderNames(hold.holders, labelOf)}; ${renews}`;
+    if (sub === "switch-off")
+      return `Cross-node refresh is switched off; ${renews}`;
+    if (sub === "assess-error")
+      return "This node's independence check is failing; a sign-in here does not fix the check.";
+    if (sub === "degraded")
+      return hold.unreached && hold.unreached.length > 0
+        ? `This node cannot check with ${holderNames(hold.unreached, labelOf)} right now; a sign-in here does not change that.`
+        : "This node cannot check with another node right now; a sign-in here does not change that.";
+    if (sub === "local-unreadable") return unreadable;
+  }
+  if (cause === "local-unreadable") return unreadable;
+  if (cause.startsWith("degraded")) {
+    // #7206 R8 (fix round 1, finding B): each lost view in the words
+    // holdCausePlain gives the tooltip, never a federation view the hold
+    // may not have lost.
+    const plain = holdCausePlain(cause);
+    return `${plain.charAt(0).toUpperCase()}${plain.slice(1)} right now; a sign-in here does not change that.`;
+  }
+  if (cause === "lease-held")
+    return "Another node holds the refresh lease; this copy refreshes when it is released.";
+  if (cause === "local-session")
+    return "A session on this node uses this sign-in and renews it when it is next used; a sign-in here is not needed for that.";
+  if (cause === "sibling-instance")
+    return "A session of another instance on this node uses this sign-in and renews it when it is next used; a sign-in here is not needed for that.";
+  return "A sign-in here renews this node's copy for now.";
+}
+
+/**
  * A past-grace member's facts (#6162 R4; `overdue`, `deferred` and `stalled`):
  * when its token expired, and how long ago.
  */
 export type OverdueFacts = { expiredAt: number; overdueMs: number };
 
-/** Why the backstop holds a `deferred` copy (#6162 PR 2): its cause and holder node ids. */
-export type HoldFacts = { cause: string; holders: string[] };
+/**
+ * Why the backstop holds a `deferred` copy (#6162 PR 2), or what fault stalled
+ * it (#7206): its cause and holder node ids, and for a `remote-session:degraded`
+ * hold the ids of the peers this node could not reach, when the entry names any
+ * (#7206 R13).
+ */
+export type HoldFacts = {
+  cause: string;
+  holders: string[];
+  unreached?: string[];
+};
 
-/** The hold facts an entry carries (#6162 PR 2, Task 11). */
+/**
+ * The hold facts an entry carries (#6162 PR 2, Task 11), with the run's start
+ * (#7206 R4) and the unreached peers (#7206 R13), which the rule does not read.
+ */
 export type RefreshHoldInput = Pick<
   RefreshingStateInput,
-  "refreshHoldCause" | "refreshHoldHolders" | "refreshHoldSeenAt"
->;
+  | "refreshHoldCause"
+  | "refreshHoldHolders"
+  | "refreshHoldSeenAt"
+  | "refreshHoldSince"
+> & { refreshHoldUnreached?: string[] };
 
 /**
  * An entry's hold facts for the rule (#6162 PR 2). An entry with no
  * `refreshHoldCause` key (an older node, or an instance that is not the machine
- * rotator) gives none, so its copy stays the neutral `overdue` (M-1).
+ * rotator) gives none, so its copy stays the neutral `overdue` (M-1). #7206: the
+ * start and the unreached peers are copied only when the entry has them, so an
+ * older node's facts read exactly as before (a fault stays "Held").
  */
 export function pickRefreshHold(entry: {
   refreshHoldCause?: string | null;
   refreshHoldHolders?: string[];
   refreshHoldSeenAt?: number | null;
+  refreshHoldSince?: number | null;
+  refreshHoldUnreached?: string[];
 }): RefreshHoldInput {
   if (entry.refreshHoldCause === undefined) return {};
   return {
     refreshHoldCause: entry.refreshHoldCause,
     refreshHoldHolders: entry.refreshHoldHolders,
     refreshHoldSeenAt: entry.refreshHoldSeenAt,
+    ...(entry.refreshHoldSince !== undefined
+      ? { refreshHoldSince: entry.refreshHoldSince }
+      : {}),
+    ...(entry.refreshHoldUnreached !== undefined
+      ? { refreshHoldUnreached: entry.refreshHoldUnreached }
+      : {}),
   };
 }
 
@@ -129,9 +262,16 @@ export type SignInMemberState = {
   ending: SignInEnding | null;
   /** For an `overdue`, `deferred` or `stalled` member only. */
   overdue?: OverdueFacts;
-  /** For a `deferred` member only (#6162 PR 2). */
+  /**
+   * For a `deferred` member (#6162 PR 2), or a `stalled` member a fault
+   * produced (#7206 R1): its `cause` then names the fault.
+   */
   hold?: HoldFacts;
-  /** Its chip's tap and its tile's button may open the re-login. */
+  /**
+   * Its tile's button may open the re-login, and its chip's tap unless it is
+   * `deferred` (`tapOpensRelogin`). A `deferred` member offers it too, through
+   * its button only (#6997 PR 3, HQ1).
+   */
   canRelogin: boolean;
 };
 
@@ -143,9 +283,10 @@ export type SignInMemberState = {
  * which wins over the past-grace states because its consequence is bigger;
  * then the `refreshing` time limit (`classifyRefreshingState`, #6162: inside
  * the grace period it is still running; past it `deferred` for a current hold,
- * `stalled` with a re-login when nothing holds it, the neutral `overdue` when
- * the entry sends no hold facts); else running. The caller decides `unread`
- * first (a member it has not read).
+ * `stalled` with a re-login when nothing holds it or a fault has held it for
+ * the fault limit (#7206 R1, carrying the fault as `hold`), the neutral
+ * `overdue` when the entry sends no hold facts); else running. The caller
+ * decides `unread` first (a member it has not read).
  */
 export function signInMemberState(
   input: {
@@ -198,16 +339,37 @@ export function signInMemberState(
         state: "deferred",
         ending: null,
         overdue,
-        hold: { cause: refreshing.cause, holders: refreshing.holders },
-        canRelogin: false,
+        hold: {
+          cause: refreshing.cause,
+          holders: refreshing.holders,
+          // #7206 R13: only when the entry names the unreached peers.
+          ...(input.hold?.refreshHoldUnreached !== undefined
+            ? { unreached: input.hold.refreshHoldUnreached }
+            : {}),
+        },
+        // #6997 PR 3 (HQ1): a held copy offers the standard in-app sign-in
+        // (M-SIGNIN), the same offer a stalled copy has; it stays held, grey
+        // and out of the summary's attention text.
+        canRelogin: true,
       };
     }
     return {
       state: refreshing.state,
       ending: null,
       overdue,
-      // #6162 PR 2: nothing will refresh a stalled copy, so it offers the
-      // in-app sign-in (M-SIGNIN); the neutral overdue offers nothing.
+      // #7206 R1: a stalled copy a fault produced carries the fault, so every
+      // surface can name it.
+      ...(refreshing.state === "stalled" && refreshing.cause !== undefined
+        ? {
+            hold: {
+              cause: refreshing.cause,
+              holders: refreshing.holders ?? [],
+            },
+          }
+        : {}),
+      // #6162 PR 2: nothing refreshes a stalled copy (nothing holds it, or a
+      // fault has held it for the fault limit, #7206), so it offers the in-app
+      // sign-in (M-SIGNIN); the neutral overdue offers nothing.
       canRelogin: refreshing.state === "stalled",
     };
   }
@@ -298,14 +460,19 @@ export function stalledWords(overdue: OverdueFacts): string {
 
 /**
  * The stalled sentence (#6162 PR 2): "Not refreshing on RP2 since 04:40Z
- * (18 h); sign in again if it stays". No notification is sent (D3).
+ * (18 h); sign in again if it stays". No notification is sent (D3). A stalled
+ * copy a fault produced (#7206) adds its fault AFTER the action, so the action
+ * survives truncation on a 393 px phone: "...; sign in again if it stays
+ * (this node's independence check is failing)".
  */
 export function stalledSentence(
   overdue: OverdueFacts,
-  nodeLabel?: string
+  nodeLabel?: string,
+  fault?: string
 ): string {
   const lead = nodeLabel ? `Not refreshing on ${nodeLabel}` : "Not refreshing";
-  return `${lead} ${sinceClock(overdue)}; sign in again if it stays`;
+  const base = `${lead} ${sinceClock(overdue)}; sign in again if it stays`;
+  return fault ? `${base} (${fault})` : base;
 }
 
 /** A remote-session verdict cause (#6997), in plain words for a tooltip. */
@@ -314,63 +481,161 @@ const REMOTE_CAUSE_WORDS: Record<string, string> = {
   "copy-collision": "the same copy is on another node",
   "same-sign-in": "the same sign-in is in use on another node",
   "holder-uncovered": "a node holding it could not be checked",
-  degraded: "the federation view is degraded",
-  "local-unreadable": "this node's copy could not be read",
-  "assess-error": "the independence check failed",
+  "local-unreadable": "this node's copy cannot be read",
+  "assess-error": "this node's independence check is failing",
   "switch-off": "cross-node refresh is switched off",
 };
 
 /**
+ * The views a degraded pass lost (#7206 M2), keyed by the axis names the
+ * backstop writes (`DEGRADED_HOLD_AXES`): a short phrase for the tile and the
+ * detail for the tooltip. An axis this version does not know reads as a view.
+ */
+const DEGRADED_AXIS_WORDS: Record<string, { short: string; detail: string }> = {
+  federation: {
+    short: "no federation view",
+    detail: "cannot see its federation sessions",
+  },
+  local: { short: "no local view", detail: "cannot see its own sessions" },
+  "machine-wide /proc": {
+    short: "no process list",
+    detail: "cannot list its processes",
+  },
+};
+const UNKNOWN_AXIS_WORDS = {
+  short: "a view is missing",
+  detail: "cannot read one of its views",
+};
+
+/** A `degraded:` cause's axes, as the backstop joins them with "+". */
+function degradedAxisWords(
+  cause: string
+): Array<{ short: string; detail: string }> {
+  const axes = cause.startsWith("degraded:")
+    ? cause
+        .slice("degraded:".length)
+        .split("+")
+        .filter(a => a.length > 0)
+    : [];
+  return axes.length > 0
+    ? axes.map(a => DEGRADED_AXIS_WORDS[a] ?? UNKNOWN_AXIS_WORDS)
+    : [UNKNOWN_AXIS_WORDS];
+}
+
+/** "a", "a and b", "a, b and c". */
+function joinPhrases(parts: string[]): string {
+  const unique = [...new Set(parts)];
+  if (unique.length <= 1) return unique.join("");
+  return `${unique.slice(0, -1).join(", ")} and ${unique[unique.length - 1]}`;
+}
+
+/**
  * A hold's short words (#6162 PR 2, Task 12), with holder ids shown as node
  * labels (M-12): "in use on ms2", "held by a session here; refreshes when
- * used", "a sibling instance's session holds it", "federation view degraded".
- * A holder whose label the surface does not have reads "another node" ("2
- * other nodes" for two), never its raw id (ruling NA-6162).
+ * used", "a sibling instance's session holds it", "no federation view". A
+ * holder whose label the surface does not have reads "another node" ("2 other
+ * nodes" for two), never its raw id (ruling NA-6162). This is VISIBLE tile text
+ * (#7206 M2), so a degraded view reads one short phrase per axis and a count
+ * for a combination ("2 views missing"), each within 28 characters.
  */
 export function holdWords(
   hold: HoldFacts,
   labelOf: (nodeId: string) => string | undefined
 ): string {
   const { cause } = hold;
-  if (cause.startsWith("remote-session")) {
-    const names: string[] = [];
-    let unnamed = 0;
-    for (const id of hold.holders) {
-      const label = labelOf(id);
-      if (label) names.push(label);
-      else unnamed += 1;
-    }
-    if (unnamed === 1) names.push("another node");
-    if (unnamed > 1) names.push(`${unnamed} other nodes`);
-    return names.length > 0
-      ? `in use on ${names.join(", ")}`
-      : "in use on another node";
-  }
+  if (cause.startsWith("remote-session"))
+    return `in use on ${holderNames(hold.holders, labelOf)}`;
   if (cause === "local-session")
     return "held by a session here; refreshes when used";
   if (cause === "sibling-instance")
     return "a sibling instance's session holds it";
-  if (cause.startsWith("degraded")) return "federation view degraded";
+  if (cause.startsWith("degraded")) {
+    const axes = degradedAxisWords(cause);
+    return axes.length === 1 ? axes[0].short : `${axes.length} views missing`;
+  }
   if (cause === "local-unreadable")
     return "held: this node's copy is unreadable";
-  if (cause === "lease-held") return "another instance is refreshing it";
+  if (cause === "lease-held") return "another node holds the lease";
   return "held";
 }
 
-/** A hold's cause in plain words, for the tooltip (#6162 PR 2). */
-export function holdCausePlain(cause: string): string {
+/**
+ * A hold's cause in plain words, for the tooltip (#6162 PR 2). A
+ * `remote-session:degraded` hold (#7206 R13, A6-3 b) says this node cannot
+ * check with the peers in `unreachedLabels` (named as `holderNames` names
+ * them), or, with none known, that its check with the other nodes did not
+ * finish; it never says a sign-in cures it. A cause this version does not know
+ * reads a readable fallback, never the raw string.
+ */
+export function holdCausePlain(
+  cause: string,
+  unreachedLabels?: string
+): string {
   if (cause.startsWith("remote-session")) {
     const sub = cause.slice("remote-session:".length);
+    if (sub === "degraded")
+      return unreachedLabels
+        ? `this node cannot check with ${unreachedLabels} right now`
+        : "this node could not finish its check with the other nodes";
     return REMOTE_CAUSE_WORDS[sub] ?? "a session on another node uses it";
   }
   if (cause === "local-session") return "a live session on this node uses it";
   if (cause === "sibling-instance")
     return "a session of another instance on this node uses it";
-  if (cause.startsWith("degraded:"))
-    return `the federation view is degraded (${cause.slice("degraded:".length)})`;
-  if (cause === "local-unreadable") return "this node's copy could not be read";
-  if (cause === "lease-held") return "another instance holds the refresh lease";
-  return cause;
+  if (cause.startsWith("degraded"))
+    return `this node ${joinPhrases(degradedAxisWords(cause).map(a => a.detail))}`;
+  if (cause === "local-unreadable") return "this node's copy cannot be read";
+  if (cause === "lease-held") return "another node holds the refresh lease";
+  return "a hold this version does not recognize";
+}
+
+/** `holdCausePlain` for a hold, its unreached peers named by label (#7206 R13). */
+export function holdPlain(
+  hold: HoldFacts,
+  labelOf: (nodeId: string) => string | undefined
+): string {
+  return holdCausePlain(
+    hold.cause,
+    hold.unreached && hold.unreached.length > 0
+      ? holderNames(hold.unreached, labelOf)
+      : undefined
+  );
+}
+
+/**
+ * The fault a stalled copy names (#7206 R2), or undefined for a cause that is
+ * not a fault: "this node's independence check is failing", "this node's copy
+ * cannot be read", or this node's lost views. A degraded view says "for over an
+ * hour", because its Held hint said a sign-in does not change it, and only the
+ * hour that passed makes the sign-in the next step.
+ */
+export function faultPhrase(cause: string): string | undefined {
+  if (cause === "remote-session:assess-error")
+    return "this node's independence check is failing";
+  if (
+    cause === "local-unreadable" ||
+    cause === "remote-session:local-unreadable"
+  )
+    return "this node's copy cannot be read";
+  if (cause.startsWith("degraded"))
+    return `${holdCausePlain(cause)} for over an hour`;
+  return undefined;
+}
+
+/**
+ * A stalled member's fault for `stalledSentence` (#7206 R2): its fault phrase,
+ * and for a `remote-session:` fault the holder too ("...; in use on ms2"), or
+ * undefined when nothing but the clock stalled it.
+ */
+export function stalledFault(
+  hold: HoldFacts | undefined,
+  labelOf: (nodeId: string) => string | undefined
+): string | undefined {
+  const fault = hold ? faultPhrase(hold.cause) : undefined;
+  if (!hold || !fault) return undefined;
+  return hold.cause.startsWith("remote-session:") && hold.holders.length > 0
+    ? `${fault}; ${holdWords(hold, labelOf)}`
+    : fault;
 }
 
 /**
@@ -383,7 +648,30 @@ export function deferredSentence(
   labelOf: (nodeId: string) => string | undefined,
   nodeLabel: string
 ): string {
-  return `Held on ${nodeLabel} ${overduePhrase(overdue)}: ${holdWords(hold, labelOf)} (${holdCausePlain(hold.cause)})`;
+  return `Held on ${nodeLabel} ${overduePhrase(overdue)}: ${holdWords(hold, labelOf)} (${holdPlain(hold, labelOf)})`;
+}
+
+/**
+ * A member's attention ring (#7206 R11, ruling A8): red for re-login, amber for
+ * stalled, due and ending, grey for quarantined, else none. ONE mapping for the
+ * account card's node pill and the node card's account chip, so the two cannot
+ * drift; each row adds its own "default" ring.
+ */
+export function attentionRingFor(
+  state: MemberHealthState
+): AttentionRing | undefined {
+  switch (state) {
+    case "relogin":
+      return "alert";
+    case "stalled":
+    case "due":
+    case "ending":
+      return "warn";
+    case "quarantined":
+      return "held";
+    default:
+      return undefined;
+  }
 }
 
 /**

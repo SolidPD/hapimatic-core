@@ -29,6 +29,7 @@ import {
   SESSION_API_KEY_SWITCH_CAPABILITY,
   SHARED_API_KEYS_CAPABILITY,
   MCP_SET_CAPABILITY,
+  NATIVE_SELECTION_CAPABILITY,
   OPERATOR_FACING_CAPABILITY,
   KNOWN_AGENT_IDS,
   resolveToolCapabilities,
@@ -261,6 +262,10 @@ export function detectCapabilities(opts?: {
       // a spawn and serves its later-mark routes. An older peer would strip the
       // spawn field and report success without the mark.
       OPERATOR_FACING_CAPABILITY,
+      // Issue #7281: static too. This binary's daemon conveys a Codex native
+      // model and reasoning effort on every spawn branch; an older peer's
+      // daemon drops them unless the spawn carries a managed token.
+      NATIVE_SELECTION_CAPABILITY,
       // Issue #6586: static in every billable mode — this binary serves the
       // interval feed, and a node in `off` still serves its closed rows.
       INTERVAL_FEED_CAPABILITY,

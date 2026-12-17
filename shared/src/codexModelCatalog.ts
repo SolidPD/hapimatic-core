@@ -121,3 +121,85 @@ export const CODEX_MODEL_IDS: readonly string[] = CODEX_MODEL_CATALOG.map(
 export function isKnownCodexModelId(id: string): boolean {
   return CODEX_MODEL_IDS.includes(id);
 }
+
+/** True when `value` is one of the codex effort vocabulary's words. */
+export function isCodexReasoningEffort(
+  value: unknown
+): value is CodexReasoningEffort {
+  return (
+    typeof value === "string" &&
+    (CODEX_REASONING_EFFORTS as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * Issue #3962 (R14): the efforts a codex model offers. A model the catalog does
+ * not list, and no model at all (Codex picks its own), offer every catalog
+ * effort, because model ids stay free strings (#7281 E13: the catalog is a
+ * static, dated list, and a newer model must stay selectable).
+ */
+export function codexEffortsForModel(
+  modelId: string | undefined
+): readonly CodexReasoningEffort[] {
+  const known = modelId
+    ? CODEX_MODEL_CATALOG.find(m => m.id === modelId)
+    : undefined;
+  return known ? known.effortLevels : CODEX_REASONING_EFFORTS;
+}
+
+/**
+ * Issue #3962 (R14): whether `modelId` offers `effort`. Codex does not check
+ * the pair on `turn/start` (openai_models.rs, rust-v0.167.0), so the modal, the
+ * hub and the runner do.
+ */
+export function codexEffortAllowedForModel(
+  modelId: string | undefined,
+  effort: string
+): boolean {
+  return (codexEffortsForModel(modelId) as readonly string[]).includes(effort);
+}
+
+/**
+ * Issue #3962 (R14): fit `effort` to `modelId` for a model-only change. Returns
+ * `effort` itself when the model offers it, else the nearest LOWER effort the
+ * model offers, else the model's lowest effort, else undefined (a model with
+ * no effort levels). The #6070 re-fit, for the codex vocabulary.
+ */
+export function refitCodexEffort(
+  modelId: string | undefined,
+  effort: CodexReasoningEffort
+): CodexReasoningEffort | undefined {
+  const offered = codexEffortsForModel(modelId);
+  if (offered.includes(effort)) return effort;
+  const rank = CODEX_REASONING_EFFORTS.indexOf(effort);
+  const lower = offered.filter(e => CODEX_REASONING_EFFORTS.indexOf(e) < rank);
+  if (lower.length > 0) return lower[lower.length - 1];
+  return offered[0];
+}
+
+/** The slice of a harness manifest's `modelSelection` the rule below reads. */
+export type LiveModelSelectionView = {
+  switchSemantics: string;
+  catalogSources: readonly { source: string; catalogId: string }[];
+};
+
+/**
+ * Issue #3962 (R2): whether a session takes a live change of the codex-native
+ * model and effort, read from its harness manifest (`switchSemantics: "live"`
+ * on the `codex-native` catalog), never from a flavor literal, and from its
+ * binding: an OpenRouter session (`gateway-key`) runs another provider, which
+ * is fixed per thread (#3962 PR-3 owns OpenRouter-to-OpenRouter). Pass
+ * `tryResolveHarnessManifest(flavor)?.modelSelection`.
+ */
+export function takesLiveCodexNativeChange(
+  modelSelection: LiveModelSelectionView | undefined,
+  authBindingKind: string | undefined
+): boolean {
+  return (
+    modelSelection?.switchSemantics === "live" &&
+    modelSelection.catalogSources.some(
+      s => s.source === "native-catalog" && s.catalogId === "codex-native"
+    ) &&
+    authBindingKind !== "gateway-key"
+  );
+}

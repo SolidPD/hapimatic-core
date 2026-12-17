@@ -16,23 +16,35 @@ import {
   CacheKeepaliveRequestSchema,
   CacheKeepaliveResponseSchema,
   ContextUsageDetailSchema,
+  INTERRUPT_ORIGINS,
 } from "@hapi/protocol";
 import type { CapabilityMeta } from "./types";
 
-const abortInput = z.object({});
+// #4193: what the hub sends (rpcGateway.abortSession). `reason` has always
+// been on the wire; `origin` says who interrupted the turn. Descriptive: the
+// abort RPC handlers read the params themselves and never reject them.
+const abortInput = z.object({
+  reason: z.string().optional(),
+  origin: z.enum(INTERRUPT_ORIGINS).optional(),
+});
 const mcpToggleInput = z.object({
   serverName: z.string(),
   enabled: z.boolean(),
 });
 
 /**
- * `abort` — aborts the current Claude turn, clears the queue, and switches the
- * session to remote mode. `mutating` (NOT `readonly`): it changes session
- * state, so the readonly-only generic invoke path in #2419 must NOT pick it up.
+ * `abort`: what it does depends on the launcher that registered it: the
+ * remote launchers interrupt the current turn (the SDK launcher's `abort()`
+ * only aborts the query's controller; the queue it flushes is the outgoing
+ * message queue, not the session's), while the local launcher's `doAbort`
+ * aborts the local process, clears the queue and switches the session to
+ * remote (#4193, finding 4193-2). `mutating` (NOT `readonly`): it changes
+ * session state, so the readonly-only generic invoke path in #2419 must NOT
+ * pick it up.
  */
 export const ABORT_META: CapabilityMeta = {
   description:
-    "Abort the current Claude turn, clear the queue, and switch the session to remote mode.",
+    "Remote: interrupts the current turn. Local: aborts the local process, clears the queue and switches the session to remote.",
   inputSchema: z.toJSONSchema(abortInput),
   riskTier: "mutating",
   since: "2026-07-27",

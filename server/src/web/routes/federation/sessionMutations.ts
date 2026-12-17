@@ -38,6 +38,12 @@ import {
 } from "../cliOperatorFacing";
 import { forwardedPinCaller } from "../pinRouteHelpers";
 import {
+  NativeConfigError,
+  nativeConfigProblem,
+  pickNativeConfig,
+  readAppliedNativeFields,
+} from "../../../sync/nativeSessionConfig";
+import {
   OPERATOR_FACING_MUTATION,
   SESSION_FIELD_MUTATIONS,
   RENAME_MUTATION,
@@ -1158,16 +1164,32 @@ export function createSessionMutationRoutes(
           400
         );
       }
+      // Issue #3962 (R2, R14): a native model or effort change is judged by the
+      // session's manifest and the model's efforts, here as on the hub.
+      const nativeProblem = pickNativeConfig(cfg)
+        ? nativeConfigProblem(session.metadata, cfg)
+        : null;
+      if (nativeProblem) {
+        return c.json(
+          { ok: false, error: nativeProblem, code: "invalid_request" },
+          400
+        );
+      }
 
       try {
         // Issue #3769 (Task 1d): forward the owning node's live-apply method to
         // the hub additively, so a remote-owned session's /model route can report
         // {ok:true, method:"sdk"} just like a local one.
-        const { method } = await engine.applySessionConfig(
-          sessionId,
-          parsed.data
+        const result = await engine.applySessionConfig(sessionId, parsed.data);
+        // Issue #3962 (R13): the runner's applied native fields, which the hub
+        // checks before it counts the change as applied.
+        const applied = pickNativeConfig(cfg)
+          ? readAppliedNativeFields(result)
+          : undefined;
+        return c.json(
+          { ok: true, method: result.method, ...(applied ? { applied } : {}) },
+          200
         );
-        return c.json({ ok: true, method }, 200);
       } catch (err) {
         deps.errorLogger?.warn("[Federation] apply-config failed", {
           category: "federation-apply-config",
@@ -1178,7 +1200,9 @@ export function createSessionMutationRoutes(
           {
             ok: false,
             error: err instanceof Error ? err.message : String(err),
-            code: "transport_failed",
+            // Issue #3962: a named native-config refusal keeps its code.
+            code:
+              err instanceof NativeConfigError ? err.code : "transport_failed",
           },
           409
         );

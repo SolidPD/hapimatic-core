@@ -208,7 +208,16 @@ export async function runPinDeadlineTick(
           result.rescheduled++;
           break;
         case "inactive":
+        case "folder_gone":
+          // #7083 (A2-A1): a pick skipped for a gone folder waits the same
+          // flat minute, so it never holds the loop at its 1 s floor.
           wait(key, now + PIN_DEADLINE_INACTIVE_RETRY_MS, 0);
+          result.waiting++;
+          break;
+        case "words_marked":
+          // #6994 (PR-C, R16): typed words stand; try again when the marks
+          // expire, where a pick past the late grace gets a fresh deadline.
+          wait(key, outcome.until, 0);
           result.waiting++;
           break;
         case "claimed":

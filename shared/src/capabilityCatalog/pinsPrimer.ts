@@ -28,8 +28,9 @@ import type { CatalogEntry } from "./types";
  * named in the PR description): the block gains the bullet that a choice picks
  * only that option and accepts nothing else the pin showed (ER6). Measured
  * block 1,084 characters before and 1,241 after. #6994 PR-B adds a 57-character
- * `wordsNotSent` clause to that bullet, which leaves 2 characters (RM17), so
- * the next gated pin tool's name raises it again, in review.
+ * `wordsNotSent` clause to that bullet: measured 1,298 after it, which leaves
+ * 2 characters (RM17), so the next gated pin tool's name raises it again, in
+ * review.
  */
 export const PINS_PRIMER_BUDGET_CHARS = 1300;
 
@@ -67,7 +68,8 @@ export function renderPinsPrimer(entries: readonly CatalogEntry[]): string {
       "manager, because an ID finds a pin on any node.",
     "- A choice picks only that option and accepts nothing else the pin " +
       "showed (its wording, a draft, or a plan); like every pin answer, it " +
-      "is never an approval.",
+      "is never an approval. `wordsNotSent` means typed words did not reach " +
+      "you: ask.",
     "- Put a pin's files in the folders `pin_folder` returns (the saved one " +
       "under `GeneratedFiles/pins/` for a file you keep building on), never " +
       "loose in `GeneratedFiles/`.",

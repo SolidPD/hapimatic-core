@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { AccountExhaustion } from "@hapi/protocol";
+import type { NativeSessionConfigApplied } from "@hapi/protocol/schemas";
 import { z } from "zod";
 import type { Context, Hono } from "hono";
 import { defineCapability, sessionNameSchema } from "@hapi/protocol";
@@ -51,9 +52,16 @@ export type SessionMutationResult =
   // Issue #3769 (Task 1d): `method` is set only by applySessionConfig (the
   // /model,/effort,/raw-model routes surface it as {ok:true, method}); every
   // other mutation leaves it undefined. Optional + additive.
-  | { type: "success"; method?: "sdk" | "config" }
+  | {
+      type: "success";
+      method?: "sdk" | "config";
+      // Issue #3962 (L1): the applied native set and any effort re-fit.
+      applied?: NativeSessionConfigApplied;
+    }
   | { type: "not-found" }
-  | { type: "error"; message: string; status: number };
+  // Issue #3962: `code` names a refusal the client acts on (`runner_too_old`,
+  // `native_config_unsupported`). Optional + additive, like ProxyResult's.
+  | { type: "error"; message: string; status: number; code?: string };
 
 /** Result of a federation proxy request (the raw peer-node response). */
 export type ProxyResult =

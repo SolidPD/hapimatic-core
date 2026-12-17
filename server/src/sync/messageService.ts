@@ -464,6 +464,65 @@ export class MessageService {
   }
 
   /**
+   * #6550: persist a harness notice: Claude Code does not recognize the
+   * session's model, started on another model than the one asked for, or the
+   * session is in a compaction storm. Same agent+event envelope as
+   * `persistSpendLimitNotice`: never a `role:"user"` record, so it is never
+   * enqueued to Claude and never wakes or re-prompts the session (R8). `text`
+   * is the formatted wording from `@hapi/protocol` (or the storm builder), so the
+   * web card shows one wording kept in one place.
+   */
+  persistHarnessNotice(
+    sessionId: string,
+    notice: {
+      variant: "unrecognized-model" | "model-mismatch" | "compaction-storm";
+      text: string;
+      model?: string;
+      launchedModel?: string;
+      reportedModel?: string;
+      querySource?: string;
+      compactions?: {
+        at: number;
+        preTokens: number | null;
+        postTokens: number | null;
+      }[];
+      windowMs?: number;
+      at?: string;
+    }
+  ): void {
+    // Millisecond precision keeps consecutive notices byte-distinct for the web
+    // dedupe (the #3579-1 rule); `localId` stays UNSET (#3579-5).
+    const at = notice.at ?? new Date().toISOString();
+    const optional: Record<string, unknown> = {};
+    for (const key of [
+      "model",
+      "launchedModel",
+      "reportedModel",
+      "querySource",
+      "compactions",
+      "windowMs",
+    ] as const) {
+      if (notice[key] !== undefined) optional[key] = notice[key];
+    }
+    const content = {
+      role: "agent",
+      content: {
+        id: randomUUID(),
+        type: "event",
+        data: {
+          type: "harness-notice",
+          variant: notice.variant,
+          text: notice.text,
+          ...optional,
+          at,
+        },
+      },
+    };
+    const msg = this.store.messages.addMessage(sessionId, content);
+    this.emitNewMessage(sessionId, msg);
+  }
+
+  /**
    * #6448: persist a chat notice that a `hapi_pin` block was not saved, because
    * the fence path has no tool result to carry the reason. The agent `event`
    * record with `data.type: "message"` the web already renders as a line of

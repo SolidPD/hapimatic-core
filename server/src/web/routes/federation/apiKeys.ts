@@ -129,6 +129,20 @@ export function createFederationApiKeyRoutes(
         ? logger.log("warn", m, o)
         : logger.warn(m, o)
   );
+  /** #6978 (R12): the producer kick never fails the receiver's answer. */
+  const kickProducer = (): void => {
+    try {
+      deps.onApiKeyStamped?.();
+    } catch (error) {
+      logger?.warn(
+        "Low-credit check kick failed after an out-of-credit stamp",
+        {
+          category: "api-keys",
+          context: { purpose: "out-of-credit", error: errorClass(error) },
+        }
+      );
+    }
+  };
   const keyLimiter = new FixedWindowCounter({
     limit: FEDERATION_API_KEYS_RATE_LIMIT,
     windowMs: FEDERATION_API_KEYS_RATE_WINDOW_MS,
@@ -681,6 +695,9 @@ export function createFederationApiKeyRoutes(
               }
             );
           }
+          // #6978 (R12): a stamp that landed kicks this home's low-credit
+          // producer, whatever the audit append does next.
+          if (stamped?.result === "stamped") kickProducer();
           // ONE audit row with the request's true outcome (ruling D3). If the
           // append itself throws after a stamp, `guarded` answers `internal`
           // and that stamp is unaudited; the requester's retry answers

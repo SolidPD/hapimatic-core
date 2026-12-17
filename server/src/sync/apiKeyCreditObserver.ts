@@ -76,7 +76,11 @@ export class ApiKeyCreditObserver {
     /** #6978: read late, because the observer is built before federation
      *  loads. Null ⇒ a foreign key is skipped with one warn. */
     private readonly getCreditReporter: () => ApiKeyCreditReporter | null = () =>
-      null
+      null,
+    /** #6978 (R12): called after a stamp this observer wrote here (result
+     *  `stamped`, never `recent`), so the low-credit producer checks at once.
+     *  A foreign key's stamp lands on its home, whose receiver calls its own. */
+    private readonly onStamped: (() => void) | null = null
   ) {}
 
   start(): void {
@@ -166,8 +170,9 @@ export class ApiKeyCreditObserver {
     sessionId: string
   ): Promise<void> {
     try {
-      await stampOutOfCredit(this.settingsFile, keyId, at);
+      const outcome = await stampOutOfCredit(this.settingsFile, keyId, at);
       this.answeredAt.set(keyId, at);
+      if (outcome.result === "stamped") this.kickProducer(keyId, sessionId);
     } catch (err) {
       this.warn(
         `[ApiKeyCreditObserver] out-of-credit stamp failed for key ${keyId}: ${errorName(err)}`,
@@ -175,6 +180,19 @@ export class ApiKeyCreditObserver {
       );
     } finally {
       this.inFlight.delete(keyId);
+    }
+  }
+
+  /** The producer kick never throws into the stamp path. */
+  private kickProducer(keyId: string, sessionId: string): void {
+    if (!this.onStamped) return;
+    try {
+      this.onStamped();
+    } catch (err) {
+      this.warn(
+        `[ApiKeyCreditObserver] low-credit check kick failed for key ${keyId}: ${errorName(err)}`,
+        sessionId
+      );
     }
   }
 

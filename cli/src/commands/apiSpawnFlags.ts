@@ -15,22 +15,39 @@
  * The server stays the authoritative posture check; this only makes what the
  * CLI sends match what the caller typed.
  */
-import { EFFORT_LEVELS } from "@hapi/protocol/effort";
-import { MODEL_MODES, PERMISSION_MODES } from "@hapi/protocol/modes";
-import { SESSION_ROLES } from "@hapi/protocol/schemas";
+import { nativeSelectionProblem, type McpSet } from "@hapi/protocol";
+import { CODEX_REASONING_EFFORTS } from "@hapi/protocol/codexModelCatalog";
+import { EFFORT_LEVELS, type EffortLevel } from "@hapi/protocol/effort";
+import {
+  MODEL_MODES,
+  PERMISSION_MODES,
+  resolveModelSelectionForFlavor,
+  type ModelMode,
+} from "@hapi/protocol/modes";
+import {
+  SESSION_ROLES,
+  type NativeModelSelection,
+} from "@hapi/protocol/schemas";
+
+/** Issue #7281: the agents `--agent` takes (the spawn route's `agent` enum). */
+export const SPAWN_AGENTS = ["claude", "codex", "gemini", "opencode"] as const;
 
 /** The usage text `hapi api sessions spawn` prints (moved from `api.ts`). */
 export const SPAWN_USAGE =
-  "Usage: hapi api sessions spawn --dir <path> [--machine <id>] [--name <display-name>] [--session-role <role>] [--model-mode <mode>] [--effort <level>] [--yolo | --permission-mode <mode>] [--mcp <name>]... [--mcp-none | --mcp-all] [--mcp-enable-for-project] [--parent-session-id <id>] [--operator-facing]";
+  "Usage: hapi api sessions spawn --dir <path> [--machine <id>] [--name <display-name>] [--agent <agent>] [--session-role <role>] [--model-mode <mode>] [--effort <level>] [--model <gateway-model>] [--native-model <id>] [--reasoning-effort <level>] [--yolo | --permission-mode <mode>] [--mcp <name>]... [--mcp-none | --mcp-all] [--mcp-enable-for-project] [--parent-session-id <id>] [--operator-facing]";
 
 /** Flags that take exactly one value. */
 export const SPAWN_VALUE_FLAGS = [
   "--dir",
   "--machine",
   "--name",
+  "--agent",
   "--session-role",
   "--model-mode",
   "--effort",
+  "--model",
+  "--native-model",
+  "--reasoning-effort",
   "--permission-mode",
   "--parent-session-id",
 ] as const;
@@ -69,6 +86,10 @@ function validValuesHint(flag: string): string {
       return ` Valid modes: ${MODEL_MODES.join(", ")}.`;
     case "--effort":
       return ` Valid levels: ${EFFORT_LEVELS.join(", ")}.`;
+    case "--agent":
+      return ` Valid agents: ${SPAWN_AGENTS.join(", ")}.`;
+    case "--reasoning-effort":
+      return ` Valid levels (Codex): ${CODEX_REASONING_EFFORTS.join(", ")}.`;
     default:
       return "";
   }
@@ -146,4 +167,145 @@ export function scanSpawnFlags(
   }
 
   return { values, repeated, booleans };
+}
+
+/**
+ * Parsed result of `hapi api sessions spawn` flags. `--dir` is required;
+ * `machineId` defaults to the local machine when `--machine` is omitted
+ * (issue #994); `name` is the optional session display name.
+ */
+export type ResolvedSpawnArgs = {
+  dir: string;
+  machineId: string;
+  name?: string;
+  /** Issue #2155: role-scoped `@`-include profile (pm/worker/researcher/closer/
+   *  interactive). Validated strictly here (clear CLI error on a typo); absent
+   *  → the spawned session loads the FULL stack. */
+  sessionRole?: string;
+  /** Issue #2434: Claude model-mode pin (default/sonnet/opus/fable). Validated
+   *  strictly here (clear CLI error on a typo); absent → the session follows
+   *  the normal default-mode resolution, byte-identical to pre-#2434. */
+  modelMode?: string;
+  /** Issue #6166: Claude reasoning-effort pin (low/medium/high/xhigh/max).
+   *  Validated strictly here; absent → the target node's default (xhigh unless
+   *  the node sets HAPI_DEFAULT_EFFORT or settings.json defaultEffort), and the
+   *  request body is byte-identical to before. */
+  effort?: EffortLevel;
+  /** Issue #2479: link the spawned session to a parent (managed peer). Defaults
+   *  to the caller's HAPI_SESSION_ID when the flag is omitted, so a spawn from
+   *  inside a session auto-links to it. May be a tag; the server resolves it. */
+  parentSessionId?: string;
+  /** Issue #6218: `--yolo` asks for a peer that bypasses permission prompts.
+   *  Absent → the node's default spawn permission mode (not YOLO unless the
+   *  operator set it). */
+  yolo?: true;
+  /** Issue #6218: `--permission-mode <mode>` — the peer's starting permission
+   *  mode, validated strictly here; the server checks it against the harness. */
+  permissionMode?: string;
+  /** Issue #6171: the MCP servers the session starts with (see
+   *  {@link mcpSetFromScan}). Absent → the project's default, else every
+   *  server, and the request body is byte-identical to before. */
+  mcpSet?: McpSet;
+  /** Issue #7225 (R8): mark the session operator-facing (`--operator-facing`). */
+  operatorFacing?: true;
+  /** Issue #7281 (ruling D5): the spawn's agent (`--agent`). Absent → Claude,
+   *  and the request body carries no `agent`, as before. */
+  agent?: (typeof SPAWN_AGENTS)[number];
+  /** Issue #7281: the OpenRouter gateway model of a Codex or OpenCode session
+   *  (`--model`, the wire's `model`). */
+  model?: string;
+  /** Issue #7281: the native model and Codex reasoning effort
+   *  (`--native-model`, `--reasoning-effort`), sent as the wire's
+   *  `nativeModelSelection`, the field the web New Session form sends. */
+  nativeModelSelection?: NativeModelSelection;
+};
+export type SpawnArgsError = { error: string };
+
+/** Issue #7281: the CLI flag behind each field the shared guard names. */
+const GUARD_FIELD_FLAGS: Record<string, string> = {
+  modelMode: "--model-mode",
+  nativeModelSelection: "--native-model / --reasoning-effort",
+  "nativeModelSelection.modelId": "--native-model",
+  "nativeModelSelection.reasoningEffort": "--reasoning-effort",
+};
+
+/** Issue #7281: the agent and model flags of a spawn, or the first refusal. */
+export function resolveSpawnModelFlags(
+  scan: SpawnFlagScan,
+  ctx: { effort?: EffortLevel; modelMode?: ModelMode }
+):
+  | {
+      agent?: (typeof SPAWN_AGENTS)[number];
+      model?: string;
+      nativeModelSelection?: NativeModelSelection;
+    }
+  | { error: string } {
+  // Issue #7281 (ruling D5): the agent and its model flags mirror the wire's
+  // `agent`, `model` and `nativeModelSelection`; no --model-routing (ruling
+  // N3). Each is checked here, then the shared guard the spawn routes call
+  // (`nativeSelectionProblem`) judges the set, so the CLI refuses what the
+  // route would refuse, naming the flag.
+  const agentRaw = scan.values.get("--agent");
+  const agent = SPAWN_AGENTS.find(a => a === agentRaw);
+  if (agentRaw !== undefined && agent === undefined) {
+    return {
+      error: `Invalid --agent '${agentRaw}'. Valid agents: ${SPAWN_AGENTS.join(", ")}.`,
+    };
+  }
+  const reasoningEffort = scan.values.get("--reasoning-effort");
+  if (
+    reasoningEffort !== undefined &&
+    !(CODEX_REASONING_EFFORTS as readonly string[]).includes(reasoningEffort)
+  ) {
+    return {
+      error: `Invalid --reasoning-effort '${reasoningEffort}'. Valid levels: ${CODEX_REASONING_EFFORTS.join(", ")} (Codex sessions only).`,
+    };
+  }
+  if (ctx.effort !== undefined && agent !== undefined && agent !== "claude") {
+    return {
+      error:
+        agent === "codex"
+          ? "--effort is for a Claude session only: for a Codex session pass --reasoning-effort."
+          : `--effort is for a Claude session only: the ${agent} agent has no reasoning-effort setting.`,
+    };
+  }
+  const model = scan.values.get("--model");
+  const nativeModel = scan.values.get("--native-model");
+  for (const [flag, value] of [
+    ["--model", model],
+    ["--native-model", nativeModel],
+  ] as const) {
+    if (value !== undefined && value.trim() === "") {
+      return { error: `${flag} needs a model id, not an empty value.` };
+    }
+  }
+  // The gateway model is read only for a flavor with an OpenRouter source
+  // (codex, opencode); for any other it would be accepted and ignored.
+  if (
+    model !== undefined &&
+    !resolveModelSelectionForFlavor(agent ?? "claude").hasOpenRouterSource
+  ) {
+    return {
+      error: `--model is the OpenRouter gateway model of a Codex or OpenCode session, not a ${agent ?? "claude"} session: for Claude use --model-mode, for Gemini --native-model.`,
+    };
+  }
+  const nativeModelSelection: NativeModelSelection | undefined =
+    nativeModel !== undefined || reasoningEffort !== undefined
+      ? {
+          ...(nativeModel !== undefined ? { modelId: nativeModel } : {}),
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+        }
+      : undefined;
+  const modelProblem = nativeSelectionProblem({
+    agent,
+    model,
+    nativeModelSelection,
+    modelMode: ctx.modelMode,
+  });
+  if (modelProblem) {
+    const flag = GUARD_FIELD_FLAGS[modelProblem.field] ?? modelProblem.field;
+    return { error: `Invalid ${flag}: ${modelProblem.error}.` };
+  }
+
+  return { agent, model, nativeModelSelection };
 }

@@ -1527,6 +1527,39 @@ export class SessionCache {
     return true;
   }
 
+  /**
+   * Issue #7083: set or clear the ephemeral `workingFolderMissing` field (the
+   * working-folder sweep and the prompt check are its writers). A set with the
+   * SAME path keeps the first `since`; a changed path replaces both. Returns
+   * false, with no emit, for an unknown session or when nothing changes. `since`
+   * is process-local ("observed since"): the field is never persisted. Not part
+   * of the keepalive emit, and not cleared at session end: folder state does not
+   * depend on activity.
+   */
+  setWorkingFolderMissing(
+    sessionId: string,
+    value: { path: string; since: number } | null,
+    opts: { silent?: boolean } = {}
+  ): boolean {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+    const current = session.workingFolderMissing ?? null;
+    let next = value;
+    if (value && current && current.path === value.path) {
+      next = current;
+    }
+    if (next === current) return false;
+    session.workingFolderMissing = next;
+    if (!opts.silent) {
+      this.publisher.emit({
+        type: "session-updated",
+        sessionId,
+        data: { workingFolderMissing: next },
+      });
+    }
+    return true;
+  }
+
   handleSessionEnd(payload: {
     sid: string;
     time: number;

@@ -5,6 +5,7 @@ import {
   describePinIssues,
   parsePinUpsert,
   PinDeadlineRequestSchema,
+  PinUnsentWordsRequestSchema,
   PinKeySchema,
   PinListQuerySchema,
   PinResolveRequestSchema,
@@ -14,6 +15,8 @@ import {
   PIN_SUBMISSION_NOTE_MAX_CHARS,
   PIN_SUBMISSION_REQUEST_MAX_BYTES,
   PinSubmissionRequestSchema,
+  PINS_CLIENT_HEADER,
+  PINS_TAB_HEADER,
 } from "@hapi/protocol";
 
 import { cataloged } from "../../../capabilities/cataloged";
@@ -25,6 +28,7 @@ import {
   browserOrHostTimeZone,
   submitPinAnswers,
 } from "../../../sync/pinSubmission";
+import { readPinsId } from "../../../sync/pinWordsHold";
 import type { Session, SyncEngine } from "../../../sync/syncEngine";
 import type { WebAppEnv } from "../../middleware/auth";
 import { pinsGate } from "../../middleware/pinsGate";
@@ -44,6 +48,7 @@ import {
   pinSubmissionResponse,
   pinUpsertResponse,
   pinWriteResponse,
+  pinUnsentWordsResponse,
   readPinBody,
   refuseReservedPinKey,
   withPinErrors,
@@ -564,6 +569,50 @@ export function createPinMutationRoutes(deps: FederationDeps): Hono<WebAppEnv> {
       })
   );
 
+  // #6994 (PR-C, Task 18, R16): a tab's unsent-words mark on the owning node,
+  // after the federation token and the caller's namespace are checked.
+  app.put(
+    "/federation/sessions/:id/pins/:key/unsent-words",
+    cataloged(
+      defineCapability({
+        id: "session-introspection.api-federation-sessions-pins-unsent-words",
+        domain: "session-introspection",
+        surface: "rest",
+        description:
+          "Mark, renew or clear one tab's count of typed, unsent words on an open pin, on the owning node. Peer-incoming; the hub proxies here for a remote session.",
+        whenToUse:
+          "When the operator's app marks unsent words on a pin whose session lives on a remote federation node.",
+        invocation: {
+          kind: "rest",
+          method: "PUT",
+          path: "/api/federation/sessions/:id/pins/:key/unsent-words",
+        },
+        auth: "federation-token",
+        riskTier: "mutating",
+        availability: { scope: "operator" },
+      })
+    ),
+    gate,
+    c =>
+      withPinErrors(c, errors, "federation-pins-unsent-words", async () => {
+        const local = requireLocalSession(c);
+        if (!local.ok) return local.response;
+        const read = await readPinBody(c);
+        if (!read.ok) return read.response;
+        const body = PinUnsentWordsRequestSchema.safeParse(read.body);
+        if (!body.success) {
+          return c.json({ error: describePinIssues(body.error) }, 400);
+        }
+        return pinUnsentWordsResponse(
+          c,
+          local.engine.pins.markUnsentWords(local.session, c.req.param("key"), {
+            ...body.data,
+            now: Date.now(),
+          })
+        );
+      })
+  );
+
   app.put(
     "/federation/sessions/:id/pins/:key/deadline",
     cataloged(
@@ -661,6 +710,9 @@ export function createPinMutationRoutes(deps: FederationDeps): Hono<WebAppEnv> {
             origin: forwardedOrigin(origin),
             timeZone: await (deps.getPinAnswersTimeZone?.(body.data.timeZone) ??
               browserOrHostTimeZone(body.data.timeZone)),
+            // #6994 (PR-C, R16): the submitter's ids, which the hub forwards.
+            pinsClient: readPinsId(c.req.header(PINS_CLIENT_HEADER)),
+            pinsTab: readPinsId(c.req.header(PINS_TAB_HEADER)),
           })
         );
       })

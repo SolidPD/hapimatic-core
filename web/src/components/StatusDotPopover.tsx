@@ -14,6 +14,11 @@ type StatusDotPopoverProps = {
   staleness?: StalenessStatus;
   /** Issue #1647: session hit the 429 session limit (waiting for quota reset). */
   rateLimited?: boolean;
+  /**
+   * Issue #7083: the session's working folder is gone. The dot takes the error
+   * class while the session is active, and its title names the folder.
+   */
+  workingFolderMissing?: { path: string } | null;
   onToggle: (action: "read" | "unread") => void;
   /** Position popover above ("top", default) or below ("bottom") the dot */
   popoverPosition?: "top" | "bottom";
@@ -27,6 +32,7 @@ export function StatusDotPopover({
   isWaitingForUserQuestion,
   staleness,
   rateLimited,
+  workingFolderMissing,
   onToggle,
   popoverPosition = "top",
 }: StatusDotPopoverProps) {
@@ -48,8 +54,15 @@ export function StatusDotPopover({
     recoveryStatus,
     isWaitingForUserQuestion,
     staleness,
-    rateLimited
+    rateLimited,
+    !!workingFolderMissing
   );
+
+  // Issue #7083: the folder sentence wins the title on both the static dot and
+  // the toggle button, so the path is one hover (or long-press) away.
+  const folderTitle = workingFolderMissing
+    ? `Working folder gone: ${workingFolderMissing.path}`
+    : undefined;
 
   const stalenessTitle =
     staleness === "unresponsive"
@@ -99,9 +112,9 @@ export function StatusDotPopover({
     return (
       <span
         className="flex h-2 w-2 items-center justify-center shrink-0"
-        title={stalenessTitle}
-        aria-hidden={!stalenessTitle}
-        aria-label={stalenessTitle}
+        title={folderTitle ?? stalenessTitle}
+        aria-hidden={!(folderTitle ?? stalenessTitle)}
+        aria-label={folderTitle ?? stalenessTitle}
       >
         <span className={`h-2 w-2 rounded-full ${dotClass}`} />
       </span>
@@ -122,7 +135,7 @@ export function StatusDotPopover({
         onTouchStart={e => e.stopPropagation()}
         onTouchEnd={e => e.stopPropagation()}
         className="flex h-2 w-2 items-center justify-center shrink-0 rounded transition-colors hover:bg-[var(--app-hover)]"
-        title={needsReview ? "Mark as read" : "Mark as unread"}
+        title={folderTitle ?? (needsReview ? "Mark as read" : "Mark as unread")}
         aria-label={
           needsReview ? "Mark session as read" : "Mark session as unread"
         }

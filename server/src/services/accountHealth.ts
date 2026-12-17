@@ -4,6 +4,7 @@ import {
   accountProviderOf,
   deriveAccountHealth,
   isNativeAnthropicAccount,
+  remoteSessionHoldCause,
   trustedUnrefreshableAt,
   type AccountHealthEntry,
   type NativeAnthropicStoredAccount,
@@ -13,9 +14,15 @@ import {
 import { nativeSignInEnded, type NativeSignInState } from "./nativeSignInState";
 import type { AccountService } from "./accountService";
 import type { StoredMachine } from "../store/types";
+import type { ErrorLogOptions } from "../logging/errorLogger";
+import { resolve } from "node:path";
 import type { NicknameStore } from "../accounts/nicknameStore";
 import type { MonogramStore } from "../accounts/monogramStore";
 import type { UsageService } from "../accounts/usageService";
+import { unreachedNodeIdsFor } from "./chainProbeFailures";
+
+/** Issue #7206 (A6-3): the hold whose entry names the peer it cannot reach. */
+const DEGRADED_REMOTE_HOLD = remoteSessionHoldCause("degraded");
 
 /**
  * Node-local account-health reader (issue #4461, epic #4460 sub-issue A).
@@ -71,6 +78,12 @@ export interface AccountHealthReaderDeps {
    * holds the control token).
    */
   isMachineRotator?: () => boolean;
+  /**
+   * Issue #7206 (R13, A6-3): the ids of the peers this node's chain check last
+   * could not reach for the account. Read only for a `remote-session:degraded`
+   * hold; absent ⇒ the aggregator's own record (`unreachedNodeIdsFor`).
+   */
+  readUnreachedNodeIds?: (accountUuid: string, nowMs: number) => string[];
 }
 
 /** A fact the envelope may carry: a finite number, else null. */
@@ -82,10 +95,18 @@ function finiteOrNull(value: unknown): number | null {
  * Issue #6162 (PR 2): the record's hold when it is for the stored expiry, with
  * finite numbers and string holders only, because one bad entry would make the
  * parse below throw for the whole node (M-17). Else null: no current hold.
+ *
+ * Issue #7206 (R4): `since` travels too. A non-finite `since` KEEPS the hold
+ * and sends null for it, which the rule reads as 1.6.4 did (`deferred`);
+ * dropping the hold instead would read a genuine hold as `stalled`. A `since`
+ * the store schema rejects already dropped the hold at the record parse.
  */
-function currentHold(
-  stored: StoredAccount
-): { cause: string; holders: string[]; seenAt: number } | null {
+function currentHold(stored: StoredAccount): {
+  cause: string;
+  holders: string[];
+  seenAt: number;
+  since: number | null;
+} | null {
   const hold = stored.refreshHold;
   if (
     !hold ||
@@ -100,6 +121,7 @@ function currentHold(
     cause: hold.cause,
     holders: hold.holders.filter(h => typeof h === "string"),
     seenAt: hold.seenAt,
+    since: finiteOrNull(hold.since),
   };
 }
 
@@ -114,25 +136,165 @@ function currentHold(
  * the rotator, so every copy reads the neutral overdue (M-1).
  */
 export function localDaemonIsMachineRotator(
-  machines: readonly Pick<
-    StoredMachine,
-    "metadata" | "daemonState" | "activeAt" | "updatedAt"
-  >[],
-  local: { dataDir: string; host: string }
+  machines: readonly LocalDaemonMachine[],
+  local: { dataDir: string; host: string },
+  onRoleUnknown?: (why: RotatorRoleUnknown) => void
 ): boolean {
-  let best: (typeof machines)[number] | null = null;
+  const best = localDaemonRecord(machines, local);
+  const state = best?.daemonState as { machineRotator?: unknown } | null;
+  // Issue #7206 (R9, A4-1): say once per process when the role cannot be read.
+  // Zero records is a fresh instance whose daemon has not registered yet, and a
+  // record that says `machineRotator: false` is a non-rotator by design.
+  if (best === null && machines.length > 0) {
+    reportRoleUnknown("no-record", onRoleUnknown);
+  } else if (
+    best !== null &&
+    !(state !== null && typeof state === "object" && "machineRotator" in state)
+  ) {
+    reportRoleUnknown("no-role-key", onRoleUnknown);
+  }
+  return state?.machineRotator === true;
+}
+
+/** The machine-record fields the own-daemon lookups read. */
+export type LocalDaemonMachine = Pick<
+  StoredMachine,
+  "metadata" | "daemonState" | "activeAt" | "updatedAt"
+>;
+
+/**
+ * Issue #7251 (Task 4): THIS server's own daemon's machine record, the one
+ * lookup both own-daemon readers use: the stored machine on this host
+ * (`metadata.host`) whose `metadata.happyHomeDir` is this server's data dir;
+ * when a re-registered machine left several, the most recently active
+ * (`activeAt ?? updatedAt`) speaks. Null when none matches.
+ */
+function localDaemonRecord<M extends LocalDaemonMachine>(
+  machines: readonly M[],
+  local: { dataDir: string; host: string }
+): M | null {
+  let best: M | null = null;
   let bestAt = Number.NEGATIVE_INFINITY;
   for (const m of machines) {
     const md = m.metadata as { host?: unknown; happyHomeDir?: unknown } | null;
-    if (md?.happyHomeDir !== local.dataDir || md?.host !== local.host) continue;
+    if (
+      !sameDataDir(md?.happyHomeDir, local.dataDir) ||
+      md?.host !== local.host
+    )
+      continue;
     const at = m.activeAt ?? m.updatedAt;
     if (best === null || at > bestAt) {
       best = m;
       bestAt = at;
     }
   }
-  const state = best?.daemonState as { machineRotator?: unknown } | null;
-  return state?.machineRotator === true;
+  return best;
+}
+
+/**
+ * Issue #7251 (R4): why this server could not read its own daemon's layout:
+ * no machine record matches, the matching record's daemon state has no
+ * `accountConfigsShared` key (a daemon older than #7251, or one that has not
+ * connected), or the key holds something other than a boolean.
+ */
+export type DaemonLayoutUnknown = "no-record" | "no-key" | "not-boolean";
+
+/** Issue #7251 (R4): the layout the daemon reports, or why there is none. */
+export type DaemonLayoutReport =
+  | { shared: boolean; reason: null }
+  | { shared: null; reason: DaemonLayoutUnknown };
+
+/**
+ * Issue #7251 (Task 4, R4): the account-configs layout THIS server's own daemon
+ * reports in its stored DaemonState (`accountConfigsShared`, true for the
+ * machine-wide folder). The daemon's env decides the folder its sessions read,
+ * so a sign-in writes where this says. Only a boolean under the key counts.
+ * Never read from `daemon.state.json` (it holds the control token).
+ */
+export function localDaemonAccountConfigsShared(
+  machines: readonly LocalDaemonMachine[],
+  local: { dataDir: string; host: string }
+): DaemonLayoutReport {
+  const record = localDaemonRecord(machines, local);
+  if (record === null) return { shared: null, reason: "no-record" };
+  const state = record.daemonState;
+  if (
+    state === null ||
+    typeof state !== "object" ||
+    !("accountConfigsShared" in state)
+  ) {
+    return { shared: null, reason: "no-key" };
+  }
+  const value = (state as { accountConfigsShared?: unknown })
+    .accountConfigsShared;
+  return typeof value === "boolean"
+    ? { shared: value, reason: null }
+    : { shared: null, reason: "not-boolean" };
+}
+
+/**
+ * Issue #7206 (R9): why the server could not read its own daemon's rotator
+ * role: no machine record matches its data dir and host, or the matching
+ * record's daemon state has no `machineRotator` key (an old or never-connected
+ * daemon).
+ */
+export type RotatorRoleUnknown = "no-record" | "no-role-key";
+
+/** Issue #7206 (R9): one report per server process, shared by both callers. */
+let roleUnknownReported = false;
+
+function reportRoleUnknown(
+  why: RotatorRoleUnknown,
+  onRoleUnknown: ((why: RotatorRoleUnknown) => void) | undefined
+): void {
+  if (!onRoleUnknown || roleUnknownReported) return;
+  roleUnknownReported = true;
+  onRoleUnknown(why);
+}
+
+/** Test seam: forget that this process already reported (#7206 R9). */
+export function resetRoleUnknownLatchForTests(): void {
+  roleUnknownReported = false;
+}
+
+/**
+ * Issue #7206 (R9): one data-dir compare for every machine-record match:
+ * `path.resolve` on both sides (a trailing slash and `..` collapse; no
+ * filesystem call, no symlink resolution).
+ */
+export function sameDataDir(candidate: unknown, dataDir: string): boolean {
+  return (
+    typeof candidate === "string" && resolve(candidate) === resolve(dataDir)
+  );
+}
+
+/**
+ * Issue #7206 (R9): the `error_logs` row for a role that cannot be read: a
+ * warn (a row and a console line, no Sentry, no push) naming why, the data dir
+ * and host looked for, and the number of machine records read. Past-grace
+ * copies keep reading the neutral overdue meanwhile.
+ */
+export function warnRoleUnknown(
+  logger:
+    | { warn: (message: string, options?: ErrorLogOptions) => void }
+    | null
+    | undefined,
+  why: RotatorRoleUnknown,
+  local: { dataDir: string; host: string },
+  machineRecords: number
+): void {
+  logger?.warn(
+    `[account-health] cannot read this server's own daemon's rotator role (${why}): looked for data dir ${local.dataDir} on host ${local.host} among ${machineRecords} machine records; past-grace copies read overdue, not held or stalled`,
+    {
+      category: "account-health",
+      context: {
+        why,
+        dataDir: local.dataDir,
+        host: local.host,
+        machineRecords,
+      },
+    }
+  );
 }
 
 export function readNodeAccountHealth(
@@ -237,7 +399,22 @@ export function readNodeAccountHealth(
           usage?.find(u => u.accountUuid === row.accountUuid)?.status ?? null,
       }
     );
-    accounts.push(AccountHealthEntrySchema.parse(entry));
+    // #7206 (R13, A6-3 b): a degraded hold names the peers the check could not
+    // reach, when any is known; the key is omitted otherwise.
+    const unreached =
+      entry.refreshHoldCause === DEGRADED_REMOTE_HOLD
+        ? (deps.readUnreachedNodeIds ?? unreachedNodeIdsFor)(
+            row.accountUuid,
+            deps.now()
+          )
+        : [];
+    accounts.push(
+      AccountHealthEntrySchema.parse(
+        unreached.length > 0
+          ? { ...entry, refreshHoldUnreached: unreached }
+          : entry
+      )
+    );
   }
   return { accounts, fetchedAt: deps.now() };
 }

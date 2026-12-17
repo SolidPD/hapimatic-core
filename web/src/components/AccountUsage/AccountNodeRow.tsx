@@ -13,10 +13,10 @@
  * sign-in age token. It ellipsizes rather than wrapping.
  *
  * The chevron expands the card in place to tiles (each its own rounded box, 4 px
- * apart — `brand-visual-language.md` R10-a): the nodes that need attention as
- * full-width rows (pill, sign-in age token or countdown, the state, and "Sign in
- * again"), then the running nodes as a compact grid (pill, age token, and
- * "default" or the "set default" link).
+ * apart, `brand-visual-language.md` R10-a): the nodes that need attention, then
+ * the held ones (`isWideMember`, #6997 PR 3), as full-width rows (pill, sign-in
+ * age token or countdown, the state, and "Sign in again"), then the others as
+ * a compact grid (pill, age token, and "default" or the "set default" link).
  *
  * Node states (`lib/memberHealth.ts`), worst first:
  * - **re-login** (#4461's `needsRelogin`): red ring; the pill's tap and the
@@ -27,11 +27,15 @@
  *   `held`). The record also needs a new sign-in (`needsRelogin`), so its pill
  *   and tile keep the re-login.
  * - **not refreshing** (#6162 PR 2's `stalled`: past the `refreshing` grace
- *   period and nothing holds it): an amber strip cell, "not refreshing · 18 h"
- *   on its tile, and the in-app sign-in (tap and button); no notification.
+ *   period and nothing holds it, or a fault has held it for an hour, #7206):
+ *   an amber ring and strip cell, "not refreshing · 18 h" on its tile, the
+ *   fault named in its title, and the in-app sign-in (tap and button); no
+ *   notification.
  * - **held** (#6162 PR 2's `deferred`: the node's idle backstop holds it for a
- *   recorded cause): a grey strip cell, the cause's words on its tile ("in use
- *   on ms2"), and the plain cause in its title. Not an alarm: no re-login.
+ *   recorded cause): a grey strip cell and a full-width tile with the cause's
+ *   words ("in use on ms2"), the plain cause and a hint keyed on it in its
+ *   title, and "Sign in again" (#6997 PR 3, HQ1). Not an alarm: no ring, no
+ *   summary text; its pill's tap still opens Node Health (KD-P3-3 B).
  * - **not refreshed** (#6162's neutral `overdue`: past the grace period on a
  *   node that sends no hold facts): a grey strip cell, "not refreshed · 18 h" on
  *   its tile, and since-when in its title. Not an alarm: no ring, no re-login.
@@ -68,8 +72,10 @@ import { daysLeftPhrase, pickSignInAgeInput } from "@/lib/signInAge";
 import { useMinuteNow } from "@/lib/pins/useMinuteNow";
 import {
   attentionBuckets,
+  attentionRingFor,
   bucketMembers,
-  isAttentionState,
+  heldSignInHint,
+  isWideMember,
   memberHealthTone,
   memberHealthTooltipLines,
   deferredSentence,
@@ -80,7 +86,9 @@ import {
   pickRefreshHold,
   signInMemberState,
   sortWorstFirst,
+  stalledFault,
   stalledSentence,
+  tapOpensRelogin,
   type HoldFacts,
   type MemberHealthState,
   type OverdueFacts,
@@ -113,7 +121,44 @@ export type AccountNodeItem = {
   usageStatus?: AccountUsageStatus | null;
   /** The entry's hold facts (#6162 PR 2; absent keys stay absent). */
   refreshHold?: RefreshHoldInput;
+  /**
+   * #7206 R8: the labels the account-health response carries for the hold's
+   * nodes (holders and unreached peers), by node id. A peer may hold no copy of
+   * this account, so its label is in no item; present only when one is known.
+   */
+  holdLabels?: Readonly<Record<string, string>>;
 };
+
+/**
+ * #7206 R8: the labels a hold's node ids read as. A node's own item names it
+ * first, then the labels the response carried for the hold's nodes; an id no
+ * label is known for anywhere stays unnamed ("another node", NA-6162).
+ */
+export function itemsLabelOf(
+  items: AccountNodeItem[]
+): (nodeId: string) => string | undefined {
+  return id =>
+    items.find(i => i.nodeId === id)?.nodeLabel ??
+    items.find(
+      i => i.holdLabels !== undefined && Object.hasOwn(i.holdLabels, id)
+    )?.holdLabels?.[id];
+}
+
+/** The labels `labels` knows for the hold's node ids, or none. */
+function holdLabelsFor(
+  entry: { refreshHoldHolders?: string[]; refreshHoldUnreached?: string[] },
+  labels: ReadonlyMap<string, string>
+): Pick<AccountNodeItem, "holdLabels"> {
+  const out: Record<string, string> = {};
+  for (const id of [
+    ...(entry.refreshHoldHolders ?? []),
+    ...(entry.refreshHoldUnreached ?? []),
+  ]) {
+    const label = labels.get(id);
+    if (label !== undefined) out[id] = label;
+  }
+  return Object.keys(out).length > 0 ? { holdLabels: out } : {};
+}
 
 /** A resolved node: its id and its label. */
 export type NodeRef = { nodeId: string; nodeLabel: string };
@@ -154,6 +199,13 @@ export function buildAccountNodeItems(input: {
   // read that dropped malformed entries (`rejectedEntries`) proves only what it
   // lists, so a `machines` label may still name its node.
   const readIds = new Set<string>();
+  // #7206 R8: every node label the response carries, whatever its read status,
+  // so a hold names a peer that holds no copy of this account.
+  const responseLabels = new Map<string, string>();
+  for (const row of input.healthNodes) {
+    if (!responseLabels.has(row.nodeId))
+      responseLabels.set(row.nodeId, row.nodeLabel);
+  }
   for (const row of input.healthNodes) {
     if (row.status !== "ok") continue;
     if (!row.rejectedEntries) readIds.add(row.nodeId);
@@ -174,7 +226,10 @@ export function buildAccountNodeItems(input: {
       usageStatus: entry.usageStatus,
       // #6162 PR 2: only an entry that carries the hold key (M-1).
       ...(entry.refreshHoldCause !== undefined
-        ? { refreshHold: pickRefreshHold(entry) }
+        ? {
+            refreshHold: pickRefreshHold(entry),
+            ...holdLabelsFor(entry, responseLabels),
+          }
         : {}),
     });
   }
@@ -229,11 +284,23 @@ export type AccountNodeMember = {
   ending: SignInEnding | null;
   /** For a node whose copy is past the grace period (#6162). */
   overdue?: OverdueFacts;
-  /** For a `deferred` node (#6162 PR 2): the hold, its words and its sentence. */
+  /**
+   * For a `deferred` node (#6162 PR 2): the hold, its words and its sentence,
+   * and the hint keyed on its cause (#6997 PR 3, `heldSignInHint`).
+   */
   hold?: HoldFacts;
   holdText?: string;
   holdTitle?: string;
-  /** The pill's tap and the tile's button open the re-login for this node. */
+  holdHint?: string;
+  /**
+   * For a `stalled` node a fault produced (#7206 R2): the fault its title
+   * names after the sign-in action (`stalledFault`).
+   */
+  faultText?: string;
+  /**
+   * The tile's button opens the re-login for this node, and so does the pill's
+   * tap unless the node is held (`tapOpensRelogin`, #6997 KD-P3-3 B).
+   */
   canRelogin: boolean;
 };
 
@@ -272,7 +339,11 @@ export function accountNodeMember(
       ...s,
       holdText: holdWords(s.hold, labelOf),
       holdTitle: deferredSentence(s.overdue, s.hold, labelOf, item.nodeLabel),
+      holdHint: heldSignInHint(s.hold, labelOf),
     };
+  }
+  if (s.state === "stalled" && s.hold) {
+    return { item, key, ...s, faultText: stalledFault(s.hold, labelOf) };
   }
   return { item, key, ...s };
 }
@@ -294,11 +365,15 @@ function nodeNames(members: AccountNodeMember[]): string {
   return members.map(m => shownNodeLabel(m.item)).join(", ");
 }
 
-/** The pill's sentence for a node that needs attention, else undefined. */
+/**
+ * The pill's sentence for a node that needs attention or is past the grace
+ * period, else undefined. A held node's adds its hint (#6997 R12), and its tap
+ * suffix follows `tapOpensRelogin`, so a held pill never says "tap to sign in".
+ */
 function pillTitle(member: AccountNodeMember): string | undefined {
   // The label as received, as the age token and R10's wording name it.
   const label = member.item.nodeLabel;
-  const tap = member.canRelogin ? " · tap to sign in again" : "";
+  const tap = tapOpensRelogin(member) ? " · tap to sign in again" : "";
   switch (member.state) {
     case "relogin":
       return `Re-login required on ${label} · tap to log in there`;
@@ -310,10 +385,12 @@ function pillTitle(member: AccountNodeMember): string | undefined {
       return `Quarantined on ${label}: its login was shared with a host's ~/.claude, so Hapimatic holds it until a new sign-in${tap}`;
     case "stalled":
       return member.overdue
-        ? stalledSentence(member.overdue, label)
+        ? stalledSentence(member.overdue, label, member.faultText)
         : undefined;
     case "deferred":
-      return member.holdTitle;
+      return member.holdTitle && member.holdHint
+        ? `${member.holdTitle} · ${member.holdHint}`
+        : member.holdTitle;
     case "overdue":
       return member.overdue
         ? overdueSentence(member.overdue, label)
@@ -326,7 +403,8 @@ function pillTitle(member: AccountNodeMember): string | undefined {
 /**
  * The node pill: its ring from its state (red re-login, amber ending, grey
  * quarantined, mint default), and a tap that opens the re-login when the node
- * needs one (#6161 R10), else Node Health.
+ * needs one (#6161 R10), else Node Health. A held node keeps Node Health; its
+ * sign-in is the tile's button (#6997 KD-P3-3 B).
  */
 function NodePill(props: {
   member: AccountNodeMember;
@@ -347,16 +425,9 @@ function NodePill(props: {
     );
   }
   const nodeId = item.nodeId;
+  // #7206 (R11, A8): the shared mapping, so a stalled pill is amber here too.
   const ring =
-    member.state === "relogin"
-      ? "alert"
-      : member.state === "due" || member.state === "ending"
-        ? "warn"
-        : member.state === "quarantined"
-          ? "held"
-          : isDefault
-            ? "default"
-            : undefined;
+    attentionRingFor(member.state) ?? (isDefault ? "default" : undefined);
   return (
     <span className="inline-flex shrink-0 align-middle">
       <NodeBadge
@@ -368,7 +439,7 @@ function NodePill(props: {
         ring={ring}
         title={pillTitle(member)}
         onActivate={
-          member.canRelogin
+          tapOpensRelogin(member)
             ? () =>
                 requestRelogin({ provider: "anthropic", nodeId, accountUuid })
             : undefined
@@ -406,9 +477,11 @@ function useIsNodeDefault(ctx: RowContext, nodeId: string | undefined) {
 }
 
 /**
- * One node's tile, its own rounded box. `wide` (a node that needs attention):
- * full width, with the pill, the sign-in age token (the countdown while
- * ending), the state, and "Sign in again" (R10). Otherwise a compact grid tile:
+ * One node's tile, its own rounded box. `wide` (`isWideMember`: a node that
+ * needs attention, or a held one, #6997 PR 3): full width, with the pill, the
+ * sign-in age token (the countdown while ending), the state (titled on a
+ * past-grace tile, as in the grid), and "Sign in again" (R10; on a held tile
+ * its title carries the hint). Otherwise a compact grid tile:
  * the pill and the token. Both keep R7: "default" on the node whose default
  * this account is, else "set default" (an online node, gated by
  * `canSetDefault` and `disableSetActive`, whatever its state, as before).
@@ -462,8 +535,10 @@ function NodeTile(props: {
         />
       )}
       {wide ? (
+        // #6997 F7: a wide held or stalled tile keeps its since-when title.
         <span
           data-testid="account-node-state-words"
+          title={isPastGrace(member.state) ? pillTitle(member) : undefined}
           className={`min-w-0 flex-1 truncate text-[length:var(--text-caption-xs)] ${words.className}`}
         >
           <span className={words.phoneHidden ? "max-sm:hidden" : undefined}>
@@ -531,6 +606,8 @@ function NodeTile(props: {
           nodeLabel={shownNodeLabel(item)}
           accountUuid={ctx.accountUuid}
           accountLabel={ctx.accountLabel}
+          // Keyed on the state: after #7206 a stalled member can carry a hold.
+          hint={member.state === "deferred" ? member.holdHint : undefined}
           data-testid="account-node-sign-in-again"
         />
       ) : null}
@@ -665,8 +742,9 @@ export function AccountNodeRow(props: AccountNodeRowProps) {
     disableSetActive,
     canSetDefault,
   };
-  // #6162 PR 2 (M-12): a hold names its holder nodes by label.
-  const labelOf = (id: string) => items.find(i => i.nodeId === id)?.nodeLabel;
+  // #6162 PR 2 (M-12): a hold names its holder nodes by label; #7206 R8: an
+  // unreached peer too, from the response's labels when it holds no copy.
+  const labelOf = itemsLabelOf(items);
   const members = sortWorstFirst(
     items.map(i => accountNodeMember(i, now, labelOf))
   );
@@ -676,8 +754,10 @@ export function AccountNodeRow(props: AccountNodeRowProps) {
     m => shownNodeLabel(m.item),
     `${accountLabel} · ${members.length} ${nodesWord}`
   );
-  const attention = members.filter(m => isAttentionState(m.state));
-  const rest = members.filter(m => !isAttentionState(m.state));
+  // #6997 PR 3: a held node leaves the grid with the attention states, so its
+  // "Sign in again" can render; worst first puts the attention states first.
+  const wideMembers = members.filter(m => isWideMember(m));
+  const gridMembers = members.filter(m => !isWideMember(m));
   return (
     <div data-testid="account-node-row" data-open={open ? "true" : "false"}>
       <div
@@ -729,15 +809,15 @@ export function AccountNodeRow(props: AccountNodeRowProps) {
           data-testid="account-node-tiles"
           className="flex flex-col gap-1 pb-1 pt-0.5"
         >
-          {attention.map(m => (
+          {wideMembers.map(m => (
             <NodeTile key={m.key} member={m} ctx={ctx} wide />
           ))}
-          {rest.length > 0 ? (
+          {gridMembers.length > 0 ? (
             <div
               data-testid="account-node-grid"
               className="grid grid-cols-[repeat(auto-fill,minmax(172px,1fr))] gap-1" /* design-tokens-allow: the running-tile column width (pattern C, #6161 NP-1): the widest pill + "29d left" or "not read" + "set default" (one column on a phone) */
             >
-              {rest.map(m => (
+              {gridMembers.map(m => (
                 <NodeTile key={m.key} member={m} ctx={ctx} wide={false} />
               ))}
             </div>

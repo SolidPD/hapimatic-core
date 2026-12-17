@@ -21,6 +21,7 @@ import { SystemJobsStore } from "./store";
 import { OsCronReader, type OsCronRow } from "./osCronReader";
 import {
   LoopCronReader,
+  type LoopCronCompactionStop,
   type LoopCronInfo,
   type LoopCronState,
 } from "./loopCronReader";
@@ -150,6 +151,10 @@ export interface SessionLoopSummaryRow {
   nextFireAtMs: number | null;
   apiBase: string;
   instanceLabel: string;
+  /** #6550 (R11): `paused_origin`, e.g. `compaction-storm`; null when absent. */
+  pausedOrigin: string | null;
+  /** #6550 (R11): loop-cron's compaction-storm stop record, or null. */
+  compactionStop: LoopCronCompactionStop | null;
 }
 
 /**
@@ -482,6 +487,8 @@ export class SystemJobsService {
           nextFireAtMs: l.nextFireAtMs,
           apiBase: l.apiBase ?? "",
           instanceLabel: l.instanceLabel,
+          pausedOrigin: l.pausedOrigin,
+          compactionStop: l.compactionStop,
         })),
       });
     }

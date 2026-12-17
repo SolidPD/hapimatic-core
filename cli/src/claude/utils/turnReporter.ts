@@ -30,6 +30,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import type { InterruptOrigin } from "@hapi/protocol";
 
 /** A turn's terminal outcome reported by the CLI. `orphaned` is sweep-only (server). */
 export type TurnOutcome = "completed" | "interrupted" | "errored";
@@ -68,6 +69,10 @@ export interface TurnFinalizePayload {
   // Issue #3352: optional per-turn usage measured by a non-claude runner.
   // Absent on claude finalizes (R7); see {@link TurnUsageBlock}.
   usage?: TurnUsageBlock;
+  // Issue #4193: who interrupted the turn, on an `interrupted` finalize from
+  // the abort RPC. Omitted otherwise. The server's finalize schema passes it
+  // through (`.passthrough()`); it is not stored in the turns table yet.
+  interruptOrigin?: InterruptOrigin;
 }
 
 /**
@@ -236,7 +241,12 @@ export class TurnReporter {
    */
   finalize(
     outcome: TurnOutcome,
-    meta?: { ccSessionId?: string; transcriptPath?: string }
+    meta?: {
+      ccSessionId?: string;
+      transcriptPath?: string;
+      /** #4193: who interrupted the turn (the abort RPC's origin). */
+      interruptOrigin?: InterruptOrigin;
+    }
   ): void {
     try {
       const turn = this.current;
@@ -268,6 +278,9 @@ export class TurnReporter {
         transcriptPath: meta?.transcriptPath ?? turn.meta.transcriptPath,
         gitShaEnd: git?.sha ?? undefined,
         gitDirty: git?.dirty,
+        ...(meta?.interruptOrigin
+          ? { interruptOrigin: meta.interruptOrigin }
+          : {}),
       });
       this.current = null;
     } catch {

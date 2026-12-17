@@ -13,6 +13,7 @@ import { withBunRuntimeEnv } from "@/utils/bunRuntime";
 import { getDefaultClaudeCodePath } from "./sdk/utils";
 import { FORBIDDEN_CLAUDE_ARGS, buildLauncherEnv } from "./launcherShared";
 import { sessionConfigDirOverride } from "./testInstanceConfigDir";
+import { assertWorkingFolderSync } from "@/utils/workingFolder";
 
 export interface ClaudePtyOptions {
   path: string;
@@ -47,6 +48,11 @@ export async function claudePty(
         "Run hapi under the Bun-compiled binary."
     );
   }
+
+  // Issue #7083 (R4): a missing working folder is named before anything is
+  // written for it (the pre-trust entry below, the system prompt, the MCP
+  // config); the launcher's catch sends the folder line and exits as today.
+  assertWorkingFolderSync(opts.path);
 
   // Issue #6980: where this child's transcripts are, on a test instance; else undefined.
   const configDir = sessionConfigDirOverride(opts.claudeEnvVars);

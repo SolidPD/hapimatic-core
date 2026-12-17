@@ -31,13 +31,12 @@ import {
   type BuiltSubmission,
 } from "@/lib/pins/submission";
 import { flushNoteDrafts } from "@/lib/pins/noteDrafts";
-import { mayRestorePick, settleHeldPicks } from "@/lib/pins/wordsGuard";
+import { mayRestorePick } from "@/lib/pins/wordsGuard";
 import {
   clearPendingSubmission,
   clearSubmitted,
   dropPins,
   getStagedPins,
-  hasOwnWords,
   loadPendingSubmission,
   pendingStillStaged,
   pinsClientId,
@@ -45,19 +44,26 @@ import {
   type StagedPin,
   type StagedPins,
 } from "@/lib/pins/staging";
+import { sentVersions } from "@/lib/pins/stagingMerge";
+import { markPinsSubmitDialogOpen } from "@/lib/sw-update";
 import {
+  allRecorded,
   applyHeldAct,
   carriesAny,
   clearOutdatedPending,
+  droppedKeysOf,
   type HeldAct,
+  isRelayRefusal,
   keepsStaged,
   provesUndelivered,
   refusalOf,
   refusedFieldsOf,
   refusedNoteMaxOf,
+  refusedUnsentKeys,
   refusedWordKeys,
   type RefusableField,
   sentKeepUnsent,
+  settleStaging,
   stagingMovedSince,
   STAGING_MOVED_TEXT,
   STALE_DISMISS,
@@ -69,7 +75,19 @@ import {
   withoutDismissals,
   withoutFields,
 } from "./pinsSubmitRecovery";
-import { DroppedRows, SentDraftWords, UnsentNote } from "./PinsSubmitNotes";
+import {
+  DroppedRows,
+  RefusedUnsentRows,
+  SentDraftWords,
+  UnsentNote,
+} from "./PinsSubmitNotes";
+import {
+  isMessageRefusal,
+  MESSAGE_UNSUPPORTED_TEXT,
+  requestFor,
+  requestWithoutMessage,
+  usePromptMessage,
+} from "./pinsSubmitMessage";
 import {
   dialogAnswer,
   DISMISSALS_STAY,
@@ -138,35 +156,8 @@ function withPreview(
   return phase;
 }
 
-/** The request for one target: the session (no `deliverTo`) or its PM. */
-function requestFor(
-  request: PinSubmissionRequest | null | undefined,
-  target: string | null
-): PinSubmissionRequest | null {
-  if (!request) return null;
-  const { deliverTo: _previous, ...rest } = request;
-  return target ? { ...rest, deliverTo: target } : rest;
-}
-
 const sleep = (ms: number) =>
   new Promise<void>(resolve => window.setTimeout(resolve, ms));
-
-/** The refusals of a relay that delivered nothing: the session takes the answers instead. */
-function isRelayRefusal(code: string | undefined): boolean {
-  return (
-    code === "session_active" ||
-    code === "parent_unavailable" ||
-    code === "parent_mismatch"
-  );
-}
-
-/** #6539: dropped keys. A sent row under one is the pin's save (#6453), not its
- *  dismissal or answer. */
-function droppedKeysOf(
-  entries: readonly { key: string; outcome: string }[]
-): Set<string> {
-  return new Set(entries.filter(e => e.outcome === "dropped").map(e => e.key));
-}
 
 /**
  * #6450: the Submit dialog (R6), centered. On open it builds the request from
@@ -180,9 +171,21 @@ export function PinsSubmitDialog(props: {
   session: SubmitDialogSession;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** The operator's words from the prompt field, to go in the same message. */
+  message?: string;
+  /** Send pressed in the prompt field: a clean check goes out without a second press. */
+  autoSend?: boolean;
+  onMessageDelivered?: (message: string) => void;
+  /** Messages queued in the prompt field when Send was pressed there. */
+  queued?: number;
+  /** This opening's own Send reached the session itself (now, or on an earlier try). */
+  onSendDelivered?: (when: "now" | "earlier") => void;
 }) {
   const { api, session, open, onOpenChange } = props;
   const sessionId = session.id;
+  // #7310 (F1): a reload held for answers that exist only in memory waits until
+  // this dialog closes, so its result or Resume view is not reloaded away.
+  useEffect(() => (open ? markPinsSubmitDialogOpen() : undefined), [open]);
   const pinsQuery = usePins(api, sessionId, open);
   const submit = useSubmitPinAnswers(api, sessionId);
   const { showToast } = useToast();
@@ -272,11 +275,17 @@ export function PinsSubmitDialog(props: {
   // #6969 (R-4): the limit the session's note counter shows, null when unread.
   const noteMaxChars =
     pinsQuery.data?.kind === "ready" ? pinsQuery.data.noteMaxChars : null;
+  // #6994 (PR-B, Task 6): the pins this opening sends without their words.
+  const released = useRef(new Set<string>());
   // Every build of this dialog; #6994 (R13): each carries this copy's id.
+  // Called only from handlers and effects, so it reads `wordsToSend` (below)
+  // when it runs: words an earlier Submit delivered do not go again (#7266).
   const build = (staged: StagedPins, submissionId: string, frozen?: true) =>
     buildSubmissionRequest({
       ...{ staged, pins, noteMaxChars, submissionId, frozen },
       pinsClient: pinsClientId(),
+      message: wordsToSend(),
+      releasedUnsent: released.current,
     });
 
   // One request per opening, built once the list has answered; every retry in
@@ -297,6 +306,7 @@ export function PinsSubmitDialog(props: {
       setMoved(false);
       uncertainRef.current = false;
       reopening.current = false;
+      released.current = new Set();
       return;
     }
     if (built || !pinsSettled || reopening.current) return;
@@ -323,6 +333,7 @@ export function PinsSubmitDialog(props: {
           reopening.current = false;
           const current = getStagedPins(sessionId);
           const sentAs = stampedSubmitted(pending);
+          if (frozen.delivered) onDelivered(pending.request, frozen);
           if (frozen.delivered && !allRecorded(frozen)) {
             // Delivered, not all on record: Retry records it under its own id.
             const firstTarget = pending.request.deliverTo ?? null;
@@ -431,6 +442,7 @@ export function PinsSubmitDialog(props: {
         if (preview.delivered) {
           // Already delivered and on record: settle it, send nothing.
           settleStaging(sessionId, preview, next.submitted);
+          onDelivered(request, preview);
           if (allRecorded(preview)) clearPendingSubmission(sessionId);
           setPhase({ kind: "result", result: preview });
           return;
@@ -447,7 +459,11 @@ export function PinsSubmitDialog(props: {
         // runs again, or its PM stopped or dropped it) delivered nothing, so it
         // falls back to the session as a send or Check again would; `built` is
         // not set yet in this closure, so the request goes with it.
-        if (isRelayRefusal(refusalOf(error)?.code) && refusedRef.current) {
+        // An older node's refusal of the operator's words goes the same way.
+        if (
+          (isRelayRefusal(refusalOf(error)?.code) || isMessageRefusal(error)) &&
+          refusedRef.current
+        ) {
           void refusedRef.current(error, undefined, next.request);
           return;
         }
@@ -478,7 +494,7 @@ export function PinsSubmitDialog(props: {
    * frozen request (#6521), and never while sending.
    */
   const clearHeld = (key: string, act: HeldAct = "words") => {
-    applyHeldAct(sessionId, key, act);
+    applyHeldAct(sessionId, key, act, released.current);
     if (busy.current || pinnedTarget !== undefined) return;
     if (uncertainRef.current) return;
     setPhase({ kind: "checking" });
@@ -536,6 +552,15 @@ export function PinsSubmitDialog(props: {
     base: PinSubmissionRequest | null | undefined = built?.request
   ) => {
     const refusal = refusalOf(error);
+    // The node predates a message with the answers: nothing was sent, so the
+    // answers are checked again alone and the words stay in the prompt field.
+    if (isMessageRefusal(error) && base) {
+      const alone = requestWithoutMessage(base);
+      setBuilt(prev => (prev ? { ...prev, request: alone } : prev));
+      setRelayNotice(MESSAGE_UNSUPPORTED_TEXT);
+      await check(null, alone);
+      return;
+    }
     // The PM the refused request named: a reopened relay may have gone to
     // one that is no longer the running PM this dialog found (#6454 review).
     const refusedPm = base?.deliverTo;
@@ -656,6 +681,8 @@ export function PinsSubmitDialog(props: {
           entry.updatedAt,
         ])
       ),
+      // #6994 (round 18): the versions the request carries.
+      versions: sentVersions(built.submitted),
       at: Date.now(),
       ...(uncertainRef.current ? { uncertain: true } : {}),
     };
@@ -684,6 +711,7 @@ export function PinsSubmitDialog(props: {
         return;
       }
       settleStaging(sessionId, result, built.submitted);
+      onDelivered(request, result, uncertainRef.current ? "retry" : "first");
       const unmade = result.entries.filter(
         e => (e.outcome !== "sent" || e.moot) && e.code !== STALE_DISMISS
       );
@@ -726,8 +754,14 @@ export function PinsSubmitDialog(props: {
         setPinnedTarget(undefined);
       }
       setBusy(false);
-      // The request that was sent: its target names the PM a refusal is about.
-      await refused(error, preview, request);
+      // The request that was sent: its target names the PM a refusal is
+      // about. A relay leaves the operator's words behind, so they come from
+      // the built request: a fallback to the session then checks what its
+      // Send will carry (#7266 R12).
+      const whole = built.request;
+      const pmSent = request.deliverTo;
+      const base = whole && pmSent ? { ...whole, deliverTo: pmSent } : request;
+      await refused(error, preview, base);
       if (lost) {
         setPhase(prev =>
           prev.kind === "error"
@@ -831,6 +865,18 @@ export function PinsSubmitDialog(props: {
   const ready =
     (phase.kind === "preview" || phase.kind === "error") && Boolean(preview);
   const canSend = ready && (target !== null || sessionRunning);
+  // The operator's own message (#7266). Called last: its effect, the one try
+  // at sending without a second press, follows every effect above.
+  const { onDelivered, messageLine, wordsToSend } = usePromptMessage({
+    ...{ open, sessionId, phase, preview, target, sessionRunning, send },
+    ...{ autoSend: props.autoSend, message: props.message },
+    ...{ request: built?.request, held: built?.held.length ?? 0 },
+    ...{ queued: props.queued, onSendDelivered: props.onSendDelivered },
+    submitted: built?.submitted,
+    onMessageDelivered: props.onMessageDelivered,
+    notices: Boolean(relayNotice || carryNotice || moved),
+    pending: () => pinnedTarget !== undefined || uncertainRef.current,
+  });
   // #6454: a stopped session offers Resume and, through its Project Manager on
   // the same node, a relay; a pending id keeps to the target it used.
   const offerRelay =
@@ -867,6 +913,12 @@ export function PinsSubmitDialog(props: {
   // Listed when nothing else can go: the write-ins and long notes, with their
   // words at hand. A dismissal has no words to keep, so it is never a row.
   const refusedWriteInKeys = refusedWordKeys(
+    built?.request?.entries ?? [],
+    refusedFields ?? [],
+    refusedMax
+  );
+  // #6994 (Task 7, SR8): refused for their notice alone; Clear keeps the note.
+  const refusedUnsent = refusedUnsentKeys(
     built?.request?.entries ?? [],
     refusedFields ?? [],
     refusedMax
@@ -915,6 +967,7 @@ export function PinsSubmitDialog(props: {
           {relayNotice ? <Notice title={relayNotice} text="" /> : null}
           {carryNotice ? <Notice title={carryNotice} text="" /> : null}
           {moved ? <Notice title={STAGING_MOVED_TEXT} text="" /> : null}
+          {messageLine}
           {target !== null && preview ? (
             <Line
               text={`${sessionName ?? "This session"} is not running, so ${pm ? `${pm.name}, its Project Manager,` : "its Project Manager"} receives these answers. They are recorded on ${sessionName ? `${sessionName}'s` : "this session's"} pins`}
@@ -987,6 +1040,7 @@ export function PinsSubmitDialog(props: {
                         sessionId={sessionId}
                         pinKey={entry.key}
                         held={built?.held}
+                        result={entry}
                       />
                     </li>
                   );
@@ -1084,6 +1138,14 @@ export function PinsSubmitDialog(props: {
                     </div>
                   ))
                 : null}
+              {!hasUnrefused ? (
+                <RefusedUnsentRows
+                  {...{ sessionId, titleOf }}
+                  keys={refusedUnsent}
+                  locked={pinnedTarget !== undefined || uncertainRef.current}
+                  onAct={clearHeld}
+                />
+              ) : null}
               {/* #6880 item 5: the choices held back are listed too. */}
               <DroppedRows
                 sessionId={sessionId}
@@ -1092,6 +1154,7 @@ export function PinsSubmitDialog(props: {
                 titleOf={titleOf}
                 onClear={clearOne}
                 onClearHeld={clearHeld}
+                releaseHeld={false}
               />
             </>
           ) : null}
@@ -1246,71 +1309,6 @@ function staleKeys(
   return phase.dropped
     .map(row => row.key)
     .filter(key => built?.submitted[key] !== undefined);
-}
-
-/** True when every entry the session received is on record. */
-function allRecorded(result: PinSubmissionResponse): boolean {
-  return result.entries.every(
-    e => e.outcome !== "sent" || e.recorded !== false
-  );
-}
-
-/**
- * What was sent and recorded leaves staging, and what the server dropped is
- * forgotten, except a stale dismissal (#6539 R1), whose pin is still open, and
- * an entry that carries a note or questions (#6768 R5), which stays until the
- * operator clears it; an entry delivered but not yet recorded stays staged, so
- * closing before Retry loses nothing.
- */
-function settleStaging(
-  sessionId: string,
-  result: PinSubmissionResponse,
-  submitted: Readonly<Record<string, Readonly<StagedPin>>>,
-  stamps?: Readonly<Record<string, number>>
-): void {
-  // #6539 R1: a stale dismissal stays staged, even when the pin's save went.
-  // #6521 S2/N: on a replay, an entry "not in the message already sent" was
-  // never delivered, so it is still staged (a stale dismissal N keeps among
-  // them), never forgotten.
-  const keep = new Set(result.entries.filter(keepsStaged).map(e => e.key));
-  // #6521 S2: an entry edited since the request was built is the operator's
-  // newer answer and is never dropped. #6768 (review H1): on every path, so the
-  // stamps come from what was submitted when no frozen Submit gives them.
-  const current = getStagedPins(sessionId);
-  const unchanged = (key: string): boolean =>
-    current[key]?.updatedAt ===
-    (stamps ? stamps[key] : submitted[key]?.updatedAt);
-  // #6768 R5: a dropped pin's note and questions never reached the agent, so
-  // they stay, even when its save went as a sent row under the same key.
-  // #6803 (R11): so do its write-in words, chosen or a draft, and #6969
-  // (R-2) a question draft.
-  for (const e of result.entries) {
-    if (e.outcome === "dropped" && hasOwnWords(current[e.key])) {
-      keep.add(e.key);
-    }
-  }
-  const done: Record<string, Readonly<StagedPin>> = {};
-  for (const entry of result.entries) {
-    const staged = submitted[entry.key];
-    if (
-      entry.outcome === "sent" &&
-      entry.recorded !== false &&
-      staged &&
-      !keep.has(entry.key)
-    ) {
-      done[entry.key] = staged;
-    }
-  }
-  settleHeldPicks(sessionId, done); // #6994 (RM1): words sent keep the pick off
-  clearSubmitted(sessionId, done);
-  dropPins(
-    sessionId,
-    result.entries
-      .filter(
-        e => e.outcome === "dropped" && !keep.has(e.key) && unchanged(e.key)
-      )
-      .map(e => e.key)
-  );
 }
 
 function phaseForError(error: unknown): Phase {

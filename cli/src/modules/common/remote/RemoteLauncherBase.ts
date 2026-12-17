@@ -21,7 +21,12 @@ export type RemoteLauncherTerminalHandlers = {
 };
 
 export type RemoteLauncherAbortHandlers = {
-  onAbort: () => void | Promise<void>;
+  /**
+   * #4193: `params` is the abort RPC's parsed params (`{ reason, origin }`
+   * from the hub), passed through so a launcher can say who interrupted the
+   * turn. A handler that ignores it keeps today's behaviour.
+   */
+  onAbort: (params?: unknown) => void | Promise<void>;
   onSwitch: () => void | Promise<void>;
 };
 
@@ -105,8 +110,8 @@ export abstract class RemoteLauncherBase {
   ): void {
     rpcHandlerManager.registerHandler(
       "abort",
-      async () => {
-        await handlers.onAbort();
+      async (params: unknown) => {
+        await handlers.onAbort(params);
       },
       abortMeta
     );

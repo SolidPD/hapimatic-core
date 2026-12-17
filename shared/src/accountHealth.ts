@@ -129,6 +129,22 @@ export const AccountHealthEntrySchema = z.object({
   refreshHoldCause: z.string().nullable().optional(),
   refreshHoldHolders: z.array(z.string()).optional(),
   refreshHoldSeenAt: z.number().nullable().optional(),
+  /**
+   * Issue #7206 (R4): when the current hold's run began (`since`, epoch ms):
+   * a fault hold reads `stalled` an hour after it. Present exactly when the
+   * other hold keys are; null when there is no hold or its start is not a
+   * finite number (which reads as 1.6.4 did, `deferred`).
+   */
+  refreshHoldSince: z.number().nullable().optional(),
+  /**
+   * Issue #7206 (R13, A6-3): the ids of the peers this node's chain check could
+   * not reach, sent only when the current hold's cause is
+   * `remote-session:degraded` and at least one is known. The node reader
+   * attaches it (`deriveAccountHealth` never does). ABSENT means an older node
+   * or no known peer, which reads as "a node it cannot check with". Plain
+   * strings (#5420); the web maps them to labels as it does for holders.
+   */
+  refreshHoldUnreached: z.array(z.string()).optional(),
 });
 export type AccountHealthEntry = z.infer<typeof AccountHealthEntrySchema>;
 
@@ -332,9 +348,14 @@ export type AccountHealthRecordInput = {
   /**
    * Issue #6162 (PR 2): the backstop's current hold, as the node reader vetted
    * it (rotator only, for the stored expiry). Undefined omits the hold keys;
-   * null sends "no hold".
+   * null sends "no hold". `since` (#7206 R4) is null when not a finite number.
    */
-  refreshHold?: { cause: string; holders: string[]; seenAt: number } | null;
+  refreshHold?: {
+    cause: string;
+    holders: string[];
+    seenAt: number;
+    since: number | null;
+  } | null;
   /**
    * Issue #5354 (R10): a `native` record whose folder sign-in has ended, read
    * live from its folder file by the node. Ignored for any other auth kind.
@@ -451,6 +472,9 @@ export function deriveAccountHealth(
           refreshHoldCause: record.refreshHold?.cause ?? null,
           refreshHoldHolders: record.refreshHold?.holders ?? [],
           refreshHoldSeenAt: record.refreshHold?.seenAt ?? null,
+          // Issue #7206 (R4): in the same spread, so present exactly when the
+          // other hold keys are.
+          refreshHoldSince: finiteOrNull(record.refreshHold?.since),
         }),
   };
 }

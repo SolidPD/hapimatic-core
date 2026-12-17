@@ -72,6 +72,26 @@ export type AgentEvent =
       at: string;
     }
   | {
+      // #6550: a harness notice: Claude Code does not recognize the session's
+      // model, started on another model, or the session is in a compaction
+      // storm. `text` is the server-formatted wording (one place); the other
+      // fields are data. Rendered by SystemMessage's HarnessNotice branch.
+      type: "harness-notice";
+      variant: "unrecognized-model" | "model-mismatch" | "compaction-storm";
+      text: string;
+      model?: string;
+      launchedModel?: string;
+      reportedModel?: string;
+      querySource?: string;
+      compactions?: {
+        at: number;
+        preTokens: number | null;
+        postTokens: number | null;
+      }[];
+      windowMs?: number;
+      at: string;
+    }
+  | {
       type: "turn-result";
       duration_ms: number;
       duration_api_ms: number;

@@ -87,6 +87,15 @@ export type DenialCatalogue = Record<string, Record<string, GateDenialOutcome>>;
  * `APPROVAL_TOKEN_HOOK_ID` (frozen #3579 producer contract, #3559). */
 export const APPROVAL_TOKEN_HOOK_ID = "user-approval-token-gate";
 
+/**
+ * Issue #7083: the {@link DENIAL_CATALOGUE} key for the server's refusal of a
+ * prompt (or a pin answer) to a session whose working folder is gone. The refusal
+ * is the #3124 `{ ok: false, denied }` shape with reason `cwd_missing` and
+ * `params.path`; the blocked bubble shows only the title, so the title alone is
+ * the one plain sentence naming the folder.
+ */
+export const SESSION_FOLDER_GATE_ID = "session-folder";
+
 /** Copy-template params. `{issueNumber}` renders `#N`; `{at}` is a raw ISO
  *  instant (the client re-formats it to locale, R6); `{detail}` is the folded
  *  free-form tail of a `code: detail` reason. */
@@ -243,9 +252,28 @@ export const DENIAL_CATALOGUE: DenialCatalogue = {
       nextStep: "Send any message to pick up from where it left off.",
     },
   },
+  // #7083: a prompt to a session whose working folder is gone. No chip: there is
+  // nothing to re-send until the folder is back. `{path}` is substituted verbatim
+  // (see interpolateDenialCopy), so the title names the exact folder.
+  [SESSION_FOLDER_GATE_ID]: {
+    cwd_missing: {
+      kind: "denial",
+      title:
+        "This session's working folder {path} no longer exists, so this prompt was not sent.",
+      explanation: "The folder was removed while the session was still listed.",
+      nextStep: "Start a new session, or archive this one.",
+    },
+  },
 };
 
 const UNRESOLVED = "￿"; // sentinel for a placeholder with no param value
+// #7083: a resolved value is held as VALUE_OPEN + index + VALUE_CLOSE (two
+// private-use characters no copy template holds) while the clause drops and the
+// whitespace normalization run, then restored verbatim, so those clean-ups touch
+// only the template's own text (a folder path with a double space or a " ." must
+// come through unchanged).
+const VALUE_OPEN = "\uE000";
+const VALUE_CLOSE = "\uE001";
 
 /**
  * Fill `{key}` placeholders from `params`. `{issueNumber}` renders `#N`; any
@@ -253,16 +281,19 @@ const UNRESOLVED = "￿"; // sentinel for a placeholder with no param value
  * to the surrounding sentence — a self-contained `(…)` parenthetical or a
  * trailing `— …` clause built only from the missing value is dropped whole; a
  * bare leftover token is stripped — so we never render literal braces (R1).
+ * A resolved value is inserted verbatim: the clean-ups below never alter it.
  */
 export function interpolateDenialCopy(
   template: string,
   params: DenialCopyParams
 ): string {
+  const values: string[] = [];
   let out = template.replace(/\{(\w+)\}/g, (_m, key: string) => {
     const value = params[key];
     if (value === undefined || value === null || value === "")
       return UNRESOLVED;
-    return key === "issueNumber" ? `#${value}` : String(value);
+    values.push(key === "issueNumber" ? `#${value}` : String(value));
+    return `${VALUE_OPEN}${values.length - 1}${VALUE_CLOSE}`;
   });
   // Drop a parenthetical clause that became only-unresolved: " (…￿…)".
   out = out.replace(/\s*\([^()]*￿[^()]*\)/g, "");
@@ -271,10 +302,14 @@ export function interpolateDenialCopy(
   // Any remaining sentinel: strip the token itself.
   out = out.split(UNRESOLVED).join("");
   // Normalize whitespace + space-before-punctuation artifacts.
-  return out
+  out = out
     .replace(/\s{2,}/g, " ")
     .replace(/\s+([.,;:!?])/g, "$1")
     .trim();
+  return out.replace(
+    new RegExp(`${VALUE_OPEN}(\\d+)${VALUE_CLOSE}`, "g"),
+    (_m, index: string) => values[Number(index)] ?? ""
+  );
 }
 
 /**

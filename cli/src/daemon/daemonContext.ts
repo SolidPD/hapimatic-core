@@ -171,6 +171,9 @@ export interface DaemonContext {
   /**
    * Issue #4155 (R11): the single compare-and-write path for every post-boot
    * write of daemon.state.json (heartbeat + onboarding-token disposition).
+   * Compare-and-write within this process; across processes it is
+   * check-then-write with a sub-ms window, ownership is re-checked every tick,
+   * and the structural close is #4161 (#4196).
    */
   ownStateWriter: OwnStateWriter;
 }

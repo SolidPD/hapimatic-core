@@ -12,10 +12,7 @@ import {
   PermissionModeSchema,
   SessionRoleSchema,
 } from "@hapi/protocol/schemas";
-import {
-  isModelModeAllowedForFlavor,
-  resolveSpawnPosture,
-} from "@hapi/protocol/modes";
+import { resolveSpawnPosture } from "@hapi/protocol/modes";
 import { ClaudeRemoteLauncherKindSchema } from "@hapi/protocol/launcherResolver";
 import {
   ExistingBranchSchema,
@@ -33,11 +30,13 @@ import {
   headroomWarnings,
 } from "../../accounts/accountHeadroom";
 import {
+  nativeSelectionProblem,
   resolveModelFamily,
   type SpawnAccount,
   type SpawnWarning,
 } from "@hapi/protocol";
 import { requireMachine } from "./guards";
+import { NATIVE_SELECTION_INVALID_CODE } from "./cliOperatorFacing";
 import {
   buildBillableSwitchStart,
   CALLER_SESSION_HEADER,
@@ -187,8 +186,9 @@ export const spawnBodySchema = z.object({
     })
     .optional(),
   /** Issue #3348: bundled non-claude native model selection (gemini id →
-   *  GEMINI_MODEL env; codex id + effort → config.toml bake). Interpreted by
-   *  AGENT at the daemon; threaded field-by-field daemon-ward (#1262). */
+   *  GEMINI_MODEL env; codex id + effort → the child's --hapi-native-model /
+   *  --hapi-reasoning-effort on every branch, #7281). Interpreted by AGENT at
+   *  the daemon; threaded field-by-field daemon-ward (#1262). */
   nativeModelSelection: NativeModelSelectionSchema.optional(),
   /** Issue #6171: the MCP servers the session starts with. Omitted = the
    *  project's default when one is stored, else every server (today). Claude
@@ -448,24 +448,27 @@ export function createMachinesRoutes(
       });
       if (posture instanceof Response) return posture;
 
-      // Issue #2434: reject a model-mode that the requested agent flavor does not
-      // support (e.g. `fable` on a Codex spawn) BEFORE any spawn work. Mirrors the
-      // post-spawn route's guard (`routes/sessions.ts` POST /sessions/:id/model)
-      // verbatim so the two entry points cannot drift.
-      //
-      // Gated on `!== undefined` so an OMITTED field never 400s — every existing
-      // caller (web, scheduler, federation peers) stays byte-identical (R7).
-      // Note: `getModelModesForFlavor()` returns [] for codex/gemini/opencode, so
-      // EVERY mode — including "default" — is rejected on a non-Claude spawn. That
-      // is intentional: the Claude axis is meaningless there, and the web client
-      // omits the field entirely for non-Claude agents (formState.effective).
-      if (
-        parsed.data.modelMode !== undefined &&
-        !isModelModeAllowedForFlavor(parsed.data.modelMode, spawnFlavor)
-      ) {
+      // Issue #7281 (ruling D2): the shared guard the hub's federation route and
+      // the peer receiver also call, so the three refuse the same bodies. It
+      // carries #2434's model-mode rule (a Claude mode, `default` included, on a
+      // non-Claude spawn; an OMITTED mode never 400s, R7) and the native
+      // selection's rules: no selection for a flavor that takes none, Codex
+      // efforts only from its manifest, no OpenRouter `model` beside it, no
+      // `modelRouting` but for OpenCode, and the #5348 argument rule. An empty
+      // selection is never judged. 400 BEFORE any spawn work.
+      const modelProblem = nativeSelectionProblem({
+        agent: parsed.data.agent,
+        model: parsed.data.model,
+        modelRouting: parsed.data.modelRouting,
+        nativeModelSelection: parsed.data.nativeModelSelection,
+        modelMode: parsed.data.modelMode,
+      });
+      if (modelProblem) {
         return c.json(
           {
-            error: `Model mode "${parsed.data.modelMode}" is not supported for a "${spawnFlavor}" session (Claude only)`,
+            error: modelProblem.error,
+            code: NATIVE_SELECTION_INVALID_CODE,
+            field: modelProblem.field,
           },
           400
         );

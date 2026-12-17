@@ -39,6 +39,7 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
 import {
   defineCapability,
+  NATIVE_SELECTION_CAPABILITY,
   OPERATOR_FACING_CAPABILITY,
   OPERATOR_FACING_NODE_UNSUPPORTED,
 } from "@hapi/protocol";
@@ -114,29 +115,73 @@ export function operatorFacingNodeRefusal(
   registry: OperatorFacingNodeRegistry,
   nodeId: string
 ): OperatorFacingNodeRefusal | null {
-  if (registry.nodeSupports(nodeId, OPERATOR_FACING_CAPABILITY)) return null;
-  const nodeLabel = registry.getNodeIdentity?.(nodeId)?.nodeLabel ?? nodeId;
-  if (!registry.hasPolledInfo(nodeId)) {
-    const message = `${nodeLabel} has not answered yet, so a session cannot be marked operator-facing there. Try again in a moment.`;
-    return {
-      status: 503,
-      body: {
-        type: "error",
-        error: message,
-        message,
-        code: "node_not_reachable_yet",
-        nodeLabel,
-      },
-    };
+  return capabilityNodeRefusal(registry, nodeId, {
+    capability: OPERATOR_FACING_CAPABILITY,
+    unsupportedCode: OPERATOR_FACING_NODE_UNSUPPORTED,
+    notPolled: label =>
+      `${label} has not answered yet, so a session cannot be marked operator-facing there. Try again in a moment.`,
+    unsupported: label =>
+      `${label} runs a Hapimatic version that cannot mark a session operator-facing. Update it first, or start the session without the mark.`,
+  });
+}
+
+/** Issue #7281: the 409 code for a Codex selection sent to an older node. */
+export const NATIVE_SELECTION_NODE_UNSUPPORTED =
+  "native_selection_node_unsupported";
+
+/** Issue #7281: the 400 code of the spawn routes' `nativeSelectionProblem` refusal. */
+export const NATIVE_SELECTION_INVALID_CODE = "invalid_native_selection";
+
+/**
+ * Issue #7281 (ruling D6): may a spawn carrying a Codex model or reasoning
+ * effort be sent to `nodeId`? A node built before #7281 drops the choice on
+ * every spawn that is not on a managed token and reports success, so refuse
+ * loud instead, in #7225's shape: 503 for a node not polled yet, 409 for one
+ * that lacks the tag. Null means "send it".
+ */
+export function nativeSelectionNodeRefusal(
+  registry: OperatorFacingNodeRegistry,
+  nodeId: string
+): OperatorFacingNodeRefusal | null {
+  return capabilityNodeRefusal(registry, nodeId, {
+    capability: NATIVE_SELECTION_CAPABILITY,
+    unsupportedCode: NATIVE_SELECTION_NODE_UNSUPPORTED,
+    notPolled: label =>
+      `${label} has not answered yet, so a Codex model or reasoning effort cannot be chosen there. Try again in a moment.`,
+    unsupported: label =>
+      `${label} runs a Hapimatic version that cannot take a Codex model or reasoning effort choice. Update it first, or start the session without the choice.`,
+  });
+}
+
+/**
+ * The node gate behind #7225's mark and #7281's Codex selection: a node that
+ * advertises `capability` is sent the spawn (null); one the hub has not polled
+ * yet answers 503 `node_not_reachable_yet` (a poll, not an update, is what it
+ * needs); any other answers 409 with `unsupportedCode`.
+ */
+export function capabilityNodeRefusal(
+  registry: OperatorFacingNodeRegistry,
+  nodeId: string,
+  gate: {
+    capability: string;
+    unsupportedCode: string;
+    notPolled: (nodeLabel: string) => string;
+    unsupported: (nodeLabel: string) => string;
   }
-  const message = `${nodeLabel} runs a Hapimatic version that cannot mark a session operator-facing. Update it first, or start the session without the mark.`;
+): OperatorFacingNodeRefusal | null {
+  if (registry.nodeSupports(nodeId, gate.capability)) return null;
+  const nodeLabel = registry.getNodeIdentity?.(nodeId)?.nodeLabel ?? nodeId;
+  const polled = registry.hasPolledInfo(nodeId);
+  const message = polled
+    ? gate.unsupported(nodeLabel)
+    : gate.notPolled(nodeLabel);
   return {
-    status: 409,
+    status: polled ? 409 : 503,
     body: {
       type: "error",
       error: message,
       message,
-      code: OPERATOR_FACING_NODE_UNSUPPORTED,
+      code: polled ? gate.unsupportedCode : "node_not_reachable_yet",
       nodeLabel,
     },
   };

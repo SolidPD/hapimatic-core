@@ -115,9 +115,10 @@ export const SELF_KNOWLEDGE_CEILING: Record<SelfKnowledgeScope, number> = {
   // paragraph gains the 154 B sentence that a choice accepts nothing else
   // the pin showed (ER6) and the 80 B line on an automatic pick turned off
   // (RM17). Measured render 15,150 B before and 15,386 B after. The raise
-  // keeps #6224's 75 B, with about 39 B spare; #6994 PR-B's `wordsNotSent`
-  // sentence (about 102 B) does not fit beside it, so whichever of PR-B and
-  // #6224 lands second raises again, in review.
+  // keeps #6224's 75 B, with about 39 B spare. #6994 PR-B's `wordsNotSent`
+  // sentence (102 B) takes the measured render to 15,488 B, 12 B under this
+  // ceiling, so #6224's 75 B no longer fits beside it: #6224 raises it
+  // again, in review.
   user: 15500,
   // Greenfield: no replaced-doc anchor. Fits the current full user∪operator
   // render (~16 KB) with headroom for the catalog to fill as #3745 lands more

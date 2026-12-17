@@ -12,7 +12,10 @@ export function OfflineBanner() {
   return (
     <div
       className="fixed top-0 inset-x-[var(--content-gutter)] bg-amber-500 text-white text-center py-2 text-sm font-medium z-50"
-      style={{ paddingTop: "max(0.5rem, env(safe-area-inset-top, 0.5rem))" }}
+      style={{
+        paddingTop:
+          "max(0.5rem, var(--safe-top, env(safe-area-inset-top, 0px)))",
+      }}
     >
       You're offline. Some features may be unavailable.
     </div>

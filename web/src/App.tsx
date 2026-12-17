@@ -614,7 +614,7 @@ export function App() {
                   clearAuth (the sign-in page keeps the Google ?return= hint); never
                   the gateway /logout. */}
               <AuthErrorBanner visible={sseAuthError} onLogin={clearAuth} />
-              <ErrorBoundary>
+              <ErrorBoundary resetKey={pathname}>
                 <div className="h-full flex flex-col">
                   <Outlet />
                 </div>

@@ -104,6 +104,11 @@ export const JOB_ALERT_POLICY: Readonly<Record<string, JobAlertPolicy>> = {
     process: "server",
     affects: "You are not warned before an account's sign-in ends.",
   },
+  "api-key-credit-alert": {
+    notify: true,
+    process: "server",
+    affects: "You are not warned when an API key's credit runs low.",
+  },
   "sign-in-death-alert": {
     notify: true,
     process: "server",
@@ -156,6 +161,10 @@ export const JOB_ALERT_POLICY: Readonly<Record<string, JobAlertPolicy>> = {
   "context-watermark": {
     notify: false,
     why: "Off by default, and it only arms a handoff.",
+  },
+  "sync-working-folder-sweep": {
+    notify: false,
+    why: "A stall leaves the folder-gone chip and the first gate of the queue and pin holds on their last reading, while a typed send, a send now and a pin Submit, and past that gate the queue drain and the automatic pick, read the folder themselves, and the stall still shows in System Jobs and the error log.",
   },
   "deferred-update-apply": {
     notify: false,

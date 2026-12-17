@@ -17,6 +17,7 @@ import {
   readProjectedAcpMcpServers,
 } from "@/agent/projection/mcp";
 import { startHappyServer } from "@/claude/utils/startHappyServer";
+import { formatAbortNotice, readAbortOrigin } from "@/claude/utils/abortNotice";
 import { configuration } from "@/configuration";
 import { buildDocsPointer } from "@/utils/hapimaticDocsPointer";
 import {
@@ -100,6 +101,13 @@ export function resolveAcpProvider(
     };
   }
   return { provider: flavor, modelId: nativeModel };
+}
+
+/** #4193: why pending permissions were canceled. A user Stop or no origin keeps
+ * "User aborted"; a hub interrupt names Hapimatic and why. */
+export function acpAbortCancelReason(params: unknown): string {
+  const origin = readAbortOrigin(params);
+  return origin === "user" ? "User aborted" : formatAbortNotice(origin);
 }
 
 export async function runAgentSession(opts: {
@@ -280,14 +288,14 @@ export async function runAgentSession(opts: {
     session.sendSessionEvent({ type: "ready" });
   };
 
-  const handleAbort = async () => {
+  const handleAbort = async (params?: unknown) => {
     logger.debug("[ACP] Abort requested");
     // Issue #3352: mark the turn interrupted so its finalize outcome is
     // `interrupted` (reset at each turn-open). An abort during the idle wait
     // opens no turn, so the flag is harmless until the next open resets it.
     promptAborted = true;
     await backend.cancelPrompt(agentSessionId);
-    await permissionAdapter.cancelAll("User aborted");
+    await permissionAdapter.cancelAll(acpAbortCancelReason(params));
     thinking = false;
     session.keepAlive(thinking, "remote");
     sendReady();
@@ -298,8 +306,8 @@ export async function runAgentSession(opts: {
 
   session.rpcHandlerManager.registerHandler(
     "abort",
-    async () => {
-      await handleAbort();
+    async (params: unknown) => {
+      await handleAbort(params);
     },
     NO_META_TEARDOWN
   );

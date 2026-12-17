@@ -16,6 +16,7 @@ import {
   syncPreferencesToCache,
 } from "@/lib/notificationPreferences";
 import { pruneSessionOrder } from "@/lib/sessionListManualOrder";
+import { pruneAttachedToPrompt } from "@/lib/pins/promptAttach";
 import { pruneStaging } from "@/lib/pins/staging";
 import { prunePinsView } from "@/lib/pins/viewState";
 import { pruneHeldPicks } from "@/lib/pins/wordsGuard";
@@ -92,6 +93,8 @@ export function pruneOrphanedSessions(validIds: Set<string>): void {
   // #6994 (PR-A2, types-F1): the held pick times kept in memory while storage
   // refused them; pruneStaging forgets only the stored ones.
   pruneHeldPicks(validIds);
+  // #7266: a gone session's answers are attached to no prompt field either.
+  pruneAttachedToPrompt(validIds);
 
   // Issue #6451: each session's Pins view (filters, sort, grouping).
   prunePinsView(validIds);

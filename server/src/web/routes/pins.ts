@@ -11,15 +11,19 @@ import {
   PinListQuerySchema,
   PinListResponseSchema,
   PinDeadlineRequestSchema,
+  PinUnsentWordsRequestSchema,
   PinMutationResponseSchema,
   PinStarRequestSchema,
   PIN_LEGACY_NOTE_MAX_CHARS,
   PIN_SUBMISSION_NOTE_MAX_CHARS,
   PIN_SUBMISSION_REQUEST_MAX_BYTES,
+  PIN_MESSAGE_UNSUPPORTED_CODE,
   PinSubmissionRequestSchema,
   PinSubmissionResponseSchema,
   PINS_CLIENT_OUTDATED_CODE,
   PINS_CLIENT_OUTDATED_TEXT,
+  PINS_CLIENT_HEADER,
+  PINS_TAB_HEADER,
   type PinSubmissionRequest,
 } from "@hapi/protocol";
 
@@ -34,6 +38,7 @@ import {
   submitPinAnswers,
   type PinSubmissionOutcome,
 } from "../../sync/pinSubmission";
+import { readPinsId } from "../../sync/pinWordsHold";
 import { isPromptPinLive, withRequestLive } from "../../sync/pinPromptMirror";
 import type { Session, SyncEngine } from "../../sync/syncEngine";
 import type { WebAppEnv } from "../middleware/auth";
@@ -49,6 +54,9 @@ import {
   pinSaveResponse,
   pinSubmissionResponse,
   pinWriteResponse,
+  pinUnsentWordsResponse,
+  PIN_WORDS_MARK_MISSING_ROUTE,
+  refuseAgentPinUnsentWords,
   proxiedPinResponse,
   readPinBody,
   PIN_SUPERSEDE_MISSING_ROUTE,
@@ -67,10 +75,10 @@ type ProxyResult = Awaited<ReturnType<SessionService["proxyPinRequest"]>>;
 
 /**
  * The Submit request's fields a peer may predate, each added as its own
- * optional extension: `dismiss` (#6539) and `writeIn` (#6803). Ruling 1A's
- * follow-up (#6889) adds one name here.
+ * optional extension: `dismiss` (#6539), `writeIn` (#6803) and `wordsNotSent`
+ * (#6994 PR-B). Ruling 1A's follow-up (#6889) adds one name here.
  */
-const PEER_OPTIONAL_FIELDS = ["dismiss", "writeIn"] as const;
+const PEER_OPTIONAL_FIELDS = ["dismiss", "writeIn", "wordsNotSent"] as const;
 type PeerOptionalField = (typeof PEER_OPTIONAL_FIELDS)[number];
 /** #6969 (D2): a peer's refusal, a field it predates or a note past its 2,048. */
 type PeerRefusal = PeerOptionalField | "longNote";
@@ -110,6 +118,24 @@ function peerRefusedFields(
 }
 
 /**
+ * A peer that predates the Submit request's `message` (the operator's own
+ * words, sent with the answers) refuses it at the request's root, before
+ * anything is sent: `Unrecognized key: "message"`. Matched on that text and on
+ * a request that carries one, nothing looser.
+ */
+function peerRefusedMessage(
+  result: { status: number; message: string },
+  request: PinSubmissionRequest
+): boolean {
+  return (
+    result.status === 400 &&
+    request.message !== undefined &&
+    result.message.includes("Unrecognized key") &&
+    result.message.includes('"message"')
+  );
+}
+
+/**
  * #6969 (review F1): a proxied list or pin read states the peer's note limit
  * capped at this hub's own (`hubNoteMax`). The parsed body is a fresh object,
  * so it is changed in place before it is sent.
@@ -123,6 +149,7 @@ function capStatedNoteMax(data: { noteMaxChars?: number }): void {
 const REFUSAL_WORDS: Record<PeerRefusal, string> = {
   dismiss: "dismissals",
   writeIn: "your own answers",
+  wordsNotSent: "notices of words you typed but did not send",
   longNote: `notes over ${PIN_LEGACY_NOTE_MAX_CHARS.toLocaleString("en-US")} characters`,
 };
 
@@ -136,21 +163,25 @@ function eitherOf(words: readonly string[]): string {
  * The 501 for a peer that refused `fields`. A refusal of dismissals alone keeps
  * #6539's body byte for byte, so an older web client still reads it; any other
  * lists what was refused, so the dialog holds back every entry that carries one.
- * #6969: a refusal holding long notes says the limit they passed.
+ * #6969: a refusal holding long notes says the limit they passed. #6994 (RM6):
+ * only dismissals alone keep #6539's body; with `wordsNotSent` beside them the
+ * body lists both, so the operator gets one round, not two.
  */
 function refusedFieldsBody(fields: readonly PeerRefusal[]): {
   error: string;
   code:
     | "pin_dismiss_unsupported"
     | "pin_writein_unsupported"
+    | "pin_words_not_sent_unsupported"
     | "pin_long_note_unsupported";
   unsupported?: PeerRefusal[];
   maxNoteChars?: number;
 } {
   const dismiss = fields.includes("dismiss");
   const writeIn = fields.includes("writeIn");
+  const wordsNotSent = fields.includes("wordsNotSent");
   const longNote = fields.includes("longNote");
-  if (dismiss && !writeIn && !longNote) {
+  if (dismiss && fields.length === 1) {
     return {
       error: "The session's node cannot receive dismissals yet",
       code: "pin_dismiss_unsupported",
@@ -164,7 +195,9 @@ function refusedFieldsBody(fields: readonly PeerRefusal[]): {
       ? "pin_dismiss_unsupported"
       : writeIn
         ? "pin_writein_unsupported"
-        : "pin_long_note_unsupported",
+        : wordsNotSent
+          ? "pin_words_not_sent_unsupported"
+          : "pin_long_note_unsupported",
     unsupported: [...fields],
     ...(longNote ? { maxNoteChars: PIN_LEGACY_NOTE_MAX_CHARS } : {}),
   };
@@ -216,7 +249,12 @@ async function refuseOutdatedCopy(
  * session per minute. Sized at PR-A2 for 200 worded pin and tab pairs (50 pins
  * in 4 tabs) at 3 offs a minute, where the shared 120 filled at about 60.
  * Since PR-A3 (step4-F2) the guard's offs are uncounted, so this counts its
- * restores, and offs from a page built before PR-A3.
+ * restores, and offs from a page built before PR-A3. PR-B (PR-A2 step4-F2, the
+ * Pins PM's Q3): the sweeps (on each reconnect, pageshow and return, in every
+ * tab) are uncapped and can pass 600; past it a restore waits up to 60 s, so
+ * a pick stays off longer and never comes on, and an off from a page built
+ * before PR-A3 can wait too, which no new code changes. No change to the
+ * guard's timing.
  */
 export const PIN_WORDS_GUARD_WRITE_LIMIT = 600;
 
@@ -296,20 +334,32 @@ export function createPinsRoutes(
     limit: 20,
     keyFn: c => `${c.get("namespace")}:${c.req.param("id")}`,
   });
-  // #6994 (PR-A2, step4-F1): the words guard's restores have their own bucket,
-  // so its sweeps never refuse the operator's star, seen, dismiss, reopen or
-  // the deadline dialog's Save in the shared one. The query only chooses the
-  // bucket: a marked write is still counted and refused at its own limit, and
-  // no other route reads it.
+  // #6994 (PR-A2, step4-F1): the words guard's restores, and the offs from a
+  // page built before PR-A3, have their own bucket, so its sweeps never refuse
+  // the operator's star, seen, dismiss, reopen or the deadline dialog's Save in
+  // the shared one. A `words-guard` write is still counted and refused at its
+  // own limit; a `words-guard-off` write is never counted, and the handler
+  // answers 400 unless its body is the off body (PR-A3, A3-7). No other route
+  // reads the query.
   const wordsGuardLimiter = createRateLimiter({
     name: "pins-words-guard",
+    limit: PIN_WORDS_GUARD_WRITE_LIMIT,
+    keyFn: c => `${c.get("namespace")}:${c.req.param("id")}`,
+  });
+  // #6994 (PR-C, step4 F1): a tab's unsent-words marks have a bucket of their
+  // own at the words guard's limit, so they never refuse the operator's star,
+  // seen, reopen or the deadline dialog's Save, nor the guard's restores.
+  const unsentWordsLimiter = createRateLimiter({
+    name: "pins-unsent-words",
     limit: PIN_WORDS_GUARD_WRITE_LIMIT,
     keyFn: c => `${c.get("namespace")}:${c.req.param("id")}`,
   });
   // #6994 (PR-A3, step4-F2): the guard's off goes through uncounted, so no
   // limit can keep a pick on beside the operator's typed words. The handler
   // answers 400 to such a write whose body is not the off body, so this can
-  // only ever turn a pick off.
+  // only ever turn a pick off. PR-B (A3-15): for a peer-owned session it is
+  // forwarded as a PUT with no timeout, so while that node is slow each such
+  // off holds one federation fetch open here, uncounted.
   const deadlineLimiter: MiddlewareHandler<WebAppEnv> = (c, next) => {
     const writer = c.req.query(PIN_DEADLINE_WRITER_PARAM);
     if (writer === PIN_DEADLINE_WORDS_GUARD_OFF_WRITER) return next();
@@ -707,6 +757,65 @@ export function createPinsRoutes(
       })
   );
 
+  // #6994 (PR-C, Task 18, R16): a tab's count-only mark that it holds words on
+  // an open pin. An older peer has no route (a 401 through the proxy), so the
+  // web gets the 501 and stops marking that session.
+  app.put(
+    "/sessions/:id/pins/:key/unsent-words",
+    cataloged(
+      defineCapability({
+        id: "session-introspection.mark-pin-unsent-words",
+        domain: "session-introspection",
+        surface: "rest",
+        description:
+          "Mark, renew or clear one tab's count of typed, unsent words on an open pin (never the words); a live mark holds other devices' Submits and the automatic pick. Refuses an agent caller.",
+        whenToUse:
+          "When the operator's app holds or stops holding typed words on an open pin.",
+        invocation: {
+          kind: "rest",
+          method: "PUT",
+          path: "/api/sessions/:id/pins/:key/unsent-words",
+        },
+        auth: "jwt",
+        riskTier: "mutating",
+        availability: { scope: "user" },
+      })
+    ),
+    gate,
+    unsentWordsLimiter,
+    c =>
+      withPinErrors(c, errorLogger, "pins-unsent-words", async () => {
+        const agent = refuseAgentPinUnsentWords(c);
+        if (agent) return agent;
+        const read = await readPinBody(c);
+        if (!read.ok) return read.response;
+        const body = PinUnsentWordsRequestSchema.safeParse(read.body);
+        if (!body.success) {
+          return c.json({ error: describePinIssues(body.error) }, 400);
+        }
+        const target = resolveTarget(c);
+        if (target.kind === "response") return target.response;
+        const key = c.req.param("key");
+        if (target.kind === "local") {
+          return pinUnsentWordsResponse(
+            c,
+            target.pins.markUnsentWords(target.session, key, {
+              ...body.data,
+              now: Date.now(),
+            })
+          );
+        }
+        return proxyWrite(
+          c,
+          target.service,
+          pinPath(key, "/unsent-words"),
+          "PUT",
+          body.data,
+          PIN_WORDS_MARK_MISSING_ROUTE
+        );
+      })
+  );
+
   app.post(
     "/sessions/:id/pins/:key/dismiss",
     cataloged(
@@ -887,6 +996,14 @@ export function createPinsRoutes(
         // before the session's node sees the request, because a peer's strict
         // schema (an older one's included) refuses it.
         const { pinsClient, ...request } = body.data;
+        // #6994 (PR-C, R16): the sending tab, a header; both ids reach the
+        // owning node as its Submit context, never the body.
+        const pinsTab = readPinsId(c.req.header(PINS_TAB_HEADER));
+        const ids = { pinsClient, pinsTab };
+        const idHeaders: Record<string, string> = {
+          ...(pinsClient ? { [PINS_CLIENT_HEADER]: pinsClient } : {}),
+          ...(pinsTab ? { [PINS_TAB_HEADER]: pinsTab } : {}),
+        };
         const sessionId = c.req.param("id");
         // #6715 (R3): the forwarded origin carries the hub's verdict and its
         // node id; the owning node keeps them as `via`.
@@ -899,7 +1016,8 @@ export function createPinsRoutes(
             "/pin-answers",
             "POST",
             c.get("namespace"),
-            { ...r, origin: { ...origin, ...forwarderNodeOf() } }
+            { ...r, origin: { ...origin, ...forwarderNodeOf() } },
+            idHeaders
           );
         if (pinsClient === undefined) {
           const outdated = await refuseOutdatedCopy(
@@ -923,6 +1041,7 @@ export function createPinsRoutes(
             await submitPinAnswers(target.engine, target.record, request, {
               origin,
               timeZone: await getTimeZone(request.timeZone),
+              ...ids,
             })
           );
         }
@@ -946,6 +1065,19 @@ export function createPinsRoutes(
           result.type === "error" ? peerRefusedFields(result, body.data) : [];
         if (refused.length > 0) {
           return c.json(refusedFieldsBody(refused), 501);
+        }
+        // The peer predates a message with the answers: nothing was sent. The
+        // dialog then sends the answers alone and leaves the operator's words
+        // in the prompt field.
+        if (result.type === "error" && peerRefusedMessage(result, body.data)) {
+          return c.json(
+            {
+              error:
+                "The session's node cannot receive a message with pin answers yet",
+              code: PIN_MESSAGE_UNSUPPORTED_CODE,
+            },
+            501
+          );
         }
         return proxiedPinResponse(
           c,

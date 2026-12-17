@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import type { AccountMonogram } from "@hapi/protocol";
 import type { ApiClient } from "@/api/client";
 import { queryKeys } from "@/lib/query-keys";
+import type { RedactedAccount } from "@/types/api";
 import { accountShortName } from "@/components/session/accountLabel";
 
 /**
@@ -27,6 +28,13 @@ export type AccountLabelSource = {
    * same GET /api/accounts read as the label, so every chip surface resolves it
    * through this one query. */
   monogram?: AccountMonogram;
+  /** #7282: the record's provider (absent ⇒ anthropic), so a non-Claude session
+   * names its bound record only when the provider matches its binding. */
+  provider?: RedactedAccount["provider"];
+  /** #7282: an OpenAI record's login kind ("chatgpt" | "api-key"). */
+  authMode?: RedactedAccount["authMode"];
+  /** #7282: the record's email when it has one (never ""). */
+  emailAddress?: string;
 };
 
 /** The ONE labels query both maps below read (same key → one request). */
@@ -49,11 +57,17 @@ function toLabelSource(account: {
   nickname?: string;
   displayName?: string;
   monogram?: AccountMonogram;
+  provider?: RedactedAccount["provider"];
+  authMode?: RedactedAccount["authMode"];
+  emailAddress?: string;
 }): AccountLabelSource {
   return {
     nickname: account.nickname,
     displayName: account.displayName,
     monogram: account.monogram,
+    provider: account.provider,
+    authMode: account.authMode,
+    emailAddress: account.emailAddress?.trim() || undefined,
   };
 }
 

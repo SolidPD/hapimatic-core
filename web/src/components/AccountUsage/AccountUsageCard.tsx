@@ -41,13 +41,18 @@ import { buildUsageColumns } from "./views/usageMeters";
 import { UsageViewContext } from "./views/UsageViewContext";
 import { AccountCardRow1, rowMonogram } from "./AccountCardRow1";
 import { accountShortName } from "@/components/session/accountLabel";
-import { AccountNodeRow, type AccountNodeItem } from "./AccountNodeRow";
+import {
+  AccountNodeRow,
+  itemsLabelOf,
+  type AccountNodeItem,
+} from "./AccountNodeRow";
 import type { AlertNodeEntry } from "./AccountAlertIcon";
 import { CardRemoveButton } from "./CardRemoveButton";
 import {
-  holdCausePlain,
+  holdPlain,
   holdWords,
   overduePhrase,
+  stalledFault,
   stalledSentence,
   type HoldFacts,
   type OverdueFacts,
@@ -285,10 +290,12 @@ type AccountUsageCardProps = {
  * tone with no alert. With no per-node entries (a non-federated fallback) it
  * keeps the transient text. It reads the minute clock itself, so the card
  * never does (#6801 Key Decision 15). #6162 PR 2: past grace on every node,
- * the worst node's state speaks: a copy nothing holds reads "Not refreshing
- * since 04:40Z (18 h); sign in again if it stays" in warn tone; else a held
- * copy reads its cause ("Held: in use on ms2", the plain cause in its title);
- * else the neutral "Not refreshed" above.
+ * the worst node's state speaks: a stalled copy (nothing holds it, or a fault
+ * has held it for an hour, #7206) reads "Not refreshing since 04:40Z (18 h);
+ * sign in again if it stays" in warn tone, with the fault after the action,
+ * and its clock and fault both from the newest stalled copy; else a held copy
+ * reads its cause ("Held: in use on ms2", the plain cause in its title); else
+ * the neutral "Not refreshed" above.
  */
 export function RefreshingStatus(props: {
   nodeItems: AccountNodeItem[] | undefined;
@@ -299,6 +306,8 @@ export function RefreshingStatus(props: {
   let worst: keyof typeof rank = "overdue";
   let newest: OverdueFacts | null = null;
   let hold: HoldFacts | null = null;
+  // #7206: the stalled line's clock and fault come from the same copy.
+  let stalled: { overdue: OverdueFacts; hold?: HoldFacts } | null = null;
   let anyTransient = false;
   for (const item of items) {
     const state = classifyRefreshingState(
@@ -316,7 +325,23 @@ export function RefreshingStatus(props: {
     }
     if (rank[state.state] > rank[worst]) worst = state.state;
     if (state.state === "deferred" && !hold) {
-      hold = { cause: state.cause, holders: state.holders };
+      const unreached = item.refreshHold?.refreshHoldUnreached;
+      hold = {
+        cause: state.cause,
+        holders: state.holders,
+        ...(unreached !== undefined ? { unreached } : {}),
+      };
+    }
+    if (
+      state.state === "stalled" &&
+      (!stalled || state.expiredAt > stalled.overdue.expiredAt)
+    ) {
+      stalled = {
+        overdue: { expiredAt: state.expiredAt, overdueMs: state.overdueMs },
+        ...(state.cause !== undefined
+          ? { hold: { cause: state.cause, holders: state.holders ?? [] } }
+          : {}),
+      };
     }
     if (!newest || state.expiredAt > newest.expiredAt) {
       newest = { expiredAt: state.expiredAt, overdueMs: state.overdueMs };
@@ -326,8 +351,13 @@ export function RefreshingStatus(props: {
     return <span>{STATUS_MESSAGE.refreshing}</span>;
   }
   const phrase = overduePhrase(newest);
-  if (worst === "stalled") {
-    const sentence = stalledSentence(newest);
+  const labelOf = itemsLabelOf(items);
+  if (worst === "stalled" && stalled) {
+    const sentence = stalledSentence(
+      stalled.overdue,
+      undefined,
+      stalledFault(stalled.hold, labelOf)
+    );
     return (
       <span
         data-testid="account-not-refreshing"
@@ -339,12 +369,11 @@ export function RefreshingStatus(props: {
     );
   }
   if (worst === "deferred" && hold) {
-    const labelOf = (id: string) => items.find(i => i.nodeId === id)?.nodeLabel;
     const words = holdWords(hold, labelOf);
     return (
       <span
         data-testid="account-held"
-        title={`Held ${phrase}: ${words} (${holdCausePlain(hold.cause)})`}
+        title={`Held ${phrase}: ${words} (${holdPlain(hold, labelOf)})`}
         className="min-w-0 truncate"
       >
         Held: {words}

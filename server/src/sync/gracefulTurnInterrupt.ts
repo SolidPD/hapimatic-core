@@ -1,7 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import type { InterruptOrigin } from "@hapi/protocol";
 import type { TurnLifecycle } from "./turnLifecycle";
 import type { RpcGateway } from "./rpcGateway";
 import type { ErrorLogger } from "../logging/errorLogger";
+
+/**
+ * #4193: the interrupt origins that are followed by a hard-kill restart, the
+ * only ones this helper sends (the user's Stop and the session-fatal
+ * auto-abort interrupt a turn without a restart).
+ */
+export type PreRestartInterruptOrigin = Extract<
+  InterruptOrigin,
+  "account-switch" | "token-refresh" | "relaunch"
+>;
 
 /** Dependencies for {@link gracefulTurnInterruptBeforeKill}. */
 export interface GracefulTurnInterruptDeps {
@@ -33,12 +44,15 @@ export interface GracefulTurnInterruptDeps {
  * orphanTrackedTurnsForSession AFTER archiveSession. Fallback Preservation Rule:
  * any failure here is swallowed and the caller proceeds to the hard kill.
  *
- * @param logLabel caller tag for the warn message ("restart" | "relaunch").
+ * @param origin #4193: who is interrupting the turn, sent on the abort RPC so
+ *   the thread does not read "Aborted by user", and the tag of the warn message.
+ *   It replaced the "restart" | "relaunch" log label, which could not tell an
+ *   account switch from a token-refresh restart.
  */
 export async function gracefulTurnInterruptBeforeKill(
   sessionId: string,
   deps: GracefulTurnInterruptDeps,
-  logLabel: "restart" | "relaunch"
+  origin: PreRestartInterruptOrigin
 ): Promise<void> {
   const HARD_DEADLINE_MS = 1500;
   try {
@@ -47,12 +61,12 @@ export async function gracefulTurnInterruptBeforeKill(
     // Race the abort RPC against a short deadline. abortSession → the launcher's
     // "abort" handler interrupts the turn AND calls turnReporter.finalize.
     await Promise.race([
-      deps.rpcGateway.abortSession(sessionId).catch(() => undefined),
+      deps.rpcGateway.abortSession(sessionId, origin).catch(() => undefined),
       new Promise<void>(resolve => setTimeout(resolve, HARD_DEADLINE_MS)),
     ]);
   } catch (error) {
     deps.errorLogger?.warn(
-      `${logLabel} ${sessionId}: graceful pre-kill turn interrupt failed (proceeding to hard kill): ${
+      `${origin} ${sessionId}: graceful pre-kill turn interrupt failed (proceeding to hard kill): ${
         error instanceof Error ? error.message : String(error)
       }`,
       { category: "sync", sessionId }

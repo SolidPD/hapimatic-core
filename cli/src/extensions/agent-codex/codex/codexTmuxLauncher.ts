@@ -55,6 +55,14 @@ export interface CodexTmuxCommandOptions {
    */
   model?: string;
   /**
+   * Issue #7281: the native (ChatGPT-sign-in) model chosen at spawn, threaded as
+   * `--hapi-native-model` on every branch (account, host auth, token); the child
+   * puts it in the thread parameters, never in an account folder's config.toml.
+   */
+  nativeModel?: string;
+  /** Issue #7281: the reasoning effort chosen at spawn → `--hapi-reasoning-effort`. */
+  nativeReasoningEffort?: string;
+  /**
    * Codex session id to resume (populated on a recovery respawn; absent on a
    * fresh spawn). Emitted as CODEX_TMUX_RESUME_FLAG.
    */
@@ -93,6 +101,17 @@ export function buildCodexCommand(options: CodexTmuxCommandOptions): string[] {
   // OPENCODE_CONFIG_CONTENT, so opencode never reaches this builder).
   if (options.model) {
     args.push("--hapi-model", shellSingleQuote(options.model));
+  }
+
+  // Issue #7281: the native selection, independent of the session's auth branch.
+  if (options.nativeModel) {
+    args.push("--hapi-native-model", shellSingleQuote(options.nativeModel));
+  }
+  if (options.nativeReasoningEffort) {
+    args.push(
+      "--hapi-reasoning-effort",
+      shellSingleQuote(options.nativeReasoningEffort)
+    );
   }
 
   // Remote-mode resume: thread the codex session id as a HAPI-parsed flag
@@ -161,9 +180,11 @@ export async function setupCodexHomeForTmux(opts: {
   | null
 > {
   if (!opts.token && !opts.openRouterModel) {
-    // A host-auth (token-less) codex keeps its own durable ~/.codex — no
-    // CODEX_HOME override (a model selection there is a documented follow-up:
-    // seeding host auth into a DURABLE tmux CODEX_HOME risks a stale token).
+    // A host-auth (token-less) codex keeps its own durable ~/.codex: no
+    // CODEX_HOME override (seeding host auth into a DURABLE tmux CODEX_HOME
+    // risks a stale token). Issue #7281: its model selection rides
+    // buildCodexCommand's `--hapi-native-model` / `--hapi-reasoning-effort`
+    // into the thread parameters instead, so nothing is written there.
     return null;
   }
 

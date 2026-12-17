@@ -45,6 +45,9 @@ import type { Store } from "../store";
 import type { ErrorLogger } from "../logging/errorLogger";
 import type { LoopCronLifecycleCoupler } from "./loopCronLifecycle";
 import { reapSessionPinFiles } from "./pinFiles";
+// #7083 R5: the worktree guard uses containment (a session in a subfolder of the
+// worktree also protects it), as remove_worktree already does.
+import { sessionsUsingFolder } from "./workingFolder";
 
 /** #6453: the sessions whose pin files a delete reaps; one with no folder has none. */
 function pinReapsFor(
@@ -293,7 +296,8 @@ export class SessionDeletion {
       // Tmux cleanup + DB cleanup still proceed below — only the on-disk
       // worktree-cleanup RPC is skipped.
       const siblings = worktree.worktreePath
-        ? this.sessionCache.findOtherSessionsByCwd(
+        ? sessionsUsingFolder(
+            this.sessionCache.getSessions(),
             worktree.worktreePath,
             sessionId
           )
@@ -393,9 +397,11 @@ export class SessionDeletion {
         // delete of two CWD-sharing sessions should still clean up the
         // shared worktree (no orphan left behind).
         if (worktree.worktreePath) {
-          const externalSiblings = this.sessionCache
-            .findOtherSessionsByCwd(worktree.worktreePath, id)
-            .filter(s => !sessionIds.includes(s.id));
+          const externalSiblings = sessionsUsingFolder(
+            this.sessionCache.getSessions(),
+            worktree.worktreePath,
+            id
+          ).filter(s => !sessionIds.includes(s.id));
           if (externalSiblings.length > 0) {
             this.errorLogger?.warn(
               `Bulk-delete: skipping worktree cleanup for ${id} — ${externalSiblings.length} external sibling(s) still own ${worktree.worktreePath}`,
@@ -543,9 +549,11 @@ export class SessionDeletion {
       ? worktreeCleanups.filter(({ worktreeInfo }) => {
           const { worktreePath, sessionId } = worktreeInfo;
           if (!worktreePath || !sessionId) return true;
-          const siblings = this.sessionCache
-            .findOtherSessionsByCwd(worktreePath, sessionId)
-            .filter(s => !recheckBatch.includes(s.id));
+          const siblings = sessionsUsingFolder(
+            this.sessionCache.getSessions(),
+            worktreePath,
+            sessionId
+          ).filter(s => !recheckBatch.includes(s.id));
           if (siblings.length === 0) return true;
           this.errorLogger?.warn(
             `Bulk-delete: skipping worktree cleanup for ${sessionId} — ${siblings.length} session(s) took ${worktreePath} while the delete was finishing`,

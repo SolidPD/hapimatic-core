@@ -305,6 +305,20 @@ export const cliCatalogEntries = [
     riskTier: "readonly",
     availability: { scope: "operator" },
   }),
+  // Issue #7083 (R7): the per-node read of sessions whose working folder is gone.
+  defineCapability({
+    id: "session-introspection.api-sessions-folder-gone",
+    domain: "session-introspection",
+    surface: "cli",
+    description:
+      "List the sessions whose working folder no longer exists, as each owning node last read it.",
+    whenToUse:
+      "To find sessions whose folder is gone via `hapi api sessions folder-gone` (add `--all-nodes` for every peer).",
+    invocation: { kind: "cli", command: "api sessions folder-gone" },
+    auth: "cli-token",
+    riskTier: "readonly",
+    availability: { scope: "operator" },
+  }),
   defineCapability({
     id: "session-lifecycle.api-sessions-spawn",
     domain: "session-lifecycle",

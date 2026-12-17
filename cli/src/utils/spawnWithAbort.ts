@@ -6,6 +6,10 @@ import {
 } from "node:child_process";
 import { logger } from "@/ui/logger";
 import { killProcessByChildProcess } from "@/utils/process";
+import {
+  WorkingFolderMissingError,
+  workingFolderSpawnError,
+} from "@/utils/workingFolder";
 
 const DEFAULT_ABORT_EXIT_CODES = [130, 137, 143];
 const DEFAULT_ABORT_SIGNALS: NodeJS.Signals[] = ["SIGTERM"];
@@ -101,6 +105,17 @@ export async function spawnWithAbort(
       }
       if (options.signal.aborted) {
         resolve();
+        return;
+      }
+      // Issue #7083 (R4): an ENOENT whose cwd now reads missing is the working
+      // folder, not the program: name the folder instead of "Is ... installed".
+      const folderGone = workingFolderSpawnError(error, options.cwd);
+      if (folderGone) {
+        reject(
+          options.includeCause
+            ? folderGone
+            : new WorkingFolderMissingError(folderGone.path)
+        );
         return;
       }
       const message = error instanceof Error ? error.message : String(error);

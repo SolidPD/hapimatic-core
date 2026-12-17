@@ -13,6 +13,7 @@ import type { Context } from "hono";
 import {
   FederationApiKeySpawnBodySchema,
   FederationSpawnBodySchema,
+  nativeSelectionProblem,
   type FederationApiKeySpawnBody,
 } from "@hapi/protocol";
 import { isQualifiedApiKeyRef } from "@hapi/protocol/apiKeyRef";
@@ -20,6 +21,7 @@ import type { WebAppEnv } from "../../middleware/auth";
 import { isSafeMachinePath } from "../../../utils/pathSecurity";
 import { expandTilde } from "../../../utils/expandTilde";
 import { validateApiKeySpawn } from "../machines";
+import { NATIVE_SELECTION_INVALID_CODE } from "../cliOperatorFacing";
 import { refuseRetiredBillableAnswer } from "../agentEscalation";
 import { resolveSpawnMcpSet } from "../../../services/mcpSetResolver";
 import {
@@ -195,6 +197,31 @@ export async function spawnForPeer(
   if (!parsed.success) {
     const message = parsed.error.issues[0]?.message ?? "Invalid body";
     return c.json({ type: "error", message }, 400);
+  }
+
+  // Issue #7281 (ruling D2): the shared guard the local spawn route and the
+  // hub's federation route also call. This node is authoritative for its own
+  // spawns, so a hub older than #7281 meets the same refusals here; the
+  // model-mode rule reaches the peer path with it (#4227 Task 4's guard).
+  const modelProblem = nativeSelectionProblem({
+    agent: parsed.data.agent,
+    model: parsed.data.model,
+    modelRouting: parsed.data.modelRouting,
+    nativeModelSelection: parsed.data.nativeModelSelection,
+    modelMode: parsed.data.modelMode,
+  });
+  if (modelProblem) {
+    // `code` lets an older hub's relay (`parseSpawnRefusal`) pass the refusal
+    // on with its message instead of a bare 502.
+    return c.json(
+      {
+        type: "error",
+        message: modelProblem.error,
+        code: NATIVE_SELECTION_INVALID_CODE,
+        field: modelProblem.field,
+      },
+      400
+    );
   }
 
   // #6778 (4.2 rows 8 and 9): the carried settings, re-checked before the

@@ -33,6 +33,7 @@ import type {
 import { neutralizePinText, type PinByIdOutcome } from "../../sync/pinById";
 import { capPinText, cleanPinText } from "../../sync/pinText";
 import type { PinSubmissionOutcome } from "../../sync/pinSubmission";
+import { markedUntil, PIN_WORDS_MARKED_TEXT } from "../../sync/pinWordsHold";
 import { isTypedInWebApp, type MessageOrigin } from "../../sync/sentFrom";
 import type {
   ArchiveOutcome,
@@ -741,6 +742,38 @@ export const PIN_SUPERSEDE_MISSING_ROUTE = {
  * and without this an agent could move its own pick to a minute from now. A floor
  * rather than a boundary, like `refuseAgentPinAnswers`.
  */
+/**
+ * #6994 (PR-C, R16): a session's agent never sets an unsent-words mark, which
+ * holds the operator's Submit from other devices and the automatic pick.
+ */
+export function refuseAgentPinUnsentWords(c: Context): Response | null {
+  if (!c.req.header(CALLER_SESSION_HEADER)) return null;
+  return c.json(
+    {
+      error: "A session cannot mark unsent words; only the operator's app can",
+      code: "agent_pin_unsent_words_refused",
+    },
+    403
+  );
+}
+
+/** #6994 (PR-C, R16): the 501 for a node without the unsent-words route. */
+export const PIN_WORDS_MARK_MISSING_ROUTE = {
+  error: "The session's node cannot keep unsent-word marks yet",
+  code: "pin_words_mark_unsupported",
+};
+
+/** #6994 (PR-C, R16): a mark's answer: the pin, or 404, or 409 on a closed pin. */
+export function pinUnsentWordsResponse(
+  c: Context,
+  result: PinWriteResult | "not_open" | null
+): Response {
+  if (result === "not_open") {
+    return c.json({ error: "This pin is not open", code: "pin_not_open" }, 409);
+  }
+  return pinWriteResponse(c, result);
+}
+
 export function refuseAgentPinDeadline(c: Context): Response | null {
   if (!c.req.header(CALLER_SESSION_HEADER)) return null;
   return c.json(
@@ -1353,6 +1386,10 @@ export function rulePin(input: {
       "pin_revision_stale",
       `Pin "${key}" is at revision ${pin.revision}, not ${request.revision}: read it again before ruling`
     );
+  }
+  // #6994 (PR-C, SR10): the operator may hold typed words on it.
+  if (markedUntil(engine.pins, session.id, key, input.now ?? Date.now())) {
+    return refuseAction(409, "pin_words_marked", PIN_WORDS_MARKED_TEXT);
   }
   const inFlight = answerInFlight(engine.pins, session.id, key);
   if (inFlight) return inFlight;

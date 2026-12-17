@@ -60,11 +60,17 @@ export const codexManifest: HarnessManifest = {
   sandboxing: "native",
   // verified: codex reaches the OpenRouter gateway model catalog today
   // (web ModelSelector.tsx — the picker shows for codex on a gateway:openrouter
-  // target; an empty selection falls back to ChatGPT auth). Model is chosen at
-  // spawn (`--hapi-model` / config.toml bake), so a change is a relaunch. #3348
-  // adds the codex-native (ChatGPT-token) catalog alongside OpenRouter — DUAL
-  // source: the OpenRouter picker binds when the node has gateway auth, else the
+  // target; an empty selection falls back to ChatGPT auth). #3348 adds the
+  // codex-native (ChatGPT-token) catalog alongside OpenRouter, a DUAL source:
+  // the OpenRouter picker binds when the node has gateway auth, else the
   // ChatGPT-token native picker binds (mutual exclusion lives in deriveFormState).
+  // "live" (#3962): the app-server's `turn/start` carries `model` and `effort`
+  // "for this turn and subsequent turns" (codex-rs app-server-protocol
+  // v2/turn.rs:256-258, :273-275 at rust-v0.167.0), so a living session changes
+  // both in place from the next turn; the MCP transport restarts the thread with
+  // `experimental_resume`. The PROVIDER is fixed per thread, so "live" covers the
+  // native catalog (#3962 PR-1); an OpenRouter-to-OpenRouter change is #3962
+  // PR-3, and a change between the two catalogs is refused.
   // reasoningEffort verified against the installed binary (codex-cli 0.147.0
   // ~/.codex/models_cache.json 2026-09-21) — see codexModelCatalog.ts.
   modelSelection: {
@@ -72,7 +78,7 @@ export const codexManifest: HarnessManifest = {
       { source: "openrouter-gateway", catalogId: "openrouter" },
       { source: "native-catalog", catalogId: "codex-native" },
     ],
-    switchSemantics: "relaunch",
+    switchSemantics: "live",
     reasoningEffort: { values: [...CODEX_REASONING_EFFORTS] },
   },
   // verified: CODEX_PERMISSION_MODES (modes.ts). Every native id is "both" —
@@ -87,18 +93,21 @@ export const codexManifest: HarnessManifest = {
       { id: "yolo", applicability: "both" },
     ],
   },
-  // verified (#3352 Task 1, codex-cli 0.147.0): the `token_count` event nests
-  // usage under `info` — `last_token_usage` (per-turn input/output + a cache-READ
-  // count `cached_input_tokens`) and `total_token_usage.total_tokens` /
-  // `model_context_window` (context occupancy). A cache-read count is ingested,
+  // verified (#3352 Task 1, codex-cli 0.147.0; context source corrected by
+  // #7280, read in codex-rs at 0.144.6, 0.147.0 and 0.167.0): the `token_count`
+  // event nests usage under `info`: `last_token_usage` is the newest request
+  // (in/out + a cache-READ count `cached_input_tokens`); its `total_tokens` is
+  // the context in use, as codex's own TUI reads it, against
+  // `model_context_window`. `total_token_usage` is the running sum over every
+  // request in the thread, never the context. A cache-read count is ingested,
   // but NO cache-WRITE split exists, so `cacheSplit` is false (R4). Codex is
-  // volatile (#2196/#3060/#3216) — re-verify on upgrade.
+  // volatile (#2196/#3060/#3216): re-verify on upgrade.
   usageReporting: {
     mode: "native",
     granularity: "per-turn",
     cacheSplit: false,
     contextWindow: true,
-    note: "codex-cli 0.147.0: token_count.info.last_token_usage (in/out + cached_input read); context via total_token_usage.total_tokens + model_context_window; no cache-write split.",
+    note: "codex-cli 0.147.0: token_count.info.last_token_usage (in/out + cached_input read); context via last_token_usage.total_tokens + model_context_window (total_token_usage is the thread's running sum); no cache-write split.",
   },
   // verified (Ruling D5): codex binds either a subscription ChatGPT account
   // (empty OpenRouter selection) or the OpenRouter gateway key

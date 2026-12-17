@@ -164,7 +164,13 @@ export function sentToastText(
     const [one, many] = PART_WORDS[part];
     return [`${n} ${n === 1 ? one : many}`];
   });
-  return parts.length > 0 ? `Sent ${oxford(parts)}` : "Sent 0 answers";
+  const sent = parts.length > 0 ? `Sent ${oxford(parts)}` : "Sent 0 answers";
+  if (!request.message) return sent;
+  // The operator's words went in the same message, or the Submit sent no
+  // message at all (`messageDelivered`), and then they are still theirs.
+  return result.messageDelivered === true
+    ? `${sent} with your message`
+    : `${sent}. Your message was not sent and is still in the prompt field`;
 }
 
 /**
@@ -197,6 +203,8 @@ export function fallbackText(
           }
         : {}),
       ...(entry.writeIn !== undefined ? { writeIn: entry.writeIn } : {}),
+      // #6994 (Task 11): the same notice and summary suffix as the server's.
+      ...(entry.wordsNotSent ? { wordsNotSent: entry.wordsNotSent } : {}),
       ...(entry.note ? { note: entry.note } : {}),
       ...(entry.questions ? { questions: entry.questions } : {}),
       ...(entry.steps ? { steps: entry.steps } : {}),
@@ -209,7 +217,12 @@ export function fallbackText(
 export const DISMISSALS_STAY =
   "The dismissals stay staged here. Undo on a pin releases it.";
 
-type RefusedFields = readonly ("dismiss" | "writeIn" | "longNote")[];
+type RefusedFields = readonly (
+  | "dismiss"
+  | "writeIn"
+  | "wordsNotSent"
+  | "longNote"
+)[];
 
 /** "a", "a or b", "a, b, or c" (Oxford comma). */
 function eitherOf(words: readonly string[]): string {
@@ -230,6 +243,9 @@ function stayingOf(fields: RefusedFields): string {
       ({
         dismiss: "the dismissals",
         writeIn: "your own answers",
+        // #6994 (RM7): the button reads "Send without the pins with words you
+        // did not send".
+        wordsNotSent: "the pins with words you did not send",
         longNote: "the long notes",
       })[field]
   );
@@ -256,6 +272,7 @@ export function refusedFieldsTitle(
       ({
         dismiss: "dismissals",
         writeIn: "your own answers",
+        wordsNotSent: "notices of words you typed but did not send",
         longNote: `notes over ${limit} characters`,
       })[field]
   );
@@ -275,11 +292,13 @@ export function refusedFieldsText(
   if (hasOthers) {
     return `Send your other answers now? ${sentenceCase(staying)} stay staged here.`;
   }
-  const releases = fields.includes("dismiss")
-    ? fields.length > 1
-      ? "Undo or Clear"
-      : "Undo"
-    : "Clear";
+  // #6994 (PR-B, Task 7, RM7): a pin refused for its notice goes once its
+  // words are added as its note or cleared.
+  const releases = eitherOf([
+    ...(fields.includes("dismiss") ? ["Undo"] : []),
+    ...(fields.includes("wordsNotSent") ? ["Add as note"] : []),
+    ...(fields.some(field => field !== "dismiss") ? ["Clear"] : []),
+  ]);
   return `${sentenceCase(staying)} stay staged here. ${releases} on a pin releases it.`;
 }
 

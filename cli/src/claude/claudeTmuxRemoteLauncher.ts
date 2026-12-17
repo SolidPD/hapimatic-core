@@ -23,6 +23,8 @@
  */
 
 import { logger } from "@/ui/logger";
+import { normalizeCompactBoundary } from "./utils/harnessSignals";
+import { harnessReporterFor } from "./utils/harnessReporterFor";
 import { Session } from "./session";
 import { Future } from "@/utils/future";
 import { createSessionScanner } from "./utils/sessionScanner";
@@ -82,6 +84,12 @@ import {
   unregisterActivePty,
 } from "./utils/activePtyRegistry";
 import { NO_META_TEARDOWN } from "@/api/rpc/types";
+import type { InterruptOrigin } from "@hapi/protocol";
+import { formatAbortNotice, readAbortOrigin } from "./utils/abortNotice";
+import {
+  WorkingFolderMissingError,
+  workingFolderMessage,
+} from "@/utils/workingFolder";
 
 const TMUX_INITIAL_COLS = 100;
 const TMUX_INITIAL_ROWS = 30;
@@ -334,11 +342,22 @@ export interface InterruptableHandle {
  * cleanly when a mode-switch re-invokes the launcher (R3). A dropped attempt
  * (no live handle) does not stamp the debounce. Never throws into the RPC
  * layer (R6).
+ *
+ * #4193: the returned handler takes the RPC's params and reads the hub's
+ * interrupt origin from them (absent or unknown is `user`). Claude Code's own
+ * "[Request interrupted by user]" line cannot be rewritten, so for a hub
+ * origin the launcher posts its own notice first, through `onServerInitiated`.
  */
 export function createInterruptHandler(opts: {
   getHandle: () => InterruptableHandle | null;
   debounceMs: number;
   log: (message: string) => void;
+  /**
+   * #4193: fired once per ACCEPTED interrupt (after the no-handle and debounce
+   * drops) whose origin is not `user`, BEFORE the Escape, so a dropped repeat
+   * never posts a notice for a turn that was not interrupted.
+   */
+  onServerInitiated?: (origin: InterruptOrigin) => void;
   /**
    * Fired once per ACCEPTED interrupt (not on dropped or debounced attempts).
    * The launchers pass `() => session.onThinkingChange(false)` here: an
@@ -348,13 +367,14 @@ export function createInterruptHandler(opts: {
    * the web client queues all follow-up messages behind a stuck
    * thinking=true (live-verified during #1654 Task 5.2).
    */
-  onInterrupted?: () => void;
+  onInterrupted?: (origin: InterruptOrigin) => void;
   /** Injectable clock for unit tests; defaults to Date.now. */
   now?: () => number;
-}): () => Promise<void> {
+}): (params?: unknown) => Promise<void> {
   const now = opts.now ?? Date.now;
   let lastInterruptAt: number | null = null;
-  return async () => {
+  return async (params?: unknown) => {
+    const origin = readAbortOrigin(params);
     const handle = opts.getHandle();
     if (!handle) {
       opts.log("abort->interrupt: no live handle; dropping");
@@ -367,8 +387,9 @@ export function createInterruptHandler(opts: {
     }
     lastInterruptAt = t;
     try {
+      if (origin !== "user") opts.onServerInitiated?.(origin);
       handle.interruptTurn();
-      opts.onInterrupted?.();
+      opts.onInterrupted?.(origin);
     } catch (err) {
       // R6: never propagate into the RPC layer.
       opts.log(`abort->interrupt: interruptTurn threw: ${String(err)}`);
@@ -499,6 +520,12 @@ export async function claudeTmuxRemoteLauncher(
     webEchoSuppressor,
   });
 
+  // Issue #6550: compactions from the scanner's raw-line tap, posted to this
+  // node's server (the storm is counted there). A --fork-session copy or a
+  // re-read from byte 0 replays old lines; the reporter's age filter and uuid
+  // dedupe drop them.
+  const harnessReporter = harnessReporterFor("tmux", () => session);
+
   const scanner = await createSessionScanner({
     sessionId: session.sessionId,
     // Issue #6088 (SINK-1): a fresh `--resume` process seeds the scanner from
@@ -534,7 +561,12 @@ export async function claudeTmuxRemoteLauncher(
       turnEndDetector.processMessage(message, session.sessionId);
     },
     // Issue #4383: feed the background-Agent tracker every raw transcript line.
-    onRawLine: raw => session.backgroundAgentTracker.onTranscriptLine(raw),
+    onRawLine: raw => {
+      session.backgroundAgentTracker.onTranscriptLine(raw);
+      harnessReporter.reportCompaction(
+        normalizeCompactBoundary(raw, Date.now())
+      );
+    },
   });
 
   // Issue #4383: hand the tracker this session's reconcile context (the same
@@ -623,9 +655,17 @@ export async function claudeTmuxRemoteLauncher(
         getHandle: () => tmuxHandle,
         debounceMs: ABORT_INTERRUPT_DEBOUNCE_MS,
         log: message => logger.debug(`[tmux-remote]: ${message}`),
+        // #4193: a hub interrupt (an account switch, a token refresh, a
+        // relaunch, the session-fatal auto-abort) says so before the Escape;
+        // Claude Code's own "[Request interrupted by user]" line still follows.
+        onServerInitiated: origin =>
+          session.client.sendSessionEvent({
+            type: "message",
+            message: formatAbortNotice(origin),
+          }),
         // Interrupted turns get no Stop hook — release the thinking dot so
         // the web client doesn't queue follow-ups behind thinking=true.
-        onInterrupted: () => {
+        onInterrupted: origin => {
           session.onThinkingChange(false);
           // Issue #1664 (Sub B): web-stop fires Escape → no Stop hook
           // (#1611 R4 / #1654). Finalize the open turn as interrupted here.
@@ -633,7 +673,10 @@ export async function claudeTmuxRemoteLauncher(
           // doAbort (teardown) and is deliberately NOT finalized — a turn left
           // open by teardown/kill is the orphan case (server sweep, KD-4). The
           // reporter's idempotency guard makes a racing Stop-vs-interrupt safe.
-          session.turnReporter?.finalize("interrupted");
+          // #4193: the finalize carries who interrupted the turn.
+          session.turnReporter?.finalize("interrupted", {
+            interruptOrigin: origin,
+          });
         },
       }),
       NO_META_TEARDOWN
@@ -1063,7 +1106,11 @@ export async function claudeTmuxRemoteLauncher(
     try {
       session.client.sendSessionEvent({
         type: "message",
-        message: `Tmux launcher failed: ${message}`,
+        // Issue #7083 (R4): a missing working folder gets the plain folder line.
+        message:
+          error instanceof WorkingFolderMissingError
+            ? workingFolderMessage(error.path)
+            : `Tmux launcher failed: ${message}`,
       });
     } catch {
       // ignore

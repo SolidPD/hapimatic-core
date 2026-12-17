@@ -93,7 +93,22 @@ export interface IsolatedCredentialsSyncOptions {
   perInstanceConfigsDir?: string;
   /** `HAPI_HOME`-rooted data dir; used to derive `perInstanceConfigsDir`. */
   dataDir?: string;
+  /**
+   * Issue #7251 (R1, R2, R8): the layout this instance's sessions read, as the
+   * server resolved it (`resolveAccountConfigsLayout`): true or absent for the
+   * machine-wide folder, false for the per-instance folder
+   * (`HAPI_ACCOUNT_CONFIG_SHARED=0/false/no/off`). It picks the one folder a
+   * sign-in writes and which folder the deadline and sign-in time readers try
+   * first. {@link resolveIsolatedCredentialPaths} ignores it (K3: the chain
+   * facts keep the machine-wide-first order).
+   */
+  accountConfigsShared?: boolean;
+  /** Issue #7251 (R9): where a skipped write is reported; defaults to console.log. */
+  log?: (line: string) => void;
 }
+
+/** Issue #7251: the two account-folder layouts, as a log line names them. */
+type CredentialFolderKind = "machine-wide" | "per-instance";
 
 /** The on-disk shape of a `.credentials.json`; unknown keys are preserved. */
 interface ClaudeAiOauthFile {
@@ -111,17 +126,99 @@ export function resolveIsolatedCredentialPaths(
   accountUuid: string,
   opts: IsolatedCredentialsSyncOptions = {}
 ): string[] {
-  if (!UUID_REGEX.test(accountUuid)) return [];
+  const paths = layoutCredentialPaths(accountUuid, opts);
+  if (paths === null) return [];
+  return paths.perInstance === null
+    ? [paths.machineWide]
+    : [paths.machineWide, paths.perInstance];
+}
+
+/**
+ * Issue #7251: the account's credentials path in each layout: the
+ * machine-wide base and, when one is configured, the per-instance base. Null
+ * for an invalid uuid (path-traversal defense).
+ */
+function layoutCredentialPaths(
+  accountUuid: string,
+  opts: IsolatedCredentialsSyncOptions
+): { machineWide: string; perInstance: string | null } | null {
+  if (!UUID_REGEX.test(accountUuid)) return null;
   const xdgBase =
     process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config");
-  const bases: string[] = [
-    opts.accountConfigsDir ?? join(xdgBase, "hapimatic", "account-configs"),
-  ];
-  const perInstance =
+  const machineWideBase =
+    opts.accountConfigsDir ?? join(xdgBase, "hapimatic", "account-configs");
+  const perInstanceBase =
     opts.perInstanceConfigsDir ??
     (opts.dataDir ? join(opts.dataDir, "account-configs") : null);
-  if (perInstance) bases.push(perInstance);
-  return bases.map(base => join(base, accountUuid, ".credentials.json"));
+  return {
+    machineWide: join(machineWideBase, accountUuid, ".credentials.json"),
+    perInstance:
+      perInstanceBase === null
+        ? null
+        : join(perInstanceBase, accountUuid, ".credentials.json"),
+  };
+}
+
+/**
+ * Issue #7251 (R8): the order the folder deadline and sign-in time readers
+ * try: the per-instance layout first under that layout, else today's order.
+ */
+function readerCredentialPaths(
+  accountUuid: string,
+  opts: IsolatedCredentialsSyncOptions
+): string[] {
+  const paths = resolveIsolatedCredentialPaths(accountUuid, opts);
+  return opts.accountConfigsShared === false ? paths.reverse() : paths;
+}
+
+/**
+ * Issue #7251 (R1, R2, R3, R6): the ONE credentials file a sign-in may update,
+ * or null.
+ *
+ * - Per-instance layout (`accountConfigsShared === false`): this instance's
+ *   per-instance file when it exists, never the machine-wide one.
+ * - Machine-wide layout (true, or absent): the machine-wide file when it
+ *   exists; else this instance's own per-instance file when it exists (R6,
+ *   ruling D1: with the machine-wide file absent, the next spawn's legacy
+ *   migration and the mirror would otherwise bring the older chain of that
+ *   leftover back over this sign-in); else null.
+ *
+ * Update-only: a file is never created here (#3541).
+ */
+export function resolveSignInWriteTarget(
+  accountUuid: string,
+  opts: IsolatedCredentialsSyncOptions = {}
+): string | null {
+  const paths = layoutCredentialPaths(accountUuid, opts);
+  if (paths === null) return null;
+  if (opts.accountConfigsShared === false) {
+    return paths.perInstance !== null && existsSync(paths.perInstance)
+      ? paths.perInstance
+      : null;
+  }
+  if (existsSync(paths.machineWide)) return paths.machineWide;
+  if (paths.perInstance !== null && existsSync(paths.perInstance)) {
+    return paths.perInstance;
+  }
+  return null;
+}
+
+/** Issue #7251 (R9): one line per skipped write; the uuid's first 8 only. */
+function logSignInSkip(
+  accountUuid: string,
+  opts: IsolatedCredentialsSyncOptions,
+  what: string
+): void {
+  (opts.log ?? console.log)(
+    `[accounts] sign-in ${accountUuid.slice(0, 8)}: ${what}`
+  );
+}
+
+/** The layout's kind, as {@link resolveSignInWriteTarget}'s caller names it. */
+function layoutKind(
+  opts: IsolatedCredentialsSyncOptions
+): CredentialFolderKind {
+  return opts.accountConfigsShared === false ? "per-instance" : "machine-wide";
 }
 
 /**
@@ -381,7 +478,8 @@ export function isolatedChainFacts(
 
 /**
  * Issue #6161 (Task 8, R8): the account folder's own deadline — the FIRST
- * existing credentials file, in {@link resolveIsolatedCredentialPaths} order, and
+ * existing credentials file, in {@link resolveIsolatedCredentialPaths} order
+ * (per-instance first under that layout, #7251 R8), and
  * its `claudeAiOauth.refreshTokenExpiresAt` when that is a finite number. Claude
  * Code writes this value at its own sign-in and keeps it on a refresh.
  *
@@ -394,7 +492,7 @@ export function readFolderDeadline(
   accountUuid: string,
   opts: IsolatedCredentialsSyncOptions = {}
 ): number | null {
-  for (const path of resolveIsolatedCredentialPaths(accountUuid, opts)) {
+  for (const path of readerCredentialPaths(accountUuid, opts)) {
     if (!existsSync(path)) continue;
     try {
       const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
@@ -414,7 +512,8 @@ export function readFolderDeadline(
 /**
  * Issue #6161 (DEC-1, Task 8): the time in the account folder's sign-in marker
  * ({@link SIGN_IN_MARKER_FILE}) as epoch ms — the first existing marker file in
- * {@link resolveIsolatedCredentialPaths} order decides — or null when there is
+ * {@link resolveIsolatedCredentialPaths} order (per-instance first under that
+ * layout, #7251 R8) decides — or null when there is
  * none or it does not parse. The credentials file need not exist: the marker is
  * written whenever the folder exists. Never throws.
  */
@@ -422,10 +521,7 @@ export function readFolderSignInAt(
   accountUuid: string,
   opts: IsolatedCredentialsSyncOptions = {}
 ): number | null {
-  for (const credentialsPath of resolveIsolatedCredentialPaths(
-    accountUuid,
-    opts
-  )) {
+  for (const credentialsPath of readerCredentialPaths(accountUuid, opts)) {
     const path = join(dirname(credentialsPath), SIGN_IN_MARKER_FILE);
     if (!existsSync(path)) continue;
     try {
@@ -438,13 +534,18 @@ export function readFolderSignInAt(
 }
 
 /**
- * Merge `token` into every EXISTING isolated credentials file for `accountUuid`
- * and return the paths actually updated (empty when the account owns no
- * isolated dir — the normal, correct outcome for a store-only account).
+ * Merge `token` into the ONE isolated credentials file this sign-in may update
+ * ({@link resolveSignInWriteTarget}: the folder of the layout this instance's
+ * sessions read, #7251) and return the paths actually updated: that one, or
+ * none when the account owns no file there (the normal, correct outcome for a
+ * store-only account). Before #7251 it wrote every existing layout, so under a
+ * mixed layout one refresh token sat in two folders whose locks are not shared.
  *
  * Best-effort by contract: never throws. A login that succeeded must not be
  * reported as failed because a secondary cache could not be refreshed — the
  * store write already happened and is authoritative for a non-isolated account.
+ * Each skip or failure logs one line naming the layout kind and the reason
+ * (#7251 R9), never a token or a path.
  */
 export function syncIsolatedCredentials(
   accountUuid: string,
@@ -452,61 +553,93 @@ export function syncIsolatedCredentials(
   opts: IsolatedCredentialsSyncOptions = {}
 ): string[] {
   const updated: string[] = [];
-  for (const path of resolveIsolatedCredentialPaths(accountUuid, opts)) {
-    // Update-only: a missing file means this account is not isolated at this
-    // layout. Creating it would change the account's refresh ownership (#3541).
-    if (!existsSync(path)) continue;
-    try {
-      const parsed = JSON.parse(
-        readFileSync(path, "utf-8")
-      ) as ClaudeAiOauthFile | null;
-      // A non-object (or null) file is corrupt; overwriting it would discard
-      // whatever a concurrent writer is mid-way through. Leave it for the
-      // spawn-time recovery path, which probes and re-seeds under a lock.
-      if (
-        typeof parsed !== "object" ||
-        parsed === null ||
-        Array.isArray(parsed)
-      )
-        continue;
-      const existingOauth =
-        typeof parsed.claudeAiOauth === "object" &&
-        parsed.claudeAiOauth !== null &&
-        !Array.isArray(parsed.claudeAiOauth)
-          ? parsed.claudeAiOauth
-          : {};
-      // Issue #6161 (R3): drop `loginEnded`, which a dead login's clear wrote;
-      // this sign-in is a live login.
-      const keptOauth: Record<string, unknown> = { ...existingOauth };
-      delete keptOauth.loginEnded;
-      const next: ClaudeAiOauthFile = {
-        ...parsed,
-        claudeAiOauth: {
-          // Preserve subscriptionType / rateLimitTier / any unknown key —
-          // native Claude Code owns those and the login response has none.
-          ...keptOauth,
-          accessToken: token.accessToken,
-          refreshToken: token.refreshToken,
-          expiresAt: token.expiresAt,
-          scopes: token.scopes,
-          refreshTokenExpiresAt: token.refreshTokenExpiresAt,
-        },
-      };
-      atomicWrite600(path, JSON.stringify(next, null, 2));
-      updated.push(path);
-    } catch {
-      // Unreadable, unparseable, or unwritable — non-fatal. The store copy
-      // still carries the fresh token and spawn-time recovery self-heals.
+  if (!UUID_REGEX.test(accountUuid)) return updated;
+  // Update-only: a missing file means this account is not isolated at this
+  // layout. Creating it would change the account's refresh ownership (#3541).
+  const path = resolveSignInWriteTarget(accountUuid, opts);
+  if (path === null) {
+    logSignInSkip(
+      accountUuid,
+      opts,
+      `write-through skipped the ${layoutKind(opts)} file (absent)`
+    );
+    return updated;
+  }
+  const kind: CredentialFolderKind =
+    path === layoutCredentialPaths(accountUuid, opts)?.machineWide
+      ? "machine-wide"
+      : "per-instance";
+  try {
+    const parsed = JSON.parse(
+      readFileSync(path, "utf-8")
+    ) as ClaudeAiOauthFile | null;
+    // A non-object (or null) file is corrupt; overwriting it would discard
+    // whatever a concurrent writer is mid-way through. Leave it for the
+    // spawn-time recovery path, which probes and re-seeds under a lock.
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
+      logSignInSkip(
+        accountUuid,
+        opts,
+        `write-through skipped the ${kind} file (not-an-object)`
+      );
+      return updated;
     }
+    const existingOauth =
+      typeof parsed.claudeAiOauth === "object" &&
+      parsed.claudeAiOauth !== null &&
+      !Array.isArray(parsed.claudeAiOauth)
+        ? parsed.claudeAiOauth
+        : {};
+    // Issue #6161 (R3): drop `loginEnded`, which a dead login's clear wrote;
+    // this sign-in is a live login.
+    const keptOauth: Record<string, unknown> = { ...existingOauth };
+    delete keptOauth.loginEnded;
+    const next: ClaudeAiOauthFile = {
+      ...parsed,
+      claudeAiOauth: {
+        // Preserve subscriptionType / rateLimitTier / any unknown key —
+        // native Claude Code owns those and the login response has none.
+        ...keptOauth,
+        accessToken: token.accessToken,
+        refreshToken: token.refreshToken,
+        expiresAt: token.expiresAt,
+        scopes: token.scopes,
+        refreshTokenExpiresAt: token.refreshTokenExpiresAt,
+      },
+    };
+    atomicWrite600(path, JSON.stringify(next, null, 2));
+    updated.push(path);
+  } catch {
+    // Unreadable, unparseable, or unwritable — non-fatal. The store copy
+    // still carries the fresh token and spawn-time recovery self-heals.
+    logSignInSkip(
+      accountUuid,
+      opts,
+      `write-through skipped the ${kind} file (write-failed)`
+    );
   }
   return updated;
 }
 
 /**
  * Issue #6800 (round 2, R2-1): leave the sign-in marker ({@link SIGN_IN_MARKER_FILE})
- * in every EXISTING folder of `accountUuid`, naming only the sha256 fingerprint of
- * the refresh token this sign-in produced. Another instance on this machine lifts
- * its own `host-chain-shared` flag only when the folder's token matches it.
+ * naming only the sha256 fingerprint of the refresh token this sign-in
+ * produced. Another instance on this machine lifts its own `host-chain-shared`
+ * flag only when the folder's token matches it.
+ *
+ * Issue #7251 (R7): the marker goes in the folder of the layout this instance's
+ * sessions read (`opts.accountConfigsShared`) whenever that folder exists,
+ * whether or not its credentials file does (the #6800 round-2 design: the
+ * shared-chain quarantine moves the file aside and leaves the folder, and the
+ * marker must be there when the next spawn re-seeds it), and beside each
+ * credentials file in `updatedPaths` (the write-through's result, which under
+ * R6 can be this instance's per-instance leftover). Never in the other
+ * layout's folder otherwise.
+ *
  * Never creates a folder (the same #3541 reason as the write-through above).
  * Best-effort by contract: never throws; returns the marker paths written.
  */
@@ -514,21 +647,39 @@ export function writeSignInMarker(
   accountUuid: string,
   refreshToken: string,
   opts: IsolatedCredentialsSyncOptions = {},
-  now: () => number = Date.now
+  now: () => number = Date.now,
+  updatedPaths: readonly string[] = []
 ): string[] {
   const written: string[] = [];
   if (!refreshToken) return written;
+  const paths = layoutCredentialPaths(accountUuid, opts);
+  if (paths === null) return written;
   const marker: SignInMarker = {
     version: 1,
     refreshFingerprint: createHash("sha256").update(refreshToken).digest("hex"),
     writtenAt: new Date(now()).toISOString(),
   };
-  for (const credentialsPath of resolveIsolatedCredentialPaths(
-    accountUuid,
-    opts
-  )) {
-    const dir = dirname(credentialsPath);
-    if (!existsSync(dir)) continue;
+  const kind = layoutKind(opts);
+  const layoutPath =
+    kind === "per-instance" ? paths.perInstance : paths.machineWide;
+  const known = resolveIsolatedCredentialPaths(accountUuid, opts);
+  const dirs = new Set<string>();
+  if (layoutPath !== null) dirs.add(dirname(layoutPath));
+  for (const updated of updatedPaths) {
+    // Only a credentials path of this account; anything else is ignored.
+    if (known.includes(updated)) dirs.add(dirname(updated));
+  }
+  for (const dir of dirs) {
+    const dirKind: CredentialFolderKind =
+      dir === dirname(paths.machineWide) ? "machine-wide" : "per-instance";
+    if (!existsSync(dir)) {
+      logSignInSkip(
+        accountUuid,
+        opts,
+        `marker skipped the ${dirKind} folder (absent)`
+      );
+      continue;
+    }
     try {
       const path = join(dir, SIGN_IN_MARKER_FILE);
       atomicWrite600(path, JSON.stringify(marker, null, 2));
@@ -536,7 +687,19 @@ export function writeSignInMarker(
     } catch {
       // Best-effort: a missing marker only leaves the flag on the other
       // instances until a sign-in there, which is the safe side.
+      logSignInSkip(
+        accountUuid,
+        opts,
+        `marker skipped the ${dirKind} folder (write-failed)`
+      );
     }
+  }
+  if (layoutPath === null) {
+    logSignInSkip(
+      accountUuid,
+      opts,
+      `marker skipped the ${kind} folder (absent)`
+    );
   }
   return written;
 }

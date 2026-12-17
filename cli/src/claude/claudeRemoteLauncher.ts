@@ -45,7 +45,9 @@ import {
 import { delay } from "@/utils/time";
 import { formatClaudeMessageForInk } from "@/ui/messageFormatterInk";
 import { logger } from "@/ui/logger";
+import { harnessReporterFor } from "./utils/harnessReporterFor";
 import { SDKToLogConverter } from "./utils/sdkToLogConverter";
+import * as abortNotice from "./utils/abortNotice";
 import { ToolErrorDetector } from "./utils/toolErrorDetector";
 import { ApiErrorDetector } from "./utils/apiErrorDetector";
 import { UserPromptBlockDetector } from "./utils/userPromptBlockDetector";
@@ -92,6 +94,7 @@ import { NO_META_TEARDOWN } from "@/api/rpc/types";
 import { CLI_VERSION } from "@/version";
 import { configuration } from "@/configuration";
 import { homedir } from "node:os";
+import { reportWorkingFolderMissing } from "@/utils/workingFolder";
 
 interface PermissionsField {
   date: number;
@@ -122,13 +125,13 @@ function enrichWithSignalContext(detail: string): string {
 
 /**
  * Issue #6617 (Matt 81a, 2026-11-12): who asked the current iteration to stop.
- * `user` is the abort RPC (the Stop button, an abort request from a client);
+ * an abort RPC's origin (#4193: `user` is a Stop, else the hub's interrupt);
  * `permission-mode-switch` is the mode-switch stop (R13): the applier makes it
  * when Claude Code refuses a live permission switch, when a switch lands while
  * the screen shows another mode (Matt 93a), and when a recorded mode leaves
  * the running child wider than the screen (round 4).
  */
-type RequestedStop = "user" | "permission-mode-switch";
+type RequestedStop = abortNotice.InterruptOrigin | "permission-mode-switch";
 
 class ClaudeRemoteLauncher extends RemoteLauncherBase {
   private readonly session: Session;
@@ -157,6 +160,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
    * Reported on the keepAlive tick; read by the `cache-keepalive` RPC handler.
    */
   private readonly keepalive: CacheKeepaliveTracker;
+  private readonly harness = harnessReporterFor("sdk", () => this.session); // Issue #6550: per launcher instance, outside the per-launch reset (S1).
 
   constructor(session: Session) {
     super(process.env.DEBUG ? session.logPath : undefined);
@@ -217,27 +221,24 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
   /**
    * Stop the current iteration without ending the launcher, recording who
    * asked (#6617, Matt 81a). An aborted query fires no Stop hook, so the open
-   * turn is finalized as interrupted here (#1664); the loop goes on, so the
-   * next message starts a new query.
+   * turn is finalized as interrupted here (#1664; an abort's with its origin,
+   * #4193); the loop goes on, so the next message starts a new query.
    */
   private async stopCurrentIteration(reason: RequestedStop): Promise<void> {
-    this.session.turnReporter?.finalize("interrupted");
+    abortNotice.finalizeInterrupted(this.session.turnReporter, reason);
     if (this.abortController && !this.abortController.signal.aborted) {
       this.requestedStop = reason;
     }
     await this.abort();
   }
 
-  private async handleAbortRequest(): Promise<void> {
-    logger.debug("[remote]: doAbort");
-    // Issue #1664 (Sub B): the abort RPC is the user "stop" (web-stop /
-    // interrupt) on the SDK launcher. An aborted query fires no Stop hook, so
-    // finalize the open turn as interrupted here. Switch/exit teardown
-    // (handleSwitchRequest / handleExitFromUi → abort()) deliberately does NOT
-    // finalize — a turn left open by teardown is orphaned via the server sweep
-    // (Key Decision 4). The reporter's idempotency guard makes this safe if a
-    // Stop hook also raced in.
-    await this.stopCurrentIteration("user");
+  private async handleAbortRequest(params?: unknown): Promise<void> {
+    logger.debug("[remote]: doAbort", params);
+    // Issue #1664 (Sub B): the abort RPC (a user Stop, or since #4193 a hub
+    // interrupt named by its origin; absent or unknown is `user`) finalizes the
+    // open turn in stopCurrentIteration. Switch/exit teardown (abort() alone)
+    // does not: its open turn is orphaned by the server sweep (Key Decision 4).
+    await this.stopCurrentIteration(abortNotice.readAbortOrigin(params));
   }
 
   /**
@@ -291,7 +292,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
     this.setupAbortHandlers(
       session.client.rpcHandlerManager,
       {
-        onAbort: () => this.handleAbortRequest(),
+        onAbort: (params?: unknown) => this.handleAbortRequest(params),
         onSwitch: () => this.handleSwitchRequest(),
       },
       // Issue #2421: complete the remote-launcher registry migration — #2417
@@ -550,6 +551,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
       { parentToolCallId: string | null }
     >();
     const keepalive = this.keepalive;
+    const harness = this.harness;
     function onMessage(message: SDKMessage) {
       // Issue #6169: the raw SDK stream drives the keep-alive cache clock (a
       // turn start, a tool result's follow-up request, a turn end with its
@@ -577,6 +579,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
       // before that callback runs [ER 4383-2].
       session.backgroundAgentTracker.onSdkMessage(message);
       session.contextReset?.onSdkMessage(message);
+      harness.observeSdkMessage(message); // #6550: before the queue drops it
 
       if (message.type === "assistant") {
         let umessage = message as SDKAssistantMessage;
@@ -1049,6 +1052,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
             },
             onThinkingChange: session.onThinkingChange,
             onContextUsage: session.onContextUsage,
+            ...harness.queryCallbacks(), // #6550: stderr marker, init mismatch
             // Issue #6171: each MCP server's context cost, from the same reply.
             onMcpContextCosts: session.onMcpContextCosts,
             // Issue #6166: the applied effort read back from Claude, tied to
@@ -1199,10 +1203,11 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
           ) {
             session.client.sendSessionEvent({
               type: "message",
-              message: "Aborted by user",
+              message: abortNotice.formatAbortNotice(stoppedBy ?? "user"),
             });
           }
         } catch (e) {
+          if (reportWorkingFolderMissing(e, session)) continue; // #7083 (R4)
           const isSignalExit = e instanceof SignalExitError;
           const errorDetail = isSignalExit
             ? e.message
@@ -1368,7 +1373,8 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
           for (let [toolCallId, { parentToolCallId }] of ongoingToolCalls) {
             const converted = sdkToLogConverter.generateInterruptedToolResult(
               toolCallId,
-              parentToolCallId
+              parentToolCallId,
+              abortNotice.stopOrigin(this.requestedStop)
             );
             if (converted) {
               logger.debug(

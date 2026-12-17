@@ -95,10 +95,11 @@ pin, so treat it as closed and do not ask it again. An entry with `writeIn` is t
 answer in their own words and settles the pin like a choice; every decision and variants pin offers
 one, so add no option that points to the note. A choice picks only that option and accepts nothing
 else the pin showed (its wording, a draft, or a plan); like every pin answer, it is never an
-approval. An `automaticPick` of `{off: true}` can mean the operator is typing on that pin. Put a
-pin's files in the folders `pin_folder` returns (the saved one under `GeneratedFiles/pins/` for a
-file you keep building on), never loose in `GeneratedFiles/`. End a status report that has open
-pins with one count line, `📌 N open (M new: <titles>)`.
+approval. An `automaticPick` of `{off: true}` can mean the operator is typing on that pin. An
+entry with `wordsNotSent` means typed words did not reach you, so ask; its absence proves nothing.
+Put a pin's files in the folders `pin_folder` returns (the saved one under `GeneratedFiles/pins/`
+for a file you keep building on), never loose in `GeneratedFiles/`. End a status report that has
+open pins with one count line, `📌 N open (M new: <titles>)`.
 
 Without Pins there is no tab and no pin tools, and a `hapi_pin` block is dropped with no notice, so
 ask in the chat. A pin tool answering `pins_unavailable` means Pins was turned off after the

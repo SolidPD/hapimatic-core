@@ -35,8 +35,17 @@ import {
   isYoloEquivalentMode,
   type PermissionMode,
 } from "@hapi/protocol/modes";
-import { EffortLevelSchema } from "@hapi/protocol/schemas";
-import { McpSetSchema, type McpSet } from "@hapi/protocol";
+import {
+  EffortLevelSchema,
+  ModelModeSchema,
+  NativeModelSelectionSchema,
+  type NativeModelSelection,
+} from "@hapi/protocol/schemas";
+import {
+  McpSetSchema,
+  nativeSelectionProblem,
+  type McpSet,
+} from "@hapi/protocol";
 
 /** The request a typed tool hands to `call()` — the `hapi_call` input. */
 export type TypedCallRequest = {
@@ -91,9 +100,40 @@ export type SpawnSessionArgs = {
   model?: string;
   modelMode?: string;
   effort?: EffortLevel;
+  nativeModelSelection?: NativeModelSelection;
   mcpSet?: McpSet;
   operatorFacing?: boolean;
 };
+
+/**
+ * Issue #7281: the refusals the spawn route would answer with 400, here as a
+ * field-named `invalid_input` before any request. First a Claude `effort` on a
+ * spawn that is not Claude's (ruling N2; the route used to accept and ignore
+ * it), then the shared guard the routes call (`nativeSelectionProblem`). A
+ * `modelMode` the route's enum does not know is left for the route to refuse,
+ * as before.
+ */
+export function spawnSessionProblem(
+  args: SpawnSessionArgs
+): { field: string; error: string } | null {
+  const agent = args.agent ?? "claude";
+  if (args.effort !== undefined && agent !== "claude") {
+    return {
+      field: "effort",
+      error:
+        agent === "codex"
+          ? "effort is for a Claude session only: for a Codex session pass nativeModelSelection.reasoningEffort"
+          : `effort is for a Claude session only: the "${agent}" agent has no reasoning-effort setting`,
+    };
+  }
+  const modelMode = ModelModeSchema.safeParse(args.modelMode);
+  return nativeSelectionProblem({
+    agent: args.agent,
+    model: args.model,
+    nativeModelSelection: args.nativeModelSelection,
+    modelMode: modelMode.success ? modelMode.data : undefined,
+  });
+}
 
 export const spawnSessionTool: OrchestrationToolSpec<SpawnSessionArgs> = {
   title: "Spawn Peer Session",
@@ -159,15 +199,25 @@ export const spawnSessionTool: OrchestrationToolSpec<SpawnSessionArgs> = {
       .string()
       .optional()
       .describe(
-        "Codex/opencode gateway model only; ignored for Claude (use modelMode)."
+        "The OpenRouter (gateway) model, for a Codex or OpenCode session only; ignored for Claude (use modelMode). For a Codex model of the node's ChatGPT/OpenAI sign-in use nativeModelSelection instead."
       ),
     modelMode: z.string().optional(),
     // Issue #6166: the effort catalog, so a typo is a field-named invalid_input
-    // here instead of a value the route would refuse. The route accepts an
-    // effort on a non-Claude spawn and ignores it, so the description says so.
+    // here instead of a value the route would refuse. Issue #7281 (ruling N2):
+    // `check` refuses it on a non-Claude spawn, which the route used to accept
+    // and ignore.
     effort: EffortLevelSchema.optional().describe(
-      "Claude sessions only. Reasoning effort: low, medium, high, xhigh or max. Omit it to use the target node's default (xhigh unless the node sets HAPI_DEFAULT_EFFORT or settings.json defaultEffort)."
+      "Claude sessions only (refused for another agent; for Codex use nativeModelSelection.reasoningEffort). Reasoning effort: low, medium, high, xhigh or max. Omit it to use the target node's default (xhigh unless the node sets HAPI_DEFAULT_EFFORT or settings.json defaultEffort)."
     ),
+    // Issue #7281: the shared schema, because this zod object strips unknown
+    // keys and a hand-copied shape would drift. Strict, so a misnamed key
+    // (`{"model": …}`) is refused instead of stripped to an empty selection
+    // that starts the session on Codex's default. No `modelRouting` (ruling N3).
+    nativeModelSelection: NativeModelSelectionSchema.strict()
+      .optional()
+      .describe(
+        'Codex or Gemini sessions only. The model the session starts on, and for Codex its reasoning effort: {"modelId":"<id>","reasoningEffort":"<level>"}, either half alone. modelId is a model the node\'s ChatGPT/OpenAI sign-in (Codex) or Gemini login offers; reasoningEffort is Codex only: low, medium, high, xhigh, max or ultra. Not together with model. Omit it to use the agent\'s own default.'
+      ),
     // Issue #6171: the shared schema, because this zod object strips unknown
     // keys and a hand-copied shape would drift.
     mcpSet: McpSetSchema.optional().describe(
@@ -183,6 +233,7 @@ export const spawnSessionTool: OrchestrationToolSpec<SpawnSessionArgs> = {
       ),
   }) as z.ZodType<SpawnSessionArgs>,
   segments: ["machineId"],
+  check: spawnSessionProblem,
   build: ({ machineId, operatorFacing, ...rest }, selfSessionId) => ({
     method: "POST",
     path: `/api/machines/${machineId}/spawn`,

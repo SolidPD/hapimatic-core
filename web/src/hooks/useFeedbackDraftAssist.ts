@@ -252,14 +252,27 @@ export function useFeedbackDraftAssist(params: {
 
       void api
         .sendMessage(sessionId, buildDraftPrompt(notes, category), localId)
-        .catch(() => {
-          if (pendingRef.current === localId) {
-            setError(
-              "Couldn't reach the session to draft a description. Please type it manually."
-            );
-            finish();
+        .then(
+          result => {
+            // #7083: a refused send (a folder-gone session, or a #3124 gate
+            // denial) resolves `{ ok: false }`; nothing will answer, so fail now
+            // instead of waiting out the timeout.
+            if (result?.ok === false && pendingRef.current === localId) {
+              setError(
+                `${result.denied?.outcome?.title ?? "The session refused the prompt."} Please type your description.`
+              );
+              finish();
+            }
+          },
+          () => {
+            if (pendingRef.current === localId) {
+              setError(
+                "Couldn't reach the session to draft a description. Please type it manually."
+              );
+              finish();
+            }
           }
-        });
+        );
     },
     [api, sessionId, clearTimer, finish]
   );

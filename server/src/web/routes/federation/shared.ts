@@ -159,6 +159,10 @@ export type FederationDeps = {
    *  each key's credit computed here, on its home. Optional (federation test
    *  stubs omit it): absent ⇒ every budgeted key answers `creditUnavailable`. */
   getApiKeySpend?: ApiKeySpendSource;
+  /** Issue #6978 (R12): called after the out-of-credit receiver wrote a stamp
+   *  (result `stamped`, never `recent`), so this home's low-credit producer
+   *  checks at once. Optional: absent ⇒ the stamp waits for the next tick. */
+  onApiKeyStamped?: () => void;
   /** Issue #6789 test seam: the wall clock for the budget arithmetic. */
   now?: () => number;
   /** Issue #6789 test seam: the monotonic clock of the credit deadline. */

@@ -72,6 +72,7 @@ import { BillableSwitchDialog } from "@/components/billableSwitch/BillableSwitch
 import { useBillableSessionSwitch } from "@/hooks/useBillableSwitch";
 import { RecoveryStatusBadge } from "@/components/RecoveryStatusBadge";
 import { StatusDotPopover } from "@/components/StatusDotPopover";
+import { WorkingFolderMissingChip } from "@/components/WorkingFolderMissingChip";
 import {
   useSessionStaleness,
   STALE_THRESHOLD_MS,
@@ -546,6 +547,7 @@ export function SessionHeader(props: {
                   isWaitingForUserQuestion={isWaitingForUserQuestion}
                   staleness={staleness}
                   rateLimited={!!session.rateLimited}
+                  workingFolderMissing={session.workingFolderMissing}
                   onToggle={action => onToggleReadStatus?.(action)}
                   popoverPosition="bottom"
                 />
@@ -620,6 +622,10 @@ export function SessionHeader(props: {
                     <PencilIcon className="h-2.5 w-2.5" />
                   </Button>
                 )}
+                {/* Issue #7083 (R2): "folder gone" on row 1, after the name. */}
+                <WorkingFolderMissingChip
+                  workingFolderMissing={session.workingFolderMissing}
+                />
               </div>
 
               {/* Row 2: Time info - clock aligned under status dot */}

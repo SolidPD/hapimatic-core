@@ -16,7 +16,10 @@ export function AuthErrorBanner({
   return (
     <div
       className="fixed top-0 inset-x-[var(--content-gutter)] bg-red-600 text-white text-center py-2 text-sm font-medium z-50 flex items-center justify-center gap-2"
-      style={{ paddingTop: "max(0.5rem, env(safe-area-inset-top, 0.5rem))" }}
+      style={{
+        paddingTop:
+          "max(0.5rem, var(--safe-top, env(safe-area-inset-top, 0px)))",
+      }}
     >
       <span>Session expired. Please log in again.</span>
       {onLogin && (

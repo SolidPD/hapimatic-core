@@ -22,7 +22,9 @@ import { useNodeActiveAccount } from "@/hooks/queries/useNodeActiveAccount";
  *    federated instances as of round 15 (it used to proxy it to a peer named
  *    "local" and 502).
  * 3. Non-Claude sessions (Codex/Gemini) have no Claude account → `undefined`
- *    (`source: "not-claude"`); the consumers render nothing for them.
+ *    (`source: "not-claude"`); the badge, header and cluster render nothing for
+ *    them, and the Session Configuration modal names the credential they use,
+ *    read-only, through `SessionCredentialRow` (#7282).
  *
  * Every consumer of the account (list badge, header badge, Session
  * Configuration modal, and the prompt-box Session Config Cluster via

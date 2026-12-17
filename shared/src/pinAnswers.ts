@@ -26,14 +26,27 @@ import { APPROVAL_TOKEN_PATTERN } from "./pins";
 // A new optional field on an entry is the documented extension, not a version
 // bump, because readers are loose: `automaticPick` (#6452), `savedTo` (#6453),
 // `dismissed` with `title` (#6539), `pinId` (#6574, placed right after `kind`),
-// `notSaved` (#6540, right after `savedTo`) and `writeIn` (#6803, right after
-// `answer`) each arrived this way, and a later field is added the same way.
+// `notSaved` (#6540, right after `savedTo`), `writeIn` (#6803, right after
+// `answer`), and #6994's `afterClose` (right after `title`; the name #6889
+// reserved) and `wordsNotSent` (right after `writeIn`) each arrived this way,
+// and a later field is added the same way.
 // Renaming, removing or re-ordering an existing field is a version bump.
 //
 // The summary line lists a write-in as `<key> → write-in`, a fixed token, so the
 // operator's words never enter line 1. A choice of an option whose id is
 // `write-in` prints the same item; the block tells the two apart (`writeIn`
 // against `answer`).
+//
+// ## `wordsNotSent` and `afterClose` (#6994 PR-B)
+//
+// `wordsNotSent: {chars, from}` says the operator typed words on that pin that
+// the entry does not carry (`from`: `own-answer`, `question`, or `elsewhere`
+// for words typed on another device, address, or tab), counted, never
+// the words; its item ends `(words not sent)`, and the counts say on how many
+// pins. Its absence does not prove nothing was typed. `afterClose: "<status>"`
+// says the pin was already closed as `<status>` when the words came: such an
+// entry carries only `note`, never `answer` or `writeIn`, and counts as an
+// other update.
 //
 // ## What `notSaved` says, and what its absence says (#6540)
 //
@@ -104,6 +117,12 @@ export type PinAnswersEntry = {
   dismissed?: true;
   /** The dismissed pin's title, so the agent need not look the key up. */
   title?: string;
+  /**
+   * #6994 (ER3, R15; the name #6889 reserved): the pin was already closed as
+   * this status (`auto-answered`) when the operator's words came. Such an entry
+   * carries only `note`, never `answer` or `writeIn`, and answers nothing.
+   */
+  afterClose?: string;
   answer?: { choice: string; label: string };
   /**
    * #6803: the operator's own answer, in their own words, instead of one of
@@ -111,6 +130,11 @@ export type PinAnswersEntry = {
    * `answer` or `writeIn`, never both.
    */
   writeIn?: string;
+  /**
+   * #6994 (R5, PR-B): the operator typed words on this pin that this entry
+   * does not carry; counted, never the words. See the header.
+   */
+  wordsNotSent?: { chars: number; from: string[] };
   note?: string;
   questions?: string[];
   automaticPick?: PinAutomaticPick;
@@ -142,11 +166,16 @@ const PinAnswersEntrySchema = z
     pinId: z.string().optional(),
     dismissed: z.literal(true).optional(),
     title: z.string().optional(),
+    afterClose: z.string().optional(),
     answer: z
       .object({ choice: z.string(), label: z.string() })
       .loose()
       .optional(),
     writeIn: z.string().optional(),
+    wordsNotSent: z
+      .object({ chars: z.number(), from: z.array(z.string()) })
+      .loose()
+      .optional(),
     note: z.string().optional(),
     questions: z.array(z.string()).optional(),
     automaticPick: z
@@ -245,6 +274,17 @@ export function formatPinAnswerTime(ms: number, timeZone: string): string {
 }
 
 /** The entry as sent: keys in the contract's order, every text neutralized. */
+/** #6994 (R5): the sources of `wordsNotSent` this version knows. */
+const WORDS_NOT_SENT_SOURCES: ReadonlySet<string> = new Set([
+  "own-answer",
+  "question",
+  // #6994 (PR-C, R16): typed on another device, address, or tab.
+  "elsewhere",
+]);
+
+/** #6994 (R5): the qualifier an entry carrying `wordsNotSent` adds to its item. */
+const WORDS_NOT_SENT_ITEM = "words not sent";
+
 function cleanEntry(entry: PinAnswersEntry): PinAnswersEntry {
   const out: PinAnswersEntry = {
     // The key is refused at creation when it carries a token; this is the
@@ -265,6 +305,10 @@ function cleanEntry(entry: PinAnswersEntry): PinAnswersEntry {
   if (entry.title !== undefined) {
     out.title = neutralizeApprovalTokens(entry.title);
   }
+  // #6994 (ER3): a closed status the server wrote; cleaned like any text.
+  if (entry.afterClose !== undefined) {
+    out.afterClose = neutralizeApprovalTokens(entry.afterClose);
+  }
   if (entry.answer) {
     out.answer = {
       choice: neutralizeApprovalTokens(entry.answer.choice),
@@ -275,6 +319,23 @@ function cleanEntry(entry: PinAnswersEntry): PinAnswersEntry {
   // answer, never an approval.
   if (entry.writeIn !== undefined) {
     out.writeIn = neutralizeApprovalTokens(entry.writeIn);
+  }
+  // #6994 (R5, RM10): kept whenever the count is a positive whole number, even
+  // when `from` filters to nothing, so a newer web's new source never drops the
+  // notice; only the known sources are passed on.
+  const wordsNotSent = entry.wordsNotSent;
+  if (
+    wordsNotSent &&
+    Number.isSafeInteger(wordsNotSent.chars) &&
+    wordsNotSent.chars > 0
+  ) {
+    out.wordsNotSent = {
+      chars: wordsNotSent.chars,
+      from: (Array.isArray(wordsNotSent.from) ? wordsNotSent.from : []).filter(
+        (from): from is string =>
+          typeof from === "string" && WORDS_NOT_SENT_SOURCES.has(from)
+      ),
+    };
   }
   if (entry.note !== undefined) out.note = neutralizeApprovalTokens(entry.note);
   if (entry.questions && entry.questions.length > 0) {
@@ -330,12 +391,48 @@ function cleanEntry(entry: PinAnswersEntry): PinAnswersEntry {
   return out;
 }
 
-/** `<key> (dismissed by you: <title>)`; a pin with no title drops the colon. */
-function dismissedItem(entry: PinAnswersEntry): string {
+/**
+ * `<key> (dismissed by you: <title>)`; a pin with no title drops the colon.
+ * #6994 (RM11): `; words not sent` closes the parentheses' text when it applies.
+ */
+function dismissedItem(entry: PinAnswersEntry, words: string): string {
   const title = entry.title === undefined ? "" : summaryToken(entry.title);
   return title === ""
-    ? `${entry.pin} (dismissed by you)`
-    : `${entry.pin} (dismissed by you: ${title})`;
+    ? `${entry.pin} (dismissed by you${words})`
+    : `${entry.pin} (dismissed by you: ${title}${words})`;
+}
+
+/**
+ * One summary item (see `formatPinAnswersMessage`). #6994 (SR5): an
+ * `afterClose` entry's item is chosen first, before a dismissal's, an answer's,
+ * a write-in's and a save's; `(words not sent)` ends every form (RM11).
+ */
+function summaryItem(entry: PinAnswersEntry): string {
+  const words = entry.wordsNotSent !== undefined;
+  const inner = words ? `; ${WORDS_NOT_SENT_ITEM}` : "";
+  const after = words ? ` (${WORDS_NOT_SENT_ITEM})` : "";
+  if (entry.afterClose !== undefined) {
+    return `${entry.pin} (${
+      entry.afterClose === "auto-answered"
+        ? "words sent after the automatic pick"
+        : "words sent after it closed"
+    }${inner})`;
+  }
+  if (entry.dismissed === true) return dismissedItem(entry, inner);
+  if (entry.answer) {
+    return `${entry.pin} → ${summaryToken(entry.answer.choice)}${after}`;
+  }
+  // #6803: before `savedTo`, which the server puts on every entry of a pin
+  // with a saved folder; a fixed token, never the words.
+  if (entry.writeIn !== undefined) return `${entry.pin} → write-in${after}`;
+  if (entry.savedTo !== undefined) {
+    return `${entry.pin} (saved to ${summaryToken(entry.savedTo)}${
+      // #6540: the cleaned count, a positive safe integer, is all of
+      // `notSaved` this line prints, so line 1 stays one line.
+      entry.notSaved ? `, ${entry.notSaved.count} not saved` : ""
+    }${inner})`;
+  }
+  return `${entry.pin}${after}`;
 }
 
 export type PinAnswersMessageInput = {
@@ -363,10 +460,12 @@ export type PinAnswersMessage =
  * The exact message: `Pins answers, <time>: <counts> (<item>, …)`, where an
  * item is `<key> (dismissed by you: <title>)` for a dismissal (#6539),
  * `<key> → <choice>` for an answer, `<key> → write-in` for the operator's own
- * answer (#6803), `<key> (saved to <folder>)` for an
+ * answer (#6803), `<key> (words sent after the automatic pick)` for words
+ * that came after an automatic pick (#6994), `<key> (saved to <folder>)` for an
  * entry that carries only a save (#6453), `<key> (saved to <folder>, <N> not
  * saved)` when that save was partial (#6540), or the bare `<key>` otherwise
- * (`Pins automatic pick, …` for an automatic pick, #6452),
+ * (`Pins automatic pick, …` for an automatic pick, #6452); an entry carrying
+ * `wordsNotSent` ends its item `(words not sent)` (#6994),
  * a blank line, and the fenced block pretty-printed with two-space indent, which
  * can never close the fence early (every JSON line is indented or starts `{`/`}`).
  */
@@ -380,36 +479,28 @@ export function formatPinAnswersMessage(
   // `savedTo` on every entry of a pin with a saved folder, and a dismissed pin
   // must read "dismissed by you", never "saved to".
   const dismissed = pins.filter(entry => entry.dismissed === true).length;
-  // #6803: a write-in answers its pin like a choice.
+  // #6803: a write-in answers its pin like a choice. #6994 (SR5): an
+  // `afterClose` entry never counts as an answer, whatever else it carries.
   const answered = pins.filter(
     entry =>
       entry.dismissed !== true &&
+      entry.afterClose === undefined &&
       (entry.answer !== undefined || entry.writeIn !== undefined)
   ).length;
   const other = pins.length - answered - dismissed;
+  // #6994 (M4): the list shows at most 20 items, so the counts say how many
+  // pins carry `wordsNotSent`.
+  const unsent = pins.filter(entry => entry.wordsNotSent !== undefined).length;
   const counts =
     `${answered} answer${answered === 1 ? "" : "s"}` +
     (dismissed > 0
       ? `, ${dismissed} dismissal${dismissed === 1 ? "" : "s"}`
       : "") +
-    (other > 0 ? `, ${other} other update${other === 1 ? "" : "s"}` : "");
-  const items = pins.map(entry =>
-    entry.dismissed === true
-      ? dismissedItem(entry)
-      : entry.answer
-        ? `${entry.pin} → ${summaryToken(entry.answer.choice)}`
-        : // #6803: before `savedTo`, which the server puts on every entry of
-          // a pin with a saved folder; a fixed token, never the words.
-          entry.writeIn !== undefined
-          ? `${entry.pin} → write-in`
-          : entry.savedTo !== undefined
-            ? `${entry.pin} (saved to ${summaryToken(entry.savedTo)}${
-                // #6540: the cleaned count, a positive safe integer, is all of
-                // `notSaved` this line prints, so line 1 stays one line.
-                entry.notSaved ? `, ${entry.notSaved.count} not saved` : ""
-              })`
-            : entry.pin
-  );
+    (other > 0 ? `, ${other} other update${other === 1 ? "" : "s"}` : "") +
+    (unsent > 0
+      ? `, ${WORDS_NOT_SENT_ITEM} on ${unsent} pin${unsent === 1 ? "" : "s"}`
+      : "");
+  const items = pins.map(summaryItem);
   const shown = items.slice(0, PIN_ANSWERS_SUMMARY_MAX_ITEMS);
   const more = items.length - shown.length;
   const list = shown.join(", ") + (more > 0 ? `, and ${more} more` : "");
@@ -463,4 +554,73 @@ export function parsePinAnswersMessage(text: string): PinAnswersParse {
   return parsed.success
     ? { ok: true, block: parsed.data as unknown as PinAnswersBlock }
     : { ok: false, reason: "invalid_block" };
+}
+
+// ## The operator's own message, riding along
+//
+// A Submit may carry what the operator typed in the prompt field, so the answers
+// and the words about them reach the agent as ONE user message instead of two
+// turns. The words go AFTER the block, under one fixed line, never before it:
+//
+//     Pins answers, <time>: …
+//
+//     ```hapi_pin_answers
+//     { … }
+//     ```
+//
+//     The operator's message, sent with these answers:
+//
+//     <their words>
+//
+// The order is a security rule, not a taste. The prompt-reading hooks treat a
+// prompt that BEGINS with a Pins answers message as machine text in full, and a
+// prompt with other text first as the operator's own typing in full (rp1-home
+// `orchestration_markers.is_pins_answers_message`, #3226). Words placed first
+// would make every hook read the block's agent-written labels and titles as
+// typed by the operator. Words placed after ride inside the machine-text
+// message, so nothing in it, theirs included, starts a workflow or counts as an
+// approval; an approval is sent by itself. Their words pass through
+// `neutralizeApprovalTokens` like everything else in the message, so the rule
+// "a Pins answers message never carries a live approval token" has no exception.
+
+/** The line that opens the operator's own message after the answers block. */
+export const PIN_ANSWERS_OPERATOR_MESSAGE_HEADING =
+  "The operator's message, sent with these answers:";
+
+/**
+ * Where the answers end and the operator's message begins: the block's closing
+ * fence, a blank line, the heading, a blank line. The pretty-printed block
+ * cannot hold a bare fence line (every JSON line is indented or starts `{`/`}`),
+ * so the first match is the boundary the composer wrote.
+ */
+const OPERATOR_MESSAGE_BOUNDARY = `\n\`\`\`\n\n${PIN_ANSWERS_OPERATOR_MESSAGE_HEADING}\n\n`;
+
+/**
+ * `text`, a composed Pins answers message, with the operator's own `message`
+ * after it. A blank message adds nothing.
+ */
+export function appendOperatorMessage(text: string, message: string): string {
+  const words = neutralizeApprovalTokens(message.trim());
+  if (words === "") return text;
+  return `${text}\n\n${PIN_ANSWERS_OPERATOR_MESSAGE_HEADING}\n\n${words}`;
+}
+
+/**
+ * A Pins answers message as its two parts: the answers (the heading line and
+ * the block, as `formatPinAnswersMessage` wrote them) and the operator's own
+ * message after it, undefined when the message carries none.
+ */
+export function splitOperatorMessage(text: string): {
+  answers: string;
+  message: string | undefined;
+} {
+  const at = text.indexOf(OPERATOR_MESSAGE_BOUNDARY);
+  if (at < 0) return { answers: text, message: undefined };
+  // Keep the closing fence (a newline and three backticks) with the answers.
+  const fenceEnd = at + "\n```".length;
+  const message = text.slice(at + OPERATOR_MESSAGE_BOUNDARY.length);
+  return {
+    answers: text.slice(0, fenceEnd),
+    message: message.trim() === "" ? undefined : message,
+  };
 }

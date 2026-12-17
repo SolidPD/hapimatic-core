@@ -39,6 +39,7 @@
 //      known, or its sign-in marker names its current refresh token.
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { scrubbedErrorDetail } from "@hapi/protocol";
 import {
   parseSignInMarker,
   parseSignInMarkerWrittenAt,
@@ -115,8 +116,10 @@ export interface RemoteChainFingerprints {
 export type ChainIndependence = "independent" | "shared" | "unknown";
 
 /**
- * Issue #6997: why a verdict is not "independent". Lives only in the daemon (its
- * log and job row); #6162 owns any transport of it to the display.
+ * Issue #6997: why a verdict is not "independent". The backstop logs it and
+ * records it on the store record as the hold cause `remote-session:<cause>`
+ * (#6162 PR 2), which the display reads; #7206 classes each cause in the shared
+ * cause table (`REMOTE_SESSION_CAUSE_KINDS`, `@hapi/protocol`).
  */
 export type ChainVerdictCause =
   | "copy-collision"
@@ -131,6 +134,11 @@ export type ChainVerdictCause =
 export interface ChainAssessment {
   verdict: ChainIndependence;
   cause: ChainVerdictCause | null;
+  /**
+   * Issue #7206 (R7): a secret-free detail for a fault of this node's own (the
+   * local copy's file state for `local-unreadable`); the skip line carries it.
+   */
+  detail?: string;
 }
 
 /** Which binding the backstop is deciding: local AND remote, or remote only. */
@@ -579,6 +587,12 @@ export type MixedBindingDecision =
       verdict?: ChainIndependence;
       /** Its cause, when the assessment named one. */
       cause?: ChainVerdictCause | null;
+      /**
+       * Issue #7206 (R7): the secret-free detail of a fault of this node's own
+       * (`assess-error`: the error's name and scrubbed message;
+       * `local-unreadable`: the local file state), already in `message`.
+       */
+      detail?: string;
     }
   | { action: "rotate"; message: string };
 
@@ -610,11 +624,15 @@ export async function decideRemoteBindingRotation(args: {
         : `[IDLE_REFRESH] skip ${uuid} (${email}) — live session bound on a federation node (P-REVOKE guard; cross-node independence check disabled)`,
     };
   }
-  const { verdict, cause } = await args
-    .assess(uuid)
-    .catch(
-      (): ChainAssessment => ({ verdict: "unknown", cause: "assess-error" })
-    );
+  // Issue #7206 (R7): a throwing check keeps its error's name and scrubbed
+  // message (never its stack), so the fault is diagnosable.
+  const { verdict, cause, detail } = await args.assess(uuid).catch(
+    (err: unknown): ChainAssessment => ({
+      verdict: "unknown",
+      cause: "assess-error",
+      detail: scrubbedErrorDetail(err),
+    })
+  );
   if (verdict === "shared") {
     if (cause === "same-sign-in") {
       return {
@@ -636,15 +654,25 @@ export async function decideRemoteBindingRotation(args: {
     };
   }
   if (verdict !== "independent") {
-    const why = cause ? `${cause}; ` : "";
+    // Issue #7206 (R7): a fault of this node's own (its check threw, its copy
+    // cannot be read) is logged at warn with its detail; a peer's or a lasting
+    // cause stays at info.
+    const ownFault = cause === "assess-error" || cause === "local-unreadable";
+    const why = cause ? (detail ? `${cause}: ${detail}; ` : `${cause}; `) : "";
     return {
       action: "skip",
-      level: "info",
+      level: ownFault ? "warn" : "info",
       message: remoteOnly
         ? `[IDLE_REFRESH] skip ${uuid} (${email}) — live session bound on a federation node, none local; cannot confirm cross-node chain independence this pass (${why}fail-safe; P-REVOKE guard)`
         : `[IDLE_REFRESH] skip ${uuid} (${email}) — cannot confirm cross-node chain independence this pass (${why}fail-safe; P-REVOKE guard)`,
+      ...(cause === "assess-error"
+        ? {
+            jobError: `[IDLE_REFRESH] assess-error: ${uuid} (${email}) — this node's independence check failed (${detail ?? "no detail"}); not rotating (fail-safe)`,
+          }
+        : {}),
       verdict: "unknown",
       cause,
+      ...(ownFault && detail ? { detail } : {}),
     };
   }
   return {

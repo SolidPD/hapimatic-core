@@ -308,13 +308,28 @@ function formatMillis(ms: number | null): string {
   return formatMessageTimestamp(new Date(ms));
 }
 
-/** Status → pill label + classes. `stalled`/`dead` render red; `stopped` neutral. */
-function loopStatusPill(status: JobStatus["status"]): {
+/**
+ * Status → pill label + classes. `stalled`/`dead` render red; `stopped` neutral.
+ * An `ok` loop whose last run reported its work failed (`degraded`, #5795)
+ * renders loop-cron's amber "Degraded". The server decides whether a row ever
+ * carries the flag (a customer's VM never sends it); the card reads no instance
+ * class. An unknown status (a newer server) renders neutral, never crashes.
+ */
+function loopStatusPill(
+  status: JobStatus["status"],
+  degraded: boolean
+): {
   label: string;
   cls: string;
 } {
   switch (status) {
     case "ok":
+      if (degraded) {
+        return {
+          label: "Degraded",
+          cls: "bg-[var(--app-badge-warning-text)]/15 text-[var(--app-badge-warning-text)]",
+        };
+      }
       return {
         label: "OK",
         cls: "bg-[var(--app-link)]/15 text-[var(--app-link)]",
@@ -326,6 +341,11 @@ function loopStatusPill(status: JobStatus["status"]): {
     case "stopped":
       return {
         label: "Stopped",
+        cls: "bg-[var(--app-hint)]/15 text-[var(--app-hint)]",
+      };
+    default:
+      return {
+        label: String(status),
         cls: "bg-[var(--app-hint)]/15 text-[var(--app-hint)]",
       };
   }
@@ -340,7 +360,7 @@ function loopStatusPill(status: JobStatus["status"]): {
  */
 export function InProcessLoopCard({ loop }: { loop: JobStatus }) {
   const [isExpanded, setIsExpanded] = useState(false);
-  const pill = loopStatusPill(loop.status);
+  const pill = loopStatusPill(loop.status, loop.degraded === true);
 
   return (
     <div

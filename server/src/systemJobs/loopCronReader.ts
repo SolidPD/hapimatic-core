@@ -114,6 +114,38 @@ export interface LoopCronInfo {
   action: string | null;
   /** Recent terminal tick outcomes, newest first. */
   runHistory: LoopCronRunEntry[];
+  /** #6550 (R11): `paused_origin`, e.g. `compaction-storm`; null when absent. */
+  pausedOrigin: string | null;
+  /** #6550 (R11): loop-cron's compaction-storm stop record (rp1-home#3093). */
+  compactionStop: LoopCronCompactionStop | null;
+}
+
+/** #6550: the fields of loop-cron's `compaction_stop` record the web shows. */
+export interface LoopCronCompactionStop {
+  count: number;
+  spanS: number | null;
+  windowS: number | null;
+  detectedAtMs: number | null;
+  node: string | null;
+}
+
+/**
+ * #6550 (R11): read `compaction_stop.{count, span_s, window_s, detected_utc,
+ * node}` (loop-cron.sh's compaction guard). A missing or malformed record, or
+ * one without a count, is null; older configs lack it. Never throws.
+ */
+export function readCompactionStop(v: unknown): LoopCronCompactionStop | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const rec = v as Record<string, unknown>;
+  const count = toNum(rec.count);
+  if (count === null || count < 0) return null;
+  return {
+    count,
+    spanS: toNum(rec.span_s),
+    windowS: toNum(rec.window_s),
+    detectedAtMs: isoToMs(rec.detected_utc),
+    node: toStr(rec.node),
+  };
 }
 
 /**
@@ -349,6 +381,8 @@ export class LoopCronReader {
       hasCrontabLine,
       action,
       runHistory,
+      pausedOrigin: toStr(cfg.paused_origin),
+      compactionStop: readCompactionStop(cfg.compaction_stop),
     };
   }
 

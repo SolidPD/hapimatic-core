@@ -305,8 +305,9 @@ export interface FeedbackRoutesOptions {
   sinkConfig?: FeedbackSinkConfig | null;
   /**
    * Raises a failed feedback email, and a throw after the persist, as a
-   * centralized `feedback-email` error (issues #2952, #6015). Absent or null
-   * keeps the plain `console.error`.
+   * centralized `feedback-email` error (issues #2952, #6015), and a row the sink
+   * rejects as a `feedback-sink` error (issue #5800). Absent or null keeps the
+   * plain `console.error`.
    */
   errorLogger?: ErrorLogger | null;
 }
@@ -341,7 +342,9 @@ export function createFeedbackRoutes(
   const { senderConfig } = options;
   const kickSinkForward = createSinkForwardKick(
     store,
-    options.sinkConfig ?? null
+    options.sinkConfig ?? null,
+    undefined,
+    options.errorLogger ?? null
   );
 
   const limiter = createRateLimiter({ name: "feedback", limit: 10 });

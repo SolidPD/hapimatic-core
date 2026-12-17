@@ -72,8 +72,19 @@ export const JobStatusSchema = z
     lastTickAt: z.number().nullable(),
     /** Current health — see {@link JobHealthStatus}. */
     status: z.enum(["ok", "stalled", "dead", "stopped"]),
-    /** Last error message (tick throw or stall), or `null` when healthy. */
+    /**
+     * Last error message (tick throw, stall, or a degraded tick's reason), or
+     * `null` when healthy.
+     */
     lastError: z.string().nullable(),
+    /**
+     * Issue #5795: the loop is alive and ticking, but its last tick reported that
+     * its work failed (`lastError` says why). Orthogonal to `status`, which stays
+     * `"ok"`, so an older web bundle or daemon reader never meets a new status
+     * value. Never paged: only `stalled`/`dead` events reach the alert router.
+     * Written only when true (F1): no healthy row or older row carries the key.
+     */
+    degraded: z.boolean().optional(),
   })
   .passthrough();
 

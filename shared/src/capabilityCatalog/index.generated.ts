@@ -1004,6 +1004,66 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "whenToUse": "When the user finishes browser login and submits the code."
   },
   {
+    "auth": "none",
+    "availability": {
+      "scope": "user"
+    },
+    "description": "Spend a single-use login-link code and return this instance's browser credential; an unknown, used, expired or malformed code answers one identical 401.",
+    "domain": "accounts",
+    "id": "accounts.login-link-exchange",
+    "invocation": {
+      "kind": "rest",
+      "method": "POST",
+      "path": "/api/auth/link"
+    },
+    "probe": "skip",
+    "riskTier": "mutating",
+    "surface": "rest",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "When the login-link sign-in page posts its code after the person presses the sign-in button."
+  },
+  {
+    "auth": "cli-token",
+    "availability": {
+      "scope": "user"
+    },
+    "description": "Mint a single-use, short-lived login link (path and expiry) for this instance; the code is redeemable once at /api/auth/link.",
+    "domain": "accounts",
+    "id": "accounts.login-link-mint",
+    "invocation": {
+      "kind": "rest",
+      "method": "POST",
+      "path": "/cli/auth/login-link"
+    },
+    "probe": "skip",
+    "riskTier": "mutating",
+    "surface": "rest",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "When an agent presents this instance to the operator or signs a test browser in without showing the long-lived token."
+  },
+  {
+    "auth": "none",
+    "availability": {
+      "scope": "user"
+    },
+    "description": "Serve the single-use login-link sign-in page, which reads the code from the URL fragment and posts it back only when the person presses its sign-in button.",
+    "domain": "accounts",
+    "id": "accounts.login-link-page",
+    "invocation": {
+      "kind": "rest",
+      "method": "GET",
+      "path": "/api/auth/link"
+    },
+    "probe": "safe",
+    "riskTier": "mutating",
+    "surface": "rest",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "When a person opens a login link this instance minted, to sign that browser in."
+  },
+  {
     "auth": "jwt",
     "availability": {
       "scope": "user"
@@ -8126,7 +8186,7 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "user"
     },
-    "description": "Apply a Claude session's reasoning-effort level as durable config, respawning or re-querying on the next message.",
+    "description": "Apply a Claude session's reasoning-effort level as durable config, respawning or re-querying on the next message, or change a Codex session's native model and effort in place from the next turn.",
     "domain": "model-permission",
     "id": "model-permission.session-effort",
     "invocation": {
@@ -8186,7 +8246,7 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "user"
     },
-    "description": "Pin a Claude session to a specific raw model, clearing any family-mode pin, via durable applySessionConfig.",
+    "description": "Pin a Claude session to a specific raw model, clearing any family-mode pin, via durable applySessionConfig, or change a Codex session's native model in place from the next turn.",
     "domain": "model-permission",
     "id": "model-permission.session-raw-model",
     "invocation": {
@@ -9273,6 +9333,26 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "operator"
     },
+    "description": "Mark, renew or clear one tab's count of typed, unsent words on an open pin, on the owning node. Peer-incoming; the hub proxies here for a remote session.",
+    "domain": "session-introspection",
+    "id": "session-introspection.api-federation-sessions-pins-unsent-words",
+    "invocation": {
+      "kind": "rest",
+      "method": "PUT",
+      "path": "/api/federation/sessions/:id/pins/:key/unsent-words"
+    },
+    "probe": "safe",
+    "riskTier": "mutating",
+    "surface": "rest",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "When the operator's app marks unsent words on a pin whose session lives on a remote federation node."
+  },
+  {
+    "auth": "federation-token",
+    "availability": {
+      "scope": "operator"
+    },
     "description": "Withdraw a pin on the node that owns the session. Peer-incoming; a hub's CLI route proxies here for a remote-owned session.",
     "domain": "session-introspection",
     "id": "session-introspection.api-federation-sessions-pins-withdraw",
@@ -9365,6 +9445,25 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "telemetry": "sampled",
     "trusted": true,
     "whenToUse": "To list a session's capabilities via the CLI."
+  },
+  {
+    "auth": "cli-token",
+    "availability": {
+      "scope": "operator"
+    },
+    "description": "List the sessions whose working folder no longer exists, as each owning node last read it.",
+    "domain": "session-introspection",
+    "id": "session-introspection.api-sessions-folder-gone",
+    "invocation": {
+      "command": "api sessions folder-gone",
+      "kind": "cli"
+    },
+    "probe": "safe",
+    "riskTier": "readonly",
+    "surface": "cli",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "To find sessions whose folder is gone via `hapi api sessions folder-gone` (add `--all-nodes` for every peer)."
   },
   {
     "auth": "cli-token",
@@ -10319,6 +10418,26 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "telemetry": "sampled",
     "trusted": true,
     "whenToUse": "When the user opens a pin."
+  },
+  {
+    "auth": "jwt",
+    "availability": {
+      "scope": "user"
+    },
+    "description": "Mark, renew or clear one tab's count of typed, unsent words on an open pin (never the words); a live mark holds other devices' Submits and the automatic pick. Refuses an agent caller.",
+    "domain": "session-introspection",
+    "id": "session-introspection.mark-pin-unsent-words",
+    "invocation": {
+      "kind": "rest",
+      "method": "PUT",
+      "path": "/api/sessions/:id/pins/:key/unsent-words"
+    },
+    "probe": "safe",
+    "riskTier": "mutating",
+    "surface": "rest",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "When the operator's app holds or stops holding typed words on an open pin."
   },
   {
     "auth": "cli-token",
@@ -12105,6 +12224,26 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "telemetry": "sampled",
     "trusted": true,
     "whenToUse": "When the daemon needs a single session's current server-side state."
+  },
+  {
+    "auth": "cli-token",
+    "availability": {
+      "scope": "user"
+    },
+    "description": "Report a harness signal (an unrecognized model, a model mismatch or a compaction) for a session over the CLI-token surface.",
+    "domain": "session-lifecycle",
+    "id": "session-lifecycle.cli-harness-signal",
+    "invocation": {
+      "kind": "rest",
+      "method": "POST",
+      "path": "/cli/sessions/:id/harness-signals"
+    },
+    "probe": "safe",
+    "riskTier": "mutating",
+    "surface": "rest",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "When a launcher sees Claude Code report an unknown model, start on another model, or compact the session."
   },
   {
     "auth": "cli-token",

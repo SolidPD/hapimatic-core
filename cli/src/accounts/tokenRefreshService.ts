@@ -4,11 +4,19 @@ import { delay, exponentialBackoffDelay } from "@/utils/time";
 import { logger } from "@/ui/logger";
 import type { JobHealthStatus, JobRegistry } from "@hapi/protocol";
 import {
+  DEGRADED_HOLD_AXES,
+  REMOTE_SESSION_HOLD_PREFIX,
+  holdCauseKind,
+  scrubbedErrorDetail,
+  type DegradedAxis,
+} from "@hapi/protocol";
+import {
   isIsolatedAccountAnywhere,
   listPendingWriteBackUuids,
   PENDING_WRITE_BACK_NO_DEADLINE_MAX_AGE_MS,
   pendingWriteBackBlocks,
   readIsolatedCredentials,
+  readIsolatedCredentialsState,
   readPendingWriteBack,
   readSignInMarkerFingerprint,
   removeStaleCredentialTempFiles,
@@ -58,6 +66,7 @@ import {
   decideHoldWrite,
   degradedHoldCause,
   remoteSessionHoldCause,
+  rotationOutcomeClearsHold,
 } from "@/accounts/refreshHold";
 import type {
   AccountIndexEntry,
@@ -687,6 +696,29 @@ export type ForceRefreshOutcome =
   // Issue #5058 (R4): the refresh succeeded but the new pair is not yet saved.
   | { kind: "unsaved"; detail: string };
 
+/**
+ * Issue #7206 (R7): the secret-free state of this node's own copy of an
+ * account, for the `local-unreadable` skip line (`readIsolatedCredentialsState`
+ * reports a file state or an errno code, never file content).
+ */
+async function localCopyState(accountUuid: string): Promise<string> {
+  try {
+    const state = await readIsolatedCredentialsState(accountUuid);
+    switch (state.kind) {
+      case "absent":
+        return "absent";
+      case "cleared":
+        return "cleared";
+      case "malformed":
+        return `malformed: ${state.detail}`;
+      case "readable":
+        return "readable on re-read";
+    }
+  } catch (err) {
+    return `state unreadable: ${scrubbedErrorDetail(err)}`;
+  }
+}
+
 /** Map a single-attempt outcome to the force-refresh harness's shape. */
 function toForceRefreshOutcome(outcome: RefreshOutcome): ForceRefreshOutcome {
   switch (outcome.status) {
@@ -892,7 +924,9 @@ export class TokenRefreshService {
   /**
    * #6997 (R6): when a gate-on "unknown" skip was last logged per account — its
    * token's expiry and the UTC day — so it logs once per token lifetime plus once
-   * a day while it persists, not every 60 s pass.
+   * a day while it persists, not every 60 s pass. Issue #7206 (R7): keyed per
+   * account AND cause, so a new cause (an assess-error after a no-provenance
+   * skip) logs at its own level once instead of going to debug.
    */
   private readonly unknownSkipLogged = new Map<
     string,
@@ -1702,7 +1736,7 @@ export class TokenRefreshService {
         if (this.stopped) return;
         const res = await this.store.get(entry.accountUuid);
         if (!res || !res.ok) continue;
-        const account = res.account;
+        let account = res.account;
         const uuid = account.accountUuid;
         // Issue #2268: never rotate an env-token account (no refresh token). It
         // also never owns an isolated dir, so the isolated-only gate below would
@@ -1805,14 +1839,16 @@ export class TokenRefreshService {
             enabled: this.rotateWhenRemoteIndependent,
             mode,
             assess: async u => {
+              // Issue #7206 (R7): a facts read that throws keeps its error's
+              // name and scrubbed message for the skip line.
+              let readError: string | null = null;
               facts = await this.readLocalChainFacts(u).catch(
-                (): LocalChainFacts => ({
-                  fingerprint: null,
-                  deadlineAt: null,
-                  marker: null,
-                })
+                (err: unknown): LocalChainFacts => {
+                  readError = scrubbedErrorDetail(err);
+                  return { fingerprint: null, deadlineAt: null, marker: null };
+                }
               );
-              return this.assessChainIndependence(u, {
+              const assessment = await this.assessChainIndependence(u, {
                 mode,
                 holderNodeIds,
                 localFingerprint: facts.fingerprint,
@@ -1822,8 +1858,33 @@ export class TokenRefreshService {
                   facts.fingerprint !== null &&
                   facts.marker?.fingerprint === facts.fingerprint,
               });
+              // Issue #7206 (R7): a null local fingerprint says why, from the
+              // secret-free file state (the default reader collapses every
+              // failure to null without a throw).
+              if (
+                assessment.cause === "local-unreadable" &&
+                facts.fingerprint === null
+              ) {
+                return {
+                  ...assessment,
+                  detail: readError ?? (await localCopyState(u)),
+                };
+              }
+              return assessment;
             },
           });
+          if (
+            decision.action === "skip" &&
+            (decision.cause === "assess-error" ||
+              decision.cause === "local-unreadable")
+          ) {
+            // Issue #7206 (R7): name this node (its machine id) on a fault of
+            // its own, in the line and in the job error.
+            decision.message = `${decision.message}; node ${this.jobNode}`;
+            if (decision.jobError) {
+              decision.jobError = `${decision.jobError}; node ${this.jobNode}`;
+            }
+          }
           if (decision.action === "skip") {
             // #6997 PR 2 (review M2): hold only the causes that last; a
             // degraded or failed probe is tried again on the next pass (R8).
@@ -1865,6 +1926,15 @@ export class TokenRefreshService {
           else logger.info(decision.message);
           provenIndependent = true;
           remoteOnlyRotation = !boundLocally;
+          // Issue #7206 (R6): a good check ends a remote-session fault run,
+          // even when this pass later takes an exit that writes no hold.
+          // A later exit's recordHold pre-checks the cleared snapshot.
+          account = await this.clearHold(
+            account,
+            cause =>
+              cause.startsWith(REMOTE_SESSION_HOLD_PREFIX) &&
+              holdCauseKind(cause) === "fault"
+          );
           // Fall through to the sibling and degraded checks either way (R5).
         }
         // Issue #4423 (R5): a live session of a SIBLING instance on this machine
@@ -1914,11 +1984,13 @@ export class TokenRefreshService {
           // Name the degraded axis (or axes) so the operator sees which
           // visibility was lost this pass. #4423: a machine-wide /proc scan that
           // could not list processes is a third axis (sibling liveness unknown).
+          // Issue #7206 (R3): the axis names come from the shared cause table.
+          const [federationAxis, localAxis, procAxis] = DEGRADED_HOLD_AXES;
           const axes = [
-            live.federationDegraded && "federation",
-            live.localDegraded && "local",
-            sibling.degraded && "machine-wide /proc",
-          ].filter((axis): axis is string => typeof axis === "string");
+            live.federationDegraded && federationAxis,
+            live.localDegraded && localAxis,
+            sibling.degraded && procAxis,
+          ].filter((axis): axis is DegradedAxis => typeof axis === "string");
           const degradedAxis = axes.join(" and ");
           // D10a bounded escalation: this guard runs AFTER the near-expiry gate
           // above, so any account reaching it was inside its expiry buffer and
@@ -2107,6 +2179,12 @@ export class TokenRefreshService {
             `[IDLE_REFRESH] ${uuid} (${account.emailAddress}) → ${outcome.kind}`
           );
         }
+        // Issue #7206 (R6, M1): the pass chose to rotate, so no hold applies;
+        // a failed, refused or not-found rotation removes the stored hold, so
+        // the copy reads stalled instead of an old deferred for up to 2 h.
+        if (rotationOutcomeClearsHold(outcome.kind)) {
+          await this.clearHold(account, () => true);
+        }
         // #6997 PR 2 (RR2-A, the epic #6799 PM's ruling): a chain the
         // cross-node check proved independent that is still REJECTED may be a
         // stale copy of another node's chain (a manual folder copy whose source
@@ -2171,6 +2249,36 @@ export class TokenRefreshService {
   }
 
   /**
+   * Issue #7206 (R6): remove the account's stored hold when the pass's
+   * snapshot carries one and, on the record read under the store lock, its
+   * cause still matches. Field-scoped (never a spread of the pass's snapshot,
+   * M-8); a failure is logged here, never thrown, so it cannot stop the pass.
+   * Returns the snapshot without the hold when the write removed it, so a
+   * later recordHold in the pass does not pre-check the cleared hold.
+   */
+  private async clearHold(
+    account: StoredAccount,
+    clears: (cause: string) => boolean
+  ): Promise<StoredAccount> {
+    if (!account.refreshHold || !clears(account.refreshHold.cause)) {
+      return account;
+    }
+    let cleared = false;
+    try {
+      await this.persistMerge(account.accountUuid, current => {
+        cleared = !!current.refreshHold && clears(current.refreshHold.cause);
+        return cleared ? { ...current, refreshHold: undefined } : current;
+      });
+    } catch (err) {
+      logger.warn(
+        `[IDLE_REFRESH] could not clear the hold (${account.refreshHold.cause}) for ${account.accountUuid}: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return account;
+    }
+    return cleared ? { ...account, refreshHold: undefined } : account;
+  }
+
+  /**
    * Issue #6997 (R6): log a remote-binding skip. A lead-window skip goes to
    * debug, as #4679 set. Gate off: today's line on every pass (R7). `shared`:
    * `warn` + the job's `lastError` on every pass. A gate-on `unknown`: once per
@@ -2192,12 +2300,13 @@ export class TokenRefreshService {
     }
     if (decision.verdict === "unknown") {
       const day = new Date(this.now()).toISOString().slice(0, 10);
-      const last = this.unknownSkipLogged.get(uuid);
+      const key = `${uuid} ${decision.cause ?? "none"}`;
+      const last = this.unknownSkipLogged.get(key);
       if (last && last.expiresAt === expiresAt && last.day === day) {
         logger.debug(decision.message);
         return;
       }
-      this.unknownSkipLogged.set(uuid, { expiresAt, day });
+      this.unknownSkipLogged.set(key, { expiresAt, day });
     }
     if (decision.level === "warn") logger.warn(decision.message);
     else logger.info(decision.message);

@@ -8,6 +8,7 @@ import {
   bestLoopCronState,
   clampCount,
   formatLoopCron,
+  formatLoopStopReason,
   loopCronColor,
   loopCronColorForState,
   worstLoopCronState,
@@ -58,6 +59,10 @@ export function SessionLoopCronBadge({
   const worst = worstLoopCronState(live, paused, stalled);
   const count = loops.length;
   const gray = "text-[var(--app-hint)]";
+  // #6550 (R11): why loop-cron stopped a loop, in the tooltip.
+  const stopReasons = loops
+    .map(loop => formatLoopStopReason(loop))
+    .filter((r): r is string => r !== null);
 
   // The row gates rendering when empty; keep a defensive self-hide so the chip
   // never renders a `0·0·0` box on its own.
@@ -87,7 +92,7 @@ export function SessionLoopCronBadge({
         data-worst-state={worst ?? "none"}
         data-compact={compact ? "true" : undefined}
         aria-label={`${count} scheduled loop${count === 1 ? "" : "s"}${worst ? ` (${worst})` : ""}: ${label}`}
-        title={`Loop-crons — ${label} (live·paused·stalled)`}
+        title={`Loop-crons — ${label} (live·paused·stalled)${stopReasons.length > 0 ? `\n${stopReasons.join("\n")}` : ""}`}
         className={`inline-flex items-center justify-center gap-0.5 whitespace-nowrap rounded-md border border-[var(--app-border)] bg-[var(--app-subtle-bg)] px-1 py-px font-semibold tabular-nums leading-none text-[length:var(--text-caption-xs)] text-[var(--app-hint)] hover:opacity-80 ${compact ? "" : "w-full"}`}
       >
         <StopwatchIcon className={`h-3 w-3 shrink-0 ${worstColor}`} />

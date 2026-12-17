@@ -198,6 +198,8 @@ export type Utilization = z.infer<typeof UtilizationSchema>;
  *                   (`refreshHold`, #6162 PR 2), `stalled` when it records
  *                   none, and the neutral `overdue` when the node sends no
  *                   hold facts (an older node or a non-rotator instance).
+ *                   (#7206) A hold whose cause is a fault of this node's own
+ *                   reads `stalled` once it has lasted `FAULT_HOLD_LIMIT_MS`.
  *  - `rate_limited` — (#2608) the upstream returned HTTP 429 and a bounded,
  *                   Retry-After-aware retry did not clear within the sampler
  *                   budget. Transient and retriable (distinct from `error`); the

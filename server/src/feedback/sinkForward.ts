@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { type JobRegistry, SupervisedLoop } from "@hapi/protocol";
+import {
+  type JobRegistry,
+  SupervisedLoop,
+  type TickOutcome,
+} from "@hapi/protocol";
+import { isTenantVm } from "@hapi/protocol/tenantMode";
 import {
   FEEDBACK_SINK_DESCRIPTION_MAX,
   FEEDBACK_SINK_FILENAME_MAX,
@@ -11,6 +16,7 @@ import {
   type FeedbackSinkPayload,
 } from "@hapi/protocol/feedbackSink";
 
+import type { ErrorLogger } from "../logging/errorLogger";
 import { isEnvFlagTruthy } from "../provisioner/capability";
 import { clampText } from "./clampText";
 import type { Store } from "../store";
@@ -57,9 +63,38 @@ export interface FeedbackSinkOrigin {
 /** The classified result of one POST to the sink. */
 export type SinkForwardResult =
   | { kind: "forwarded"; centralId: string; duplicate: boolean }
-  | { kind: "retryable"; error: string; retryAfterMs?: number }
+  | {
+      kind: "retryable";
+      error: string;
+      retryAfterMs?: number;
+      /** The HTTP status when the sink answered (429 is `throttled`, #5795). */
+      status?: number;
+    }
   | { kind: "rejected"; error: string }
   | { kind: "config-error"; error: string };
+
+/**
+ * The ErrorLogger category of every sink report (issue #5800 D1, shared with the
+ * reconciler's failing-pass entries of #5795).
+ */
+export const FEEDBACK_SINK_LOG_CATEGORY = "feedback-sink";
+
+/**
+ * A gateway error code kept in a rejected reason (issue #5800 D4): the gateway's
+ * codes are fixed snake_case strings (`invalid_body`, `origin_required`, ...);
+ * anything else in the body is dropped, never copied.
+ */
+const SINK_ERROR_CODE_RE = /^[a-z_]{1,40}$/;
+
+/** Why a reconcile pass stopped (#5795 D7: a 429 is its own kind). */
+export type SinkFailureKind =
+  | "retryable"
+  | "throttled"
+  | "config-error"
+  | "exception";
+
+/** A failing reconcile loop is logged again after this long (#5795 D4). */
+export const SINK_FAILING_RELOG_MS = 24 * 60 * 60 * 1000;
 
 /** How long one POST to the sink may take. */
 export const SINK_FORWARD_TIMEOUT_MS = 5000;
@@ -190,9 +225,20 @@ export async function forwardToSink(
     };
   }
   if (status === 400 || status === 413) {
+    // Issue #5800 D4: keep the gateway's code, so a schema drift (`invalid_body`)
+    // reads apart from a misconfigured node (`origin_required`).
+    const body: unknown = await res.json().catch(() => null);
+    const code =
+      body !== null && typeof body === "object" && "error" in body
+        ? body.error
+        : undefined;
+    const kept =
+      typeof code === "string" && SINK_ERROR_CODE_RE.test(code)
+        ? ` ${code}`
+        : "";
     return {
       kind: "rejected",
-      error: `sink rejected the row (HTTP ${status})`,
+      error: `sink rejected the row (HTTP ${status}${kept})`,
     };
   }
   if (status === 401 || status === 403) {
@@ -209,6 +255,7 @@ export async function forwardToSink(
     kind: "retryable",
     error: `sink answered HTTP ${status}`,
     retryAfterMs: retryAfterMs(res),
+    status,
   };
 }
 
@@ -218,12 +265,43 @@ function toOutcome(result: SinkForwardResult): FeedbackForwardOutcome {
     : { kind: result.kind, error: result.error };
 }
 
-/** Forward one stored row and record the outcome on it. Never throws. */
+/**
+ * Report one rejected row (issue #5800 R1): an `error` under
+ * {@link FEEDBACK_SINK_LOG_CATEGORY} naming the row id and the reason, never the
+ * description, the submitter, the metadata or the token. Never throws.
+ */
+function reportRejectedRow(
+  errorLogger: ErrorLogger | null | undefined,
+  row: StoredFeedback,
+  reason: string
+): void {
+  if (!errorLogger) {
+    console.error(`[feedback-sink] rejected ${row.id}: ${reason}`);
+    return;
+  }
+  try {
+    errorLogger.error(`feedback sink rejected a row: ${reason}`, {
+      category: FEEDBACK_SINK_LOG_CATEGORY,
+      namespace: row.namespace,
+      context: { feedbackId: row.id, reason },
+    });
+  } catch (err) {
+    console.error(
+      `[feedback-sink] ErrorLogger failed to report the rejected row ${row.id}: ${errorName(err)}`
+    );
+  }
+}
+
+/**
+ * Forward one stored row and record the outcome on it. Never throws. A rejected
+ * row is reported once, by the sender whose outcome changed the row (#5800 R5).
+ */
 export async function forwardRow(
   store: Store,
   config: FeedbackSinkConfig,
   row: StoredFeedback,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  errorLogger?: ErrorLogger | null
 ): Promise<SinkForwardResult> {
   let result: SinkForwardResult;
   const built = buildSinkPayload(row, config);
@@ -232,12 +310,16 @@ export async function forwardRow(
   } else {
     result = await forwardToSink(built.payload, config, fetchImpl);
   }
+  let changed = false;
   try {
-    store.feedback.markForwarded(row.id, toOutcome(result));
+    changed = store.feedback.markForwarded(row.id, toOutcome(result));
   } catch (err) {
     console.error(
       `[feedback-sink] could not record the forward outcome for ${row.id}: ${errorName(err)}`
     );
+  }
+  if (result.kind === "rejected" && changed) {
+    reportRejectedRow(errorLogger, row, result.error);
   }
   return result;
 }
@@ -249,7 +331,8 @@ export async function forwardRow(
 export function createSinkForwardKick(
   store: Store,
   config: FeedbackSinkConfig | null,
-  fetchImpl?: typeof fetch
+  fetchImpl?: typeof fetch,
+  errorLogger?: ErrorLogger | null
 ): (localRowId: string) => Promise<void> {
   return async localRowId => {
     if (config === null) return;
@@ -257,7 +340,7 @@ export function createSinkForwardKick(
       const row = store.feedback.getEntry(localRowId);
       if (row === null || row.forwardState !== "pending") return;
       // The global fetch is read per kick, not when the route is built.
-      await forwardRow(store, config, row, fetchImpl ?? fetch);
+      await forwardRow(store, config, row, fetchImpl ?? fetch, errorLogger);
     } catch (err) {
       console.error(
         `[feedback-sink] forward kick failed for ${localRowId}: ${errorName(err)}`
@@ -293,12 +376,25 @@ export function nextReconcileDelayMs(
 export async function reconcileSinkOnce(
   store: Store,
   config: FeedbackSinkConfig,
-  fetchImpl: typeof fetch = fetch
-): Promise<{ ok: boolean; sent: number; retryAfterMs?: number }> {
+  fetchImpl: typeof fetch = fetch,
+  errorLogger?: ErrorLogger | null
+): Promise<{
+  ok: boolean;
+  sent: number;
+  retryAfterMs?: number;
+  /** Why the pass stopped, whenever `ok` is false (#5795). */
+  failure?: { kind: SinkFailureKind; error: string };
+}> {
   let sent = 0;
   try {
     for (const row of store.feedback.getUnforwarded(SINK_RECONCILE_BATCH)) {
-      const result = await forwardRow(store, config, row, fetchImpl);
+      const result = await forwardRow(
+        store,
+        config,
+        row,
+        fetchImpl,
+        errorLogger
+      );
       if (result.kind === "forwarded") sent += 1;
       if (result.kind === "retryable" || result.kind === "config-error") {
         console.warn(`[feedback-sink] reconcile paused: ${result.error}`);
@@ -307,20 +403,91 @@ export async function reconcileSinkOnce(
           sent,
           retryAfterMs:
             result.kind === "retryable" ? result.retryAfterMs : undefined,
+          failure: {
+            kind:
+              result.kind === "config-error"
+                ? "config-error"
+                : result.status === 429
+                  ? "throttled"
+                  : "retryable",
+            error: result.error,
+          },
         };
       }
     }
     return { ok: true, sent };
   } catch (err) {
-    console.error(`[feedback-sink] reconcile pass failed: ${errorName(err)}`);
-    return { ok: false, sent };
+    const error = `reconcile pass failed (${errorName(err)})`;
+    console.error(`[feedback-sink] ${error}`);
+    return { ok: false, sent, failure: { kind: "exception", error } };
+  }
+}
+
+/**
+ * One error-level entry for a failing reconcile loop (#5795 R3). Returns whether
+ * it was written: false when the limiter dropped it or the logger threw. Never
+ * throws.
+ */
+function reportSinkFailing(
+  errorLogger: ErrorLogger | null | undefined,
+  failure: { kind: SinkFailureKind; error: string },
+  consecutiveFailures: number
+): boolean {
+  const message = `feedback sink reconcile failing: ${failure.error}`;
+  if (!errorLogger) {
+    console.error(`[feedback-sink] ${message}`);
+    return true;
+  }
+  try {
+    return errorLogger.log("error", message, {
+      category: FEEDBACK_SINK_LOG_CATEGORY,
+      context: {
+        kind: failure.kind,
+        consecutiveFailures,
+        error: failure.error,
+      },
+    });
+  } catch (err) {
+    console.error(
+      `[feedback-sink] ErrorLogger failed to report the failing reconcile: ${errorName(err)}`
+    );
+    return false;
+  }
+}
+
+/**
+ * One info line when a failing reconcile loop passes healthy again (#5795 R3).
+ * Returns whether it was written: false when the limiter dropped it or the
+ * logger threw. Never throws.
+ */
+function reportSinkRecovered(
+  errorLogger: ErrorLogger | null | undefined,
+  failingPasses: number
+): boolean {
+  const message = `feedback sink reconcile recovered after ${failingPasses} failing pass(es)`;
+  if (!errorLogger) {
+    console.log(`[feedback-sink] ${message}`);
+    return true;
+  }
+  try {
+    return errorLogger.log("info", message, {
+      category: FEEDBACK_SINK_LOG_CATEGORY,
+    });
+  } catch (err) {
+    console.error(
+      `[feedback-sink] ErrorLogger failed to report the recovery: ${errorName(err)}`
+    );
+    return false;
   }
 }
 
 /**
  * Start-of-life wiring for the reconciler: `null` (no loop, no query) without
  * sink config. With `HAPI_FEEDBACK_SINK_BACKFILL` truthy it first requeues the
- * legacy rows (the operator's one-shot backfill of history).
+ * legacy rows (the operator's one-shot backfill of history); with
+ * `HAPI_FEEDBACK_SINK_REQUEUE_REJECTED` truthy it first returns every rejected row
+ * to pending (the operator's one-shot retry after a fix, issue #5800). Set either
+ * for one restart, then remove it.
  */
 export function startSinkReconciler(opts: {
   store: Store;
@@ -329,6 +496,19 @@ export function startSinkReconciler(opts: {
   registry: JobRegistry;
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
+  /**
+   * Issues #5800, #5795: where rejected rows and failing passes are reported (a
+   * console line without one).
+   */
+  errorLogger?: ErrorLogger | null;
+  /** Injectable clock for the 24 h re-log (#5795); defaults to `Date.now`. */
+  now?: () => number;
+  /**
+   * Is this instance a customer's VM (#5795 R9, the operator's answer)? There a
+   * failing pass is logged but the row stays OK: the tick reports no degraded
+   * outcome. Read on each failing pass; defaults to `isTenantVm`.
+   */
+  tenantVm?: () => boolean;
 }): SupervisedLoop | null {
   const config = opts.sinkConfig;
   if (config === null) return null;
@@ -345,18 +525,74 @@ export function startSinkReconciler(opts: {
       );
     }
   }
+  if (isEnvFlagTruthy(env.HAPI_FEEDBACK_SINK_REQUEUE_REJECTED)) {
+    try {
+      const requeued = opts.store.feedback.requeueRejectedRows();
+      console.log(
+        `[feedback-sink] HAPI_FEEDBACK_SINK_REQUEUE_REJECTED: requeued ${requeued} rejected row(s)`
+      );
+    } catch (err) {
+      console.error(
+        `[feedback-sink] rejected-row requeue failed: ${errorName(err)}`
+      );
+    }
+  }
   let failures = 0;
   let delay = SINK_RECONCILE_INTERVAL_MS;
+  const now = opts.now ?? Date.now;
+  const tenantVm = opts.tenantVm ?? isTenantVm;
+  // #5795: the failure kind last logged (null = not logged as failing), when,
+  // and how many failing passes this outage has had.
+  let failingKind: SinkFailureKind | null = null;
+  let failingPasses = 0;
+  let lastLoggedAt = 0;
   return new SupervisedLoop({
     name: "feedback-sink-reconcile",
     node: opts.node,
     intervalMs: SINK_RECONCILE_INTERVAL_MS,
     getIntervalMs: () => delay,
     registry: opts.registry,
-    tick: async () => {
-      const pass = await reconcileSinkOnce(opts.store, config, opts.fetchImpl);
+    tick: async (): Promise<TickOutcome | undefined> => {
+      const pass = await reconcileSinkOnce(
+        opts.store,
+        config,
+        opts.fetchImpl,
+        opts.errorLogger
+      );
       failures = pass.ok ? 0 : failures + 1;
       delay = nextReconcileDelayMs(failures, pass.retryAfterMs);
+      // #5795 D3: a failing pass forwarded nothing and stopped on a failure; a
+      // partial, all-rejected or empty pass is healthy for the loop.
+      const failure = !pass.ok && pass.sent === 0 ? pass.failure : undefined;
+      if (failure === undefined) {
+        // One recovery line per logged failure: a line the limiter dropped
+        // stays pending, so the next healthy pass writes it.
+        if (
+          failingKind === null ||
+          reportSinkRecovered(opts.errorLogger, failingPasses)
+        ) {
+          failingKind = null;
+          failingPasses = 0;
+        }
+        return undefined;
+      }
+      failingPasses += 1;
+      const at = now();
+      if (
+        failingKind === null ||
+        failure.kind !== failingKind ||
+        at - lastLoggedAt >= SINK_FAILING_RELOG_MS
+      ) {
+        // Recorded only when written, so an entry the limiter dropped is
+        // written on the next failing pass.
+        if (reportSinkFailing(opts.errorLogger, failure, failures)) {
+          failingKind = failure.kind;
+          lastLoggedAt = at;
+        }
+      }
+      // #5795 R9: the one decision point. On a customer's VM the row stays OK
+      // with no cause; the failure is in that VM's error log only.
+      return tenantVm() ? undefined : { degraded: failure.error };
     },
   });
 }

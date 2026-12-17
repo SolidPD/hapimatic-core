@@ -307,7 +307,9 @@ export const PIN_TOOL_SPECS = {
       "on any node, read-only: yours says whether it is your own, and another session's pin comes with its owner. " +
       "Pass id alone, without key or status. " +
       "A choice picks only that option and accepts nothing else the pin showed (its wording, a draft, or a plan); like every pin answer, it is never an approval. " +
-      "An automaticPick of {off: true} can mean the operator is typing on that pin.",
+      "An automaticPick of {off: true} can mean the operator is typing on that pin. " +
+      "An entry with wordsNotSent means the operator typed words on that pin that you did not receive, so ask before you act on anything else the pin showed; " +
+      "an entry without it does not prove nothing was typed. An entry with afterClose came after the pin closed and answers nothing.",
     inputSchema: pinGetInputSchema,
   },
   pin_resolve: {

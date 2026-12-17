@@ -67,7 +67,11 @@ import {
 } from "./store/billable/startup";
 import { readClockSynced } from "./billable/clockSync";
 import { MIRROR_BALANCE_RULE } from "./store/billable/intervalMirrorStore";
-import { QueueDrainObserver } from "./sync/queueDrainObserver";
+import {
+  QueueDrainObserver,
+  readFolderForDispatch,
+  shouldHoldDispatch,
+} from "./sync/queueDrainObserver";
 import { OrphanGrantObserver } from "./sync/orphanGrantObserver";
 import { SpendLimitNoticeObserver } from "./sync/spendLimitNoticeObserver";
 import { ApiKeyCreditObserver } from "./sync/apiKeyCreditObserver";
@@ -83,6 +87,10 @@ import {
   describeSignInEndingAlertSwitch,
   resolveSignInEndingAlertSwitch,
 } from "./notifications/signInDeadlineAlertLoop";
+import {
+  buildApiKeyCreditAlertProducer,
+  type ApiKeyCreditAlertProducer,
+} from "./notifications/apiKeyCreditAlertLoop";
 import { SignInDeadlineAlertService } from "./accounts/signInDeadlineAlertService";
 import { SignInDeathAlertService } from "./accounts/signInDeathAlertService";
 import {
@@ -90,9 +98,12 @@ import {
   describeSignInDeathAlertSwitch,
 } from "./notifications/signInDeathAlertLoop";
 import {
+  localDaemonAccountConfigsShared,
   localDaemonIsMachineRotator,
   readNodeAccountHealth,
+  warnRoleUnknown,
 } from "./services/accountHealth";
+import { resolveAccountConfigsLayout } from "./services/accountConfigsLayout";
 import { resolveInVmAccountConfigsDir } from "./services/accountLoginService";
 import { readNativeSignInState } from "./services/nativeSignInState";
 import {
@@ -127,6 +138,7 @@ import {
 import { loadWorkflowReconcileConfig } from "./config/workflowReconcileConfig";
 import { InitiativeEventObserver } from "./sync/initiativeEventObserver";
 import { createPinDeadlineLoop } from "./sync/pinDeadlines";
+import { createWorkingFolderSweepLoop } from "./sync/workingFolderSweep";
 import { createPinFollowLoop } from "./sync/pinFollow";
 import { createApiKeyOrganizationPass } from "./services/apiKeyOrganizationPass";
 import { resolvePinsEnabled } from "./config/pinsConfig";
@@ -172,6 +184,7 @@ import {
 } from "./sync/contextResetStep";
 import { createCeilingGuardStep } from "./sync/ceilingGuardStep";
 import { loadCeilingGuardConfig } from "./config/ceilingGuardConfig";
+import { readHarnessSignalConfig } from "./sync/harnessSignals";
 import { buildSuccessorHandoffDeps } from "./watermark/successorHandoffWiring";
 import { readMaxConcurrency } from "./config/maxConcurrency";
 import {
@@ -364,11 +377,13 @@ let cleanupLoop: SupervisedLoop | null = null;
 let walCheckpointLoop: SupervisedLoop | null = null;
 let cpuSamplerLoop: SupervisedLoop | null = null; // #6156
 let pinDeadlineLoop: SupervisedLoop | null = null; // #6452
+let workingFolderSweepLoop: SupervisedLoop | null = null; // #7083
 let pinFollowLoop: SupervisedLoop | null = null; // #6456
 let apiKeyOrganizationPass: SupervisedLoop | null = null; // #6790
 let notificationPurgeLoop: SupervisedLoop | null = null; // #4913
 let signInDeadlineAlertLoop: SupervisedLoop | null = null; // #6161
 let signInDeathAlertLoop: SupervisedLoop | null = null; // #6162
+let apiKeyCreditAlertLoop: ApiKeyCreditAlertProducer | null = null; // #6978
 let feedbackSinkLoop: SupervisedLoop | null = null; // #2911
 let notificationService: NotificationService | null = null;
 
@@ -883,9 +898,21 @@ async function main() {
     // a message to a soon-to-be-reaped predecessor. Late-bound — the watermark
     // service is constructed further down; the predicate reads it at drain time.
     // #6559 (R13, one hold): also hold while a context reset is pending or firing.
+    // #7083 (R3a, ruling D7): and while the session's working folder is gone.
+    // The predicate is `shouldHoldDispatch` (queueDrainObserver.ts), so the
+    // queue-hold tests run this line (#7083, ruling T14-R); the arrow reads the
+    // three module-level services at call time, keeping the late binding.
     sid =>
-      (contextWatermarkService?.isHeld(sid) ?? false) ||
-      (contextResetService?.isPending(sid) ?? false)
+      shouldHoldDispatch(sid, {
+        watermark: contextWatermarkService,
+        contextReset: contextResetService,
+        engine: syncEngine,
+      }),
+    // #7083 (ruling D7-A1): the drain reads the folder itself before the pop,
+    // by the check a send takes (late-bound, as the hold above). The function
+    // is `readFolderForDispatch` (queueDrainObserver.ts), so the drain tests
+    // run this line.
+    sid => readFolderForDispatch(sid, syncEngine)
   );
   queueDrainObserver.start();
 
@@ -911,7 +938,10 @@ async function main() {
     config.settingsFile,
     errorLogger,
     Date.now,
-    () => apiKeyCreditReporter
+    () => apiKeyCreditReporter,
+    // #6978 (R12): a local stamp kicks the low-credit producer, read late
+    // because the producer is built after the web server starts.
+    () => apiKeyCreditAlertLoop?.kick()
   );
   apiKeyCreditObserver.start();
 
@@ -1180,9 +1210,22 @@ async function main() {
     readNativeSignInState: record =>
       readNativeSignInState(record, inVmAccountConfigsDir),
   });
+  // Issue #7251 (R8): the account-configs layout this node's sessions read (its
+  // own daemon's report, else this process's env), for the usage reader and the
+  // account-health folder readers; each resolves it once per pass.
+  const accountConfigsShared = () =>
+    resolveAccountConfigsLayout({
+      readDaemonLayout: () =>
+        localDaemonAccountConfigsShared(store.machines.getMachines(), {
+          dataDir: config.dataDir,
+          host: hostname(),
+        }),
+      env: process.env,
+    }).shared;
   const usageService = new UsageService({
     accountService: usageAccountService,
     dataDir: config.dataDir,
+    accountConfigsShared,
     nodeLabel: federationConfig?.nodeLabel ?? null,
     nicknameLookup: uuid => usageNicknameStore.get(uuid),
     // #1962: re-arm a refresh on read when the cached snapshot is stale (default
@@ -1396,6 +1439,9 @@ async function main() {
     // out-of-band page uses the shared #1883 Notifier (setNotifier, above).
     engine.setCeilingGuardConfig(await loadCeilingGuardConfig(settingsFile));
     engine.setCeilingGuardDeps({ pushService });
+    // Issue #6550: the harness-signal thresholds and kill switches, read once
+    // from the server's env (no forward into tmux workers).
+    engine.setHarnessSignalConfig(readHarnessSignalConfig(process.env));
   }
 
   // Issue #6559 (Task 10): the context-reset service — a lane's same-session
@@ -1973,6 +2019,9 @@ async function main() {
     getContextResetService: () => contextResetService,
     getNodeRegistry: () => nodeRegistry,
     getNotificationService: () => notificationService,
+    // #6978 (R12): a stamp the out-of-credit receiver writes kicks the
+    // low-credit producer (read late; the producer is built below).
+    onApiKeyStamped: () => apiKeyCreditAlertLoop?.kick(),
     getHealthAggregator: () => healthAggregator,
     getPeerAnnouncer: () => peerAnnouncer,
     // #1969 (R5): the /file-claims cross-node union reads this replica.
@@ -2041,6 +2090,8 @@ async function main() {
     }),
     node: jobNodeId,
     registry: jobRegistry,
+    // #5800: rejected rows (and #5795's failing passes) reach the error log.
+    errorLogger,
   });
   feedbackSinkLoop?.start();
 
@@ -2069,25 +2120,31 @@ async function main() {
       parseAccessToken(config.cliApiToken)?.namespace ?? "default";
     const readLocalEntries = () => {
       const local = resolveLocalNodeIdentity(federationConfig);
+      // #7251 (R8): one layout read per health pass, for both folder readers.
+      const folderOpts = {
+        dataDir: config.dataDir,
+        accountConfigsShared: accountConfigsShared(),
+      };
       return readNodeAccountHealth({
         accountService: usageAccountService,
         nicknameStore: usageNicknameStore,
         usageService,
         now: Date.now,
-        readFolderDeadline: uuid =>
-          readFolderDeadline(uuid, { dataDir: config.dataDir }),
-        readFolderSignInAt: uuid =>
-          readFolderSignInAt(uuid, { dataDir: config.dataDir }),
+        readFolderDeadline: uuid => readFolderDeadline(uuid, folderOpts),
+        readFolderSignInAt: uuid => readFolderSignInAt(uuid, folderOpts),
         // #5354 (R9): a native entry's folder deadline feeds the #6161 producer.
         readNativeSignInState: record =>
           readNativeSignInState(record, inVmAccountConfigsDir),
         // #6162 (PR 2, DR-6162-PR2c): this node's own daemon's role, so the
         // backstop's hold reaches an entry only on the machine rotator (M-1).
-        isMachineRotator: () =>
-          localDaemonIsMachineRotator(store.machines.getMachines(), {
-            dataDir: config.dataDir,
-            host: hostname(),
-          }),
+        isMachineRotator: () => {
+          const machines = store.machines.getMachines();
+          const local = { dataDir: config.dataDir, host: hostname() };
+          // #7206 (R9): one error_logs row per process when the role is unknown.
+          return localDaemonIsMachineRotator(machines, local, why =>
+            warnRoleUnknown(errorLogger, why, local, machines.length)
+          );
+        },
       }).accounts.map(entry => ({
         entry,
         nodeId: local.nodeId,
@@ -2123,6 +2180,27 @@ async function main() {
     });
     signInDeathAlertLoop.start();
   }
+
+  // #6978 (R7 to R12): the API key low-credit producer, on the keys' home.
+  // One notice per level per period for each vault key (30 % and 10 % of the
+  // period's start balance, and out of credit), every 5 minutes and at once
+  // after a stamp, on one instance per node (off by default on the worktree
+  // ports and the dev port; HAPI_API_KEY_CREDIT_ALERT_ENABLED overrides).
+  const creditNotifier = notificationService;
+  apiKeyCreditAlertLoop = buildApiKeyCreditAlertProducer({
+    settingsFile: config.settingsFile,
+    store,
+    notify: input => creditNotifier.notify(input),
+    // The push service itself, never its bare method (review B-1).
+    push: pushService,
+    namespace: parseAccessToken(config.cliApiToken)?.namespace ?? "default",
+    identity: resolveLocalNodeIdentity(federationConfig),
+    node: jobNodeId,
+    registry: jobRegistry,
+    listenPort: config.webappPort,
+    warn: (message, o) => errorLogger.warn(message, o),
+  });
+  apiKeyCreditAlertLoop.loop.start();
 
   // WAL checkpoint loop — weekly passive checkpoint
   const WAL_CHECKPOINT_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -2186,6 +2264,21 @@ async function main() {
     log: (message, context) => console.log(message, context ?? ""),
   });
   pinDeadlineLoop.start();
+  // #7083: read this host's session folders at start (silently) and every 60 s,
+  // so the list and the header show a folder-gone session. Started here, after
+  // the engine's reloadAll, so the first sweep runs at start.
+  workingFolderSweepLoop = createWorkingFolderSweepLoop({
+    engine: syncEngine,
+    node: jobNodeId,
+    registry: jobRegistry,
+    logger: errorLogger,
+    // #7083 (R3a): a folder that comes back ends the queue hold with no new
+    // turn, so drain what was queued under it now (the #6559 re-drain).
+    onFolderRestored: sid => queueDrainObserver?.wake(sid),
+  });
+  // #7083 (ruling P8-1, C-F6): a send-time clear wakes the same drain.
+  syncEngine.setOnWorkingFolderRestored(sid => queueDrainObserver?.wake(sid));
+  workingFolderSweepLoop.start();
   // #6456: close a pin settled elsewhere that no event delivered (a crash between
   // a commit and its drain, an original on another node). Once at boot, then
   // every five minutes; inert while Pins is off.
@@ -2356,11 +2449,13 @@ async function main() {
     notificationPurgeLoop?.stop();
     signInDeadlineAlertLoop?.stop();
     signInDeathAlertLoop?.stop();
+    apiKeyCreditAlertLoop?.loop.stop();
     walCheckpointLoop?.stop();
     cpuSamplerLoop?.stop();
     daemonJobsPollLoop.stop(); // #6245: was never stopped
     jobAlertRouter.stop(); // #6245: cancel pending confirmation timers
     pinDeadlineLoop?.stop();
+    workingFolderSweepLoop?.stop(); // #7083
     pinFollowLoop?.stop();
     apiKeyOrganizationPass?.stop();
     transcriptIndexer.stop();

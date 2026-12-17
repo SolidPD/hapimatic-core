@@ -324,6 +324,9 @@ export interface QueryOptions {
   resume?: string;
   model?: string;
   fallbackModel?: string;
+  /** Issue #6550: called for each child stderr line carrying Claude Code's
+   *  unrecognized-model marker, before and apart from the API-error parse. */
+  onUnrecognizedModel?: (model: string, querySource: string | null) => void;
   /** Issue #2456: reasoning-effort level for the claude child (`--effort
    *  <level>`). One of low|medium|high|xhigh|max. Omitted → no --effort flag
    *  (binary default), a byte-identical spawn. */

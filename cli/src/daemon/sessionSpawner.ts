@@ -101,6 +101,7 @@ import {
   checkSpawnArgValues,
   encodeMcpSetLaunchArg,
   isYoloEquivalentMode,
+  nativeSelectionPresent,
   resolveSpawnPosture,
 } from "@hapi/protocol";
 import {
@@ -371,6 +372,10 @@ export function createSessionSpawner(
       outputStyle: options.outputStyle,
       resumeSessionId,
       sessionRole: options.sessionRole,
+      // Issue #7281: a codex native selection becomes `--hapi-native-model` and
+      // `--hapi-reasoning-effort` (judged after the same trim the spawn applies).
+      nativeModelId: options.nativeModelSelection?.modelId,
+      nativeReasoningEffort: options.nativeModelSelection?.reasoningEffort,
     });
     if (badSpawnValue) {
       logger.warn(
@@ -379,6 +384,25 @@ export function createSessionSpawner(
       return {
         type: "error",
         errorMessage: `Spawn refused: ${badSpawnValue.reason}`,
+        code: "invalid_spawn_value",
+      };
+    }
+    // Issue #7281 (the daemon's last line): a codex spawn reads `model` as the
+    // OpenRouter gateway model, and the gateway fixes the provider for the whole
+    // thread. With a native selection too, refuse here, before any side effect,
+    // instead of letting the OpenRouter branch win with no message.
+    if (
+      agent === "codex" &&
+      typeof options.model === "string" &&
+      options.model.trim().length > 0 &&
+      nativeSelectionPresent(options.nativeModelSelection)
+    ) {
+      const reason =
+        "a Codex session takes either model (an OpenRouter gateway model) or nativeModelSelection (a ChatGPT-sign-in model and effort), not both";
+      logger.warn(`[DAEMON RUN] Session spawn refused: ${reason} (#7281)`);
+      return {
+        type: "error",
+        errorMessage: `Spawn refused: ${reason}`,
         code: "invalid_spawn_value",
       };
     }
@@ -2076,6 +2100,11 @@ export function createSessionSpawner(
           options.model.trim().length > 0
             ? options.model.trim()
             : undefined,
+        // Issue #7281: the native selection → buildCodexCommand flags on every
+        // branch (account, host auth, token), not only the token's config bake.
+        nativeModel: agent === "codex" ? nativeModelId : undefined,
+        nativeReasoningEffort:
+          agent === "codex" ? nativeReasoningEffort : undefined,
         codexHome: codexHomeForTmux,
         resumeSessionId,
         forkSession,
@@ -2602,12 +2631,14 @@ export function createSessionSpawner(
           // Issue #3348: bake the selected model + reasoning effort into
           // config.toml (codex's built-in openai provider; no provider table),
           // in the SAME CODEX_HOME as auth.json. Gated on a managed token being
-          // present so this per-session CODEX_HOME always carries auth — a
-          // host-auth (token-less) codex session keeps its own ~/.codex (no
-          // CODEX_HOME override), so its model selection is a documented
-          // follow-up (it needs host-auth seeding without the durable
-          // stale-token risk). A model-less ChatGPT spawn writes only auth.json,
-          // byte-identical to pre-#3348.
+          // present so this per-session CODEX_HOME always carries auth. Issue
+          // #7281: every codex branch (this one, host auth, a bound account) now
+          // also passes the selection as `--hapi-native-model` /
+          // `--hapi-reasoning-effort`, which the child puts in the thread
+          // parameters; this bake stays for the token branch (Fallback
+          // Preservation), and nothing is ever written into an account folder.
+          // A model-less ChatGPT spawn writes only auth.json, byte-identical to
+          // pre-#3348.
           if (nativeModelId || nativeReasoningEffort) {
             await writeChatGptCodexHome(codexHomeDir, {
               model: nativeModelId,
@@ -3076,6 +3107,15 @@ export function createSessionSpawner(
       // so this flag is codex-only.
       if (openRouterModel && agent === "codex") {
         args.push("--hapi-model", openRouterModel);
+      }
+      // Issue #7281: the native selection on every codex branch (account, host
+      // auth, token): the child puts it in the thread parameters, so nothing is
+      // written into a bound account's folder. Array argv, so no quoting.
+      if (agent === "codex" && nativeModelId) {
+        args.push("--hapi-native-model", nativeModelId);
+      }
+      if (agent === "codex" && nativeReasoningEffort) {
+        args.push("--hapi-reasoning-effort", nativeReasoningEffort);
       }
 
       // Support resuming existing Claude sessions. Issue #1082 (finding 1082-1,

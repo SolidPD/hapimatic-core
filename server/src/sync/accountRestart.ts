@@ -287,11 +287,12 @@ export class AccountRestart {
    * {@link gracefulTurnInterruptBeforeKill} free function — the #2002 rationale
    * (terminally close a mid-turn session's open telemetry turn around a hard-kill
    * restart, keyed off turn-lifecycle state, 1500 ms bounded race, swallow → hard
-   * kill) now lives in `./gracefulTurnInterrupt`. Kept as a private wrapper so the
-   * two call sites (`this.gracefulTurnInterruptBeforeKill(...)`) stay byte-identical.
+   * kill) now lives in `./gracefulTurnInterrupt`. Kept as a private wrapper; #4193:
+   * each call site names its interrupt origin, sent on the abort RPC.
    */
   private async gracefulTurnInterruptBeforeKill(
-    sessionId: string
+    sessionId: string,
+    origin: "account-switch" | "token-refresh"
   ): Promise<void> {
     return gracefulTurnInterruptBeforeKill(
       sessionId,
@@ -300,7 +301,7 @@ export class AccountRestart {
         rpcGateway: this.rpcGateway,
         errorLogger: this.errorLogger,
       },
-      "restart"
+      origin
     );
   }
 
@@ -802,7 +803,8 @@ export class AccountRestart {
     // #2002 (R1a-opt): bounded graceful turn interrupt before the hard kill, so a
     // mid-turn Claude can close its turn (clean transcript boundary + `interrupted`
     // telemetry) rather than being killed mid-record. Falls through on timeout.
-    await this.gracefulTurnInterruptBeforeKill(sessionId);
+    // #4193: account and API-key switches both send account-switch.
+    await this.gracefulTurnInterruptBeforeKill(sessionId, "account-switch");
 
     // Disconnect the current process (keeps the tmux window) — the clean kill.
     // #2453 (Task 7): a respawn — do NOT auto-pause the session's loops (same
@@ -1367,7 +1369,7 @@ export class AccountRestart {
     }
 
     // #2002 (R1a-opt): bounded graceful turn interrupt before the hard kill.
-    await this.gracefulTurnInterruptBeforeKill(sessionId);
+    await this.gracefulTurnInterruptBeforeKill(sessionId, "token-refresh");
 
     // Clean kill, then respawn with --resume + the SAME account. sessionType
     // "simple" is MANDATORY (#1248/#1425): a reconnect-style respawn must NEVER

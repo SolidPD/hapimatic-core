@@ -20,6 +20,41 @@
       name="apple-mobile-web-app-status-bar-style"
       content="black-translucent"
     />
+    <!-- iOS 26 and later blur the top of an installed web app that draws under
+         the status bar, and Apple has deprecated black-translucent (WebKit bug
+         317153). On those versions the status bar is left to the system, which
+         colours it from the app's own top edge (.ios-status-edge, index.css).
+         iOS reads this tag when the icon is added, so the script runs here,
+         before anything else. Older versions keep black-translucent: without it
+         they would draw their own plain status bar.
+         Safari 26 is the first Safari with CSS anchor positioning, which is how
+         the version is recognised (its user agent no longer states it). -->
+    <script>
+      (function () {
+        var edgeBlur = false;
+        try {
+          edgeBlur = !!(
+            window.CSS &&
+            CSS.supports &&
+            CSS.supports("anchor-name: --a")
+          );
+        } catch (e) {
+          /* no CSS.supports: an old engine, keep the tag as it is */
+        }
+        if (!edgeBlur) return;
+        var style = document.querySelector(
+          'meta[name="apple-mobile-web-app-status-bar-style"]'
+        );
+        if (style) style.setAttribute("content", "default");
+        // An installed web app on iOS: an icon added before this change still
+        // draws under the status bar, and index.css moves its title bar down
+        // past the blurred band (a fresh icon reports no top inset and is
+        // left alone).
+        if (window.navigator.standalone === true) {
+          document.documentElement.classList.add("ios-top-edge-blur");
+        }
+      })();
+    </script>
     <meta name="apple-mobile-web-app-title" content="Hapimatic" />
     <!-- Apple touch icon - dynamically set based on instance type -->
     <link

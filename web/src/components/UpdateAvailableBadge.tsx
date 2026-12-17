@@ -45,11 +45,30 @@ import {
   activateSwUpdate,
   autoActivateSwUpdateForMismatch,
   hasMismatchAutoAttempted,
+  isReloadHeldForPins,
   isSwUpdatePending,
   onSwUpdateAvailable,
   reportClientVersionMismatch,
   requestSwUpdateCheck,
+  subscribeReloadHeldForPins,
 } from "@/lib/sw-update";
+
+/**
+ * #7310 (F1): what the banner row and its toast say while a reload waits for
+ * staged Pins answers this device could not save. Neutral, because a failed
+ * chunk load alone can start the wait, with no update behind it.
+ */
+export const PINS_HOLD_TEXT =
+  "The app needs to reload, but this device could not save your staged Pins answers: Submit or clear them first. A refresh now loses them.";
+
+/** #7310 (F1): whether a reload waits for unsaved Pins answers. */
+function useReloadHeldForPins(): boolean {
+  return useSyncExternalStore(
+    subscribeReloadHeldForPins,
+    isReloadHeldForPins,
+    isReloadHeldForPins
+  );
+}
 
 /**
  * The update-availability flow (issue #3057, relocated by #3277) — ONE truthful,
@@ -256,6 +275,7 @@ function useSwPending(): boolean {
 }
 
 export type BarPhase =
+  | "held-for-pins"
   | "pending"
   | "available"
   | "staging"
@@ -278,6 +298,11 @@ interface PhaseInputs {
    * (`mismatch` instead of `sw-only`); without one it shows nothing.
    */
   mismatch?: boolean;
+  /**
+   * #7310 (F1): a reload waits for staged Pins answers that exist only in
+   * memory. It outranks every other phase: it is the one thing to act on.
+   */
+  heldForPins?: boolean;
 }
 
 /** Whether the durable job record is for the version the server offers now. */
@@ -299,7 +324,9 @@ export function derivePhase({
   reloadInFlight,
   failureDismissed,
   mismatch = false,
+  heldForPins = false,
 }: PhaseInputs): BarPhase {
+  if (heldForPins) return "held-for-pins";
   const jobPhase = data?.job?.phase;
   const available = data?.updateAvailable === true;
   const jobIsForLatest = isJobForLatest(data);
@@ -363,12 +390,14 @@ function isMismatchAutoArmed(state: UpdateUiState): boolean {
 function useUpdatePhase(data: UpdateStatus | undefined): BarPhase {
   const swPending = useSwPending();
   const uiState = useUpdateUiState();
+  const heldForPins = useReloadHeldForPins();
   return derivePhase({
     data,
     swPending,
     reloadInFlight: uiState.reloadInFlight,
     failureDismissed: uiState.failureDismissed,
     mismatch: isMismatchAutoArmed(uiState),
+    heldForPins,
   });
 }
 
@@ -404,6 +433,13 @@ export function UpdateReloadEngine(): ReactElement | null {
   // a boolean: the load-time early returns use it up for update T, and a later
   // update T2 in the same mount must still start its reload flow.
   const terminalFiredForRef = useRef<string | null>(null);
+  // #7310 (F1): one toast each time a reload starts to wait for staged Pins
+  // answers this device could not save.
+  const heldForPins = useReloadHeldForPins();
+  const { showToast } = useToast();
+  useEffect(() => {
+    if (heldForPins) showToast(PINS_HOLD_TEXT, { type: "warning" });
+  }, [heldForPins, showToast]);
 
   const jobPhase = data?.job?.phase;
   const target = data?.job?.targetVersion;
@@ -639,6 +675,8 @@ function usePhaseView(
         return `Update to v${target ?? data?.latestVersion} failed${
           data?.job?.rollback ? " and was rolled back" : ""
         } — tap to retry`;
+      case "held-for-pins":
+        return PINS_HOLD_TEXT;
       case "sw-only":
         return "A new version of the app is ready. Tap to reload.";
       case "mismatch":
@@ -653,7 +691,7 @@ function usePhaseView(
   const icon = ((): string => {
     if (spinning) return "";
     if (phase === "pending") return "⏳";
-    if (phase === "failed") return "⚠";
+    if (phase === "failed" || phase === "held-for-pins") return "⚠";
     return "⬆";
   })();
 
@@ -784,6 +822,9 @@ export function useHapimaticUpdateFlow(): HapimaticUpdateFlow {
 
   const activate = (): void => {
     if (busy || spinning) return; // duplicate-start guard
+    // #7310 (F1): the row says what to do; a tap here would only reload away
+    // the answers it is waiting for.
+    if (phase === "held-for-pins") return;
     setError(null);
     if (phase === "pending" || phase === "ready") {
       setDialogOpen(true);
@@ -1044,7 +1085,7 @@ export function UpdateDrawerBanner(): ReactElement | null {
       <BareButton
         type="button"
         onClick={flow.activate}
-        disabled={spinning}
+        disabled={spinning || phase === "held-for-pins"}
         title={label}
         aria-label={label}
         className="flex w-full items-center gap-2 whitespace-normal rounded-lg bg-accent px-3 py-2 text-left text-xs font-semibold text-[var(--palette-accent-fg)] shadow-sm disabled:opacity-90"

@@ -27,7 +27,12 @@ export const KIND_PREFERENCE_KEY = {
   "loops-resuming": "loopsResuming",
   "model-reverted": "modelReverted",
   "sign-in-ending": "signInEnding",
+  // #6978: the low-credit notice (pop-up and its own push) has its own toggle.
+  "api-key-credit": "apiKeyCredit",
   "tracking-not-applied": "trackingNotApplied",
+  // #6550: each new kind has its own toggle (the #4915 pattern).
+  "model-error": "modelErrors",
+  "compaction-storm": "compactionStorms",
 } as const satisfies Record<NotificationKind, string>;
 
 export type KindPreferenceKey =
@@ -36,7 +41,7 @@ export type KindPreferenceKey =
 /**
  * The keys added after the five push toggles (#4915 onward), in Settings
  * display order, each on by default. Most are toast-only; `signInEnding`
- * (#6161) also gates the push its producer sends.
+ * (#6161) and `apiKeyCredit` (#6978) also gate the push their producers send.
  */
 export const NEW_KIND_PREFERENCE_KEYS = [
   "toolErrors",
@@ -49,7 +54,10 @@ export const NEW_KIND_PREFERENCE_KEYS = [
   "loopsResuming",
   "modelReverted",
   "signInEnding",
+  "apiKeyCredit",
   "trackingNotApplied",
+  "modelErrors",
+  "compactionStorms",
 ] as const;
 
 export type NewKindPreferenceKey = (typeof NEW_KIND_PREFERENCE_KEYS)[number];

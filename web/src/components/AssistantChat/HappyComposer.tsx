@@ -32,6 +32,7 @@ import { usePromptDraft } from "@/hooks/usePromptDraft";
 import { useAttachments } from "@/hooks/useAttachments";
 import { type Attachment } from "@/lib/attachment-store";
 import { useComposerSubmitBehavior } from "@/hooks/useComposerSubmitBehavior";
+import { usePinsPromptSend } from "@/hooks/usePinsPromptSend";
 import {
   getComposerEnterIntent,
   COMPOSER_SUBMIT_LABELS,
@@ -103,6 +104,8 @@ export function HappyComposer(props: {
   resolvedModel?: string;
   /** Issue #3348: non-claude native model (metadata.nativeModel) for the chip. */
   nativeModel?: string;
+  /** Issue #3962: a Codex session's reasoning effort (metadata.nativeReasoningEffort) for the chip. */
+  nativeReasoningEffort?: string;
   active?: boolean;
   thinking?: boolean;
   agentState?: AgentState | null;
@@ -188,6 +191,7 @@ export function HappyComposer(props: {
     modelMode: rawModelMode,
     resolvedModel,
     nativeModel,
+    nativeReasoningEffort,
     active = true,
     thinking = false,
     agentState,
@@ -235,7 +239,6 @@ export function HappyComposer(props: {
   const actionControlsDisabled = disabled || !active || threadIsDisabled;
   const trimmed = composerText.trim();
   const hasText = trimmed.length > 0;
-  // Note: canSend is computed after useAttachments hook below
 
   // Issue #1325: server-backed message queue.
   // Queue lives on the owning peer node; QueueDrainObserver dispatches the
@@ -310,10 +313,6 @@ export function HappyComposer(props: {
     uploadedCount: attachmentUploadedCount,
     hasInvalidFiles,
   } = useAttachments(sessionId ?? "");
-
-  // Allow sending when there's text OR uploaded files - handleSubmit will queue if offline or Claude is running
-  const hasUploadedFiles = attachmentUploadedCount > 0;
-  const canSend = (hasText || hasUploadedFiles) && !composerDisabled;
 
   const [promptCopyFeedback, setPromptCopyFeedback] = useState(false);
 
@@ -517,6 +516,11 @@ export function HappyComposer(props: {
     haptic,
     showToast,
   });
+  const hasUploadedFiles = attachmentUploadedCount > 0;
+  const afterSend = { onUserSend, rearmSuppression, markSendDispatched };
+  const pinsSend = usePinsPromptSend(sessionId, api, clearDraft, afterSend);
+  const canSend =
+    (hasText || hasUploadedFiles || pinsSend.attached) && !composerDisabled;
   const switchDisabled =
     actionControlsDisabled || isSwitching || !controlledByUser;
   const showSwitchButton = Boolean(controlledByUser && onSwitchToRemote);
@@ -1001,7 +1005,7 @@ export function HappyComposer(props: {
     // Get uploaded file paths to include in the message
     const uploadedPaths = getUploadedPaths();
     const hasUploadedFiles = uploadedPaths.length > 0;
-
+    if (pinsSend.send(composerText, hasUploadedFiles, queueLength)) return;
     // Build the message with file references if any
     let messageText = composerText.trim();
     // Auto-populate text when sending attachments without typed text (#676)
@@ -1095,6 +1099,7 @@ export function HappyComposer(props: {
     clearAttachments,
     hasInvalidFiles,
     onUserSend,
+    pinsSend,
   ]);
   handleSubmitRef.current = handleSubmit;
 
@@ -1142,6 +1147,7 @@ export function HappyComposer(props: {
       resolvedModel={resolvedModel}
       rawModel={rawModel}
       nativeModel={nativeModel}
+      nativeReasoningEffort={nativeReasoningEffort}
       effort={effort}
       appliedEffort={props.appliedEffort}
       appliedModel={props.appliedModel}
@@ -1189,6 +1195,7 @@ export function HappyComposer(props: {
     modelMode,
     resolvedModel,
     nativeModel,
+    nativeReasoningEffort,
     agentFlavor,
     permissionModeOptions,
     onPermissionModeChange,

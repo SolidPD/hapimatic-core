@@ -10,6 +10,7 @@ import {
   findOptimisticBubble,
 } from "@/lib/messages";
 import { queryKeys } from "@/lib/query-keys";
+import { CHAT_SEND_MUTATION_KEY } from "@/lib/chatSendInFlight";
 import { usePlatform } from "@/hooks/usePlatform";
 
 type SendMessageInput = {
@@ -55,6 +56,8 @@ export function useSendMessage(
   const { haptic } = usePlatform();
 
   const mutation = useMutation({
+    // #7310 Task 11: a worker swap's reload waits while this send is pending.
+    mutationKey: CHAT_SEND_MUTATION_KEY,
     mutationFn: async (input: SendMessageInput): Promise<SendMessageResult> => {
       if (!api) {
         throw new Error("API unavailable");

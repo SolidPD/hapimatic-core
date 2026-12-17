@@ -35,7 +35,9 @@ export function ImageFullscreenModal({
           {/* Close button - fixed position top right, respects iOS safe area */}
           <DialogPrimitive.Close
             className="absolute right-4 z-50 rounded-full bg-black/50 p-2 text-white hover:bg-black/70 transition-colors min-w-[var(--control-touch)] min-h-[var(--control-touch)] flex items-center justify-center"
-            style={{ top: "max(1rem, env(safe-area-inset-top, 1rem))" }}
+            style={{
+              top: "max(1rem, var(--safe-top, env(safe-area-inset-top, 0px)))",
+            }}
             aria-label="Close"
           >
             <svg

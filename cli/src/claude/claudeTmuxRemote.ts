@@ -86,6 +86,7 @@ import {
   type CreateWindowResult,
 } from "@/tmux/types";
 import type { ClaudeRawOutputCallback } from "./launcherDispatch";
+import { assertWorkingFolderSync } from "@/utils/workingFolder";
 
 const EXIT_POLL_INTERVAL_MS = 1000;
 const OUTPUT_BUFFER_HIGH_WATER = 1024 * 1024; // 1 MiB ring-buffer cap
@@ -609,6 +610,12 @@ export async function claudeTmuxRemote(
         "HAPI_CLAUDE_LAUNCHER to fall back to the SDK launcher."
     );
   }
+
+  // Issue #7083 (R4): a missing working folder is named before anything is
+  // written for it (the pre-trust entry, the system prompt, the MCP config).
+  // Without this a tmux launch into a missing folder is a deaf launch, retried
+  // to its budget and reported as "Claude did not start in the tmux pane".
+  assertWorkingFolderSync(opts.path);
 
   // Forbidden-args check mirrors `claudePty.ts`. Flags like `-p` /
   // `--print` cause `claude` to set CLAUDE_CODE_ENTRYPOINT=sdk-cli

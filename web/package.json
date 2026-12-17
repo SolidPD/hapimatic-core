@@ -70,7 +70,8 @@
   "devDependencies": {
     "@sentry/vite-plugin": "^5.2.0",
     "@tailwindcss/postcss": "^4.1.18",
-    "@testing-library/jest-dom": "^6.0.0",
+    "@testing-library/dom": "^10.4.1",
+    "@testing-library/jest-dom": "^7.0.1",
     "@testing-library/react": "^16.0.0",
     "@types/react": "^19.2.7",
     "@types/react-dom": "^19.2.3",

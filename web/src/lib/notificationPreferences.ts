@@ -46,7 +46,10 @@ export const STORAGE_KEYS = {
   loopsResuming: getStorageKey("hapi:notify:loopsResuming"),
   modelReverted: getStorageKey("hapi:notify:modelReverted"),
   signInEnding: getStorageKey("hapi:notify:signInEnding"),
+  apiKeyCredit: getStorageKey("hapi:notify:apiKeyCredit"),
   trackingNotApplied: getStorageKey("hapi:notify:trackingNotApplied"),
+  modelErrors: getStorageKey("hapi:notify:modelErrors"),
+  compactionStorms: getStorageKey("hapi:notify:compactionStorms"),
 } as const satisfies Record<
   | "permissions"
   | "questions"

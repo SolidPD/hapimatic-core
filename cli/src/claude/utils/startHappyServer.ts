@@ -4,10 +4,13 @@
  * Provides HAPI CLI specific tools including chat session title management
  */
 
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import {
+  createMcpRequestListener,
+  type HapyToolArgs,
+  type HapyToolDef,
+} from "./hapiMcpRequestListener";
 import { AddressInfo } from "node:net";
 import { z } from "zod";
 import { logger } from "@/ui/logger";
@@ -42,6 +45,12 @@ import {
 // Constants for image fetching
 const IMAGE_FETCH_TIMEOUT_MS = 10000; // 10 seconds
 const IMAGE_MAX_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
+
+// #7319: the tool server's two request limits live with its listener.
+export {
+  HAPI_MCP_MAX_REQUEST_BODY_BYTES,
+  HAPI_MCP_MAX_TOOL_INPUT_ELEMENTS,
+} from "./hapiMcpRequestListener";
 
 /**
  * Budget for each gate probe attempt run before `mcp.connect` (#6448): the
@@ -912,31 +921,25 @@ export async function startHappyServer(
     }
   };
 
-  //
-  // Create the MCP server
-  //
-
-  const mcp = new McpServer({
-    name: "HAPI MCP",
-    version: "1.0.0",
-  });
-
   // Constant-drives-registration (#3744 R2 / Task 1): every tool registers through
   // this wrapper, whose `name` is constrained to `HapyMcpToolName` (the
   // `HAPY_MCP_TOOL_NAMES` and `HAPY_MCP_OPERATOR_TOOL_NAMES` tuples), so a name
   // outside both exported tuples is a COMPILE error — the constant cannot silently
   // drift from the registrations. `registeredToolNames` is the ACTUAL set the
   // server exposes and is returned as `toolNames` below (never a second hand-list).
-  // The `<any, any>` widening mirrors the existing `registerTool` calls (the SDK's
-  // precise generics trip TS instantiation depth — see `changeTitleInputSchema`).
+  // #7319: the wrapper records each tool once; the listener
+  // (`hapiMcpRequestListener.ts`) registers the records on each request's server. The `<any, any>` widening mirrors
+  // the SDK's precise generics, which trip TS instantiation depth (see
+  // `changeTitleInputSchema`).
   const registeredToolNames: HapyMcpToolName[] = [];
+  const hapyToolDefs: HapyToolDef[] = [];
   const registerHapyTool = (
     name: HapyMcpToolName,
-    config: Parameters<typeof mcp.registerTool<any, any>>[1],
-    handler: Parameters<typeof mcp.registerTool<any, any>>[2]
+    config: HapyToolArgs[1],
+    handler: HapyToolArgs[2]
   ): void => {
     registeredToolNames.push(name);
-    mcp.registerTool<any, any>(name, config, handler);
+    hapyToolDefs.push({ name, config, handler });
   };
 
   // Avoid TS instantiation depth issues by widening the schema type.
@@ -1439,27 +1442,12 @@ export async function startHappyServer(
     );
   }
 
-  const transport = new StreamableHTTPServerTransport({
-    // NOTE: Returning session id here will result in claude
-    // sdk spawn to fail with `Invalid Request: Server already initialized`
-    sessionIdGenerator: undefined,
-  });
-  await mcp.connect(transport);
-
   //
   // Create the HTTP server
   //
 
-  const server = createServer(async (req, res) => {
-    try {
-      await transport.handleRequest(req, res);
-    } catch (error) {
-      logger.debug("Error handling request:", error);
-      if (!res.headersSent) {
-        res.writeHead(500).end();
-      }
-    }
-  });
+  const listener = createMcpRequestListener(hapyToolDefs);
+  const server = createServer(listener.serveMcpRequest);
 
   const baseUrl = await new Promise<URL>(resolve => {
     server.listen(0, "127.0.0.1", () => {
@@ -1476,10 +1464,9 @@ export async function startHappyServer(
     // #6448: whether the server reported the Pins gate open at start, so tests
     // and #6458 can read the decision.
     pinsEnabled,
-    stop: () => {
-      logger.debug("[hapiMCP] Stopping server");
-      mcp.close();
-      server.close();
-    },
+    // #7319: per-request pairs still open (a test seam, and the live check's count).
+    liveRequestPairs: listener.liveRequestPairs,
+    // Synchronous and idempotent: callers call it detached.
+    stop: (): void => listener.halt(server),
   };
 }

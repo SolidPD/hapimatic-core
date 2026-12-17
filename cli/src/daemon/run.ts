@@ -54,7 +54,7 @@ import { CLI_VERSION, formatDaemonBuildSkew } from "@/version";
 import { getEnvironmentInfo } from "@/ui/doctor";
 import {
   writeDaemonState,
-  readDaemonStateSync,
+  readDaemonStateResultSync,
   DaemonLocallyPersistedState,
   acquireDaemonLock,
   releaseDaemonLock,
@@ -210,7 +210,7 @@ export async function startDaemon(
   // shut down. We will force exit the process with code 1.
   // Issue #4155 (R3): set FIRST by every shutdown request (signal, /stop,
   // hapi-app, exception, replacement). Once true, this daemon never writes
-  // daemon.state.json again — see writeOwnState below and healthScheduler.
+  // daemon.state.json again — see ownStateWriter below and healthScheduler.
   let shutdownRequested = false;
   // #4755: armed once (first request); cleared before both terminal exits below.
   const shutdownFallback: ShutdownFallback = {
@@ -335,7 +335,7 @@ export async function startDaemon(
   runSystemdInvariantsCheck();
 
   // Acquire exclusive lock (proves daemon is running)
-  const daemonLockHandle = await acquireDaemonLock(5, 200);
+  const daemonLockHandle = await acquireDaemonLock(5, 200, logger);
   if (!daemonLockHandle) {
     logger.debug(
       "[DAEMON RUN] Daemon lock file already held, another daemon is running"
@@ -572,13 +572,13 @@ export async function startDaemon(
       // #3731 (F2) + #4153: the daemon's OWN socket, accounts dir and token state.
       ...boot.record,
     };
-    // Issue #4155 (R3/R11): the only path for a post-boot write of
-    // daemon.state.json — a synchronous compare-and-write that yields to another
-    // LIVE daemon (and requests shutdown) instead of overwriting its record.
+    // #4155 (R3/R11): the only post-boot write path, compare-and-write within
+    // this process (check-then-write across processes, re-checked each tick;
+    // #4161), yielding to another LIVE daemon instead of overwriting its record.
     const ownStateWriter = createOwnStateWriter({
       self: { pid: process.pid, httpPort: controlPort, controlToken },
       isAlive: isProcessAlive,
-      readState: readDaemonStateSync,
+      readState: readDaemonStateResultSync,
       writeState: writeDaemonState,
       isShutdownRequested: () => shutdownRequested,
       requestShutdown: (source, message) => requestShutdown(source, message),
@@ -783,13 +783,13 @@ export async function startDaemon(
 
     // #3731 (R0b): the instance credential was held, and the initial state (pending
     // / absent) put in the boot write, by buildDaemonBootRecord (#4153 A3). This
-    // compare-and-write re-records it and is the boot's first ownership check
-    // (run.test RT4a); the seed callbacks below record the final state.
+    // compare-and-write (check-then-write across processes) re-records it as the
+    // boot's first ownership check (run.test RT4a); seeds record the final state.
     const { envSeedToken } = boot;
     recordAmbientTokenState({
       fileState,
       state: boot.initialTokenState,
-      // #4155 (R11): every post-boot state write is compare-and-write.
+      // #4155 (R11): compare-and-write in-process, check-then-write across (#4161).
       write: state => ownStateWriter.persist(state),
       logger,
     });
@@ -1436,7 +1436,7 @@ export async function startDaemon(
         setActiveEgressBrokerPort(null);
         logger.debug("[OMNIBOX] egress broker closed");
       }
-      await cleanupDaemonState();
+      await cleanupDaemonState("daemon shutdown");
       await releaseDaemonLock(daemonLockHandle);
 
       // Exit with non-zero code on exception/crash so systemd's Restart=on-failure

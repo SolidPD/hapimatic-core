@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useMemo, useState } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
-import { LOCAL_NODE_ID, resolveModelFamily } from "@hapi/protocol";
+import {
+  LOCAL_NODE_ID,
+  NATIVE_SELECTION_CAPABILITY,
+  resolveModelFamily,
+} from "@hapi/protocol";
 import type { EffortLevel } from "@hapi/protocol";
 import { resolveDefaultSpawnPermissionMode } from "@hapi/protocol/modes";
 import type { ApiClient } from "@/api/client";
@@ -338,6 +342,13 @@ export function FanOutDialog(props: {
           selectedCodexEffort: p.codexEffort,
           selectedOpencodeProvider: p.opencodeProvider,
           selectedOpencodeModel: p.opencodeModel,
+          // #7281 (ruling D6): a row on a remote node conveys a Codex pick
+          // only from the release that advertises it; a hub machine always can.
+          targetSupportsNativeSelection: p.nodeId
+            ? (targetCaps(machines, remoteNodes, p)?.includes(
+                NATIVE_SELECTION_CAPABILITY
+              ) ?? false)
+            : true,
         })
       ),
     [
@@ -741,6 +752,16 @@ export function FanOutDialog(props: {
                         }
                         vaultKeys={[]}
                       />
+                      {/* #7281: why this row's Codex pickers are disabled. */}
+                      {fs.fields.codexModel.visible &&
+                      fs.fields.codexModel.note ? (
+                        <p
+                          data-testid="codex-native-selection-note"
+                          className="mt-0.5 text-[length:var(--text-caption-xs)] leading-tight text-[var(--app-hint)]"
+                        >
+                          {fs.fields.codexModel.note}
+                        </p>
+                      ) : null}
                     </div>
                     {fs.fields.account.visible ? (
                       <div className="px-3 py-1.5">

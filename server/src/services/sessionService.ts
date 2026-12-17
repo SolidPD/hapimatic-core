@@ -43,6 +43,11 @@ import {
 import { getKnownSecretLiterals } from "./knownSecretLiterals";
 import { switchPeerSessionToApiKey } from "./peerSessionKeySwitch";
 import {
+  nativeProxyRefusal,
+  sessionConfigErrorResult,
+  sessionConfigSuccess,
+} from "../sync/nativeSessionConfig";
+import {
   localOrProxyMutation,
   EMOJI_MUTATION,
   LINKED_ISSUE_MUTATION,
@@ -903,18 +908,12 @@ export class SessionService {
   ): Promise<SessionMutationResult> {
     if (this.isLocalSession(sessionId)) {
       try {
-        // Issue #3769 (Task 1d): thread the live-apply method to the route.
-        const { method } = await this.engine.applySessionConfig(
-          sessionId,
-          config
-        );
-        return { type: "success", method };
+        // #3769: the live-apply method; #3962 (L1): the applied native set.
+        const out = await this.engine.applySessionConfig(sessionId, config);
+        return sessionConfigSuccess(out);
       } catch (err) {
-        return {
-          type: "error",
-          message: err instanceof Error ? err.message : String(err),
-          status: 409,
-        };
+        // Issue #3962: status 409, plus a named refusal's code.
+        return sessionConfigErrorResult(err);
       }
     }
 
@@ -925,25 +924,20 @@ export class SessionService {
       namespace,
       config
     );
+    // Issue #3962 (R6, R13): a native change counts only when the owner applied it.
+    const nativeRefusal = nativeProxyRefusal(config, result);
+    if (nativeRefusal) return nativeRefusal;
     if (result.type === "success") {
       // Ruling A-D4: update the hub cache in place after a successful proxy, never
       // evict — keeps the session resolvable for the modal's next sequential call.
       this.registry?.updateCachedSessionConfig(sessionId, config);
-      // Issue #3769 (Task 1d): forward the owning node's live-apply method
-      // additively (an old peer omits it → "config").
-      const method: "sdk" | "config" =
-        (result.data as { method?: "sdk" | "config" } | undefined)?.method ===
-        "sdk"
-          ? "sdk"
-          : "config";
-      return { type: "success", method };
+      // #3769: the owner's method (old peer → "config"); #3962: its applied set.
+      return sessionConfigSuccess(result.data);
     }
     if (result.type === "not-found") return { type: "not-found" };
-    return {
-      type: "error",
-      message: result.message,
-      status: result.status,
-    };
+    // #3962 (L7): the owner's named refusal keeps its code for the client.
+    const { message, status, code } = result;
+    return { type: "error", message, status, ...(code ? { code } : {}) };
   }
 
   /**

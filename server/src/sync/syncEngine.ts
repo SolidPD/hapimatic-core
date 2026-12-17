@@ -47,7 +47,12 @@ import type {
 } from "@hapi/protocol";
 import {
   JOB_KIND_IN_PROCESS_LOOP,
+  HARNESS_MODEL_KEYS_PER_SESSION_MAX,
+  HARNESS_MODEL_ID_PATTERN,
+  formatModelMismatchNotice,
   formatReloginMessage,
+  formatUnrecognizedModelNotice,
+  type HarnessSignal,
   isEnvTokenAccount,
   isMaxClassSubscription,
   isQualifiedApiKeyRef,
@@ -57,6 +62,7 @@ import {
 } from "@hapi/protocol";
 import { resolveSpawnPosture } from "@hapi/protocol/modes";
 import type {
+  ApplySessionConfig,
   AuthBinding,
   BackgroundAgentEntry,
   ClaudeAccountInfo,
@@ -83,6 +89,7 @@ import {
 import type { TurnLifecycle } from "./turnLifecycle";
 import type { ClaudeRemoteLauncherKind } from "@hapi/protocol/launcherResolver";
 import type { EffortLevel } from "@hapi/protocol/effort";
+import type { InterruptOrigin } from "@hapi/protocol";
 import { McpBatchCoordinator } from "./mcpBatchCoordinator";
 import type { Server } from "socket.io";
 import type {
@@ -149,6 +156,7 @@ import {
   parseEffortRefit,
   type ArchiveOutcome,
 } from "./sessionLifecycleOps";
+import type { SessionConfigApplyResult } from "./nativeSessionConfig";
 import {
   SessionRelaunch,
   type RelaunchOverrides,
@@ -232,9 +240,18 @@ import type { ErrorLogger } from "../logging/errorLogger";
 import type { Notifier } from "../notifications/notifier";
 import type { NotificationService } from "../notifications/notificationService";
 import {
+  compactionStormNotification,
+  compactionStormText,
   loopsResumingNotification,
+  modelMismatchNotification,
+  unrecognizedModelNotification,
   type ProducerNotification,
 } from "../notifications/producerNotifications";
+import {
+  CompactionStormTracker,
+  DEFAULT_HARNESS_SIGNAL_CONFIG,
+  type HarnessSignalConfig,
+} from "./harnessSignals";
 import {
   buildEscalationPayload,
   SESSION_FATAL_ESCALATION_CATEGORY,
@@ -248,6 +265,11 @@ import {
 import type { ManagerStampWrite } from "../store/sessions";
 import { deriveManagerStamp } from "./managerStamp";
 import { createPmRoleHeadCheck } from "./pmRoleHead";
+import {
+  isThisHostSession,
+  probeWorkingFolder,
+  sessionWorkingFolder,
+} from "./workingFolder";
 
 export type { Session, SyncEvent } from "@hapi/protocol/types";
 
@@ -735,6 +757,16 @@ export class SyncEngine {
    * rate-limit (#1141) is a backstop.
    */
   private readonly downgradeNotified = new Set<string>();
+  /** #6550: harness-signal config (the server's env, set from index.ts). */
+  private harnessSignalConfig: HarnessSignalConfig =
+    DEFAULT_HARNESS_SIGNAL_CONFIG;
+  private readonly compactionStormTracker = new CompactionStormTracker(
+    () => this.harnessSignalConfig
+  );
+  /** #6550: per session, the model dedupe keys already noticed (R3). */
+  private readonly harnessModelNotified = new Map<string, Set<string>>();
+  /** #6550: per session, the distinct model keys seen, for the R12 cap. */
+  private readonly harnessModelKeys = new Map<string, Set<string>>();
 
   /**
    * Issue #1883 (G3) — the out-of-band escalation surface. Injected via
@@ -900,8 +932,11 @@ export class SyncEngine {
     this.eventPublisher = new EventPublisher(sseManager, event =>
       this.resolveNamespace(event)
     );
-    this.pins = new PinService(store.pins, this.eventPublisher, sessionId =>
-      store.messages.getMaxSeq(sessionId)
+    this.pins = new PinService(
+      store.pins,
+      this.eventPublisher,
+      sessionId => store.messages.getMaxSeq(sessionId),
+      store.pinUnsentMarks
     );
     this.sessionCache = new SessionCache(store, this.eventPublisher, {
       // Escalate to process cleanup when a session has been inactive
@@ -1338,6 +1373,12 @@ export class SyncEngine {
       onSessionDeleted: sid => {
         this.roleOverrideSeeded.delete(sid);
         this.downgradeNotified.delete(sid);
+        // #7083 (ruling P8-1, P-F3): the send-time folder warning's limit map.
+        this.workingFolderUnknownWarnedAt.delete(sid);
+        // #6550: drop the session's harness-signal dedupe and storm state.
+        this.harnessModelNotified.delete(sid);
+        this.harnessModelKeys.delete(sid);
+        this.compactionStormTracker.forget(sid);
         // Issue #6647 (F2, N2): right after the row delete, before any awaited
         // cleanup, so no timer tick retries a write for a row that is gone.
         this.forgetRunner(sid);
@@ -2776,7 +2817,8 @@ export class SyncEngine {
     // `abortSession` is a turn-interrupt (rpcGateway "abort" RPC), NOT a kill —
     // "stop the burning turn". It throws when no socket is registered, hence the
     // mandatory `.catch()` (fail-open; R9 tolerates a throwing abort RPC).
-    void this.abortSession(sessionId).catch((err: unknown) => {
+    // #4193: the `session-fatal` origin, so the thread does not blame the user.
+    void this.abortSession(sessionId, "session-fatal").catch((err: unknown) => {
       this.errorLogger?.warn(
         `Phase 2 auto-abort failed for session ${sessionId} (${reason}): ${err instanceof Error ? err.message : String(err)}`,
         {
@@ -2786,6 +2828,261 @@ export class SyncEngine {
         }
       );
     });
+  }
+
+  /**
+   * #6550: set the harness-signal config read from the server's env
+   * (`readHarnessSignalConfig`). Until this is called every detector reads as
+   * on with the default thresholds. Each warning is logged once here.
+   */
+  setHarnessSignalConfig(
+    config: HarnessSignalConfig & { warnings?: readonly string[] }
+  ): void {
+    const { warnings, ...rest } = config;
+    this.harnessSignalConfig = rest;
+    for (const warning of warnings ?? []) {
+      console.warn(`[harness-signals] ${warning}`);
+      this.errorLogger?.warn(`Harness signals: ${warning}`, {
+        category: "harness-signal-config",
+      });
+    }
+  }
+
+  /**
+   * #6550: the one authority for a launcher's harness signal (`POST
+   * /cli/sessions/:id/harness-signals`). Dedupes, counts the compaction storm,
+   * writes the typed chat notice (never a `role:"user"` record, R8), raises one
+   * user notification per condition and writes the error-log row under the
+   * condition's own category. Fail-open: a fault logs one warn and never throws.
+   */
+  handleHarnessSignal(
+    sessionId: string,
+    namespace: string,
+    signal: HarnessSignal
+  ): { accepted: boolean; reason?: string } {
+    try {
+      if (signal.kind === "compaction") {
+        return this.handleCompactionSignal(sessionId, namespace, signal);
+      }
+      return this.handleModelSignal(sessionId, namespace, signal);
+    } catch (err) {
+      console.warn(
+        `[harness-signals] ${signal.kind} for session ${sessionId} failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return { accepted: false, reason: "error" };
+    }
+  }
+
+  private handleModelSignal(
+    sessionId: string,
+    namespace: string,
+    signal: Extract<
+      HarnessSignal,
+      { kind: "unrecognized-model" | "model-mismatch" }
+    >
+  ): { accepted: boolean; reason?: string } {
+    const config = this.harnessSignalConfig;
+    const on =
+      signal.kind === "unrecognized-model"
+        ? config.unrecognizedModel
+        : config.modelMismatch;
+    // 1. The condition's kill switch.
+    if (!on) return { accepted: false, reason: "disabled" };
+    // 2. Charset (the route's schema checks it too) and the per-session cap (R12).
+    const models =
+      signal.kind === "unrecognized-model"
+        ? [signal.model]
+        : [signal.launchedModel, signal.reportedModel];
+    if (!models.every(m => HARNESS_MODEL_ID_PATTERN.test(m))) {
+      return { accepted: false, reason: "invalid-model" };
+    }
+    const dedupeKey =
+      signal.kind === "unrecognized-model"
+        ? `unrecognized-model:${signal.model}`
+        : `model-mismatch:${signal.launchedModel}->${signal.reportedModel}`;
+    let keys = this.harnessModelKeys.get(sessionId);
+    if (!keys) {
+      keys = new Set();
+      this.harnessModelKeys.set(sessionId, keys);
+    }
+    if (!keys.has(dedupeKey)) {
+      if (keys.size >= HARNESS_MODEL_KEYS_PER_SESSION_MAX) {
+        return { accepted: false, reason: "model-key-cap" };
+      }
+      keys.add(dedupeKey);
+    }
+    // 3. In-memory dedupe; not marked until the notice is shown (step 6).
+    const notified = this.harnessModelNotified.get(sessionId);
+    if (notified?.has(dedupeKey))
+      return { accepted: false, reason: "duplicate" };
+    // 4. Restart dedupe through the error log (fail-open toward the notice).
+    const category = signal.kind;
+    if (this.harnessModelRowExists(sessionId, category, dedupeKey)) {
+      this.markHarnessModelNotified(sessionId, dedupeKey);
+      return { accepted: false, reason: "duplicate" };
+    }
+    // 5. The notice, then the bell row. A throw here marks nothing, so a later
+    //    signal retries.
+    let text: string;
+    let notification: ProducerNotification;
+    if (signal.kind === "unrecognized-model") {
+      text = formatUnrecognizedModelNotice(signal.model);
+      const querySource =
+        signal.querySource && signal.querySource !== "repl_main_thread"
+          ? signal.querySource
+          : undefined;
+      if (querySource) text = `${text} (query source: ${querySource})`;
+      this.messageService.persistHarnessNotice(sessionId, {
+        variant: "unrecognized-model",
+        text,
+        model: signal.model,
+        ...(signal.querySource !== undefined
+          ? { querySource: signal.querySource }
+          : {}),
+      });
+      notification = unrecognizedModelNotification({
+        sessionId,
+        text,
+        model: signal.model,
+        querySource: signal.querySource,
+        launcher: signal.launcher,
+      });
+    } else {
+      text = formatModelMismatchNotice(
+        signal.launchedModel,
+        signal.reportedModel
+      );
+      this.messageService.persistHarnessNotice(sessionId, {
+        variant: "model-mismatch",
+        text,
+        launchedModel: signal.launchedModel,
+        reportedModel: signal.reportedModel,
+      });
+      notification = modelMismatchNotification({
+        sessionId,
+        text,
+        launchedModel: signal.launchedModel,
+        reportedModel: signal.reportedModel,
+        launcher: signal.launcher,
+      });
+    }
+    this.notifyUser({ ...notification, namespace });
+    // 6. Only now: mark, then write the row (D6: warn). A repeat is the right
+    //    side to fail on, never a lost notice (remediation item 8).
+    this.markHarnessModelNotified(sessionId, dedupeKey);
+    const written = this.errorLogger?.log("warn", text, {
+      category,
+      sessionId,
+      namespace,
+      context: {
+        dedupeKey,
+        ...(signal.kind === "unrecognized-model"
+          ? { model: signal.model, querySource: signal.querySource ?? null }
+          : {
+              launchedModel: signal.launchedModel,
+              reportedModel: signal.reportedModel,
+            }),
+        launcher: signal.launcher ?? null,
+      },
+    });
+    if (written === false) {
+      console.debug(
+        `[harness-signals] ${category} row for ${sessionId} was rate-limited; a repeat after a restart is possible (named limit L10)`
+      );
+    }
+    return { accepted: true };
+  }
+
+  private markHarnessModelNotified(sessionId: string, dedupeKey: string): void {
+    let notified = this.harnessModelNotified.get(sessionId);
+    if (!notified) {
+      notified = new Set();
+      this.harnessModelNotified.set(sessionId, notified);
+    }
+    notified.add(dedupeKey);
+  }
+
+  private harnessModelRowExists(
+    sessionId: string,
+    category: string,
+    dedupeKey: string
+  ): boolean {
+    try {
+      const rows = this.store.errorLogs.getEntries({
+        category,
+        sessionId,
+        source: "server",
+        limit: 200,
+      });
+      return rows.some(row => {
+        if (!row.context) return false;
+        try {
+          return (
+            (JSON.parse(row.context) as { dedupeKey?: unknown }).dedupeKey ===
+            dedupeKey
+          );
+        } catch {
+          return false;
+        }
+      });
+    } catch {
+      return false; // fail-open toward showing the notice.
+    }
+  }
+
+  private handleCompactionSignal(
+    sessionId: string,
+    namespace: string,
+    signal: Extract<HarnessSignal, { kind: "compaction" }>
+  ): { accepted: boolean; reason?: string } {
+    const config = this.harnessSignalConfig;
+    if (!config.compactionStorm) return { accepted: false, reason: "disabled" };
+    const result = this.compactionStormTracker.record(
+      sessionId,
+      signal.compactions,
+      Date.now()
+    );
+    if (!result.fire) return { accepted: true };
+    const compactions = result.compactions.map(c => ({
+      at: c.at,
+      preTokens: c.preTokens ?? null,
+      postTokens: c.postTokens ?? null,
+    }));
+    const text = compactionStormText({
+      compactions,
+      windowMs: config.windowMs,
+    });
+    this.messageService.persistHarnessNotice(sessionId, {
+      variant: "compaction-storm",
+      text,
+      compactions,
+      windowMs: config.windowMs,
+    });
+    // D2 option 1: one user notification per episode, no operator page.
+    this.notifyUser({
+      ...compactionStormNotification({
+        sessionId,
+        compactions,
+        windowMs: config.windowMs,
+      }),
+      namespace,
+    });
+    // FR-1 (F2): open the episode only now, as the model path marks its key
+    // only after the notice; a throw above leaves it closed, so the CLI's
+    // retry of the 503 fires the storm again instead of losing it.
+    this.compactionStormTracker.openEpisode(sessionId);
+    this.errorLogger?.warn(text, {
+      category: "compaction-storm",
+      sessionId,
+      namespace,
+      context: {
+        count: compactions.length,
+        windowMs: config.windowMs,
+        compactions,
+        launcher: signal.launcher ?? null,
+      },
+    });
+    return { accepted: true };
   }
 
   /** Issue #1905: refresh the in-memory ceiling-guard config (startup + each
@@ -3416,6 +3713,91 @@ export class SyncEngine {
     return this.messageService.sendMessage(sessionId, payload);
   }
 
+  /** Issue #7083: set or clear a session's folder-gone field (sweep writer). */
+  setWorkingFolderMissing(
+    sessionId: string,
+    value: { path: string; since: number } | null,
+    opts: { silent?: boolean } = {}
+  ): boolean {
+    return this.sessionCache.setWorkingFolderMissing(sessionId, value, opts);
+  }
+
+  /** #7083 R1a: last `unknown`-read warning per session (5-minute limit). */
+  private readonly workingFolderUnknownWarnedAt = new Map<string, number>();
+
+  /**
+   * #7083 (ruling P8-1, C-F6): called when a send-time check clears the field,
+   * so rows held under it drain even when the prompt is then gate-denied and no
+   * turn follows (index.ts wires the queue drain's wake, as for the sweep).
+   */
+  private onWorkingFolderRestored: ((sessionId: string) => void) | null = null;
+
+  setOnWorkingFolderRestored(fn: ((sessionId: string) => void) | null): void {
+    this.onWorkingFolderRestored = fn;
+  }
+
+  /**
+   * Issue #7083: read a session's working folder at send time. Only this host's
+   * sessions with a folder are read. `missing` sets the field (keeping `since`)
+   * and answers `{ missing: true, path }`; `present` clears it; `unknown` answers
+   * `{ missing: false }` (deliver as today) and logs a warning, at most one per
+   * session per 5 minutes. Never throws.
+   */
+  async checkWorkingFolderForSend(
+    sessionId: string,
+    opts: { wakeDrain?: boolean } = {}
+  ): Promise<{ missing: false } | { missing: true; path: string }> {
+    try {
+      const session = this.sessionCache.getSession(sessionId);
+      if (!session || !isThisHostSession(session)) return { missing: false };
+      const path = sessionWorkingFolder(session.metadata);
+      if (!path) return { missing: false };
+      const read = await probeWorkingFolder(path);
+      if (read.state === "missing") {
+        this.sessionCache.setWorkingFolderMissing(sessionId, {
+          path,
+          since: Date.now(),
+        });
+        return { missing: true, path };
+      }
+      if (read.state === "present") {
+        // #7083 (P8-1, C-F6): a clear wakes the drain; drainQueueHead, which
+        // pops its own head, passes wakeDrain false.
+        if (
+          this.sessionCache.setWorkingFolderMissing(sessionId, null) &&
+          opts.wakeDrain !== false
+        ) {
+          this.onWorkingFolderRestored?.(sessionId);
+        }
+        return { missing: false };
+      }
+      const now = Date.now();
+      const last = this.workingFolderUnknownWarnedAt.get(sessionId) ?? 0;
+      if (now - last >= 5 * 60_000) {
+        this.workingFolderUnknownWarnedAt.set(sessionId, now);
+        this.warnWorkingFolder(
+          `[sync] working folder unreadable at send (${read.cause}); delivering as before: ${path}`,
+          sessionId
+        );
+      }
+      return { missing: false };
+    } catch (err) {
+      this.warnWorkingFolder(
+        `[sync] working folder check failed; delivering as before: ${err instanceof Error ? err.message : String(err)}`,
+        sessionId
+      );
+      return { missing: false };
+    }
+  }
+
+  private warnWorkingFolder(message: string, sessionId: string): void {
+    if (this.errorLogger) {
+      this.errorLogger.warn(message, { category: "sync", sessionId });
+    } else {
+      console.warn(message);
+    }
+  }
+
   // ── Issue #1325: server-backed message queue ──────────────────────
   // Queue methods live directly on SyncEngine (not SessionCache) because
   // the queue is a peer collection to sessions — it has its own store
@@ -3564,6 +3946,20 @@ export class SyncEngine {
         held: true,
       };
     }
+    // #7083 (R3a, ruling D7): nor into a session whose working folder is gone
+    // (read now, as a prompt is). Nothing is popped; the rows stay queued and
+    // drain when the folder comes back. The reset hold is read again after the
+    // awaited folder read, because a reset can arm during it (adjacent A3).
+    const folder = await this.checkWorkingFolderForSend(sessionId, {
+      wakeDrain: false,
+    });
+    if (folder.missing || this.isContextResetPending(sessionId)) {
+      return {
+        sent: false,
+        remaining: this.store.queuedMessages.list(sessionId, namespace).length,
+        held: true,
+      };
+    }
     const row = this.popHeadQueuedMessage(sessionId);
     if (!row) {
       return { sent: false, remaining: 0 };
@@ -3678,7 +4074,15 @@ export class SyncEngine {
     await this.rpcGateway.denyPermission(sessionId, requestId, decision);
   }
 
-  async abortSession(sessionId: string): Promise<void> {
+  /**
+   * Interrupt a session's running turn. #4193: `origin` says who asked; the
+   * routes (the Stop button, the bulk Stop, a federated abort) leave it at
+   * `user`, and the Phase-2 auto-abort passes `session-fatal`.
+   */
+  async abortSession(
+    sessionId: string,
+    origin: InterruptOrigin = "user"
+  ): Promise<void> {
     // #6559 (R6): an abort drops a pending context reset (`dropped:aborted`)
     // before the stop goes out, so the reason is the abort, not the interrupt
     // finalize that follows it.
@@ -3687,7 +4091,7 @@ export class SyncEngine {
     } catch (err) {
       this.warnContextReset("abort hook failed", sessionId, err);
     }
-    await this.rpcGateway.abortSession(sessionId);
+    await this.rpcGateway.abortSession(sessionId, origin);
   }
 
   /**
@@ -4491,10 +4895,14 @@ export class SyncEngine {
       modelMode?: ModelMode;
       effort?: EffortLevel;
       rawModel?: string;
+      // Issue #3962 (L10): a Codex session's native pair, named at this hop.
+      nativeModel?: ApplySessionConfig["nativeModel"];
+      nativeReasoningEffort?: ApplySessionConfig["nativeReasoningEffort"];
     }
     // Issue #3769 (Task 1d): additively return the live-apply method the CLI
-    // reported ("sdk" | "config"), threaded from sessionLifecycleOps.
-  ): Promise<{ method: "sdk" | "config" }> {
+    // reported ("sdk" | "config"), threaded from sessionLifecycleOps; #3962
+    // (L1, L10): and the native set the runner or the staging path applied.
+  ): Promise<SessionConfigApplyResult> {
     return this.sessionLifecycleOps.applySessionConfig(sessionId, config);
   }
 

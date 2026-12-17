@@ -64,6 +64,10 @@ export type SessionSummaryMetadata = {
   name?: string;
   path: string;
   machineId?: string;
+  /** Issue #7083 (ruling P7-1): the host the session registered from, so the
+   *  folder-gone read can name it. The full record already carries it, and
+   *  every reader of this summary can read that record. */
+  host?: string;
   summary?: { text: string };
   flavor?: string | null;
   worktree?: WorktreeMetadata;
@@ -206,6 +210,12 @@ export type SessionSummary = {
     since: number;
   } | null;
   /**
+   * Issue #7083: set when the owning node's server reads the session's working
+   * folder as missing. The web shows a "folder gone" chip and names the path in
+   * the status dot's title. `null`/absent = present, unread, or an older peer.
+   */
+  workingFolderMissing?: { path: string; since: number } | null;
+  /**
    * Issue #4383: background-Agent counts for the list badge (DD4–DD8). Counts
    * only — the full per-agent list the modal reads lives on the Session record,
    * not the summary. `null`/absent = no background agents. Projected from the
@@ -337,6 +347,7 @@ export function toSessionSummary(
         name: session.metadata.name,
         path: session.metadata.path,
         machineId: session.metadata.machineId ?? undefined,
+        host: session.metadata.host,
         summary: session.metadata.summary
           ? { text: session.metadata.summary.text }
           : undefined,
@@ -398,6 +409,8 @@ export function toSessionSummary(
     thinking: session.thinking,
     blockedOnTuiPrompt: session.blockedOnTuiPrompt ?? null,
     rateLimited: session.rateLimited ?? null,
+    // #7083: an unprojected field is invisible to the list (the #1616 lesson).
+    workingFolderMissing: session.workingFolderMissing ?? null,
     // #4383: project counts only; the caller owns the null case.
     backgroundAgents: session.backgroundAgents
       ? projectBackgroundAgentsSummary(session.backgroundAgents)

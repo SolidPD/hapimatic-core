@@ -45,6 +45,13 @@ import {
 import type { RpcRegistry } from "../socket/rpcRegistry";
 import { createAuthRoutes } from "./routes/auth";
 import { createGoogleOAuthRoutes } from "./routes/google-oauth";
+import {
+  createLoginLinkExchangeRoutes,
+  createLoginLinkMintRoutes,
+  loginLinkOnCloudVm,
+  resolveLoginLinkEnabled,
+} from "./routes/loginLink";
+import { createLoginLinkStore } from "./loginLinks/loginLinkStore";
 import { createBindRoutes } from "./routes/bind";
 import { createExtAssetsRoutes } from "./routes/extAssets";
 import { createExtensionPrefsRoutes } from "./routes/extensionPrefs";
@@ -199,11 +206,8 @@ import type { SettingsSyncService } from "../services/settingsSyncService";
 import type { HarnessPollService } from "../harness/harnessPollService";
 import { harnessRegistry } from "../harness/registry";
 import { ClaudeModelCatalogService } from "../services/claudeModelCatalog";
-import {
-  createApiKeysRoutes,
-  type ApiKeySpendLookup,
-  type ApiKeySpendWindow,
-} from "./routes/apiKeys";
+import { createApiKeysRoutes } from "./routes/apiKeys";
+import { createApiKeySpendSource } from "../services/apiKeySpendSource";
 import { SharedApiKeyService } from "../services/sharedApiKeyService";
 import { createPorterKeyRoutes } from "./routes/porterKey";
 import { createPorterStatusRoutes } from "./routes/porterStatus";
@@ -240,9 +244,13 @@ import {
 } from "./routes/scorecard";
 import { createFederationRoutes } from "./routes/federation";
 import {
+  localDaemonAccountConfigsShared,
   localDaemonIsMachineRotator,
   readNodeAccountHealth,
+  sameDataDir,
+  warnRoleUnknown,
 } from "../services/accountHealth";
+import { resolveAccountConfigsLayout } from "../services/accountConfigsLayout";
 import {
   readFolderDeadline,
   readFolderSignInAt,
@@ -343,6 +351,9 @@ export function buildWebApp(options: {
   getNodeRegistry: () => NodeRegistry | null;
   /** Issue #4913: the notify() service behind /api/notifications. */
   getNotificationService?: () => NotificationService | null;
+  /** Issue #6978 (R12): the low-credit producer's kick; the out-of-credit
+   *  receiver calls it after a stamp. */
+  onApiKeyStamped?: () => void;
   getHealthAggregator: () => HealthAggregator | null;
   getPeerAnnouncer: () => PeerAnnouncer | null;
   /** #1969 (R5): the federation claim-sync replica for the /file-claims union. */
@@ -567,7 +578,8 @@ export function buildWebApp(options: {
     // either way; this only affects non-same-origin callers (federation nodes,
     // external dev tooling). Additive + low-risk.
     allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allowHeaders: ["authorization", "content-type"],
+    // #6994 (PR-C): a Submit names its tab in a header.
+    allowHeaders: ["authorization", "content-type", "x-hapi-pins-tab"],
   });
   app.use("/api/*", corsMiddleware);
   app.use("/cli/*", corsMiddleware);
@@ -591,16 +603,10 @@ export function buildWebApp(options: {
   // Issue #5127: one requesting-side service for API keys homed on other
   // federation nodes — the /cli routes (daemon, launcher, apiKeyHelper), the
   // local spawn pre-check, the remote key-bound spawn receiver and the picker.
-  // #6789: ONE spend reader for every surface that shows a key's credit (the
-  // Provider Accounts list, the picker's available keys, the home's shared
-  // list), so the three cannot diverge.
-  // A list asks with its window and gets one reader for the whole list
-  // (#6789 Task 6, rung 2); one key asks with none.
-  const apiKeySpend = (window?: ApiKeySpendWindow): ApiKeySpendLookup =>
-    window
-      ? options.store.turns.apiKeySpendReader(window.sinceMs)
-      : (apiKeyId, fromMs, toMs) =>
-          options.store.turns.sumApiKeyCost(apiKeyId, fromMs, toMs);
+  // #6789: ONE spend reader for every surface that shows a key's credit
+  // (#6978 Task 11 moved the closure into createApiKeySpendSource, which the
+  // low-credit notice reads too).
+  const apiKeySpend = createApiKeySpendSource(options.store);
   const sharedApiKeyService = new SharedApiKeyService({
     getSettingsFile: () => configuration.settingsFile,
     getFederationConfig: () => options.federationConfig,
@@ -608,6 +614,22 @@ export function buildWebApp(options: {
     errorLogger: options.errorLogger,
     getApiKeySpend: apiKeySpend,
   });
+
+  // Issue #4491: the single-use login link. ONE home-node predicate, read once
+  // at boot, feeds both the switch's default (R11) and the redeem row's client
+  // address (R19), and ONE store is shared by the mint and the exchange.
+  // `loginLinkEnabled` is the family's one switch (later minters, hp#3820 and
+  // hp#6496, consume it and `loginLinkStore` too).
+  const loginLinkCloudVm = loginLinkOnCloudVm();
+  const loginLinkSwitch = resolveLoginLinkEnabled(
+    process.env.HAPI_LOGIN_LINK,
+    loginLinkCloudVm
+  );
+  if (loginLinkSwitch.warning) {
+    console.warn(`[login-link] ${loginLinkSwitch.warning}`);
+  }
+  const loginLinkEnabled = loginLinkSwitch.enabled;
+  const loginLinkStore = createLoginLinkStore();
 
   app.route(
     "/cli",
@@ -675,6 +697,16 @@ export function buildWebApp(options: {
     })
   );
 
+  // Issue #4491: POST /cli/auth/login-link, a sibling /cli route with its own
+  // CLI-token bearer auth (cli.ts is at its max-lines ceiling).
+  app.route(
+    "/cli",
+    createLoginLinkMintRoutes(loginLinkStore, {
+      errorLogger: options.errorLogger,
+      enabled: loginLinkEnabled,
+    })
+  );
+
   app.route(
     "/api",
     createAuthRoutes(options.jwtSecret, options.store, options.errorLogger)
@@ -682,6 +714,17 @@ export function buildWebApp(options: {
   // Issue #1003: Google SSO handoff exchange (final path /api/auth/google/handoff).
   // Auth for this route IS the handoff token — it is on the middleware skip list.
   app.route("/api", createGoogleOAuthRoutes(options.errorLogger));
+  // Issue #4491: GET and POST /api/auth/link, mounted BEFORE the JWT gate (the
+  // single-use code is the auth; exact skip entry in middleware/auth.ts). The
+  // switch and the redeem row's address read the one value read above.
+  app.route(
+    "/api",
+    createLoginLinkExchangeRoutes(loginLinkStore, {
+      errorLogger: options.errorLogger,
+      enabled: loginLinkEnabled,
+      isCloudVm: () => loginLinkCloudVm,
+    })
+  );
   app.route("/api", createBindRoutes(options.jwtSecret, options.store));
   app.route("/api", createVersionRoutes({ billableSwitchMode }));
   app.route("/api", createLauncherRoutes());
@@ -797,13 +840,20 @@ export function buildWebApp(options: {
   // Web-initiated OAuth login (issue #1263). Holds short-lived PKCE state in
   // this process and persists new accounts via accountService.add(). One
   // instance per server (the in-memory PKCE map must be shared across requests).
-  // `isolatedSyncOptions.dataDir` lets the post-login write-through also cover
-  // the per-instance `HAPI_ACCOUNT_CONFIG_SHARED=0` layout; the machine-global
-  // dir is resolved from XDG by default. Without this, a fresh token would land
-  // only in the store while every reader still resolves the isolated dir first.
+  // `isolatedSyncOptions.dataDir` names the per-instance
+  // `HAPI_ACCOUNT_CONFIG_SHARED=0` layout; the machine-global dir is resolved
+  // from XDG by default. Issue #7251 (R4): the post-login write-through writes
+  // the ONE folder of the layout this node's own daemon reports (else this
+  // process's env), so one refresh token never sits in two folders.
+  const readDaemonLayout = () =>
+    localDaemonAccountConfigsShared(options.store.machines.getMachines(), {
+      dataDir: configuration.dataDir,
+      host: hostname(),
+    });
   const accountLoginService = new AccountLoginService(accountService, {
     isolatedSyncOptions: { dataDir: configuration.dataDir },
     accountConfigsDir: inVmAccountConfigsDir,
+    readDaemonLayout,
   });
 
   // Issue #1536 (Sub-Issue B): per-node system-jobs engine (runtime registry
@@ -903,10 +953,11 @@ export function buildWebApp(options: {
           // metadata.happyHomeDir equals this server's HAPI_HOME (configuration.dataDir).
           const local = options.store.machines
             .getMachines()
-            .find(
-              m =>
-                (m.metadata as { happyHomeDir?: string } | null)
-                  ?.happyHomeDir === configuration.dataDir
+            .find(m =>
+              sameDataDir(
+                (m.metadata as { happyHomeDir?: string } | null)?.happyHomeDir,
+                configuration.dataDir
+              )
             );
           const md = local?.metadata as { providerEnv?: string[] } | null;
           return md?.providerEnv ?? null;
@@ -919,8 +970,17 @@ export function buildWebApp(options: {
   // Issue #4461 (epic #4460 A): the LOCAL-node account-health reader for the
   // /federation/account-health aggregator + peer receiver. Read-only and
   // cache-only (UsageService.getLatest never fetches upstream).
-  const getAccountHealth = () =>
-    readNodeAccountHealth({
+  const getAccountHealth = () => {
+    // Issue #7251 (R8): one layout read per health pass, for both folder
+    // readers: the layout the sign-in's write-through resolves the same way.
+    const folderOpts = {
+      dataDir: configuration.dataDir,
+      accountConfigsShared: resolveAccountConfigsLayout({
+        readDaemonLayout,
+        env: process.env,
+      }).shared,
+    };
+    return readNodeAccountHealth({
       accountService,
       nicknameStore,
       monogramStore,
@@ -928,20 +988,22 @@ export function buildWebApp(options: {
       now: Date.now,
       // Issue #6161 (R8): the folder's deadline and sign-in marker time, read
       // live with the same options the sign-in's write-through uses.
-      readFolderDeadline: uuid =>
-        readFolderDeadline(uuid, { dataDir: configuration.dataDir }),
-      readFolderSignInAt: uuid =>
-        readFolderSignInAt(uuid, { dataDir: configuration.dataDir }),
+      readFolderDeadline: uuid => readFolderDeadline(uuid, folderOpts),
+      readFolderSignInAt: uuid => readFolderSignInAt(uuid, folderOpts),
       // Issue #5354 (R9, R10): a native record's own folder, read once per pass.
       readNativeSignInState: readNativeState,
       // Issue #6162 (PR 2, DR-6162-PR2c): this node's own daemon's role, so the
       // backstop's hold reaches an entry only on the machine rotator (M-1).
-      isMachineRotator: () =>
-        localDaemonIsMachineRotator(options.store.machines.getMachines(), {
-          dataDir: configuration.dataDir,
-          host: hostname(),
-        }),
+      isMachineRotator: () => {
+        const machines = options.store.machines.getMachines();
+        const local = { dataDir: configuration.dataDir, host: hostname() };
+        // #7206 (R9): one error_logs row per process when the role is unknown.
+        return localDaemonIsMachineRotator(machines, local, why =>
+          warnRoleUnknown(options.errorLogger, why, local, machines.length)
+        );
+      },
     });
+  };
   // Issue #4461: THIS node's identity, the one stamped on an
   // account_unrefreshable 409 and on this node's own SSE refusal events.
   const localNode = () => resolveLocalNodeIdentity(options.federationConfig);
@@ -1040,6 +1102,9 @@ export function buildWebApp(options: {
       getApiKeyShareAudit: () => options.store.apiKeyShareAudit,
       // #6789: the shared list answers each key's credit computed here.
       getApiKeySpend: apiKeySpend,
+      // #6978 (R12): a stamp the out-of-credit receiver writes kicks this
+      // node's low-credit producer.
+      onApiKeyStamped: options.onApiKeyStamped,
       // #5127: the /federation/spawn-api-key receiver confirms the key with
       // its home through this node's requesting-side service.
       getSharedApiKeyService: () => sharedApiKeyService,

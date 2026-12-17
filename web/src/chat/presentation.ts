@@ -147,6 +147,16 @@ export function getEventPresentation(event: AgentEvent): EventPresentation {
     const copy = getSpendLimitNoticeCopy(event as SpendLimitNoticeEvent);
     return { icon: "🛑", text: `${copy.title} — ${copy.resumes}` };
   }
+  if (event.type === "harness-notice") {
+    // #6550: label fallback for the HarnessNotice card (never raw JSON).
+    const text = (event as { text?: unknown }).text;
+    const variant = (event as { variant?: unknown }).variant;
+    return {
+      icon: variant === "compaction-storm" ? "⚠️" : "⛔",
+      text:
+        typeof text === "string" && text.length > 0 ? text : "Harness notice",
+    };
+  }
   try {
     return { icon: null, text: JSON.stringify(event) };
   } catch {

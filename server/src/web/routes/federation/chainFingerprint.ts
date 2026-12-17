@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { Hono } from "hono";
 import { z } from "zod";
-import { defineCapability } from "@hapi/protocol";
+import { defineCapability, scrubbedErrorDetail } from "@hapi/protocol";
 import { createAuthMiddleware, type WebAppEnv } from "../../middleware/auth";
 import { cataloged } from "../../../capabilities/cataloged";
 import { checkFederationToken, type FederationDeps } from "./shared";
@@ -11,6 +11,11 @@ import {
   type ChainMarkerFacts,
   type IsolatedChainFacts,
 } from "../../../services/isolatedCredentialsSync";
+import {
+  recordProbeResult,
+  shouldLogNodeFailure,
+  type UnreachedNode,
+} from "../../../services/chainProbeFailures";
 
 /**
  * Issue #3784 — cross-node refresh-token chain-fingerprint endpoints.
@@ -41,6 +46,12 @@ import {
  * (`chainFactsOptions`). A reply from an older peer lacks them and reads as no
  * layouts, no deadline and no markers. The aggregator now asks DEGRADED nodes
  * too (M6), so a holder on a degraded peer is compared rather than skipped.
+ *
+ * Issue #7206 (R13, A6-3): the aggregator names each peer it could not reach.
+ * It records them per account (`services/chainProbeFailures.ts`), which the
+ * node's account-health reader attaches to a `remote-session:degraded` hold,
+ * and writes one `error_logs` row per peer per hour with the peer's scrubbed
+ * error. Its response is unchanged.
  */
 export function createChainFingerprintRoutes(
   deps: FederationDeps
@@ -162,10 +173,15 @@ export function createChainFingerprintRoutes(
         asked.map(async s => {
           const res = await registry
             .getAccountChainFingerprintOnNode(s.config.id, accountUuid)
-            .catch(() => ({ type: "error" as const, message: "throw" }));
+            // #7206: keep what the call threw, scrubbed, so the row says why.
+            .catch((err: unknown) => ({
+              type: "error" as const,
+              message: scrubbedErrorDetail(err),
+            }));
           return { state: s, res };
         })
       );
+      const unreached: Array<UnreachedNode & { detail: string }> = [];
       for (const { state, res } of results) {
         if (res.type === "success") {
           fingerprints.push({
@@ -178,7 +194,25 @@ export function createChainFingerprintRoutes(
           // A node we asked and could not reach — its chain is UNKNOWN this
           // pass, so the whole probe is degraded (the consumer fails safe).
           degraded = true;
+          unreached.push({
+            id: state.config.id,
+            label: state.config.label,
+            // A peer's own error text crosses the boundary: scrubbed and cut.
+            detail: scrubbedErrorDetail(res.message),
+          });
         }
+      }
+      // #7206 (R13, A6-3 c): the daemon sees only `degraded`, so the failing
+      // node is named here: recorded for the account-health reader (an empty
+      // list clears the account's record), and one row per peer per hour.
+      const nowMs = Date.now();
+      recordProbeResult(accountUuid, unreached, nowMs);
+      for (const node of unreached) {
+        if (!shouldLogNodeFailure(node.id, nowMs)) continue;
+        deps.errorLogger?.warn(
+          `chain-fingerprint check could not reach node ${node.label} (${node.id}): ${node.detail}; copies held on other nodes read Held here until it answers`,
+          { category: "account-health", context: { nodeId: node.id } }
+        );
       }
       return c.json({ fingerprints, degraded });
     }

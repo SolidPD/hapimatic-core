@@ -21,6 +21,7 @@ import {
   RelaunchRequestSchema,
   SetModelRequestSchema,
   SetPermissionModeRequestSchema,
+  NativeSessionConfigBodySchema,
 } from "@hapi/protocol/schemas";
 import { Hono, type Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
@@ -28,6 +29,7 @@ import { resolveLocalNodeIdentity } from "../../config/nodeLabel";
 import { z } from "zod";
 import type { SyncEngine, Session } from "../../sync/syncEngine";
 import type { MessageOrigin } from "../../sync/sentFrom";
+import { nativeConfigProblem } from "../../sync/nativeSessionConfig";
 import { deriveCallerOrigin, readRequestFacts } from "../../sync/callerOrigin";
 import { reconcile, listForNamespace } from "../../sync/pendingSpawns";
 import type { WebAppEnv } from "../middleware/auth";
@@ -153,6 +155,15 @@ const setSessionAccountSchema = z
 const modelModeSchema = z.object({
   model: ModelModeSchema,
 });
+
+/** Issue #3962: whether a body names a Codex native field (the routes' branch). */
+function namesNativeField(body: unknown): boolean {
+  return (
+    !!body &&
+    typeof body === "object" &&
+    ("nativeModel" in body || "nativeReasoningEffort" in body)
+  );
+}
 
 // Issue #2456: in-session reasoning-effort change (wires #2455's disabled Effort
 // row live) and specific pinned raw-model change ("More models" flyout).
@@ -304,6 +315,64 @@ export function createSessionsRoutes(
   const billableSwitchMode = options?.billableSwitchMode ?? "off";
   const getLocalNode =
     options?.getLocalNode ?? (() => resolveLocalNodeIdentity(null));
+
+  /**
+   * Issue #3962: the `/effort` and `/raw-model` routes' Codex branch. A session
+   * whose manifest is live on the codex-native catalog takes `{ nativeModel,
+   * nativeReasoningEffort }` (R2; the pair is checked, R14) and the runner
+   * applies it from the next turn; the Claude bodies stay as they are. A named
+   * refusal (`runner_too_old`, `native_config_unsupported`) carries its code.
+   */
+  const applyNativeConfigRequest = async (
+    c: Context<WebAppEnv>,
+    engine: SyncEngine,
+    body: unknown
+  ): Promise<Response> => {
+    const parsed = NativeSessionConfigBodySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: "Invalid body" }, 400);
+    }
+    const sessionId = c.req.param("id") ?? "";
+    const namespace = c.get("namespace");
+    const localSession = engine.getSession(sessionId);
+    if (localSession && localSession.namespace !== namespace) {
+      return c.json({ error: "Session not found" }, 404);
+    }
+    const registry = options?.getNodeRegistry?.();
+    const view =
+      localSession ??
+      registry?.getAllRemoteSessions().find(s => s.id === sessionId);
+    if (!view && !registry?.findNodeForSession(sessionId)) {
+      return c.json({ error: "Session not found" }, 404);
+    }
+    const problem = view
+      ? nativeConfigProblem(view.metadata, parsed.data)
+      : null;
+    if (problem) {
+      return c.json({ error: problem, code: "invalid_request" }, 400);
+    }
+    const service = options?.getSessionService?.();
+    if (!service) {
+      return c.json({ error: "Session service not available" }, 503);
+    }
+    const result = await service.applySessionConfig(
+      sessionId,
+      parsed.data,
+      namespace
+    );
+    if (result.type === "success") {
+      // #3962 (L1, R14): the applied pair and any effort re-fit reach the client.
+      const { method, applied } = result;
+      return c.json({ ok: true, method, ...(applied ? { applied } : {}) });
+    }
+    if (result.type === "not-found") {
+      return c.json({ error: "Session not found" }, 404);
+    }
+    return c.json(
+      { error: result.message, ...(result.code ? { code: result.code } : {}) },
+      result.status as 400 | 404 | 409 | 500 | 502 | 503
+    );
+  };
 
   app.get(
     "/sessions",
@@ -1991,7 +2060,7 @@ export function createSessionsRoutes(
         domain: "model-permission",
         surface: "rest",
         description:
-          "Apply a Claude session's reasoning-effort level as durable config, respawning or re-querying on the next message.",
+          "Apply a Claude session's reasoning-effort level as durable config, respawning or re-querying on the next message, or change a Codex session's native model and effort in place from the next turn.",
         whenToUse: "When the user changes a session's reasoning effort.",
         invocation: {
           kind: "rest",
@@ -2010,6 +2079,9 @@ export function createSessionsRoutes(
       }
 
       const body = await c.req.json().catch(() => null);
+      if (namesNativeField(body)) {
+        return applyNativeConfigRequest(c, engine, body);
+      }
       const parsed = effortSchema.safeParse(body);
       if (!parsed.success) {
         return c.json({ error: "Invalid body" }, 400);
@@ -2085,7 +2157,7 @@ export function createSessionsRoutes(
         domain: "model-permission",
         surface: "rest",
         description:
-          "Pin a Claude session to a specific raw model, clearing any family-mode pin, via durable applySessionConfig.",
+          "Pin a Claude session to a specific raw model, clearing any family-mode pin, via durable applySessionConfig, or change a Codex session's native model in place from the next turn.",
         whenToUse:
           "When the user picks a specific model from the More models flyout.",
         invocation: {
@@ -2105,6 +2177,9 @@ export function createSessionsRoutes(
       }
 
       const body = await c.req.json().catch(() => null);
+      if (namesNativeField(body)) {
+        return applyNativeConfigRequest(c, engine, body);
+      }
       const parsed = rawModelSchema.safeParse(body);
       if (!parsed.success) {
         return c.json({ error: "Invalid body" }, 400);

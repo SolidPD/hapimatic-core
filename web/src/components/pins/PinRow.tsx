@@ -40,7 +40,8 @@ import {
   useStepTicks,
 } from "@/lib/pins/staging";
 import { usePickOffFailure } from "@/lib/pins/wordsGuard";
-import { PICK_OFF_LINES } from "@/components/pins/PinAnswerControls";
+import { pinRowMarkerLabel } from "@/components/pins/PinAnswerControls";
+import { useUnsentMarkLag } from "@/components/pins/usePinsWordsGuard";
 
 // Mockup v6 :144-169, with the session list's 32px chevron box (the issue
 // names it; the mockup drew 26px). #6555: 32px, because the pin's box adds a
@@ -257,6 +258,10 @@ export const PinRow = memo(function PinRow(props: PinRowProps) {
   // Retry.
   const { sessionId } = usePinsContext();
   const pickFailure = usePickOffFailure(sessionId, pin.key);
+  // #6994 PR-C round 14: the same dot while the pin's unsent-words mark has not
+  // reached its node for the bound; one dot whatever holds.
+  const markLag = useUnsentMarkLag(sessionId, pin.key);
+  const markerLabel = pinRowMarkerLabel(pickFailure, markLag);
   const toggle = useCallback(() => onToggle(pin.key), [onToggle, pin.key]);
   const register = useCallback(
     (element: HTMLDivElement | null) => observe(pin.key, element),
@@ -348,11 +353,8 @@ export const PinRow = memo(function PinRow(props: PinRowProps) {
           ) : (
             <FadeTruncate data-pin-title-text="">{pin.title}</FadeTruncate>
           )}
-          {pickFailure && !expanded ? (
-            <PinRowMarker
-              armed={armed}
-              label={PICK_OFF_LINES[pickFailure.pick].tooltip}
-            />
+          {markerLabel !== null && !expanded ? (
+            <PinRowMarker armed={armed} label={markerLabel} />
           ) : null}
         </div>
         <PinSignals {...signals} stowed={wraps} />

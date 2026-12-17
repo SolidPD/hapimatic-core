@@ -9,9 +9,12 @@ import {
   laneSessionRefs,
   parseDashboardLanes,
   PIN_ANSWERS_MESSAGE_MAX_CHARS,
+  PIN_WORDS_UNATTRIBUTED_CODE,
+  PIN_WORDS_UNATTRIBUTED_TEXT,
+  resolveDenialOutcome,
+  SESSION_FOLDER_GATE_ID,
   type Pin,
   type PinAnswersEntry,
-  type PinAnswersMessageInput,
   type PinAutomaticPick,
   type PinSubmissionEntry,
   type PinSubmissionRequest,
@@ -29,10 +32,23 @@ import type {
   PinBatchOutcome,
 } from "../store/pinStore";
 import { RecordVetoError } from "./messageService";
+import { composeAnswers } from "./pinAnswersCompose";
+import {
+  messageDelivered,
+  messageWithRelayRefusal,
+  tooLargeHint,
+} from "./pinOperatorMessage";
 import { isPromptPinLive } from "./pinPromptMirror";
 import { PROMPT_PIN_PREFIX } from "./pinService";
 import { DETECTED_PIN_PREFIX } from "./pinTurnCheck";
 import { cleanPinText } from "./pinText";
+import {
+  anyMarked,
+  markedUntil,
+  namesBothIds,
+  wordsHoldOf,
+  type PinsSubmitter,
+} from "./pinWordsHold";
 import type { MessageOrigin } from "./sentFrom";
 import type { Session, SyncEngine } from "./syncEngine";
 
@@ -44,7 +60,9 @@ import type { Session, SyncEngine } from "./syncEngine";
 export type PinSubmissionEngine = Pick<
   SyncEngine,
   "pins" | "sendMessage" | "getSessionByNamespace" | "hasMessageLocalId"
->;
+> &
+  /** #7083 (R3a): the send-time folder read; absent reads as present. */
+  Partial<Pick<SyncEngine, "checkWorkingFolderForSend">>;
 
 /** The submitting session as a Submit reads it. */
 export type PinSubmissionSession = Pick<
@@ -69,15 +87,18 @@ export type PinSubmissionContext = {
    */
   timeZone: string;
   now?: number;
-};
+} & PinsSubmitter; // #6994 (PR-C): the submitter's ids, from headers, never the body.
 
 export type PinSubmissionRefusal = {
   ok: false;
   status: 400 | 409 | 413;
   code:
+    | typeof PIN_WORDS_UNATTRIBUTED_CODE
     | "pin_submission_empty"
     | "pin_submission_too_large"
+    | "pin_message_with_relay"
     | "session_inactive"
+    | "cwd_missing"
     | "session_active"
     | "parent_unavailable"
     | "parent_mismatch";
@@ -102,6 +123,11 @@ type Kept = {
   reportOnly?: boolean;
   /** #6452: the operator change this entry reports, so only that one is marked. */
   reportedChange?: number;
+  /**
+   * #6994 (ER3, R15): the automatic pick settled this pin before the Submit
+   * came, so only the entry's words go (`afterClose`), recorded moot.
+   */
+  afterPick?: boolean;
 };
 
 type Checked =
@@ -141,8 +167,23 @@ function check(
     return drop("a dashboard takes no answers", "pin_dashboard");
   }
   // #6803 (D2): a write-in on a closed pin keeps this drop, so ruling 1A's
-  // follow-up (#6889) relaxes this one branch.
-  if (pin.status !== "open") return drop(`already ${pin.status}`, "pin_closed");
+  // follow-up (#6889) relaxes this one branch. #6994 (ER3, R15): a pin the
+  // automatic pick settled still takes the entry's note and write-in's words,
+  // because the operator pressed Submit while it was open on the screen; its
+  // other parts are not delivered. Every other closed pin keeps the drop.
+  if (pin.status !== "open") {
+    if (
+      pin.status === "auto-answered" &&
+      entry.dismiss !== true &&
+      afterPickNote(entry) !== undefined &&
+      entry.rev <= pin.revision
+    ) {
+      return {
+        kept: { entry, pin, stale: entry.rev < pin.revision, afterPick: true },
+      };
+    }
+    return drop(`already ${pin.status}`, "pin_closed");
+  }
   // #6803: only a pin answered by a choice takes the operator's own answer.
   if (entry.writeIn !== undefined && !WRITE_IN_KINDS.has(pin.kind)) {
     return drop("this pin takes no written answer", "pin_writein_kind");
@@ -205,6 +246,24 @@ function cleanWriteIn(entry: PinSubmissionEntry): string | undefined {
 }
 
 /**
+ * #6994 (ER3, R15, SR5): the words an after-pick entry delivers: its note, then
+ * its write-in's words after a blank line (R3's join). Each part passed its own
+ * limit when the request was parsed, so the join is not cut.
+ */
+function afterPickNote(entry: PinSubmissionEntry): string | undefined {
+  const parts = [cleanNote(entry), cleanWriteIn(entry)].filter(
+    (part): part is string => part !== undefined
+  );
+  return parts.length > 0 ? parts.join("\n\n") : undefined;
+}
+
+/** #6994 (ER3): the reason an after-pick entry's sent row shows before Send. */
+const AFTER_PICK_RESULT = {
+  code: "pin_after_automatic_pick",
+  reason: "the automatic pick had already answered it; only your words go",
+} as const;
+
+/**
  * The label the message shows: the current option's label for a live answer,
  * else the operator's snapshot, because a later revision may have dropped it.
  */
@@ -241,6 +300,25 @@ function messageEntry(kept: Kept, save?: PendingSave): PinAnswersEntry {
   const savedTo = effectiveSavedTo(pin);
   // #6540: only with the pending Save this message reports, never on a later answer.
   const notSaved = savedTo !== null ? notSavedOf(save) : undefined;
+  // #6994 (R5): typed words this entry does not carry, counted; a dismissal too.
+  const wordsNotSent = entry.wordsNotSent
+    ? { wordsNotSent: entry.wordsNotSent }
+    : {};
+  if (kept.afterPick) {
+    // #6994 (ER3, SR5): #6889's reserved shape: `afterClose` and `note` only,
+    // never `answer`, `writeIn`, questions or steps.
+    return {
+      pin: pin.key,
+      rev: entry.rev,
+      kind: pin.kind,
+      ...(pin.pinId ? { pinId: pin.pinId } : {}),
+      afterClose: pin.status,
+      ...wordsNotSent,
+      note: afterPickNote(entry) ?? "",
+      ...(savedTo !== null ? { savedTo } : {}),
+      ...(notSaved ? { notSaved } : {}),
+    };
+  }
   return {
     pin: pin.key,
     rev: entry.rev,
@@ -256,6 +334,7 @@ function messageEntry(kept: Kept, save?: PendingSave): PinAnswersEntry {
       : {}),
     // #6803: the operator's own answer, in place of `answer`.
     ...(entry.dismiss !== true && writeIn !== undefined ? { writeIn } : {}),
+    ...wordsNotSent,
     ...(note ? { note } : {}),
     ...(questions.length > 0 ? { questions } : {}),
     ...(kept.report ? { automaticPick: kept.report } : {}),
@@ -265,8 +344,14 @@ function messageEntry(kept: Kept, save?: PendingSave): PinAnswersEntry {
   };
 }
 
-/** #6453: an unreported Save on a pin the operator answered nothing else about. */
-function saveEntry(save: PendingSave): PinAnswersEntry {
+/**
+ * #6453: an unreported Save on a pin the operator answered nothing else about.
+ * #6994 (RM11): a saved-only entry's `wordsNotSent` rides it.
+ */
+function saveEntry(
+  save: PendingSave,
+  wordsNotSent?: PinSubmissionEntry["wordsNotSent"]
+): PinAnswersEntry {
   const { pin } = save;
   const notSaved = notSavedOf(save);
   return {
@@ -274,60 +359,10 @@ function saveEntry(save: PendingSave): PinAnswersEntry {
     rev: pin.revision,
     kind: pin.kind,
     ...(pin.pinId ? { pinId: pin.pinId } : {}),
+    ...(wordsNotSent ? { wordsNotSent } : {}),
     savedTo: effectiveSavedTo(pin) ?? "",
     ...(notSaved ? { notSaved } : {}),
   };
-}
-
-type ComposedAnswers =
-  /** `submittedLocal`: the heading's time, which a shortened stored note names (#6969 E2). */
-  | { ok: true; text: string; notSavedCut: boolean; submittedLocal: string }
-  | { ok: false; reason: "empty" }
-  | { ok: false; reason: "too_large"; length: number };
-
-/**
- * #6540 R8: compose the message, with the relay line when relayed, in up to three
- * forms, so `notSaved` never makes a Submit refuse for size when today's code
- * would send it: as built; with every `notSaved.files` emptied, counts kept; and
- * without `notSaved`, which is exactly today's message. A refusal is form 3's, so
- * its text is today's. `notSavedCut` says form 3 was sent. #6757 may add forms.
- */
-function composeAnswers(
-  input: PinAnswersMessageInput,
-  relay: string | undefined
-): ComposedAnswers {
-  const forms = [input.entries];
-  if (input.entries.some(entry => entry.notSaved)) {
-    forms.push(
-      input.entries.map(entry =>
-        entry.notSaved
-          ? { ...entry, notSaved: { count: entry.notSaved.count, files: [] } }
-          : entry
-      ),
-      input.entries.map(({ notSaved: _, ...entry }) => entry)
-    );
-  }
-  let refusal: ComposedAnswers = { ok: false, reason: "empty" };
-  for (const [form, entries] of forms.entries()) {
-    const message = formatPinAnswersMessage({ ...input, entries });
-    if (!message.ok) {
-      if (message.reason === "empty") return message;
-      refusal = message;
-      continue;
-    }
-    const text =
-      relay === undefined ? message.text : `${relay}\n\n${message.text}`;
-    if (text.length <= PIN_ANSWERS_MESSAGE_MAX_CHARS) {
-      return {
-        ok: true,
-        text,
-        notSavedCut: form === 2,
-        submittedLocal: message.block.submittedLocal,
-      };
-    }
-    refusal = { ok: false, reason: "too_large", length: text.length };
-  }
-  return refusal;
 }
 
 /**
@@ -387,6 +422,22 @@ function batchItems(
   };
   const note = cleanNote(entry);
   const writeIn = cleanWriteIn(entry);
+  // #6994 (R5, D4, RM8): on the pin's last item, its settling or dismissing
+  // one, so `pin_get` and every device's Completed view keep the signal.
+  const words = entry.wordsNotSent ? { wordsNotSent: entry.wordsNotSent } : {};
+  if (kept.afterPick) {
+    // #6994 (ER3): one item with the words, recorded moot on the closed pin.
+    // Round 12 (T1): it carries the pin's status, so a replay reads the record.
+    return [
+      {
+        ...base,
+        note: afterPickNote(entry) ?? "",
+        ...words,
+        afterClose: pin.status,
+        resolves: false,
+      },
+    ];
+  }
   if (entry.dismiss === true) {
     return [
       {
@@ -394,6 +445,7 @@ function batchItems(
         text: PIN_DISMISSED_TEXT,
         dismisses: true,
         ...(note ? { note } : {}),
+        ...words,
         resolves: false,
       },
     ];
@@ -436,11 +488,27 @@ function batchItems(
   } else if (note) {
     items.push({ ...base, note, resolves: false });
   }
+  const last = items.at(-1);
+  if (last && entry.wordsNotSent) last.wordsNotSent = entry.wordsNotSent;
   return items;
 }
 
 function wasRecordedBy(pin: Pin | undefined, submission: string): boolean {
   return pin?.answers.some(a => a.submission === submission) ?? false;
+}
+
+/**
+ * #6994 (rounds 11, 12): whether `submission`'s only record on this pin is the
+ * after-close note an after-pick entry leaves (ER3). Only that note carries the
+ * marker `afterClose: "auto-answered"` (round 12, T1), which holds whatever the
+ * history holds later: the agent may re-raise the pin (it keeps its answers),
+ * the operator may answer it again, and a full history drops the automatic
+ * pick first. The marker alone decides, so a note recorded moot for another
+ * reason (a changed revision) never gets the after-pick code.
+ */
+function isAfterPickRecord(pin: Pin, submission: string): boolean {
+  const mine = pin.answers.filter(answer => answer.submission === submission);
+  return mine.length === 1 && mine[0]?.afterClose === "auto-answered";
 }
 
 /**
@@ -539,6 +607,8 @@ const MESSAGE_LIMIT = PIN_ANSWERS_MESSAGE_MAX_CHARS.toLocaleString("en-US");
  * session's chat or the named PM's makes the request a replay, so an id goes to
  * one chat only, whichever target a retry names.
  *
+ * `message`, the operator's own words: see `pinOperatorMessage.ts`.
+ *
  * Idempotent on `submissionId`: the message's `localId` is `pins-<id>`, so a
  * resend returns the stored message instead of a second one, and a pin that
  * already holds an answer from this submission records nothing again.
@@ -581,9 +651,12 @@ export async function submitPinAnswers(
   const drop = (key: string, reason: string, code: string) =>
     dropped.push({ key, reason, code, outcome: "dropped" });
   const savedOnly: PinSubmissionEntry[] = [];
+  // #6994 (RM11): a saved-only entry's `wordsNotSent`, for its save's entry.
+  const savedOnlyWords = new Map<string, PinSubmissionEntry["wordsNotSent"]>();
   for (const entry of request.entries) {
     if (isSavedOnly(entry)) {
       savedOnly.push(entry);
+      if (entry.wordsNotSent) savedOnlyWords.set(entry.key, entry.wordsNotSent);
       continue;
     }
     const checked = check(entry, live.get(entry.key), seen, key =>
@@ -597,7 +670,8 @@ export async function submitPinAnswers(
   // #6452: the operator's pick changes (ruling D5) and questions (ruling D3).
   const pending = new Set(engine.pins.listDeadlineReportPending(session.id));
   for (const item of kept) {
-    if (resolves(item.entry)) continue;
+    // #6994 (ER3): an after-pick pin is closed, so it has no pick to change.
+    if (item.afterPick || resolves(item.entry)) continue;
     const engaged =
       (item.entry.questions?.length ?? 0) > 0 ||
       (item.entry.note?.trim() ?? "") !== "";
@@ -648,6 +722,22 @@ export async function submitPinAnswers(
       drop(item.pin.key, "being decided automatically now", "pin_auto_picking");
     }
   }
+  // #6994 (PR-C, R16): a settling entry waits while words typed on its pin
+  // elsewhere stand (`wordsHoldOf`); the pin stays open, the dry run shows it.
+  const now = context.now ?? Date.now();
+  for (let i = kept.length - 1; i >= 0; i--) {
+    const { entry, pin } = kept[i] as Kept;
+    if (!resolves(entry)) continue;
+    const hold = wordsHoldOf(engine.pins, session.id, entry, now, context);
+    if (!hold) continue;
+    kept.splice(i, 1);
+    dropped.push({ key: pin.key, outcome: "dropped", ...hold });
+  }
+  // The Pins PM's PR-C revision of N2 and SR12: a Submit that does not name
+  // both ids is refused whole while a mark stands, below.
+  const unattributed =
+    !namesBothIds(context) &&
+    anyMarked(engine.pins, session.id, live.keys(), now);
 
   // #6453: pending saves on pins the message does not otherwise carry ride along.
   const keptKeys = new Set(kept.map(({ pin }) => pin.key));
@@ -669,6 +759,11 @@ export async function submitPinAnswers(
     const pin = live.get(entry.key);
     if (!pin) {
       drop(entry.key, "no longer exists", "pin_missing");
+    } else if (pin.savedTo && entry.wordsNotSent) {
+      // #6994 (PR-C, PR-B types-F4): the save was reported, the words the entry
+      // says were not sent were not: it goes as a save does, so the agent is
+      // told (`saveEntry` carries `wordsNotSent`). It marks no save reported.
+      saves.push({ pin, savedAt: 0 });
     } else if (pin.savedTo) {
       alreadyReported.push({
         key: pin.key,
@@ -692,7 +787,12 @@ export async function submitPinAnswers(
     entries: dropped,
   });
 
-  if (kept.length === 0 && saves.length === 0 && alreadyReported.length > 0) {
+  if (
+    !unattributed &&
+    kept.length === 0 &&
+    saves.length === 0 &&
+    alreadyReported.length > 0
+  ) {
     // Only saves the agent already has: nothing to send, which is success, the
     // way D answers a retry whose message was already delivered (#6453).
     return {
@@ -702,6 +802,14 @@ export async function submitPinAnswers(
         text: "",
         delivered: request.dryRun !== true,
         ...(request.dryRun ? {} : { replayed: true }),
+        // No message goes out now. The words are in the chat only when this
+        // id's message already went (a retry whose reply was lost).
+        ...(request.dryRun
+          ? {}
+          : messageDelivered(
+              request,
+              engine.hasMessageLocalId(session.id, `pins-${submissionId}`)
+            )),
         entries: [...alreadyReported, ...dropped],
         openPinCount: engine.pins.countOpen(session.id),
       },
@@ -772,6 +880,17 @@ export async function submitPinAnswers(
       },
     };
   }
+  // #6994 (PR-C): after the delivered check, before anything is composed.
+  if (unattributed) {
+    return refuse(
+      409,
+      PIN_WORDS_UNATTRIBUTED_CODE,
+      PIN_WORDS_UNATTRIBUTED_TEXT
+    );
+  }
+
+  const withRelay = messageWithRelayRefusal(request, deliveredTo);
+  if (withRelay) return refuse(...withRelay);
 
   if (kept.length === 0 && saves.length === 0) {
     // A preview says why: through a federation proxy a refusal keeps only its
@@ -790,7 +909,6 @@ export async function submitPinAnswers(
     }
     return refuse(400, "pin_submission_empty", "Nothing left to send");
   }
-  const now = context.now ?? Date.now();
   const message = composeAnswers(
     {
       session: session.tag ?? session.id,
@@ -798,17 +916,18 @@ export async function submitPinAnswers(
       timeZone: context.timeZone,
       entries: [
         ...kept.map(item => messageEntry(item, pendingSaves.get(item.pin.key))),
-        ...saves.map(saveEntry),
+        ...saves.map(save => saveEntry(save, savedOnlyWords.get(save.pin.key))),
       ],
     },
-    deliveredTo === undefined ? undefined : relayLine(session)
+    deliveredTo === undefined ? undefined : relayLine(session),
+    request.message
   );
   if (!message.ok) {
     return message.reason === "too_large"
       ? refuse(
           413,
           "pin_submission_too_large",
-          `The message would be ${message.length} characters; the limit is ${MESSAGE_LIMIT}. Send fewer answers at once.`
+          `The message would be ${message.length} characters; the limit is ${MESSAGE_LIMIT}. ${tooLargeHint(request)}`
         )
       : refuse(400, "pin_submission_empty", "Nothing left to send");
   }
@@ -828,10 +947,11 @@ export async function submitPinAnswers(
 
   const planned = (extra: Partial<PinSubmissionResult> = {}) => [
     ...kept.map(
-      ({ pin, stale }): PinSubmissionResult => ({
+      ({ pin, stale, afterPick }): PinSubmissionResult => ({
         key: pin.key,
         outcome: "sent",
         ...(stale ? { stale: true } : {}),
+        ...(afterPick ? AFTER_PICK_RESULT : {}),
         ...extra,
       })
     ),
@@ -871,6 +991,40 @@ export async function submitPinAnswers(
   let batch: PinBatchOutcome[] = [];
   let replayedSend = false;
   try {
+    // #7083 (R3a, ruling D7): a pin answer is a committed record, so a session
+    // whose working folder is gone refuses it with the folder sentence before
+    // anything is sent or committed (the dialog shows a refusal's text). Read
+    // AFTER the claim, because the claim must come before the first await; the
+    // finally releases the claims.
+    const folder = await engine.checkWorkingFolderForSend?.(recipient.id);
+    if (folder?.missing) {
+      return refuse(
+        409,
+        "cwd_missing",
+        resolveDenialOutcome(SESSION_FOLDER_GATE_ID, "cwd_missing", {
+          path: folder.path,
+        }).title
+      );
+    }
+    // #6994 (PR-C, the Submit window): a mark can land while the read above is
+    // awaited, and the hold was read before the claim. Read it again before
+    // the send: if it now holds a pin or refuses the Submit, the Submit is
+    // built again from the start, so a held pin's answer is not sent (its
+    // pending save rides, as for a hold read before the claim) and the answer
+    // is the one a Submit begun after the mark lands gives.
+    const at = context.now ?? Date.now();
+    if (
+      (!namesBothIds(context) &&
+        anyMarked(engine.pins, session.id, live.keys(), at)) ||
+      kept.some(
+        ({ entry }) =>
+          resolves(entry) &&
+          wordsHoldOf(engine.pins, session.id, entry, at, context)
+      )
+    ) {
+      for (const key of claimed.splice(0)) engine.pins.release(session.id, key);
+      return submitPinAnswers(engine, session, request, context);
+    }
     const sent = await engine.sendMessage(recipient.id, {
       text,
       localId,
@@ -968,7 +1122,10 @@ export async function submitPinAnswers(
         ...(pin ? { pin } : {}),
       };
     }
-    return resultFor(item.pin.key, item.stale, results.at(-1)?.result ?? null);
+    return {
+      ...resultFor(item.pin.key, item.stale, results.at(-1)?.result ?? null),
+      ...(item.afterPick ? AFTER_PICK_RESULT : {}),
+    };
   });
   // A save records nothing in the answer history: it was sent, which is all
   // there is to record (#6453).
@@ -987,6 +1144,7 @@ export async function submitPinAnswers(
       submissionId,
       text,
       delivered: true,
+      ...messageDelivered(request, true),
       entries: [...entries, ...saveResults, ...alreadyReported, ...dropped],
       openPinCount,
       ...relayed,
@@ -1057,11 +1215,16 @@ export type PinDeadlineSkip =
   | "ineligible"
   | "foreign_revision"
   | "changed"
-  | "denied";
+  | "denied"
+  | "folder_gone"
+  /** #6994 (PR-C, R16): a live unsent-words mark stands on the pin. */
+  | "words_marked";
 
 export type PinDeadlineFireOutcome =
   | { fired: true; pin: Pin; openPinCount: number }
-  | { fired: false; reason: PinDeadlineSkip };
+  | { fired: false; reason: Exclude<PinDeadlineSkip, "words_marked"> }
+  /** `until`: the marks' latest expiry, which the loop waits for. */
+  | { fired: false; reason: "words_marked"; until: number };
 
 /**
  * An automatic pick (#6452): when a pin's deadline passes unanswered, answer it
@@ -1077,13 +1240,16 @@ export type PinDeadlineFireOutcome =
  * re-armed deadline (a new id) is a new question and a new message. Fail-safe:
  * every refusal leaves the pin open for the operator.
  *
- * The caller resolves the zone before calling, so the only await between the
- * read and the commit is the send's own hook stage, which the record step's
- * re-check covers.
+ * The caller resolves the zone before calling, so the awaits between the read
+ * and the commit are the folder read (#7083, D7-A1) and the send's own hook
+ * stage, which the record step's re-check covers.
  */
 export async function firePinDeadline(
   engine: PinSubmissionEngine,
-  session: Pick<Session, "id" | "tag" | "namespace" | "active">,
+  session: Pick<Session, "id" | "tag" | "namespace" | "active"> & {
+    /** #7083: the cached field, the first gate; the folder read follows (D7-A1). */
+    workingFolderMissing?: Session["workingFolderMissing"];
+  },
   key: string,
   context: { now: number; timeZone: string }
 ): Promise<PinDeadlineFireOutcome> {
@@ -1107,12 +1273,30 @@ export async function firePinDeadline(
     return { fired: false, reason: "foreign_revision" };
   }
   if (session.active !== true) return { fired: false, reason: "inactive" };
+  // #7083 (R3a): no automatic pick into a session whose folder is gone.
+  if (session.workingFolderMissing) {
+    return { fired: false, reason: "folder_gone" };
+  }
+  // #7083 (ruling D7-A1): and read the folder itself, before the claim, by the
+  // check a Submit takes: the cached field can read present for up to one sweep
+  // after the folder went. Missing sets the field; the pin stays open and the
+  // pick comes again on a later tick. The record step re-reads the pin.
+  if (engine.checkWorkingFolderForSend) {
+    const folder = await engine.checkWorkingFolderForSend(session.id);
+    if (folder.missing) return { fired: false, reason: "folder_gone" };
+  }
+  const marked = markedUntil(engine.pins, session.id, key, now);
+  if (marked !== undefined) {
+    return { fired: false, reason: "words_marked", until: marked };
+  }
   if (!engine.pins.tryClaim(session.id, key, "auto")) {
     return { fired: false, reason: "claimed" };
   }
 
   const firedAt = deadline.at;
   const deadlineId = deadline.id ?? `${firedAt}`;
+  // A mark that lands during the send rolls the pick back (R16).
+  let markedDuringSend: number | undefined;
   try {
     const option = content.options?.find(o => o.id === pick.option);
     const message = formatPinAnswersMessage({
@@ -1156,6 +1340,8 @@ export async function firePinDeadline(
         ) {
           return false;
         }
+        markedDuringSend = markedUntil(engine.pins, session.id, key, now);
+        if (markedDuringSend !== undefined) return false;
         const recorded = engine.pins.recordAutomaticPick(session.id, key, {
           option: pick.option,
           revision: row.revision,
@@ -1172,7 +1358,9 @@ export async function firePinDeadline(
     if (sent.replayed) return { fired: false, reason: "changed" };
   } catch (error) {
     if (error instanceof RecordVetoError) {
-      return { fired: false, reason: "changed" };
+      return markedDuringSend !== undefined
+        ? { fired: false, reason: "words_marked", until: markedDuringSend }
+        : { fired: false, reason: "changed" };
     }
     throw error;
   } finally {
@@ -1226,6 +1414,11 @@ function replay(
         outcome: "sent",
         recorded: true,
         moot: mine.at(-1)?.moot ?? false,
+        // #6994 (round 11): a replayed after-pick row keeps its code, so the
+        // page keeps the questions the agent never received.
+        ...(isAfterPickRecord(pin, request.submissionId)
+          ? AFTER_PICK_RESULT
+          : {}),
         pin,
       });
     } else {
@@ -1242,6 +1435,7 @@ function replay(
     text: "",
     delivered: true,
     replayed: true,
+    ...messageDelivered(request, true),
     entries,
     openPinCount: engine.pins.countOpen(session.id),
   };

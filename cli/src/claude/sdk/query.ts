@@ -38,6 +38,12 @@ import { buildHarnessChildEnv } from "@/sandbox/secretEnvVars";
 import { buildSdkSpawnEnv } from "@/claude/launcherShared";
 import { killProcessByChildProcess } from "@/utils/process";
 import { readProcStatus } from "@/claude/utils/exitDiagnostics";
+import {
+  appendToStderrRing,
+  reportUnrecognizedModelLine,
+  SetModelTracker,
+  StderrLineReader,
+} from "./stderrLines";
 import type { Writable } from "node:stream";
 import { isEffortLevel } from "@hapi/protocol/effort";
 import type { ClaudePermissionMode } from "@hapi/protocol/types";
@@ -49,6 +55,7 @@ import {
   type McpServerUsage,
 } from "@hapi/protocol";
 import { readMcpStatusReply } from "./mcpStatusReply";
+import * as workingFolder from "@/utils/workingFolder";
 
 /**
  * Parse a stderr line from Claude Code for API error/retry patterns.
@@ -164,37 +171,6 @@ const SIGNAL_NUMBERS: Record<string, number> = {
   SIGSEGV: 11,
   SIGTERM: 15,
 };
-
-/**
- * Issue #1239 PR D: maximum bytes of child stderr to retain in the
- * post-mortem diagnostic ring buffer. Sized so the captured tail fits
- * comfortably in the SQLite `error_logs.context` field (TEXT column) and
- * the `~/.claude/logs/session-exits.jsonl` per-line entries stay well under
- * 16 KB even with full diagnostic enrichment. 8 KB is enough for a typical
- * Node/Bun stack trace (≤200 frames at ≤40 chars/frame).
- */
-export const STDERR_TAIL_MAX_BYTES = 8192;
-
-/**
- * Issue #1239 PR D: append `chunk` to a stderr ring-buffer string capped at
- * `maxLen` characters; older content is sliced off the front when the cap
- * is exceeded. Returns the new ring value (callers reassign).
- *
- * Pure function — extracted from the `child.stderr.on("data", ...)` handler
- * so the truncation invariant is testable without spawning a subprocess.
- * The cap counts characters, not bytes; stderr is decoded as UTF-8 strings
- * before reaching the ring so multi-byte sequences are preserved intact.
- */
-export function appendToStderrRing(
-  ring: string,
-  chunk: string,
-  maxLen: number = STDERR_TAIL_MAX_BYTES
-): string {
-  const combined = ring + chunk;
-  return combined.length > maxLen
-    ? combined.slice(combined.length - maxLen)
-    : combined;
-}
 
 /**
  * Issue #1239: classify a Node.js `child_process` 'close' event into the
@@ -366,6 +342,8 @@ export class Query implements AsyncIterableIterator<SDKMessage> {
    * minutes, whose progress lines are dropped.
    */
   private sideQuestionRequestIds = new Set<string>();
+  /** Issue #6550 (R7): set_model targets, read by claudeRemote. */
+  readonly setModels = new SetModelTracker();
   private sdkMessages: AsyncIterableIterator<SDKMessage>;
   private inputStream = new Stream<SDKMessage>();
   private canCallTool?: CanCallToolCallback;
@@ -853,13 +831,21 @@ export class Query implements AsyncIterableIterator<SDKMessage> {
       throw new Error("setModel requires --input-format stream-json");
     }
 
-    await this.request(
-      {
-        subtype: "set_model",
-        model,
-      } as ControlRequest,
-      this.childStdin
+    const stdin = this.childStdin;
+    // Issue #6550 (R7): a later system.init may report this target.
+    await this.setModels.track(model, () =>
+      this.request({ subtype: "set_model", model } as ControlRequest, stdin)
     );
+  }
+
+  /** Issue #6550 (R7): the last model a `set_model` request succeeded with. */
+  get lastSetModel(): string | null {
+    return this.setModels.last;
+  }
+
+  /** Issue #6550 (R7): a `set_model` target whose request has not settled. */
+  get inflightModel(): string | null {
+    return this.setModels.inflight;
   }
 
   /**
@@ -1184,6 +1170,7 @@ export function query(config: {
     } = {},
   } = config;
 
+  if (cwd) workingFolder.assertWorkingFolderSync(cwd); // #7083 (R4): stays above the ENTRYPOINT write
   // Set entrypoint if not already set.
   // #1734 (OmniBox Phase 0a, in-path hardening — research code-review #4):
   // remember whether THIS invocation set it, so the exit-cleanup below can
@@ -1361,19 +1348,20 @@ export function query(config: {
   // by the 'close' handler below and attached to the typed exit error so
   // the launcher can surface it in JSONL and SQLite `error_logs`.
   let stderrRing = "";
+  // Issue #6550 (S6, RS6): decode across chunks, so a multibyte character split
+  // between two chunks is not mangled; flushed with end() on close.
+  const stderrReader = new StderrLineReader();
+  const onUnrecognizedModel = config.options?.onUnrecognizedModel;
   child.stderr.on("data", (data: Buffer) => {
-    const chunk = data.toString();
+    const { chunk, lines } = stderrReader.write(data);
     if (process.env.DEBUG) {
       console.error("Claude Code stderr:", chunk);
     }
-    stderrBuffer += chunk;
     stderrRing = appendToStderrRing(stderrRing, chunk);
-    const lines = stderrBuffer.split("\n");
-    // Keep the last incomplete line in the buffer
-    stderrBuffer = lines.pop() ?? "";
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed) continue;
+      reportUnrecognizedModelLine(trimmed, onUnrecognizedModel);
       const event = parseStderrApiError(trimmed);
       if (event) {
         query.injectMessage(event);
@@ -1400,8 +1388,15 @@ export function query(config: {
   // Handle process exit
   const processExitPromise = new Promise<void>(resolve => {
     child.on("close", (code, signal) => {
+      // Issue #6550: flush the decoder's held bytes before the line flush.
+      const flushed = stderrReader.end();
+      if (flushed.chunk) {
+        stderrRing = appendToStderrRing(stderrRing, flushed.chunk);
+      }
+      stderrBuffer = flushed.rest;
       // Flush any remaining stderr content before processing exit (Issue #795)
       if (stderrBuffer.trim()) {
+        reportUnrecognizedModelLine(stderrBuffer.trim(), onUnrecognizedModel);
         const event = parseStderrApiError(stderrBuffer.trim());
         if (event) {
           query.injectMessage(event);
@@ -1467,9 +1462,10 @@ export function query(config: {
       // Include resolved command and PATH for spawn failure diagnostics (#862)
       const pathInfo = ` [command=${spawnCommand}, PATH=${spawnEnv.PATH ?? "(unset)"}]`;
       query.setError(
-        new Error(
-          `Failed to spawn Claude Code process: ${error.message}${pathInfo}`
-        )
+        workingFolder.workingFolderSpawnError(error, cwd) ??
+          new Error(
+            `Failed to spawn Claude Code process: ${error.message}${pathInfo}`
+          )
       );
     }
   });

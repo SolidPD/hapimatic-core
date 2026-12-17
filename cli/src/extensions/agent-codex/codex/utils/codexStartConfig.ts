@@ -76,8 +76,15 @@ export function buildCodexStartConfig(args: {
     config,
   };
 
-  if (args.mode.model) {
-    startConfig.model = args.mode.model;
+  // Issue #7281: the gateway model and the native model are exclusive (the spawn
+  // guard and the daemon refuse both together); either becomes the thread's model.
+  // The effort rides the thread's `config`, never an account folder's config.toml.
+  const model = args.mode.model ?? args.mode.nativeModel;
+  if (model) {
+    startConfig.model = model;
+  }
+  if (args.mode.nativeReasoningEffort) {
+    config.model_reasoning_effort = args.mode.nativeReasoningEffort;
   }
 
   return startConfig;

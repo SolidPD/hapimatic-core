@@ -100,6 +100,11 @@ export const DaemonStateSchema = z
     // Issue #6162 (M-1): whether this daemon is the machine rotator (runs the
     // idle backstop). The hub reads it to decide whether hold facts apply.
     machineRotator: z.boolean().optional(),
+    // Issue #7251 (R4): this daemon's account-configs layout, true for the
+    // machine-wide folder and false under HAPI_ACCOUNT_CONFIG_SHARED=0/false/
+    // no/off. The daemon's env decides the folder its sessions read, so the hub
+    // reads this to write a sign-in into that one folder.
+    accountConfigsShared: z.boolean().optional(),
   })
   .passthrough();
 

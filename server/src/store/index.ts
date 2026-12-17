@@ -77,6 +77,7 @@ import { BookmarkStore } from "./bookmarkStore";
 import { McpProjectDefaultsStore } from "./mcpProjectDefaultsStore";
 import { McpServerStatsStore } from "./mcpServerStatsStore";
 import { PinStore } from "./pinStore";
+import { PinUnsentMarks } from "./pinUnsentMarks";
 import {
   BillableSwitchStore,
   hasBillableSwitchStorage,
@@ -304,6 +305,7 @@ export class Store {
   readonly mcpProjectDefaults: McpProjectDefaultsStore;
   readonly mcpServerStats: McpServerStatsStore;
   readonly pins: PinStore;
+  readonly pinUnsentMarks: PinUnsentMarks;
   /** Issue #6646: the billable switch's storage (headers, reports, events, the copy). */
   readonly billableSwitch: BillableSwitchStore;
   /** Issue #6778: the time-tracking record, its one writer and its pending starts. */
@@ -460,6 +462,8 @@ export class Store {
     this.mcpProjectDefaults = new McpProjectDefaultsStore(this.db);
     this.mcpServerStats = new McpServerStatsStore(this.db);
     this.pins = new PinStore(this.db);
+    // #6994 (PR-C, R16, SR16): beside the pins, on the same Database.
+    this.pinUnsentMarks = new PinUnsentMarks(this.db);
     this.billableSwitch = new BillableSwitchStore(this.db);
     this.billableTracking = new BillableTrackingStore(this.db);
     this.billingCategories = new BillingCategoryStore(this.db);
@@ -1442,6 +1446,9 @@ export class Store {
     ] as const) {
       this.migrateAddColumn("session_pins", column, type);
     }
+    // #6994 (PR-C, R16): each tab's unsent-words marks (`pinUnsentMarks.ts`).
+    // Nullable and unread by older code, like the deadline columns.
+    this.migrateAddColumn("session_pins", "unsent_marks_json", "TEXT");
     try {
       // The loop's due scan and its next-wake MIN both read this. Every query
       // must write `status = 'open'` as a literal: with `status = ?` the planner

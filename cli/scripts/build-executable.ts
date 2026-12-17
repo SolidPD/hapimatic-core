@@ -301,12 +301,16 @@ async function buildTarget(
   if (isHostTarget(platform, arch)) {
     await selftestTelemetryWorker(outfile, target);
     await selftestArgv(outfile, target);
+    await selftestToolExtraction(outfile, target);
   } else {
     console.log(
       `[build:exe] ${target}: telemetry-worker selftest skipped (this host cannot run the binary; degraded mode covers it at runtime)`
     );
     console.log(
       `[build:exe] ${target}: argv selftest skipped (this host cannot run the binary; a named limit of #5348 R12)`
+    );
+    console.log(
+      `[build:exe] ${target}: tool-extraction selftest skipped (this host cannot run the binary; a named limit of #7324 R5)`
     );
   }
 }
@@ -362,6 +366,35 @@ async function selftestArgv(outfile: string, target: string): Promise<void> {
     if (code !== 0) {
       throw new Error(
         `${target}: argv selftest failed (exit ${code}); the binary's dispatch of a command line is wrong`
+      );
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Issue #7324 (R5): run the built binary's `selftest tool-extraction` and fail the
+ * build when it fails, so a binary that cannot unpack and run its bundled tools on
+ * this platform never ships. The verb unpacks into its own folder under the temp
+ * directory; HOME and HAPI_HOME are scratch dirs, as for the argv selftest.
+ */
+async function selftestToolExtraction(
+  outfile: string,
+  target: string
+): Promise<void> {
+  const home = mkdtempSync(join(tmpdir(), "hapi-build-tools-selftest-"));
+  try {
+    const proc = Bun.spawn({
+      cmd: [outfile, "selftest", "tool-extraction"],
+      env: { ...process.env, HOME: home, USERPROFILE: home, HAPI_HOME: home },
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    const code = await proc.exited;
+    if (code !== 0) {
+      throw new Error(
+        `${target}: tool-extraction selftest failed (exit ${code}); the binary does not unpack or run its bundled tools`
       );
     }
   } finally {

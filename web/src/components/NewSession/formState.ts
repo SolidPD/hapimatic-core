@@ -7,7 +7,7 @@ import {
   resolveModelSelectionForFlavor,
 } from "@hapi/protocol/modes";
 import type { ModelMode, PermissionMode } from "@hapi/protocol/modes";
-import type { EffortLevel } from "@hapi/protocol";
+import { NATIVE_SELECTION_CATALOG_IDS, type EffortLevel } from "@hapi/protocol";
 import type { ExistingBranch } from "@hapi/protocol/gitBranches";
 
 /**
@@ -161,11 +161,21 @@ export type FormStateInput = {
    * advertises `spawn:mcp-set`; a local target always can). Absent ⇒ true.
    */
   targetSupportsMcpSet?: boolean;
+  /**
+   * Issue #7281 (ruling D6): the spawn target conveys a Codex model and
+   * reasoning effort (a remote node advertises `spawn:native-model-selection`;
+   * a local target always does). Absent ⇒ true.
+   */
+  targetSupportsNativeSelection?: boolean;
 };
 
 /** Issue #6171: why the MCP picker is disabled for an older node. */
 export const MCP_SET_NODE_UNSUPPORTED_NOTE =
   "This node's Hapimatic version cannot choose MCP servers yet, so the session starts with every server.";
+
+/** Issue #7281: why the Codex model and effort pickers are disabled for an older node. */
+export const NATIVE_SELECTION_NODE_UNSUPPORTED_NOTE =
+  "This node's Hapimatic version cannot take a Codex model choice yet. Update it first.";
 
 /**
  * The derived form state: per-field UI gating (`fields`) + the agent-gated
@@ -362,8 +372,23 @@ export function deriveFormState(input: FormStateInput): FormState {
     ? undefined
     : modelSel.nativeCatalogId;
   const showClaudePicker = nativeCatalogId === "claude-modes";
-  const showGeminiPicker = nativeCatalogId === "gemini-native";
-  const showCodexPicker = nativeCatalogId === "codex-native";
+  // #7281: a native model picker binds only for a catalog the shared guard lets
+  // take `nativeModelSelection` (NATIVE_SELECTION_CATALOG_IDS), so the form can
+  // never send a selection the spawn routes refuse. The catalog id then names
+  // which of the two pickers renders.
+  const takesNativeSelection =
+    nativeCatalogId !== undefined &&
+    NATIVE_SELECTION_CATALOG_IDS.includes(nativeCatalogId);
+  const showGeminiPicker =
+    takesNativeSelection && nativeCatalogId === "gemini-native";
+  const showCodexPicker =
+    takesNativeSelection && nativeCatalogId === "codex-native";
+  // #7281 (ruling D6): a remote node without the tag would drop a Codex pick, so
+  // the pickers are disabled with a reason and their values are not sent; the
+  // spawn starts on Codex's default instead of being refused. Gemini is not
+  // gated (an older node conveys a Gemini model).
+  const codexSelectionUnsupported =
+    showCodexPicker && input.targetSupportsNativeSelection === false;
   // Codex reasoning-effort row: the codex-native picker is bound AND the axis
   // declares a reasoning-effort value set. (Claude's effort stays folded into its
   // own ModelEffortRow, gated by `showClaudePicker`.)
@@ -481,8 +506,17 @@ export function deriveFormState(input: FormStateInput): FormState {
       geminiModel: { visible: showGeminiPicker, disabled: busy },
       // #3348 codex ChatGPT-token model picker + reasoning-effort — codex-native
       // catalog (only when the OpenRouter picker is NOT active — dual-source).
-      codexModel: { visible: showCodexPicker, disabled: busy },
-      codexEffort: { visible: showCodexEffort, disabled: busy },
+      codexModel: {
+        visible: showCodexPicker,
+        disabled: busy || codexSelectionUnsupported,
+        ...(codexSelectionUnsupported
+          ? { note: NATIVE_SELECTION_NODE_UNSUPPORTED_NOTE }
+          : {}),
+      },
+      codexEffort: {
+        visible: showCodexEffort,
+        disabled: busy || codexSelectionUnsupported,
+      },
       // #3349 opencode native provider/model picker — the opencode-native catalog
       // (only when the OpenRouter picker is NOT active — dual-source exclusion).
       opencodeNativeModel: { visible: showOpencodePicker, disabled: busy },
@@ -560,13 +594,18 @@ export function deriveFormState(input: FormStateInput): FormState {
           : undefined,
       // #3348: codex ChatGPT-token model — the codex-native picker + a non-Default
       // selection. Distinct from `model` (the OpenRouter gateway axis).
+      // #7281: never for a remote node that lacks the tag (the pickers are disabled).
       codexModel:
-        showCodexPicker && input.selectedCodexModel
+        showCodexPicker &&
+        !codexSelectionUnsupported &&
+        input.selectedCodexModel
           ? input.selectedCodexModel
           : undefined,
       // #3348: codex reasoning effort — the codex effort row + an explicit choice.
       codexReasoningEffort:
-        showCodexEffort && input.selectedCodexEffort
+        showCodexEffort &&
+        !codexSelectionUnsupported &&
+        input.selectedCodexEffort
           ? input.selectedCodexEffort
           : undefined,
     },

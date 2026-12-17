@@ -47,6 +47,7 @@ import type { LinkedIssue } from "@hapi/protocol/types";
 import {
   LOCAL_NODE_ID,
   MCP_SET_CAPABILITY,
+  NATIVE_SELECTION_CAPABILITY,
   resolveModelFamily,
   validateSessionName,
   type McpSet,
@@ -265,6 +266,13 @@ export const NewSession = forwardRef<
   // advertises it; this node always can.
   const targetSupportsMcpSet = isRemoteTarget
     ? (selectedRemoteNode?.capabilities?.includes(MCP_SET_CAPABILITY) ?? false)
+    : true;
+  // Issue #7281 (ruling D6): a remote node conveys a Codex model and effort
+  // only from the release that advertises it; this node always can.
+  const targetSupportsNativeSelection = isRemoteTarget
+    ? (selectedRemoteNode?.capabilities?.includes(
+        NATIVE_SELECTION_CAPABILITY
+      ) ?? false)
     : true;
   // Issue #6171: the MCP set McpSetField reports (undefined = send none).
   const [mcpSet, setMcpSet] = useState<McpSet | undefined>(undefined);
@@ -1075,9 +1083,11 @@ export const NewSession = forwardRef<
         // #6171: the MCP picker is a Standard-mode field, per target.
         standardMode: sessionMode === "standard",
         targetSupportsMcpSet,
+        targetSupportsNativeSelection,
       }),
     [
       targetSupportsMcpSet,
+      targetSupportsNativeSelection,
       agent,
       effort,
       rawModel,
@@ -2109,6 +2119,17 @@ export const NewSession = forwardRef<
                   onOpencodeModelChange={setSelectedOpencodeModel}
                   vaultKeys={vaultKeys ?? []}
                 />
+                {/* #7281: why the Codex model and effort pickers are disabled
+                    for a remote node on an older release. */}
+                {formState.fields.codexModel.visible &&
+                formState.fields.codexModel.note ? (
+                  <p
+                    data-testid="codex-native-selection-note"
+                    className="mt-0.5 text-[length:var(--text-caption-xs)] leading-tight text-[var(--app-hint)]"
+                  >
+                    {formState.fields.codexModel.note}
+                  </p>
+                ) : null}
               </div>
             </div>
           </CollapsibleLayer>

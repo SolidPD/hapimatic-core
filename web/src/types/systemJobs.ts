@@ -146,6 +146,10 @@ export type LoopCronInfo = {
   hasCrontabLine: boolean;
   action: string | null;
   runHistory: LoopCronRunEntry[];
+  /** #6550 (R11): absent on an older server. */
+  pausedOrigin?: string | null;
+  /** #6550 (R11): absent on an older server. */
+  compactionStop?: LoopCronCompactionStop | null;
 };
 
 /** A first-class loop-cron row (issue #2453) — mirrors the server `LoopCronJobView`. */
@@ -173,6 +177,19 @@ export type SessionLoopSummaryRow = {
   nextFireAtMs: number | null;
   apiBase: string;
   instanceLabel: string;
+  /** #6550 (R11): `paused_origin`, e.g. `compaction-storm`; absent on an older server. */
+  pausedOrigin?: string | null;
+  /** #6550 (R11): loop-cron's compaction-storm stop record; absent on an older server. */
+  compactionStop?: LoopCronCompactionStop | null;
+};
+
+/** #6550: loop-cron's compaction-storm stop record (mirrors the server type). */
+export type LoopCronCompactionStop = {
+  count: number;
+  spanS: number | null;
+  windowS: number | null;
+  detectedAtMs: number | null;
+  node: string | null;
 };
 
 /**

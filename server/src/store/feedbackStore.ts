@@ -30,8 +30,10 @@ export type StoredFeedback = {
   /**
    * Forward state for the gateway's central sink (issue #2911). `pending` rows are
    * sent by the POST kick and the reconciler; `legacy` rows predate the sink and
-   * wait for the operator backfill; `rejected` rows were refused (400/413) and are
-   * never retried.
+   * wait for the operator backfill; `rejected` rows were refused (400/413) or could
+   * not be built, and wait for the operator's one-shot requeue
+   * (`HAPI_FEEDBACK_SINK_REQUEUE_REJECTED`, issue #5800); the reconciler never
+   * retries them on its own.
    */
   forwardState: FeedbackForwardState;
   /** The last forward failure, or null. Never contains the sink token. */
@@ -219,38 +221,45 @@ export class FeedbackStore {
   /**
    * Record one forward attempt (issue #2911). A success marks the row forwarded;
    * a failure only touches a row that is still pending, so a kick and the
-   * reconciler racing on one row cannot mark a forwarded row as failed.
+   * reconciler racing on one row cannot mark a forwarded row as failed. Returns
+   * whether the UPDATE changed the row, so a caller logs a rejection once when a
+   * kick and the reconciler race on it (issue #5800 R5).
    */
-  markForwarded(id: string, outcome: FeedbackForwardOutcome): void {
+  markForwarded(id: string, outcome: FeedbackForwardOutcome): boolean {
     switch (outcome.kind) {
       case "forwarded":
-        this.db
-          .prepare(
-            "UPDATE feedback SET forwarded = ?, forwarded_at = ?, forward_error = NULL WHERE id = ?"
-          )
-          .run(FORWARD_DONE, Date.now(), id);
-        return;
+        return (
+          this.db
+            .prepare(
+              "UPDATE feedback SET forwarded = ?, forwarded_at = ?, forward_error = NULL WHERE id = ?"
+            )
+            .run(FORWARD_DONE, Date.now(), id).changes > 0
+        );
       case "retryable":
-        this.db
-          .prepare(
-            "UPDATE feedback SET forward_attempts = forward_attempts + 1, forward_error = ? WHERE id = ? AND forwarded = ?"
-          )
-          .run(outcome.error, id, FORWARD_PENDING);
-        return;
+        return (
+          this.db
+            .prepare(
+              "UPDATE feedback SET forward_attempts = forward_attempts + 1, forward_error = ? WHERE id = ? AND forwarded = ?"
+            )
+            .run(outcome.error, id, FORWARD_PENDING).changes > 0
+        );
       case "rejected":
-        this.db
-          .prepare(
-            "UPDATE feedback SET forwarded = ?, forward_error = ? WHERE id = ? AND forwarded = ?"
-          )
-          .run(FORWARD_REJECTED, outcome.error, id, FORWARD_PENDING);
-        return;
+        return (
+          this.db
+            .prepare(
+              "UPDATE feedback SET forwarded = ?, forward_error = ? WHERE id = ? AND forwarded = ?"
+            )
+            .run(FORWARD_REJECTED, outcome.error, id, FORWARD_PENDING).changes >
+          0
+        );
       case "config-error":
-        this.db
-          .prepare(
-            "UPDATE feedback SET forward_error = ? WHERE id = ? AND forwarded = ?"
-          )
-          .run(outcome.error, id, FORWARD_PENDING);
-        return;
+        return (
+          this.db
+            .prepare(
+              "UPDATE feedback SET forward_error = ? WHERE id = ? AND forwarded = ?"
+            )
+            .run(outcome.error, id, FORWARD_PENDING).changes > 0
+        );
     }
   }
 
@@ -262,6 +271,18 @@ export class FeedbackStore {
     return this.db
       .prepare("UPDATE feedback SET forwarded = ? WHERE forwarded = ?")
       .run(FORWARD_PENDING, FORWARD_LEGACY).changes;
+  }
+
+  /**
+   * The operator's rejected-row requeue (issue #5800, `HAPI_FEEDBACK_SINK_REQUEUE_REJECTED`):
+   * mark every rejected row pending so the reconciler sends it again after a fix.
+   * `forward_error` keeps the last reason until the next attempt overwrites it, and
+   * `forward_attempts` is unchanged. Idempotent; returns how many rows were requeued.
+   */
+  requeueRejectedRows(): number {
+    return this.db
+      .prepare("UPDATE feedback SET forwarded = ? WHERE forwarded = ?")
+      .run(FORWARD_PENDING, FORWARD_REJECTED).changes;
   }
 
   getEntry(id: string): StoredFeedback | null {

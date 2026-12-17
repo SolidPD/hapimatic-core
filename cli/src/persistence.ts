@@ -15,6 +15,7 @@ import {
   rename,
   stat,
   chmod,
+  lstat,
 } from "node:fs/promises";
 import {
   existsSync,
@@ -23,9 +24,12 @@ import {
   unlinkSync,
   chmodSync,
   renameSync,
-  statSync,
+  lstatSync,
+  linkSync,
+  readdirSync,
 } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { basename, dirname, join } from "node:path";
 import { configuration } from "@/configuration";
 import { isProcessAlive } from "@/utils/process";
 import type { AmbientOnboardingTokenState } from "@hapi/protocol/accounts";
@@ -512,16 +516,40 @@ export function describeErrorKind(error: unknown): string {
 }
 
 /**
- * Issue #4155 (R11): synchronous read for the daemon's compare-and-write, so no
- * `await` separates the ownership check from the write. `null` when the file is
- * missing or unparseable; never logs (the caller warns on a reclaim).
+ * Issue #4196 (R1): what a read of daemon.state.json found. Only `missing`
+ * (ENOENT) and `invalid` (not JSON) make the file stale; `io-error` (EIO,
+ * EMFILE, EACCES, EISDIR, ...) means the file may still be a live daemon's
+ * record, so every caller keeps it. `errorKind` is `describeErrorKind`'s code
+ * or class, never the error's message, which can quote the file.
  */
-export function readDaemonStateSync(): unknown {
+export type DaemonStateReadResult =
+  | { kind: "ok"; record: unknown }
+  | { kind: "missing" }
+  | { kind: "invalid"; errorKind: string }
+  | { kind: "io-error"; errorKind: string };
+
+/**
+ * Issue #4155 (R11) / #4196 (R1): synchronous read for the daemon's
+ * compare-and-write, so no `await` separates the ownership check from the
+ * write. That is compare-and-write within this process only; across processes
+ * it is check-then-write with a sub-ms window, ownership is re-checked every
+ * tick, and the structural close is #4161. Never logs: the caller decides.
+ * No `existsSync` first, because it reports false on EACCES/ELOOP/ENOTDIR too.
+ */
+export function readDaemonStateResultSync(): DaemonStateReadResult {
+  let content: string;
   try {
-    if (!existsSync(configuration.daemonStateFile)) return null;
-    return JSON.parse(readFileSync(configuration.daemonStateFile, "utf-8"));
-  } catch {
-    return null;
+    content = readFileSync(configuration.daemonStateFile, "utf-8");
+  } catch (error) {
+    const errorKind = describeErrorKind(error);
+    return errorKind === "ENOENT"
+      ? { kind: "missing" }
+      : { kind: "io-error", errorKind };
+  }
+  try {
+    return { kind: "ok", record: JSON.parse(content) as unknown };
+  } catch (error) {
+    return { kind: "invalid", errorKind: describeErrorKind(error) };
   }
 }
 
@@ -579,103 +607,469 @@ function namesOtherLiveProcess(pid: unknown): boolean {
   return typeof pid === "number" && pid !== process.pid && isProcessAlive(pid);
 }
 
-/** The `pid` recorded in daemon.state.json, or `undefined` if unreadable. */
-function readStateFilePid(): unknown {
-  const parsed = readDaemonStateSync();
-  return parsed !== null && typeof parsed === "object"
-    ? (parsed as { pid?: unknown }).pid
-    : undefined;
-}
-
 /** Issue #4155 (R8): an empty/garbage lock is only stale after this long. */
 const EMPTY_LOCK_STALE_MS = 10_000;
 
+/** Issue #4196 (R2): why a daemon state or lock file was left in place. */
+export type DaemonFileKeptReason =
+  | "live-owner"
+  | "unreadable"
+  | "fresh-empty-lock"
+  | "re-created";
+
+/** Issue #4196 (R2): what `clearDaemonState` actually did. */
+export interface ClearDaemonStateResult {
+  stateRemoved: boolean;
+  lockRemoved: boolean;
+  /** The live pid that a kept file names. */
+  keptForPid?: number;
+  /** Why the first kept file (state, then lock) was left in place. */
+  keptReason?: DaemonFileKeptReason;
+  /**
+   * One line per file left in place or not removable, for the caller to log:
+   * the path and a pid or error code, never file content (#4196 R2/R4).
+   */
+  notes: string[];
+  /**
+   * Paths where `unlinkIfStillStale` lost a three-way race (`"left"`): two
+   * daemons may now each hold a lock. The caller reports `daemon-lock-race`.
+   */
+  raceLeft: string[];
+}
+
 /**
- * Issue #4155 (R8): may the daemon lock file be deleted by this process? A lock
- * naming another LIVE process is never deleted (it may be a successor daemon).
- * An empty or unparseable lock is deleted only once it is ≥10 s old, because
- * `acquireDaemonLock` creates the file empty and writes the pid afterwards — a
- * fresh empty lock is a daemon mid-acquisition.
+ * Issue #4196 (R6, R4): who hears what `acquireDaemonLock` cannot fix: a lost
+ * three-way lock race (`error`), and a lock or stranded stale file it cannot
+ * read or remove (`warn`). The shape of the daemon's logger, which
+ * persistence.ts cannot import (ui/logger.ts imports this module).
  */
-function lockMayBeDeleted(): boolean {
+export interface DaemonFileRaceReporter {
+  warn(message: string): void;
+  error(message: string): void;
+  reportCaught(
+    error: unknown,
+    options: { category: string; severity: "error" }
+  ): void;
+}
+
+function reportLockRace(
+  reporter: DaemonFileRaceReporter | undefined,
+  path: string
+): void {
+  const message = `Daemon lock race: a concurrent starter's lock was left under a stale name next to ${path}; two daemons may each hold a lock (#4196)`;
+  if (!reporter) {
+    console.error(`[persistence] ${message}`);
+    return;
+  }
+  reporter.error(`[DAEMON RUN] ${message}`);
+  reporter.reportCaught(new Error(message), {
+    category: "daemon-lock-race",
+    severity: "error",
+  });
+}
+
+/**
+ * Issue #4196 (R4): a lock or stranded stale file `acquireDaemonLock` cannot
+ * read or remove. `hapi daemon start` and `hapi claude` start the daemon with
+ * its output discarded, so the line goes to the reporter (the daemon's log
+ * file) when one is given, as the race report does. Path and code only.
+ */
+function warnLockProblem(
+  reporter: DaemonFileRaceReporter | undefined,
+  message: string
+): void {
+  if (!reporter) {
+    console.warn(`[persistence] ${message}`);
+    return;
+  }
+  reporter.warn(`[DAEMON RUN] ${message}`);
+}
+
+/** Issue #4196 (R2): what `releaseDaemonLock` actually did. */
+export interface ReleaseDaemonLockResult {
+  lockRemoved: boolean;
+  keptForPid?: number;
+  notes: string[];
+}
+
+/** A file's identity, taken before its content is judged (#4196 R6). */
+interface FileIdentity {
+  dev: number;
+  ino: number;
+  mtimeMs: number;
+}
+
+type IdentityRead =
+  | { kind: "ok"; identity: FileIdentity }
+  | { kind: "missing" }
+  | { kind: "io-error"; errorKind: string };
+
+function readIdentity(path: string): IdentityRead {
+  try {
+    const st = lstatSync(path);
+    return {
+      kind: "ok",
+      identity: { dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs },
+    };
+  } catch (error) {
+    const errorKind = describeErrorKind(error);
+    return errorKind === "ENOENT"
+      ? { kind: "missing" }
+      : { kind: "io-error", errorKind };
+  }
+}
+
+/** The pid a lock body or a state record names, if any. */
+function recordedPid(content: string): number | undefined {
+  const text = content.trim();
+  if (/^\d+$/.test(text)) return Number(text);
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (parsed !== null && typeof parsed === "object") {
+      const pid = (parsed as { pid?: unknown }).pid;
+      return typeof pid === "number" ? pid : undefined;
+    }
+  } catch {
+    // Not a record: no pid.
+  }
+  return undefined;
+}
+
+/**
+ * Issue #4196 (R6): delete `path` only if it is still the file the caller
+ * judged stale. Two starters that both read a dead pid used to race: the second
+ * one's unlink removed the fresh file the first had just created. Here the file
+ * is renamed aside atomically, and its inode is compared with the one the
+ * caller observed before judging it:
+ * - same inode (and, when `observed.pid` is given, the same recorded pid):
+ *   the renamed file is unlinked, `"unlinked"`;
+ * - another inode: a concurrent starter re-created the path, so the file is
+ *   linked back (atomic, never replaces) and the renamed name unlinked,
+ *   `"restored"`;
+ * - the link back fails with EEXIST: a THIRD starter took the path, and the
+ *   second starter's file is now reachable only under the renamed name; it is
+ *   left there for the caller to report (`daemon-lock-race`), `"left"`;
+ * - the path is already gone: `"missing"`.
+ * Any other error is thrown for the caller to log as path + code. A process
+ * that dies between the rename and the final unlink strands the renamed file;
+ * `sweepStrandedStaleFiles` removes it once that process is gone.
+ */
+export async function unlinkIfStillStale(
+  path: string,
+  observed: { dev: number; ino: number; pid?: number }
+): Promise<"unlinked" | "restored" | "left" | "missing"> {
+  const renamed = `${path}.stale-${process.pid}-${randomBytes(4).toString("hex")}`;
+  try {
+    await rename(path, renamed);
+  } catch (error) {
+    if (describeErrorKind(error) === "ENOENT") return "missing";
+    throw error;
+  }
+  const taken = await lstat(renamed);
+  let same = taken.dev === observed.dev && taken.ino === observed.ino;
+  if (same && observed.pid !== undefined) {
+    const content = await readFile(renamed, "utf-8").catch(() => undefined);
+    if (content !== undefined) same = recordedPid(content) === observed.pid;
+  }
+  if (same) {
+    await unlink(renamed);
+    return "unlinked";
+  }
+  try {
+    linkSync(renamed, path);
+  } catch (error) {
+    if (describeErrorKind(error) === "EEXIST") return "left";
+    // No hard links on this filesystem: move it back by name instead
+    // (Fallback Preservation: never strand the concurrent starter's file).
+    renameSync(renamed, path);
+    return "restored";
+  }
+  await unlink(renamed);
+  return "restored";
+}
+
+/**
+ * Issue #4196 (R6): remove `<file>.stale-<pid>-<hex>` files that a process
+ * died holding (between `unlinkIfStillStale`'s rename and unlink). A state
+ * file's renamed copy holds the controlToken, so it must not stay behind. Only
+ * a dead renamer's file is removed: a live one may still restore it. Returns
+ * "path (CODE)" for each one that could not be removed.
+ */
+export function sweepStrandedStaleFiles(): string[] {
+  const problems: string[] = [];
+  const dir = dirname(configuration.daemonStateFile);
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch (error) {
+    const errorKind = describeErrorKind(error);
+    return errorKind === "ENOENT" ? [] : [`${dir} (${errorKind})`];
+  }
+  const prefixes = [
+    `${basename(configuration.daemonStateFile)}.stale-`,
+    `${basename(configuration.daemonLockFile)}.stale-`,
+  ];
+  for (const name of names) {
+    const prefix = prefixes.find(p => name.startsWith(p));
+    if (!prefix) continue;
+    const match = /^(\d+)-[0-9a-f]+$/.exec(name.slice(prefix.length));
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (pid === process.pid || isProcessAlive(pid)) continue;
+    const path = join(dir, name);
+    try {
+      unlinkSync(path);
+    } catch (error) {
+      const errorKind = describeErrorKind(error);
+      if (errorKind !== "ENOENT") problems.push(`${path} (${errorKind})`);
+    }
+  }
+  return problems;
+}
+
+type LockVerdict =
+  | { kind: "absent" }
+  | { kind: "delete"; identity: FileIdentity; pid?: number }
+  | {
+      kind: "keep";
+      reason: DaemonFileKeptReason;
+      pid?: number;
+      errorKind?: string;
+    };
+
+/**
+ * Issue #4155 (R8) / #4196 (R1): may the daemon lock file be deleted by this
+ * process? A lock naming another LIVE process is never deleted (it may be a
+ * successor daemon). An empty or unparseable lock is deleted only once it is
+ * ≥10 s old, because `acquireDaemonLock` creates the file empty and writes the
+ * pid afterwards — a fresh empty lock is a daemon mid-acquisition. A lock that
+ * cannot be read or stat'ed for any reason but ENOENT is kept.
+ */
+function judgeLock(): LockVerdict {
+  const path = configuration.daemonLockFile;
+  const id = readIdentity(path);
+  if (id.kind === "missing") return { kind: "absent" };
+  if (id.kind === "io-error") {
+    return { kind: "keep", reason: "unreadable", errorKind: id.errorKind };
+  }
   let content: string;
   try {
-    content = readFileSync(configuration.daemonLockFile, "utf-8").trim();
-  } catch {
-    return true;
+    content = readFileSync(path, "utf-8").trim();
+  } catch (error) {
+    const errorKind = describeErrorKind(error);
+    if (errorKind === "ENOENT") return { kind: "absent" };
+    return { kind: "keep", reason: "unreadable", errorKind };
   }
   const pid = Number(content);
   if (content.length > 0 && Number.isInteger(pid) && pid > 0) {
-    return !namesOtherLiveProcess(pid);
+    return namesOtherLiveProcess(pid)
+      ? { kind: "keep", reason: "live-owner", pid }
+      : { kind: "delete", identity: id.identity, pid };
   }
-  try {
-    return (
-      Date.now() - statSync(configuration.daemonLockFile).mtimeMs >=
-      EMPTY_LOCK_STALE_MS
-    );
-  } catch {
-    return true;
+  return Date.now() - id.identity.mtimeMs >= EMPTY_LOCK_STALE_MS
+    ? { kind: "delete", identity: id.identity }
+    : { kind: "keep", reason: "fresh-empty-lock" };
+}
+
+/** The "kept" line for a file left in place: path + pid or code only. */
+function keptNote(
+  label: string,
+  path: string,
+  verdict: { reason: DaemonFileKeptReason; pid?: number; errorKind?: string }
+): string {
+  switch (verdict.reason) {
+    case "live-owner":
+      return `${label} kept (left in place): ${path} names live pid ${verdict.pid}`;
+    case "unreadable":
+      return `${label} kept (left in place): ${path} is unreadable (${verdict.errorKind})`;
+    case "fresh-empty-lock":
+      return `${label} kept (left in place): ${path} is empty and under ${EMPTY_LOCK_STALE_MS / 1000} s old (a daemon mid-acquisition)`;
+    case "re-created":
+      return `${label} kept (left in place): ${path} was re-created by another process`;
   }
 }
 
 /**
- * Clean up daemon state file and lock file
+ * Clean up the daemon state file and lock file, and report what was done.
+ *
+ * Issue #4155 (R8): never delete a state or lock file that names another LIVE
+ * process. Both callers used to delete unconditionally: a replaced daemon's
+ * shutdown (run.ts cleanupAndShutdown) deleted its live successor's record and
+ * lock, and the CLI stale cleanup (controlClient.ts) deleted a live daemon's
+ * lock whenever the state file named a dead pid — letting a second daemon start.
+ * Stale (dead / own pid) and garbage files are still cleaned.
+ *
+ * Issue #4196: a file that cannot be read (any error but ENOENT) is kept; every
+ * stale unlink goes through `unlinkIfStillStale`; a lost race on the state
+ * unlink never skips the lock; and the result says what actually happened.
+ * The state record is read ONCE, up front, and stays in scope for the lock
+ * branch (#4161 judges the lock with it, K2 D17 A(1)).
  */
-export async function clearDaemonState(): Promise<void> {
-  // Issue #4155 (R8): never delete a state or lock file that names another LIVE
-  // process. Both callers used to delete unconditionally: a replaced daemon's
-  // shutdown (run.ts cleanupAndShutdown) deleted its live successor's record and
-  // lock, and the CLI stale cleanup (controlClient.ts) deleted a live daemon's
-  // lock whenever the state file named a dead pid — letting a second daemon start.
-  // Stale (dead / own pid) and garbage files are still cleaned.
-  if (
-    existsSync(configuration.daemonStateFile) &&
-    !namesOtherLiveProcess(readStateFilePid())
-  ) {
-    await unlink(configuration.daemonStateFile);
-  }
-  if (existsSync(configuration.daemonLockFile) && lockMayBeDeleted()) {
-    try {
-      await unlink(configuration.daemonLockFile);
-    } catch {
-      // Already gone (a concurrent cleanup) — nothing to do.
+export async function clearDaemonState(): Promise<ClearDaemonStateResult> {
+  const result: ClearDaemonStateResult = {
+    stateRemoved: false,
+    lockRemoved: false,
+    notes: [],
+    raceLeft: [],
+  };
+  const keep = (
+    verdict: { reason: DaemonFileKeptReason; pid?: number },
+    note: string
+  ): void => {
+    result.notes.push(note);
+    if (result.keptReason === undefined) {
+      result.keptReason = verdict.reason;
+      if (verdict.pid !== undefined) result.keptForPid = verdict.pid;
     }
+  };
+  const statePath = configuration.daemonStateFile;
+  const lockPath = configuration.daemonLockFile;
+
+  const removeStale = async (
+    label: string,
+    path: string,
+    identity: FileIdentity,
+    pid: number | undefined,
+    setRemoved: (removed: boolean) => void
+  ): Promise<void> => {
+    try {
+      const outcome = await unlinkIfStillStale(path, {
+        dev: identity.dev,
+        ino: identity.ino,
+        pid,
+      });
+      if (outcome === "unlinked") setRemoved(true);
+      if (outcome === "restored") {
+        const verdict = { reason: "re-created" as const };
+        keep(verdict, keptNote(label, path, verdict));
+      }
+      if (outcome === "left") result.raceLeft.push(path);
+    } catch (error) {
+      result.notes.push(
+        `${label} could not be removed: ${path} (${describeErrorKind(error)})`
+      );
+    }
+  };
+
+  // The identity first, then the content: a record replaced in between is
+  // judged with the old inode, so the unlink below restores it, never deletes it.
+  const stateId = readIdentity(statePath);
+  const stateRead: DaemonStateReadResult =
+    stateId.kind === "missing"
+      ? { kind: "missing" }
+      : stateId.kind === "io-error"
+        ? { kind: "io-error", errorKind: stateId.errorKind }
+        : readDaemonStateResultSync();
+  const statePid =
+    stateRead.kind === "ok" &&
+    stateRead.record !== null &&
+    typeof stateRead.record === "object"
+      ? (stateRead.record as { pid?: unknown }).pid
+      : undefined;
+
+  if (stateRead.kind === "io-error") {
+    const verdict = {
+      reason: "unreadable" as const,
+      errorKind: stateRead.errorKind,
+    };
+    keep(verdict, keptNote("Daemon state file", statePath, verdict));
+  } else if (stateRead.kind === "ok" && namesOtherLiveProcess(statePid)) {
+    const verdict = { reason: "live-owner" as const, pid: statePid as number };
+    keep(verdict, keptNote("Daemon state file", statePath, verdict));
+  } else if (stateRead.kind !== "missing" && stateId.kind === "ok") {
+    await removeStale(
+      "Daemon state file",
+      statePath,
+      stateId.identity,
+      typeof statePid === "number" ? statePid : undefined,
+      removed => {
+        result.stateRemoved = removed;
+      }
+    );
   }
+
+  const lock = judgeLock();
+  if (lock.kind === "keep") {
+    keep(lock, keptNote("Daemon lock file", lockPath, lock));
+  } else if (lock.kind === "delete") {
+    await removeStale(
+      "Daemon lock file",
+      lockPath,
+      lock.identity,
+      lock.pid,
+      removed => {
+        result.lockRemoved = removed;
+      }
+    );
+  }
+
+  for (const problem of sweepStrandedStaleFiles()) {
+    result.notes.push(`Could not remove a stranded stale file: ${problem}`);
+  }
+  return result;
 }
 
 /**
  * Acquire an exclusive lock file for the daemon.
  * The lock file proves the daemon is running and prevents multiple instances.
  * Returns the file handle to hold for the daemon's lifetime, or null if locked.
+ *
+ * Issue #4196 (R6): a stale lock (dead pid) is removed with
+ * `unlinkIfStillStale`, so a starter never deletes the fresh lock a concurrent
+ * starter just created. `reporter` (the daemon passes its logger; this module
+ * cannot import it) hears what this function cannot fix: a third starter took
+ * the path (two daemons may each hold a lock now), and a lock or stranded
+ * stale file it cannot read or remove. Path and code only; without a reporter
+ * these lines go to the console.
  */
 export async function acquireDaemonLock(
   maxAttempts: number = 5,
-  delayIncrementMs: number = 200
+  delayIncrementMs: number = 200,
+  reporter?: DaemonFileRaceReporter
 ): Promise<FileHandle | null> {
+  const lockPath = configuration.daemonLockFile;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       // 'wx' ensures we only create if it doesn't exist (atomic lock acquisition)
-      const fileHandle = await open(configuration.daemonLockFile, "wx");
+      const fileHandle = await open(lockPath, "wx");
       // Write PID to lock file for debugging
       await fileHandle.writeFile(String(process.pid));
+      for (const problem of sweepStrandedStaleFiles()) {
+        warnLockProblem(
+          reporter,
+          `Could not remove a stranded stale daemon file: ${problem}`
+        );
+      }
       return fileHandle;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EEXIST") {
         // Lock file exists, check if process is still running
+        const id = readIdentity(lockPath);
         try {
-          const lockPid = readFileSync(
-            configuration.daemonLockFile,
-            "utf-8"
-          ).trim();
-          if (lockPid && !isNaN(Number(lockPid))) {
+          const lockPid = readFileSync(lockPath, "utf-8").trim();
+          if (id.kind === "ok" && lockPid && !isNaN(Number(lockPid))) {
             if (!isProcessAlive(Number(lockPid))) {
-              // Process doesn't exist, remove stale lock
-              unlinkSync(configuration.daemonLockFile);
+              // Process doesn't exist: remove the stale lock, unless a
+              // concurrent starter replaced it since it was judged.
+              const outcome = await unlinkIfStillStale(lockPath, {
+                dev: id.identity.dev,
+                ino: id.identity.ino,
+                pid: Number(lockPid),
+              });
+              if (outcome === "left") reportLockRace(reporter, lockPath);
               continue; // Retry acquisition
             }
           }
-        } catch {
-          // Can't read lock file, might be corrupted
+        } catch (readError) {
+          // Gone already (a concurrent starter) is normal; anything else is
+          // logged as path + code; the lock is never treated as deletable.
+          const errorKind = describeErrorKind(readError);
+          if (errorKind !== "ENOENT") {
+            warnLockProblem(
+              reporter,
+              `Daemon lock file unreadable or not removable: ${lockPath} (${errorKind})`
+            );
+          }
         }
       }
 
@@ -690,18 +1084,40 @@ export async function acquireDaemonLock(
 }
 
 /**
- * Release daemon lock by closing handle and deleting lock file
+ * Release daemon lock by closing handle and deleting lock file, and report
+ * what was done (#4196 R2). The lock it judges names this daemon, so no other
+ * starter can re-create it before the unlink (the file must be gone first
+ * under `O_EXCL`): a plain unlink is enough here.
  */
-export async function releaseDaemonLock(lockHandle: FileHandle): Promise<void> {
+export async function releaseDaemonLock(
+  lockHandle: FileHandle
+): Promise<ReleaseDaemonLockResult> {
+  const result: ReleaseDaemonLockResult = { lockRemoved: false, notes: [] };
   try {
     await lockHandle.close();
-  } catch {}
+  } catch {
+    // The handle may already be closed; the file decision below is what counts.
+  }
 
-  try {
-    // Issue #4155 (R8): the handle's inode may already have been unlinked and the
-    // path re-created by a successor daemon — never delete a lock naming it.
-    if (existsSync(configuration.daemonLockFile) && lockMayBeDeleted()) {
-      unlinkSync(configuration.daemonLockFile);
+  // Issue #4155 (R8): the handle's inode may already have been unlinked and the
+  // path re-created by a successor daemon — never delete a lock naming it.
+  const lockPath = configuration.daemonLockFile;
+  const lock = judgeLock();
+  if (lock.kind === "keep") {
+    if (lock.pid !== undefined) result.keptForPid = lock.pid;
+    result.notes.push(keptNote("Daemon lock file", lockPath, lock));
+  } else if (lock.kind === "delete") {
+    try {
+      await unlink(lockPath);
+      result.lockRemoved = true;
+    } catch (error) {
+      const errorKind = describeErrorKind(error);
+      if (errorKind !== "ENOENT") {
+        result.notes.push(
+          `Daemon lock file could not be removed: ${lockPath} (${errorKind})`
+        );
+      }
     }
-  } catch {}
+  }
+  return result;
 }

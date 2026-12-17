@@ -4,6 +4,7 @@
 // Extracted from SessionList.tsx (issue #2083, epic #2077 F) — verbatim move.
 import type { ApiClient } from "@/api/client";
 import { PendingSpawnItem } from "@/components/PendingSpawnItem";
+import { useToast } from "@/components/Toast";
 import {
   HeartbeatListEntry,
   ScheduleListRow,
@@ -63,12 +64,13 @@ import {
 } from "./SortableListEntry";
 import {
   DRAG_ACTIVATION,
+  DRAG_EDGE_AUTO_SCROLL,
   GuardedPointerSensor,
   GuardedTouchSensor,
 } from "./guardedDragSensors";
+import { SORTABLE_BLOCK_ATTR, sameListMidpoint } from "./sameListCollision";
 import {
   DndContext,
-  closestCenter,
   KeyboardSensor,
   useSensor,
   useSensors,
@@ -89,6 +91,7 @@ import {
   getStoredSessionOrder,
   persistSessionOrder,
   orderByCustom,
+  shownRootOrder,
 } from "@/lib/sessionListManualOrder";
 
 // The clustering helpers live in ./clusters. Re-exported so existing imports of
@@ -228,6 +231,17 @@ export function SessionList(props: {
     }
     return map;
   }, [props.sessions, visibleSessionIds, props.toConfirm]);
+  // #4472: scheduleId → how many sessions it spawned, with NO filter or "To
+  // confirm" split. Only a schedule row's delete dialog reads it, because its
+  // cascade action deletes every one of them on the server.
+  const spawnedTotalByScheduleId = useMemo(() => {
+    const totals = new Map<string, number>();
+    for (const session of props.sessions) {
+      const sid = schedulerScheduleId(session);
+      if (sid) totals.set(sid, (totals.get(sid) ?? 0) + 1);
+    }
+    return totals;
+  }, [props.sessions]);
 
   // #2700: ids of every schedule that renders a row. A scheduler-spawned session is
   // nested (and excluded from the main list) only when its schedule is in this set;
@@ -360,6 +374,7 @@ export function SessionList(props: {
 
   // Track which sessions need user review (new content since last viewed)
   const { checkNeedsReview, pruneStaleEntries } = useNeedsReview();
+  const { showToast } = useToast();
 
   // #2900: the per-session review flag, threaded into getStatusBreakdown for the
   // collapsed-surface hidden-status hints EXACTLY as the toolbar threads it into
@@ -708,6 +723,8 @@ export function SessionList(props: {
     // non-interactive area (guarded sensors exclude interactive children — R4). The
     // shared delay means a short tap navigates and a normal touch-drag still scrolls
     // the list / pull-to-refresh until the hold threshold elapses (R2).
+    // A finger goes to the touch sensor, which holds the list still under a lifted
+    // row; the pointer sensor takes mouse and pen (see guardedDragSensors).
     useSensor(GuardedPointerSensor, { activationConstraint: DRAG_ACTIVATION }),
     useSensor(GuardedTouchSensor, { activationConstraint: DRAG_ACTIVATION }),
     useSensor(KeyboardSensor, {
@@ -743,13 +760,13 @@ export function SessionList(props: {
         knownScheduleIds,
         crossRepoPeerIds(group)
       ).clusters.map(c => c[0].id);
-      return orderByCustom(
+      return shownRootOrder(
         rootIds,
-        sessionOrder[group.groupKey] ?? [],
-        id => id
+        sessionOrder[group.groupKey],
+        manualActive
       );
     },
-    [knownScheduleIds]
+    [knownScheduleIds, manualActive]
   );
 
   const onDragStart = useCallback(
@@ -814,7 +831,7 @@ export function SessionList(props: {
       const firstDrag = !manualActive;
       if (firstDrag) seedManualOrder();
 
-      let didReorder = false;
+      let didReorder: boolean | null = null; // null: nothing to save
       if (activeId.startsWith("proj:") && overId.startsWith("proj:")) {
         // Reorder projects among the top-level rows.
         const ids = snap.projectIds;
@@ -824,8 +841,7 @@ export function SessionList(props: {
           const next = arrayMove(ids, oldIndex, newIndex).map(id =>
             id.slice("proj:".length)
           );
-          persistProjectOrder(next);
-          didReorder = true;
+          didReorder = persistProjectOrder(next);
         }
       } else if (activeId.startsWith("sess:") && overId.startsWith("sess:")) {
         // Reorder a root cluster WITHIN its own group only.
@@ -841,16 +857,20 @@ export function SessionList(props: {
           const newIndex = roots.indexOf(rootOver);
           if (oldIndex >= 0 && newIndex >= 0) {
             const nextRoots = arrayMove(roots, oldIndex, newIndex);
-            persistSessionOrder({
+            didReorder = persistSessionOrder({
               ...getStoredSessionOrder(),
               [groupKey]: nextRoots,
             });
-            didReorder = true;
           }
         }
       }
       // Cross-type (proj vs sess) drops are ignored → entry returns to origin.
 
+      // Storage full or off: the row goes back where it was, so say why.
+      if (didReorder === false)
+        showToast("Order not saved: browser storage is full", {
+          type: "error",
+        });
       if (didReorder) {
         // First completed drag → switch the effective sort to Manual (R7).
         if (firstDrag) {
@@ -860,7 +880,7 @@ export function SessionList(props: {
         setOrderVersion(v => v + 1);
       }
     },
-    [frozen, manualActive, seedManualOrder]
+    [frozen, manualActive, seedManualOrder, showToast]
   );
 
   // ── Bulk expand / collapse: the chevron menus ────────────────────────────
@@ -993,7 +1013,10 @@ export function SessionList(props: {
             if (filterView === "schedules" && !hasScheduleContent) return null;
 
             return (
-              <div key={group.groupKey}>
+              <div
+                key={group.groupKey}
+                {...{ [SORTABLE_BLOCK_ATTR]: `proj:${group.groupKey}` }}
+              >
                 {/* #3114: the drag apparatus is always mounted — the header wraps in
                     SortableListEntry unconditionally. Press-and-hold on the header
                     arms a project reorder; the custom order only GOVERNS once manual
@@ -1067,6 +1090,9 @@ export function SessionList(props: {
                                     toggleScheduleExpanded(task.id)
                                   }
                                   spawnedSessionCount={spawned.length}
+                                  totalSpawnedSessionCount={
+                                    spawnedTotalByScheduleId.get(task.id) ?? 0
+                                  }
                                   isSpawnedCollapsed={
                                     !spawnedSessionsCollapsed.has(task.id)
                                   }
@@ -1415,7 +1441,8 @@ export function SessionList(props: {
           return (
             <DndContext
               sensors={sensors}
-              collisionDetection={closestCenter}
+              collisionDetection={sameListMidpoint}
+              autoScroll={DRAG_EDGE_AUTO_SCROLL}
               onDragStart={onDragStart}
               onDragEnd={onDragEnd}
               onDragCancel={onDragCancel}

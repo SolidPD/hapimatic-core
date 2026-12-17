@@ -190,6 +190,15 @@ export function scrubString(s: string): string {
       // `\\` is excluded so the match can never consume a JSON escape (e.g. the
       // `\` of `\"` when a caller scrubs serialized JSON) — #4053.
       .replace(/([?&])token=[^&#\s"'\\]+/gi, "$1token=[REDACTED]")
+      // #4491 (R16): a single-use login-link code, only inside a login-link URL
+      // (`/api/auth/link`, then at most 64 characters, then `?`, `&` or `#`, or
+      // their percent-encoded forms, then `code=`), so an OAuth `code=`
+      // elsewhere is untouched. The bound stops a match from running along a
+      // long line onto another URL's code.
+      .replace(
+        /(\/api\/auth\/link[^\s"'\\?#&]{0,64}(?:[?&#]|%2[36]|%3f))code(?:=|%3d)[A-Za-z0-9_-]+/gi,
+        "$1code=[REDACTED]"
+      )
       .replace(/\bBearer\s+[A-Za-z0-9._\-+/=]+/gi, "Bearer [REDACTED]")
       .replace(/\beyJ[A-Za-z0-9._\-+/=]{20,}/g, "[JWT-REDACTED]")
   );

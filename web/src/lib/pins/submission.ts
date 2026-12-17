@@ -150,6 +150,53 @@ function overLimit(
 const MESSAGE_FIXED_CHARS = 1_000;
 /** A summary item past its key: ` → ` and a 40-character token, or a dismissal's or a save's wording. */
 const SUMMARY_ITEM_CHARS = 80;
+/**
+ * #6994 (M6): `; words not sent` or ` (words not sent)` on the item (18) and
+ * `, words not sent on N pins` in the counts (at most 30), counted per entry.
+ */
+const WORDS_NOT_SENT_SUMMARY_CHARS = 48;
+
+/**
+ * #6994 (R4, RM14): the key a "Send without them" release is held under: the
+ * pin's key and the words' exact text, so a release never covers words typed
+ * after it.
+ */
+export function unsentReleaseKey(key: string, text: string): string {
+  return `${key}\u0000${text}`;
+}
+/**
+ * #6994 (PR-C, R16): the release of a pin the owning node held for words
+ * typed on another device, address, or tab, with the marks' count. It rides
+ * the dialog's release set beside `unsentReleaseKey`, from which its leading
+ * U+0001 tells it apart, because a pin key cannot start with one.
+ */
+const ELSEWHERE = String.fromCharCode(1);
+export function elsewhereReleaseKey(key: string, chars: number): string {
+  return `${ELSEWHERE}${key}${String.fromCharCode(0)}${chars}`;
+}
+
+/** The released pins held for words typed elsewhere, by key, with their count. */
+function releasedElsewhere(
+  released?: ReadonlySet<string>
+): Map<string, number> {
+  const byKey = new Map<string, number>();
+  for (const item of released ?? []) {
+    if (!item.startsWith(ELSEWHERE)) continue;
+    const [key, chars] = item.slice(1).split(String.fromCharCode(0));
+    if (key) byKey.set(key, Math.max(1, Math.trunc(Number(chars)) || 1));
+  }
+  return byKey;
+}
+
+/** The agent is told words typed elsewhere were not sent (R5). */
+function addElsewhere(entry: PinSubmissionEntry, chars: number): void {
+  const prior = entry.wordsNotSent;
+  entry.wordsNotSent = {
+    chars: Math.min(1_000_000, (prior?.chars ?? 0) + chars),
+    from: [...new Set([...(prior?.from ?? []), "elsewhere"])],
+  };
+}
+
 /** An approval token's length; it cleans to `[approval token removed]`, one longer. */
 const TOKEN_CHARS = 23;
 /** The longest form an automatic pick takes in the message. */
@@ -214,6 +261,7 @@ export function estimateEntryChars(
       ? { automaticPick: PICK }
       : {}),
     ...(entry.steps ? { steps: entry.steps } : {}),
+    ...(entry.wordsNotSent ? { wordsNotSent: entry.wordsNotSent } : {}),
     ...(savedTo ? { savedTo } : {}),
     ...(savedTo && (pin?.savedSkipped ?? 0) > 0
       ? { notSaved: { count: pin?.savedSkipped, files: [] } }
@@ -236,6 +284,8 @@ export function estimateEntryChars(
     2 +
     entry.key.length +
     SUMMARY_ITEM_CHARS +
+    // #6994 (M6): its item's `(words not sent)` and the counts' clause.
+    (entry.wordsNotSent ? WORDS_NOT_SENT_SUMMARY_CHARS : 0) +
     Math.ceil(words / TOKEN_CHARS)
   );
 }
@@ -269,6 +319,12 @@ function entryFor(
   pin: Pin | undefined
 ): PinSubmissionEntry | null {
   const note = staged.note?.trim() ? staged.note : undefined;
+  // #6994 (R1c, RM11, PR-B): every entry whose staged pin keeps unsent words
+  // says so, the dismissal's included, so every sending path carries it.
+  const unsent = unsentWords(staged);
+  const wordsNotSent = unsent
+    ? { wordsNotSent: { chars: unsent.chars, from: [...unsent.from] } }
+    : {};
   if (staged.dismiss === true) {
     return {
       key,
@@ -277,6 +333,7 @@ function entryFor(
       dismiss: true,
       ...(note ? { note } : {}),
       ...(staged.saved === true ? { saved: true as const } : {}),
+      ...wordsNotSent,
     };
   }
   const questions = staged.questions?.length
@@ -321,6 +378,7 @@ function entryFor(
     ...(questions ? { questions } : {}),
     ...(steps ? { steps } : {}),
     ...(saved ? { saved: true as const } : {}),
+    ...wordsNotSent,
   };
 }
 
@@ -364,6 +422,14 @@ export function countSubmittable(
 }
 
 /**
+ * What `appendOperatorMessage` (`@hapi/protocol`) adds around the operator's
+ * words when they ride a Submit: two blank lines and its heading line. A
+ * literal, so this module keeps importing only types from the protocol;
+ * `submission.test.ts` holds it to the real heading.
+ */
+export const OPERATOR_MESSAGE_FIXED_CHARS = 52;
+
+/**
  * The Submit request from what is staged, in the order the operator saw the
  * pins (the Ledger's priority), so the agent reads them that way too. A staged
  * pin the cache does not hold is still sent: the server says why it drops it.
@@ -397,8 +463,23 @@ export function buildSubmissionRequest(input: {
    * sent an entry the request is sending.
    */
   frozen?: boolean;
+  /**
+   * What the operator typed in the prompt field, to go in the same message as
+   * the answers (`@/lib/pins/promptAttach`). Blank sends none. It takes its
+   * room in the message first, so entries that no longer fit are held, not
+   * refused by the server.
+   */
+  message?: string;
+  /**
+   * #6994 (R4, PR-B): the held pins the operator released with "Send without
+   * them" in this dialog opening, by `unsentReleaseKey`. A released pin is
+   * sent with its `wordsNotSent`, and its words stay staged.
+   */
+  releasedUnsent?: ReadonlySet<string>;
 }): BuiltSubmission {
+  const words = input.message?.trim() ?? "";
   const noteMax = input.noteMaxChars;
+  const elsewhere = releasedElsewhere(input.releasedUnsent);
   const byKey = new Map(input.pins.map(pin => [pin.key, pin]));
   const timeZone = browserTimeZone();
   const keys = Object.keys(input.staged).sort((a, b) => {
@@ -442,6 +523,8 @@ export function buildSubmissionRequest(input: {
         ],
         input.pins
       );
+  // The operator's words, their heading line and the blank lines around it.
+  if (words !== "") room -= words.length + OPERATOR_MESSAGE_FIXED_CHARS;
   for (const key of keys) {
     const staged = input.staged[key] as Readonly<StagedPin>;
     const pin = byKey.get(key);
@@ -456,6 +539,9 @@ export function buildSubmissionRequest(input: {
     }
     const entry = entryFor(key, staged, pin);
     if (!entry) continue;
+    // #6994 (PR-C, R16): Send without them, for words typed elsewhere.
+    const away = input.frozen ? undefined : elsewhere.get(key);
+    if (away !== undefined) addElsewhere(entry, away);
     // #6994 (R1, Matt's item 2): an answer that settles its pin never goes
     // while words typed on it stay unsent; Submit holds it and asks. An entry
     // that leaves its pin open goes (#6969 F2 names its draft), and a pin the
@@ -464,7 +550,8 @@ export function buildSubmissionRequest(input: {
     if (
       unsent &&
       settlesPin(entry) &&
-      (pin === undefined || pin.status === "open")
+      (pin === undefined || pin.status === "open") &&
+      !input.releasedUnsent?.has(unsentReleaseKey(key, unsent.text))
     ) {
       held.push({
         key,
@@ -524,6 +611,7 @@ export function buildSubmissionRequest(input: {
             pinsClient: input.pinsClient,
             ...(timeZone ? { timeZone } : {}),
             entries,
+            ...(words !== "" ? { message: words } : {}),
           }
         : null,
     submitted,

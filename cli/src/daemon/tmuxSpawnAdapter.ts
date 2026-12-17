@@ -139,6 +139,12 @@ export interface TmuxSpawnOptions {
    *  for claude (which uses modelMode). */
   model?: string;
 
+  /** Issue #7281: the codex native model and reasoning effort chosen at spawn,
+   *  threaded into buildCodexCommand as --hapi-native-model and
+   *  --hapi-reasoning-effort on every branch. Undefined for claude. */
+  nativeModel?: string;
+  nativeReasoningEffort?: string;
+
   /** Issue #1082 (ruling D4): durable session-scoped CODEX_HOME for a codex
    *  tmux session — set as the CODEX_HOME env var AND persisted on the
    *  PersistedSession so cleanup/GC can find it. Undefined for claude. */
@@ -437,6 +443,32 @@ export function buildUnknownModelWindowEnv(
   const value = env[UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV];
   if (value !== undefined) out[UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV] = value;
   return out;
+}
+
+/**
+ * The names the daemon-to-wrapper pane unsets before it sources the spawn env
+ * file (the `extraUnsetNames` of `buildTmuxEnvFileCommand`).
+ *
+ * {@link UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV} is always unset (#6547 R4); the
+ * env file re-exports the daemon's own value when it has one.
+ *
+ * Issue #7251 (R10, ruling XR-7251-A2): `HAPI_ACCOUNT_CONFIG_SHARED` is unset
+ * when the daemon's own env lacks it. {@link buildAccountConfigIsolationEnv}
+ * forwards it only when present, so without this a `=0` frozen in the tmux
+ * server (the env it was started with) keeps reaching new workers after the
+ * line is removed from the daemon unit: the worker reads the per-instance
+ * folder while the daemon reports the machine-wide layout, and the hub writes
+ * a sign-in only where that worker does not read. A value the daemon does hold
+ * is left alone here and still forwarded unchanged.
+ */
+export function buildSpawnExtraUnsetNames(
+  env: NodeJS.ProcessEnv = process.env
+): string[] {
+  const names = [UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV];
+  if (env.HAPI_ACCOUNT_CONFIG_SHARED === undefined) {
+    names.push("HAPI_ACCOUNT_CONFIG_SHARED");
+  }
+  return names;
 }
 
 /**
@@ -1047,6 +1079,8 @@ export async function spawnSessionInTmux(
     pinsEnabled,
     token,
     model,
+    nativeModel,
+    nativeReasoningEffort,
     codexHome,
     resumeSessionId,
     hapiSessionId: providedHapiSessionId,
@@ -1235,6 +1269,9 @@ export async function spawnSessionInTmux(
           yolo,
           permissionMode,
           model,
+          // Issue #7281: the native selection on every branch (#1262 trap).
+          nativeModel,
+          nativeReasoningEffort,
           codexResumeSessionId: resumeSessionId,
         })
       : buildClaudeCommand({
@@ -1404,7 +1441,8 @@ export async function spawnSessionInTmux(
       // Issue #6547 (R4): the unset runs before the env file is sourced, so a copy
       // of the Claude variable frozen in the tmux server never reaches the wrapper;
       // the daemon's own value, when it has one, is re-exported by the env file.
-      extraUnsetNames: [UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV],
+      // Issue #7251 (R10): also HAPI_ACCOUNT_CONFIG_SHARED when the daemon lacks it.
+      extraUnsetNames: buildSpawnExtraUnsetNames(),
     });
     // `flag: "wx"` (O_EXCL) refuses to follow a pre-existing symlink — a
     // symlink-redirect attack fails closed; `0o600` is owner read/write only.

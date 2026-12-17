@@ -52,7 +52,10 @@ import {
   MODEL_MODE_LABELS,
   resolveModelFamily,
   stripModelTierSuffix,
+  takesLiveCodexNativeChange,
+  tryResolveHarnessManifest,
   type AccountExhaustion,
+  type AuthBinding,
   type EffortLevel,
   type McpSet,
   type ModelMode,
@@ -73,6 +76,12 @@ import {
   useAccountMonogram,
 } from "@/hooks/queries/useAccountLabels";
 import { AccountChip } from "@/components/session/AccountChip";
+import { SessionCredentialRow } from "@/components/session/SessionCredentialRow";
+import {
+  CodexLiveModelRows,
+  type CodexNativeDraft,
+  useRecordedCodexNative,
+} from "@/components/session/CodexLiveModelRows";
 import { useAppContext } from "@/lib/app-context";
 import { PermissionModeSelector } from "@/components/NewSession/PermissionModeSelector";
 import { deriveFormState } from "@/components/NewSession/formState";
@@ -195,6 +204,8 @@ export type EditSessionParamsInput = {
     apiKeyId?: string;
     /** #3290: the session's Claude account (for the Account row + selector). */
     claudeAccount?: { email?: string } | null;
+    /** #7282: the spawn-time credential binding, read by the read-only row. */
+    authBinding?: AuthBinding;
     /** Round 11: the durable pins — what a DISCONNECTED session's save wrote
      *  (and what the CLI stamps on a live change). The draft seeds from the
      *  live runtime field first, then from these, so a reopened modal shows the
@@ -206,6 +217,8 @@ export type EditSessionParamsInput = {
     /** #3348: the non-claude native model recorded at spawn — the display source
      *  for the gemini/codex active-model row. */
     nativeModel?: string;
+    /** #3962: the Codex reasoning effort the session records. */
+    nativeReasoningEffort?: string;
     /** Issue #6171: the MCP set the session started with, if any. */
     mcpSet?: McpSet;
   } | null;
@@ -313,6 +326,36 @@ function EditSessionParamsForm({
   // Claude. `agent` stays the AgentType union for `deriveFormState` and the
   // copied command.
   const claudeSession = isClaudeFlavor(flavor);
+  // #7282: only a Claude session's account can be switched here (the server
+  // refuses a non-Anthropic account target, server/src/sync/accountRestart.ts);
+  // #3962 PR-2 widens this predicate when the Codex account switch exists.
+  const accountSwitchable = claudeSession;
+  // #3962 (R2): a Codex session whose manifest is live on the codex-native
+  // catalog changes its model and effort here, in place (CodexLiveModelRows).
+  const liveCodex = takesLiveCodexNativeChange(
+    tryResolveHarnessManifest(flavor ?? "claude")?.modelSelection,
+    session.metadata?.authBinding?.kind
+  );
+  const { draft: recordedCodex, status: codexStatus } = useRecordedCodexNative(
+    api,
+    session,
+    liveCodex
+  );
+  const [codexDraft, setCodexDraft] = useState<CodexNativeDraft | null>(null);
+  const shownCodex = codexDraft ?? recordedCodex;
+  const codexChange =
+    liveCodex &&
+    ((shownCodex.model && shownCodex.model !== recordedCodex.model) ||
+      (shownCodex.effort && shownCodex.effort !== recordedCodex.effort))
+      ? {
+          ...(shownCodex.model !== recordedCodex.model && shownCodex.model
+            ? { nativeModel: shownCodex.model }
+            : {}),
+          ...(shownCodex.effort !== recordedCodex.effort && shownCodex.effort
+            ? { nativeReasoningEffort: shownCodex.effort }
+            : {}),
+        }
+      : null;
   const projectDir = session.metadata?.path;
 
   const actions = useSessionActions(api, session.id, flavor);
@@ -461,7 +504,8 @@ function EditSessionParamsForm({
   // names the LITERAL account, never "default". A Claude session records its
   // bound account at spawn; one that recorded none runs on the node's active
   // account, which the shared resolver names by email (source "node"). Non-
-  // Claude sessions have no switchable account (undefined).
+  // Claude sessions have no switchable account (undefined); #7282: their row
+  // names the credential they use, read-only, through SessionCredentialRow.
   const resolvedAccount = useSessionAccountEmail(api, session);
   const accountEmail = resolvedAccount.email;
 
@@ -651,9 +695,9 @@ function EditSessionParamsForm({
     selectedModelMode: shown.modelMode,
     selectedEffort: shown.effort ?? "",
     selectedRawModel: shown.rawModel,
-    // #3348: the edit modal does not re-select a gemini/codex native model
-    // (a codex model change recreates the session — ruling D2(a)); it DISPLAYS
-    // the active model. Pass empty so the derivation's `fields.{gemini,codex}Model`
+    // #3348: this derivation never re-selects a gemini/codex native model: a live
+    // native-catalog Codex session edits it in CodexLiveModelRows (#3962), and the
+    // rest DISPLAY the active model. Pass empty so the `fields.{gemini,codex}Model`
     // gate purely on the flavor axis (used only to know whether to show the
     // active-model row), never carrying a staged selection here.
     selectedGeminiModel: "",
@@ -682,7 +726,7 @@ function EditSessionParamsForm({
     return s;
   }, [shown, current, mcpDelta, accountStaged, setSessionServers]);
 
-  const hasChanges = changedFields.size > 0;
+  const hasChanges = changedFields.size > 0 || codexChange !== null;
 
   // Prompt-cache impact (R8). Context ≈ the last turn's prompt tokens (input +
   // cache read + cache write); the model comes from the last turn or the session.
@@ -803,6 +847,10 @@ function EditSessionParamsForm({
     accountOnly?: boolean;
     forceAccount?: boolean;
   }) {
+    // #3962 (L1, R14): the applied pair, with any effort the runner re-fitted.
+    let codexApplied: Awaited<
+      ReturnType<typeof actions.setCodexNativeSelection>
+    >;
     if (!opts?.accountOnly) {
       if (changedFields.has("modelMode"))
         await actions.setModelMode(shown.modelMode);
@@ -810,6 +858,8 @@ function EditSessionParamsForm({
         await actions.setSessionRawModel(shown.rawModel);
       if (changedFields.has("effort") && shown.effort)
         await actions.setSessionEffort(shown.effort);
+      if (codexChange)
+        codexApplied = await actions.setCodexNativeSelection(codexChange);
       if (changedFields.has("permissionMode"))
         await actions.setPermissionMode(shown.permissionMode);
       if (changedFields.has("mcp")) await actions.setMcpDesired(mcpDelta);
@@ -865,6 +915,7 @@ function EditSessionParamsForm({
     }
     if (nextSet && !saveSetOnly)
       await actions.relaunchSession({ mcpSet: nextSet });
+    return codexApplied;
   }
 
   /**
@@ -915,7 +966,18 @@ function EditSessionParamsForm({
     try {
       // Live-plane fields apply in place; a set session's MCP set relaunches
       // (issue #6171), last.
-      await applyLivePlaneChanges(opts);
+      const codexApplied = await applyLivePlaneChanges(opts);
+      // #3962 (L1, R14): the runner re-fitted an effort that was not sent, so
+      // the dialog stays open and names it in the re-fit line.
+      const refit = codexApplied?.nativeEffortRefit;
+      if (refit) {
+        setCodexDraft({
+          model: codexApplied?.nativeModel ?? shownCodex.model,
+          effort: refit.to ?? "",
+          refit: { from: refit.from, to: refit.to ?? "" },
+        });
+        return;
+      }
       onClose();
     } catch (e) {
       // Issue #6742: a switch refused at the usage limit asks for confirmation
@@ -996,82 +1058,86 @@ function EditSessionParamsForm({
               AccountSelectorModal in `stage` scope (round 14: selection only —
               the pick lands in the draft and Apply performs the switch),
               filtered by the session's CLI. E9 `.ddl`: entity chip · email
-              (ellipsized) · `›`. Shows the STAGED account while one is pending. */}
+              (ellipsized) · `›`. Shows the STAGED account while one is pending.
+              #7282: a Claude session only; any other session gets the
+              read-only SessionCredentialRow (no button, nothing to choose). */}
             <div className="min-w-0 flex-1">
               <FormField label="Account">
-                <BareButton
-                  type="button"
-                  onClick={() => setAccountModalOpen(true)}
-                  data-testid="config-account-trigger"
-                  className="flex h-9 w-full min-w-0 items-center gap-2 rounded-md border border-[var(--app-border)] bg-[var(--app-secondary-bg)] px-2 text-xs text-[var(--app-fg)] hover:bg-[var(--app-hover)]"
-                >
-                  {shownEmail ? (
-                    <>
-                      {/* E9 `.ddl`: the entity chip keeps its full nickname
+                {accountSwitchable ? (
+                  <BareButton
+                    type="button"
+                    onClick={() => setAccountModalOpen(true)}
+                    data-testid="config-account-trigger"
+                    className="flex h-9 w-full min-w-0 items-center gap-2 rounded-md border border-[var(--app-border)] bg-[var(--app-secondary-bg)] px-2 text-xs text-[var(--app-fg)] hover:bg-[var(--app-hover)]"
+                  >
+                    {shownEmail ? (
+                      <>
+                        {/* E9 `.ddl`: the entity chip keeps its full nickname
                         (shrink-0); the EMAIL is the element that ellipsizes.
                         #6449: with no character cap, the chip stops at 60% so
                         the email keeps room (a wrapper, because the chip's own
                         max-w-full would race a max-width class). */}
-                      <span className="flex min-w-0 max-w-[60%] shrink-0">
-                        <AccountChip
-                          email={shownEmail}
-                          label={accountLabel}
-                          monogram={accountMonogram}
-                        />
-                      </span>
-                      <span className="min-w-0 truncate text-[var(--app-hint)]">
-                        {shownEmail}
-                      </span>
-                    </>
-                  ) : stagedKey ? (
-                    <>
-                      {/* #4823: a STAGED key names itself the way a bound key
+                        <span className="flex min-w-0 max-w-[60%] shrink-0">
+                          <AccountChip
+                            email={shownEmail}
+                            label={accountLabel}
+                            monogram={accountMonogram}
+                          />
+                        </span>
+                        <span className="min-w-0 truncate text-[var(--app-hint)]">
+                          {shownEmail}
+                        </span>
+                      </>
+                    ) : stagedKey ? (
+                      <>
+                        {/* #4823: a STAGED key names itself the way a bound key
                         does — "Anthropic API · <label>" (label, else masked). */}
-                      <span className="flex min-w-0 max-w-[60%] shrink-0">
-                        <AccountChip
-                          email={API_KEY_CHIP_IDENTITY}
-                          label={apiKeyDisplayName(stagedKey)}
-                        />
-                      </span>
-                      <span
-                        data-testid="config-account-api-key"
-                        className="min-w-0 truncate text-[var(--app-hint)]"
-                      >
-                        {apiKeyCredentialLabel(apiKeyDisplayName(stagedKey))}
-                      </span>
-                    </>
-                  ) : resolvedAccount.source === "api-key" &&
-                    resolvedAccount.label ? (
-                    <>
-                      {/* #4568: an API-key session names its KEY — it binds no
+                        <span className="flex min-w-0 max-w-[60%] shrink-0">
+                          <AccountChip
+                            email={API_KEY_CHIP_IDENTITY}
+                            label={apiKeyDisplayName(stagedKey)}
+                          />
+                        </span>
+                        <span
+                          data-testid="config-account-api-key"
+                          className="min-w-0 truncate text-[var(--app-hint)]"
+                        >
+                          {apiKeyCredentialLabel(apiKeyDisplayName(stagedKey))}
+                        </span>
+                      </>
+                    ) : resolvedAccount.source === "api-key" &&
+                      resolvedAccount.label ? (
+                      <>
+                        {/* #4568: an API-key session names its KEY: it binds no
                         account (a staged account switch above still wins). */}
-                      <span className="flex min-w-0 max-w-[60%] shrink-0">
-                        <AccountChip
-                          email={API_KEY_CHIP_IDENTITY}
-                          label={resolvedAccount.keyName}
-                        />
-                      </span>
-                      <span
-                        data-testid="config-account-api-key"
-                        className="min-w-0 truncate text-[var(--app-hint)]"
-                      >
-                        {resolvedAccount.label}
-                      </span>
-                    </>
-                  ) : (
-                    <span className="truncate text-[var(--app-hint)]">
-                      {resolvedAccount.source === "pending"
-                        ? "Resolving account…"
-                        : resolvedAccount.source === "not-claude"
-                          ? "No provider account"
+                        <span className="flex min-w-0 max-w-[60%] shrink-0">
+                          <AccountChip
+                            email={API_KEY_CHIP_IDENTITY}
+                            label={resolvedAccount.keyName}
+                          />
+                        </span>
+                        <span
+                          data-testid="config-account-api-key"
+                          className="min-w-0 truncate text-[var(--app-hint)]"
+                        >
+                          {resolvedAccount.label}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="truncate text-[var(--app-hint)]">
+                        {resolvedAccount.source === "pending"
+                          ? "Resolving account…"
                           : "No account recorded"}
-                    </span>
-                  )}
-                  <ChevronIcon
-                    className="ml-auto h-3 w-3 shrink-0 text-[var(--app-hint)]"
-                    collapsed
-                  />
-                </BareButton>
+                      </span>
+                    )}
+                    <ChevronIcon
+                      className="ml-auto h-3 w-3 shrink-0 text-[var(--app-hint)]"
+                      collapsed
+                    />
+                  </BareButton>
+                ) : (
+                  <SessionCredentialRow api={api} session={session} />
+                )}
               </FormField>
             </div>
             {/* Permission Mode — LIVE plane (#3350 Task 5). `plane="live"` sources
@@ -1207,20 +1273,25 @@ function EditSessionParamsForm({
 
           {/* #3348: non-claude ACTIVE-model display (read-only). The claude Row 2
             above is gated by claudeModelRow (the claude-modes catalog, Claude flavor);
-            gemini/codex show their ACTIVE model here instead — sourced from the
-            spawn selection recorded on metadata.nativeModel (a flavor whose CLI
-            does not report resolvedModel to Hapimatic). A codex model change
-            RECREATES the session — there is NO in-place relaunch here (ruling
-            D2(a)): the relaunch substrate is claude-hardcoded end-to-end, so this
-            is DISPLAY + honest copy, never an editable picker.
-            TODO(follow-up-issue): agent-generic relaunch substrate —
-            server/src/sync/respawnBase.ts:42 hardcodes agent:"claude";
-            sessionLifecycleOps.ts:343-357/:407-409 gates model restart to claude;
-            sessionRelaunch.ts:137-143 returns not_claude. Generalizing these
-            (per-flavor respawn base + flavor-aware relaunch delegate) is what
-            unlocks an in-place codex model switch; until then the honest
-            "recreate" copy from #3348 Task 5 stands. */}
-          {!claudeSession && (
+            gemini and opencode show their model here, read-only, from the spawn
+            selection recorded on metadata.nativeModel. #3962 PR-1: a Codex session
+            whose manifest is live on the codex-native catalog gets editable Model
+            and Effort rows instead (CodexLiveModelRows), applied in place from the
+            next turn.
+            TODO(follow-up-issue): the account part. A Codex account switch needs a
+            per-flavor respawn base (server/src/sync/respawnBase.ts hardcodes
+            agent:"claude") and a resume across Codex homes; #3962 PR-2 delivers
+            it, and until then the Account row stays read-only (#7282). */}
+          {!claudeSession && liveCodex && (
+            <CodexLiveModelRows
+              recordedModel={recordedCodex.model || undefined}
+              draft={shownCodex}
+              disabled={actions.isPending}
+              status={codexStatus}
+              onChange={setCodexDraft}
+            />
+          )}
+          {!claudeSession && !liveCodex && (
             <div
               className="flex flex-col gap-1"
               data-testid="config-native-model"

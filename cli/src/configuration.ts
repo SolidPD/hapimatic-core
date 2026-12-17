@@ -9,6 +9,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { accountConfigsSharedFromEnvValue } from "@hapi/protocol/accountConfigLayout";
 import { getCliArgs } from "@/utils/cliArgs";
 import { DEFAULT_TMUX_SESSION_NAME } from "@/tmux/types";
 
@@ -34,12 +35,9 @@ export function resolveAccountConfigsDir(opts: {
 }): { dir: string; shared: boolean } {
   const env = opts.env ?? process.env;
   const home = opts.homeDir ?? homedir();
-  const sharedFlag = (env.HAPI_ACCOUNT_CONFIG_SHARED ?? "").toLowerCase();
-  const shared = !(
-    sharedFlag === "0" ||
-    sharedFlag === "false" ||
-    sharedFlag === "no" ||
-    sharedFlag === "off"
+  // #7251 R5: the one parser the server's sign-in also uses.
+  const shared = accountConfigsSharedFromEnvValue(
+    env.HAPI_ACCOUNT_CONFIG_SHARED
   );
   if (shared) {
     const xdgConfigBase = env.XDG_CONFIG_HOME?.trim() || join(home, ".config");

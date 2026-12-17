@@ -14,6 +14,7 @@ import type {
   Session,
   SessionRole,
 } from "@/api/types";
+import type { MetadataWriter } from "@/agent/runners/spawnPostureStamp";
 import { notifyDaemonSessionStarted } from "@/daemon/controlClient";
 import { readSettings } from "@/persistence";
 import type { AuthBinding } from "@hapi/protocol";
@@ -53,7 +54,42 @@ export type SessionBootstrapOptions = {
   /** Issue #2155: role-scoped `@`-include profile — stamped into metadata so
    *  server-side respawn paths preserve the role across restarts. */
   sessionRole?: SessionRole;
+  /** Issue #7281: the native model and reasoning effort chosen at spawn, from
+   *  the child's own arguments (`--hapi-native-model`, `--hapi-reasoning-effort`). */
+  nativeSelection?: NativeSelectionStamp;
 };
+
+/** Issue #7281: a native selection as the child's own arguments carry it. */
+export type NativeSelectionStamp = {
+  model?: string;
+  reasoningEffort?: string;
+};
+
+/**
+ * Issue #7281 (rulings D4 and F6): write a spawn's native selection into the
+ * session's metadata, OVERWRITING what is stored. `buildSessionMetadata` lands
+ * only when the session tag is first created (the server keeps an existing
+ * tag's metadata), so a respawn that re-sends another selection would otherwise
+ * leave the old one recorded. A half the spawn did not choose is removed, so the
+ * record names what this process runs. With nothing selected it writes nothing,
+ * so a respawn without the flags keeps the stored values.
+ */
+export function stampNativeSelection(
+  session: MetadataWriter,
+  selection: NativeSelectionStamp | undefined
+): void {
+  const model = selection?.model;
+  const reasoningEffort = selection?.reasoningEffort;
+  if (!model && !reasoningEffort) return;
+  session.updateMetadata(prev => {
+    const next: Metadata = { ...prev };
+    if (model) next.nativeModel = model;
+    else delete next.nativeModel;
+    if (reasoningEffort) next.nativeReasoningEffort = reasoningEffort;
+    else delete next.nativeReasoningEffort;
+    return next;
+  });
+}
 
 export type SessionBootstrapResult = {
   api: ApiClient;
@@ -182,6 +218,8 @@ export async function buildSessionMetadata(options: {
   safeMode?: boolean;
   /** Issue #2155: role-scoped `@`-include profile (pm/worker/…). */
   sessionRole?: SessionRole;
+  /** Issue #7281: the native selection from the child's own arguments. */
+  nativeSelection?: NativeSelectionStamp;
 }): Promise<Metadata> {
   const happyLibDir = runtimePath();
   const worktreeInfo = readWorktreeEnv();
@@ -303,10 +341,18 @@ export async function buildSessionMetadata(options: {
     // uniform metadata builder) so it rides the CLI-owned metadata blob — no
     // server-side clobber race (unlike modelMode/rawModel, which are stamped in
     // runClaude for the same reason). Absent for claude (no HAPI_NATIVE_MODEL) and
-    // for a default/Auto spawn. Display-only; a codex model change recreates the
-    // session (ruling D2(a)), so it is never mutated in place.
-    ...(process.env.HAPI_NATIVE_MODEL
-      ? { nativeModel: process.env.HAPI_NATIVE_MODEL }
+    // for a default/Auto spawn. Issue #7281: a codex child stamps it from its own
+    // `--hapi-native-model` argument (every branch); the env stays the source for
+    // gemini, opencode and a codex child started without the flag.
+    ...(options.nativeSelection?.model
+      ? { nativeModel: options.nativeSelection.model }
+      : process.env.HAPI_NATIVE_MODEL
+        ? { nativeModel: process.env.HAPI_NATIVE_MODEL }
+        : {}),
+    // Issue #7281: the codex reasoning effort chosen at spawn, from the child's
+    // own `--hapi-reasoning-effort` argument. A selection, never a reported value.
+    ...(options.nativeSelection?.reasoningEffort
+      ? { nativeReasoningEffort: options.nativeSelection.reasoningEffort }
       : {}),
     // Issue #3351: the per-session auth binding (kind + display identity),
     // parsed from HAPI_AUTH_BINDING above. Absent when the daemon delivered no
@@ -415,6 +461,7 @@ export async function bootstrapSession(
     sessionTag, // Pass sessionTag to include in metadata for daemon correlation
     safeMode: options.safeMode,
     sessionRole: options.sessionRole,
+    nativeSelection: options.nativeSelection,
   });
 
   // Issue #6647 (R1): this attach's runner id, held in memory only and never

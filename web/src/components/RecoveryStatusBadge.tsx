@@ -93,7 +93,8 @@ function WarningIcon() {
  * Helper to get status dot color based on session state and recovery status
  *
  * Status priority (highest to lowest):
- * 1. Recovery status (recovering, failed)
+ * 1. Recovery status (recovering, failed); an active session whose working
+ *    folder is gone takes the failed class right after "recovering" (#7083)
  * 2. Active + Waiting for user question = Orange (Claude blocked on user input)
  * 3. Active + Thinking + Unresponsive = Gray pulsing (likely dead)
  * 4. Active + Thinking + Stale = Orange pulsing (may be unresponsive)
@@ -111,11 +112,20 @@ export function getStatusDotClass(
   staleness?: StalenessStatus,
   // Issue #1647: a session that hit the 429 session limit and is waiting for the
   // quota window to reset.
-  rateLimited?: boolean
+  rateLimited?: boolean,
+  // Issue #7083: the session's working folder no longer exists.
+  workingFolderMissing?: boolean
 ): string {
   // Recovery status takes precedence
   if (recoveryStatus === "recovering") {
     return "bg-[var(--app-badge-warning-text)] animate-pulse";
+  }
+  // Issue #7083 (ruling D3): an ACTIVE session whose working folder is gone takes
+  // the recovery-failed error class, above rate-limited, thinking, review and
+  // staleness, because no prompt can run there. An inactive one keeps the grey
+  // inactive dot below and shows only the "folder gone" chip.
+  if (workingFolderMissing && active) {
+    return "bg-[var(--app-badge-error-text)]";
   }
   if (recoveryStatus === "failed") {
     return "bg-[var(--app-badge-error-text)]";

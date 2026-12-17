@@ -29,8 +29,9 @@
  * {@link reloginAlertsByUuid}, so the two cannot disagree.
  *
  * Issue #6162 PR 2 (R6, M-14): a copy past the refreshing grace period that
- * nothing holds is `stalled`, and it raises this alert as its own kind ("Not
- * refreshing on <node> since 04:40Z (18 h); sign in again if it stays"),
+ * nothing holds, or that a fault has held for an hour (#7206, the fault named
+ * after the action), is `stalled`, and it raises this alert as its own kind
+ * ("Not refreshing on <node> since 04:40Z (18 h); sign in again if it stays"),
  * amber, never announced as a re-login. The icon finds stalled copies among
  * the card's node items on its own minute clock, with the member rule
  * (`signInMemberState`), so the alert and the node row always agree. A held
@@ -47,6 +48,7 @@ import {
 } from "@hapi/protocol";
 import { HoverTooltipButton } from "@/components/ui/tooltip";
 import {
+  faultPhrase,
   formatExpiredClock,
   formatOverdueAge,
   signInMemberState,
@@ -73,11 +75,14 @@ export type AlertNodeEntry = {
   diedAt?: number;
   /**
    * Issue #6161: `ending` for a sign-in inside its warning window. Issue #6162
-   * PR 2: `stalled` for a copy past the grace period that nothing holds.
+   * PR 2: `stalled` for a copy past the grace period that nothing holds, or
+   * (#7206) that a fault has held for an hour.
    */
   kind?: "relogin" | "ending" | "stalled";
   /** Issue #6162 PR 2: when the stalled copy expired, and for how long. */
   overdue?: OverdueFacts;
+  /** Issue #7206 (R2): the fault that stalled the copy (`faultPhrase`). */
+  fault?: string;
   /** Issue #6161: whole days left (`kind: "ending"`). */
   daysLeft?: number;
   /** Issue #6161: the deadline has passed (`kind: "ending"`). */
@@ -112,11 +117,12 @@ function endingLine(entry: AlertNodeEntry): string {
 
 /** "Not refreshing on <node> since 04:40Z (18 h); sign in again if it stays". */
 function stalledLine(entry: AlertNodeEntry): string {
-  if (entry.overdue) return stalledSentence(entry.overdue, entry.nodeLabel);
+  if (entry.overdue)
+    return stalledSentence(entry.overdue, entry.nodeLabel, entry.fault);
   const where = entry.nodeLabel
     ? `Not refreshing on ${entry.nodeLabel}`
     : "Not refreshing";
-  return `${where}; sign in again if it stays`;
+  return `${where}; sign in again if it stays${entry.fault ? ` (${entry.fault})` : ""}`;
 }
 
 /**
@@ -212,7 +218,14 @@ export function stalledAlertEntries(
       now
     );
     if (s.state !== "stalled" || !s.overdue) continue;
-    out.push({ nodeLabel: c.nodeLabel, kind: "stalled", overdue: s.overdue });
+    // #7206 (R2): a stall a fault produced names the fault.
+    const fault = s.hold ? faultPhrase(s.hold.cause) : undefined;
+    out.push({
+      nodeLabel: c.nodeLabel,
+      kind: "stalled",
+      overdue: s.overdue,
+      ...(fault ? { fault } : {}),
+    });
   }
   return out;
 }

@@ -19,6 +19,12 @@ export const MAX_NOTES_LENGTH = MAX_NOTES_TEXT_LENGTH;
 /** Autosave debounce window (ms). */
 export const DEBOUNCE_MS = 500;
 
+/**
+ * #7310 (fix round 1): no envelope sent at a page hide since the last edit.
+ * Distinct from null, which is what empty notes serialize to.
+ */
+const NOTHING_SENT: unique symbol = Symbol("nothing-sent");
+
 export interface UseSessionNotesAutosave {
   /** Current notes text (the hook owns this state). */
   notes: string;
@@ -118,6 +124,14 @@ export function useSessionNotesAutosave(opts: {
   // without re-creating callbacks per keystroke.
   const getAttachmentsRef = useRef(getAttachments);
   getAttachmentsRef.current = getAttachments;
+  // #7310 (fix round 1): the session this hook is on now, read when a
+  // keepalive PUT answers, and the envelope last sent at a page hide
+  // (NOTHING_SENT after any edit and on a session change).
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+  const keepaliveSentRef = useRef<string | null | typeof NOTHING_SENT>(
+    NOTHING_SENT
+  );
 
   notesRef.current = notes;
 
@@ -188,6 +202,8 @@ export function useSessionNotesAutosave(opts: {
     attachments: getAttachments(),
   });
   useEffect(() => {
+    // #7310 (fix round 1): an edit makes the next page hide send again.
+    keepaliveSentRef.current = NOTHING_SENT;
     if (currentSerialized === lastSavedRef.current) return;
     pendingContentRef.current = {
       text: notesRef.current,
@@ -218,6 +234,7 @@ export function useSessionNotesAutosave(opts: {
   useEffect(() => {
     const sessionChanged = prevSessionIdRef.current !== sessionId;
     prevSessionIdRef.current = sessionId;
+    if (sessionChanged) keepaliveSentRef.current = NOTHING_SENT;
     if (!sessionChanged) {
       if (isEditingRef.current) return;
       const pendingUnsaved =
@@ -241,6 +258,48 @@ export function useSessionNotesAutosave(opts: {
     pendingContentRef.current = null;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialNotes, sessionId, persistedAttachKey]);
+
+  // #7310 Task 8 (R6, Q3, FX-15): a page reload never unmounts, so the flush
+  // below never runs for it. At `pagehide`, and when the page becomes hidden,
+  // an envelope that differs from the last saved one (a debounced save
+  // pending, or a save in flight that the reload would cancel) is sent with
+  // keepalive. The notes have no local copy. The pending marker is left as it
+  // is (FX-16), so a failed keepalive PUT is retried by the next save or the
+  // unmount flush; a PUT that answers moves `lastSavedRef`, so neither sends
+  // it twice. Fix round 1: a PUT that answers after a switch to another
+  // session leaves that session's `lastSavedRef` alone.
+  useEffect(() => {
+    if (!api || !sessionId) return;
+    const flushAtPageHide = () => {
+      const envelope: NotesContent = {
+        text: notesRef.current,
+        attachments: getAttachmentsRef.current(),
+      };
+      const serialized = serializeNotes(envelope);
+      if (serialized === lastSavedRef.current) return;
+      if (serialized === keepaliveSentRef.current) return;
+      keepaliveSentRef.current = serialized;
+      api
+        .updateSessionNotes(sessionId, envelope, { keepalive: true })
+        .then(() => {
+          if (sessionIdRef.current === sessionId) {
+            lastSavedRef.current = serialized;
+          }
+        })
+        .catch(() => {
+          keepaliveSentRef.current = NOTHING_SENT;
+        });
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") flushAtPageHide();
+    };
+    window.addEventListener("pagehide", flushAtPageHide);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("pagehide", flushAtPageHide);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [api, sessionId]);
 
   // Flush a pending debounced save on unmount / session change (#2766). An iOS
   // swipe-back / in-app navigation can unmount without firing blur, dropping a

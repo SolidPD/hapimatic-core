@@ -183,20 +183,25 @@ const LazyPinsPage = lazy(() => import("@/routes/sessions/pins"));
 // Priority matches getStatusDotClass() in RecoveryStatusBadge.tsx:
 // ⚠️  recovering - Session recovery in progress
 // 🔴 failed     - Session recovery failed
+// 🔴 folder gone - Active session whose working folder no longer exists (#7083)
 // ⚫ disconnected - Session not active
 // 🟠 waiting    - Claude blocked on user input (AskUserQuestion)
 // 🔵 thinking   - Claude is actively working
 // 🟠 needs review - Claude finished, user hasn't reviewed yet
 // 🟢 idle       - Session active, up to date
-function getStatusEmoji(
+export function getStatusEmoji(
   active: boolean,
   thinking: boolean,
   needsReview: boolean,
   recoveryStatus?: RecoveryStatus,
-  isWaitingForUserQuestion?: boolean
+  isWaitingForUserQuestion?: boolean,
+  // Issue #7083: the session's working folder no longer exists.
+  workingFolderMissing?: boolean
 ): string {
   if (recoveryStatus === "recovering") return "⚠️";
   if (recoveryStatus === "failed") return "🔴";
+  // Issue #7083 (ruling D3): only an active folder-gone session reads as an error.
+  if (workingFolderMissing && active) return "🔴";
   if (!active) return "⚫";
   if (isWaitingForUserQuestion) return "🟠";
   if (thinking) return "🔵";
@@ -1201,7 +1206,8 @@ function SessionPage() {
         effectiveThinking,
         needsReview,
         session.recoveryStatus as RecoveryStatus | undefined,
-        isWaitingForUserQuestion
+        isWaitingForUserQuestion,
+        !!session.workingFolderMissing
       )
     : null;
   const documentTitle = sessionTitle

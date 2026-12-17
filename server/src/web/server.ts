@@ -87,6 +87,9 @@ export async function startWebServer(options: {
   getNodeRegistry: () => NodeRegistry | null;
   /** Issue #4913: the notify() service behind /api/notifications. */
   getNotificationService?: () => NotificationService | null;
+  /** Issue #6978 (R12): the low-credit producer's kick, called by the
+   *  out-of-credit receiver after a stamp. */
+  onApiKeyStamped?: () => void;
   getHealthAggregator: () => HealthAggregator | null;
   getPeerAnnouncer: () => PeerAnnouncer | null;
   /** #1969 (R5): the federation claim-sync replica for the /file-claims union. */
@@ -155,6 +158,7 @@ export async function startWebServer(options: {
     getContextResetService: options.getContextResetService,
     getNodeRegistry: options.getNodeRegistry,
     getNotificationService: options.getNotificationService,
+    onApiKeyStamped: options.onApiKeyStamped,
     getHealthAggregator: options.getHealthAggregator,
     getPeerAnnouncer: options.getPeerAnnouncer,
     getFileClaimSync: options.getFileClaimSync,

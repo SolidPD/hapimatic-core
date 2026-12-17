@@ -63,8 +63,11 @@ import {
   retryPickOff,
   useFieldWords,
   usePickOffFailure,
+  type PickOffFailure,
   type PickOffWords,
 } from "@/lib/pins/wordsGuard";
+import { ApiError } from "@/api/client";
+import { useUnsentMarkLag } from "@/components/pins/usePinsWordsGuard";
 
 const ICON: CSSProperties = { width: "12px", height: "12px" };
 export const PIN_ACTION_CLASS =
@@ -721,6 +724,82 @@ export const PICK_OFF_LINES: Record<
 };
 
 /**
+ * #6994 PR-B (the Pins PM's Q2): a 429 means Hapimatic answered and refused
+ * the off for its rate, so the line no longer says the pin could not be
+ * reached. The running-pick line names no cause and stays as it is.
+ */
+const PICK_BUSY = "Hapimatic is busy and tries again shortly";
+export const PICK_MAY_BE_ADDED_BUSY_TEXT = `An automatic pick could still be added: ${PICK_BUSY}`;
+export const PICK_MAY_NOT_BE_OFF_BUSY_TEXT = `Automatic pick may not be off: ${PICK_BUSY}`;
+const PICK_OFF_BUSY_LINES: Partial<
+  Record<PickOffWords, { text: string; tooltip: string }>
+> = {
+  stopped: {
+    text: PICK_MAY_BE_ADDED_BUSY_TEXT,
+    tooltip: `${PICK_MAY_BE_ADDED_BUSY_TEXT}; open the pin to try again`,
+  },
+  unknown: {
+    text: PICK_MAY_NOT_BE_OFF_BUSY_TEXT,
+    tooltip: `${PICK_MAY_NOT_BE_OFF_BUSY_TEXT}; open the pin to try again`,
+  },
+};
+
+/** A failed off's line and row tooltip, in the 429 form when its error is one. */
+export function pickOffLine(failure: Pick<PickOffFailure, "pick" | "error">): {
+  text: string;
+  tooltip: string;
+} {
+  const busy =
+    failure.error instanceof ApiError && failure.error.status === 429;
+  return (
+    (busy ? PICK_OFF_BUSY_LINES[failure.pick] : undefined) ??
+    PICK_OFF_LINES[failure.pick]
+  );
+}
+
+/**
+ * #6994 PR-C round 14 (the Lead PM's notice): the line on an open pin while its
+ * unsent-words mark has not reached the node for the bound, and the longer text
+ * behind it (its title and accessible name, and the collapsed row's dot).
+ */
+export const UNSENT_MARK_LINE = "Other devices cannot see these words yet";
+export const UNSENT_MARK_TEXT =
+  "Your other devices and tabs cannot see yet that words are typed here, so an answer sent from one of them may go without these words. Hapimatic keeps trying.";
+
+/**
+ * Round 14: the collapsed row's one dot says what holds: the failed pick-off's
+ * text, the unsent-words text, or both, each as its own sentence.
+ */
+export function pinRowMarkerLabel(
+  pickFailure: Pick<PickOffFailure, "pick" | "error"> | null | undefined,
+  markLag: boolean
+): string | null {
+  const pick = pickFailure ? pickOffLine(pickFailure).tooltip : null;
+  if (pick && markLag) return `${pick}. ${UNSENT_MARK_TEXT}`;
+  return pick ?? (markLag ? UNSENT_MARK_TEXT : null);
+}
+
+/**
+ * Round 14: the line itself, drawn as the "Question not added" hint is, on one
+ * line; nothing while the predicate does not hold, so the row keeps its height.
+ */
+function UnsentMarkLine(props: { sessionId: string; pinKey: string }) {
+  const lagging = useUnsentMarkLag(props.sessionId, props.pinKey);
+  if (!lagging) return null;
+  return (
+    <span
+      role="note"
+      data-unsent-mark-line=""
+      title={UNSENT_MARK_TEXT}
+      aria-label={UNSENT_MARK_TEXT}
+      className="mt-1.5 block whitespace-nowrap text-[length:var(--text-caption)] text-[var(--app-hint)]"
+    >
+      {UNSENT_MARK_LINE}
+    </span>
+  );
+}
+
+/**
  * #6994 (R14, RM1): on the pin, while the words guard's call to turn its
  * automatic pick off has failed: the line for what the node last told the
  * guard about the pick (round 5, sfh-F3), the error, and Retry.
@@ -738,7 +817,7 @@ function PickStillOnLine(props: { sessionId: string; pin: Pin }) {
     >
       <span className="min-w-0 flex-1">
         <span className="block text-[length:var(--text-body-dense)] text-[var(--status-warn)]">
-          {PICK_OFF_LINES[failure.pick].text}
+          {pickOffLine(failure).text}
         </span>
         <span className="block text-[length:var(--text-caption)] text-[var(--app-hint)]">
           {failure.error instanceof NetworkError
@@ -778,6 +857,7 @@ export function PinAnswerFields(props: {
   return (
     <>
       <PickStillOnLine sessionId={sessionId} pin={pin} />
+      <UnsentMarkLine sessionId={sessionId} pinKey={pin.key} />
       {panels.noting ? (
         <NoteField
           sessionId={sessionId}

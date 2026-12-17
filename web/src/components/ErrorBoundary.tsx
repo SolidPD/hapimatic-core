@@ -6,6 +6,8 @@ import { Button } from "@/components/ui/button";
 
 type Props = {
   children: ReactNode;
+  /** #7310 (F1): the content's path; see componentDidUpdate. */
+  resetKey?: string;
 };
 
 type State = {
@@ -35,6 +37,22 @@ export class ErrorBoundary extends Component<Props, State> {
         componentStack: errorInfo.componentStack ?? "Component tree crashed",
       }),
     });
+  }
+
+  /**
+   * #7310 (F1): leaving the path that failed brings the content back. It resets
+   * only when the error was already shown before the key changed, so entering a
+   * failing page shows its error once, and nothing healthy is ever remounted:
+   * while the error shows, the children are already unmounted.
+   */
+  componentDidUpdate(prevProps: Props, prevState: State): void {
+    if (
+      prevState.hasError &&
+      this.state.hasError &&
+      prevProps.resetKey !== this.props.resetKey
+    ) {
+      this.setState({ hasError: false, error: null });
+    }
   }
 
   private handleReload = (): void => {

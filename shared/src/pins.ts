@@ -267,6 +267,38 @@ export const PIN_DEADLINE_LATE_GRACE_MS = 3_600_000;
 /** ... to this far ahead, so the operator sees it before it fires. */
 export const PIN_DEADLINE_LATE_NOTICE_MS = 900_000;
 
+/**
+ * #6994 (PR-C, R16, ER4): an unsent-words mark lives this long after its last
+ * renewal. A tab renews it at least once per 30 s bound while its words stay on
+ * an open pin and its page is visible (round 15, `UNSENT_MARK_BOUND_MS` in the
+ * web's words guard); the second constant, once that renewal's period, caps a
+ * node's retry hint on the tab's marks.
+ */
+export const PIN_UNSENT_MARK_TTL_MS = 15 * 60_000;
+export const PIN_UNSENT_MARK_RENEW_MS = 5 * 60_000;
+/** The id rule of a Submit's `pinsClient` (#6994 R13), for both mark ids. */
+export const PinsIdSchema = z
+  .string()
+  .regex(
+    /^[A-Za-z0-9_-]{8,80}$/,
+    "must be 8 to 80 letters, digits, '-' or '_'"
+  );
+/**
+ * #6994 (PR-C, R16, SR11, N1): a tab's count-only mark that it holds words on an
+ * open pin, never the words: `pinsClient` is the device or address (one per
+ * origin store), `pinsTab` the tab (one per tab), and `unstaged` says the count
+ * includes words this address's storage does not hold yet (round 23, B: field
+ * text not yet staged, or staged words not yet written). `chars: 0` clears
+ * this tab's mark.
+ */
+export const PinUnsentWordsRequestSchema = z.strictObject({
+  pinsClient: PinsIdSchema,
+  pinsTab: PinsIdSchema,
+  chars: z.number().int().nonnegative().max(1_000_000),
+  unstaged: z.boolean(),
+});
+export type PinUnsentWordsRequest = z.infer<typeof PinUnsentWordsRequestSchema>;
+
 export const PinIfUnansweredSchema = z.strictObject({
   option: z.string().min(1).max(64),
   // A duration, not an instant: an agent computing `now + 4h` on each loop tick
@@ -676,6 +708,22 @@ export const PinAnswerSchema = z
      */
     bySession: z.string().max(200).optional(),
     byName: z.string().max(200).optional(),
+    /**
+     * #6994 (R5, D4, PR-B): the operator typed words on this pin that its
+     * answer did not carry; counted, never the words. Read loosely, so an older
+     * node ignores it.
+     */
+    wordsNotSent: z
+      .object({ chars: z.number(), from: z.array(z.string()) })
+      .loose()
+      .optional(),
+    /**
+     * #6994 (round 12, ER3): on the one note a Submit records after the
+     * automatic pick settled the pin, the pin's status then (`auto-answered`),
+     * so a replay knows the record whatever the history holds later. Read
+     * loosely, so an older node ignores it.
+     */
+    afterClose: z.string().max(40).optional(),
   })
   .loose();
 export type PinAnswer = z.infer<typeof PinAnswerSchema>;

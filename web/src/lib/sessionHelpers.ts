@@ -596,6 +596,8 @@ export function getSessionStatusCategory(
       resetAt: number | null;
       since: number;
     } | null;
+    // Issue #7083: the session's working folder no longer exists.
+    workingFolderMissing?: { path: string } | null;
   },
   needsReview: boolean
 ): StatusCategory {
@@ -605,6 +607,10 @@ export function getSessionStatusCategory(
   )
     return "orange";
   if (!session.active) return "gray";
+  // Issue #7083 (ruling D3): an active folder-gone session is in the error
+  // bucket with failed recovery (getStatusDotClass gives both the error class);
+  // an inactive one stays gray above.
+  if (session.workingFolderMissing) return "orange";
   // Issue #1647: rate-limited ranks above thinking (matches getStatusDotClass).
   // Bucketed as "orange" (attention) for toolbar aggregation; the per-session
   // dot renders a distinct violet via getStatusDotClass.

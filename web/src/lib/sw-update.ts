@@ -2,6 +2,15 @@
 import { reloadWhenVisible } from "./safe-reload";
 import { errorReporter } from "./error-reporter";
 import { versionPairKey } from "./app-version";
+import { queryClient } from "./query-client";
+import { pendingChatSends, waitForChatSendsToSettle } from "./chatSendInFlight";
+import { saveUnsentBubbles } from "./unsentBubbles";
+import {
+  flushStaging,
+  stagingOnlyInMemory,
+  subscribeAllStaging,
+  subscribeStagingSaved,
+} from "./pins/staging";
 
 /**
  * Service-worker registration + update coordination (issue #1793).
@@ -24,6 +33,18 @@ import { versionPairKey } from "./app-version";
  *
  * Deliberately a standalone module — NOT main.tsx — so the banner can import
  * it without re-executing main.tsx's top-level `main()` bootstrap.
+ *
+ * #7310: a new worker may take over by itself (web/src/lib/swTakeover.ts).
+ * The page side: every reload after a worker swap goes through
+ * `reloadAfterSwap`, which waits for a chat send in flight (up to 30 s) and
+ * saves unsent message bubbles first; a takeover that happened before this
+ * page's `controllerchange` listener existed still reloads once; and every
+ * event-stream reconnect asks for a fresh worker, at most once per 30 s.
+ *
+ * #7310 (F1): while staged Pins answers the store refused exist only in this
+ * page's memory, every reload after a swap, the tap's stall fallback, and the
+ * chunk-load recovery wait, with no time cap, until they are submitted,
+ * cleared, saved, or removed, and then until no Pins Submit dialog is open.
  */
 
 const SW_UPDATE_EVENT = "hapi:swUpdateAvailable";
@@ -52,6 +73,50 @@ let hadController = false;
 let controllerReloadFired = false;
 let registrationCleanup: (() => void) | null = null;
 
+// #7310 (4a): the worker that controlled this page when this module evaluated
+// (a static import of main.tsx, so before any await of the boot). A browser
+// checks for a new worker on every navigation, so an at-once worker can take
+// the page over during the boot's awaits, before the controllerchange listener
+// exists; the listener then never fires. ServiceWorker objects are identical
+// per worker within one page, so `!==` tells the takeover apart. Read through
+// a variable that resetSwUpdateForTests() can set.
+let bootController: ServiceWorker | null =
+  typeof navigator !== "undefined" && "serviceWorker" in navigator
+    ? navigator.serviceWorker.controller
+    : null;
+
+/**
+ * #7310 (FX-9): when this tab last reloaded for a missed takeover. The module
+ * state dies with each reload, so this sessionStorage stamp is what stops a
+ * loop if controller identity ever fails in some web view.
+ */
+export const MISSED_TAKEOVER_KEY = `hapi:sw-missed-takeover::${
+  typeof window !== "undefined" ? window.location.origin : ""
+}`;
+const MISSED_TAKEOVER_WINDOW_MS = 60_000;
+
+/** #7310 (4b, Q2): at most one worker check per this long on reconnects. */
+const RECONNECT_CHECK_INTERVAL_MS = 30_000;
+
+// #7310 (Task 12): the one-shot pagehide listener that saves unsent bubbles
+// again while a swap reload is armed on a hidden page.
+let pagehideBubbleSaver: (() => void) | null = null;
+
+/**
+ * #7310 (F1): the one hold of a reload for Pins answers that exist only in
+ * memory. A later request while it is on only records its reason; the release
+ * reloads once, through reloadAfterSwap when any swap reload asked for it.
+ */
+type PinsHold = {
+  swapReason: string | null;
+  plainReason: string | null;
+  recheck: () => void;
+  off: () => void;
+};
+let pinsHold: PinsHold | null = null;
+let openPinsSubmitDialogs = 0;
+const pinsHoldListeners = new Set<() => void>();
+
 // #3491: client/server version pairs this page already reported, so a pair
 // yields one telemetry row however often the engine re-renders.
 const reportedVersionMismatches = new Set<string>();
@@ -66,6 +131,172 @@ const reportedVersionMismatches = new Set<string>();
 const MISMATCH_AUTO_KEY = `hapi:mismatch-auto-attempted::${
   typeof window !== "undefined" ? window.location.origin : ""
 }`;
+
+function missedTakeoverReloadedRecently(now: number): boolean {
+  try {
+    const stamp = Number(sessionStorage.getItem(MISSED_TAKEOVER_KEY));
+    return (
+      Number.isFinite(stamp) &&
+      stamp > 0 &&
+      now - stamp < MISSED_TAKEOVER_WINDOW_MS
+    );
+  } catch {
+    return false;
+  }
+}
+
+function stampMissedTakeover(now: number): void {
+  try {
+    sessionStorage.setItem(MISSED_TAKEOVER_KEY, String(now));
+  } catch {
+    // no store: the controllerReloadFired latch still holds for this page
+  }
+}
+
+function reloadNow(reason: string): void {
+  saveUnsentBubbles(queryClient);
+  reloadWhenVisible(reason);
+  if (
+    typeof document !== "undefined" &&
+    document.visibilityState !== "visible" &&
+    pagehideBubbleSaver === null
+  ) {
+    // The reload waits for the page to be shown; a send that fails meanwhile
+    // is saved again when the page goes away.
+    pagehideBubbleSaver = () => {
+      pagehideBubbleSaver = null;
+      saveUnsentBubbles(queryClient);
+    };
+    window.addEventListener("pagehide", pagehideBubbleSaver, { once: true });
+  }
+}
+
+function notifyPinsHold(): void {
+  for (const listener of [...pinsHoldListeners]) listener();
+}
+
+/**
+ * #7310 (F1): whether a reload now would drop staged Pins answers. It first
+ * runs staging's own flush, the write the reload's pagehide would make a moment
+ * later, so a working store saves a pending answer and nothing is held.
+ */
+function pinsAnswersAtRisk(): boolean {
+  flushStaging();
+  return stagingOnlyInMemory();
+}
+
+function releasePinsHold(hold: PinsHold): void {
+  hold.off();
+  pinsHold = null;
+  notifyPinsHold();
+  if (hold.swapReason !== null) reloadAfterSwap(hold.swapReason);
+  else if (hold.plainReason !== null) reloadWhenVisible(hold.plainReason);
+}
+
+/**
+ * #7310 (F1): hold a reload until no staged Pins answers exist only in memory
+ * and no Pins Submit dialog is open. Staging's save and change events re-read
+ * after the current task (a flush notifies from inside its loop, before a
+ * refused session is marked unsaved again), so a read never lands mid-flush.
+ */
+function holdForPins(kind: "swap" | "plain", reason: string): void {
+  if (pinsHold !== null) {
+    if (kind === "swap") pinsHold.swapReason ??= reason;
+    else pinsHold.plainReason ??= reason;
+    return;
+  }
+  let queued = false;
+  const hold: PinsHold = {
+    swapReason: kind === "swap" ? reason : null,
+    plainReason: kind === "plain" ? reason : null,
+    recheck: () => {
+      if (queued || pinsHold !== hold) return;
+      queued = true;
+      queueMicrotask(() => {
+        queued = false;
+        if (pinsHold !== hold) return;
+        if (stagingOnlyInMemory() || openPinsSubmitDialogs > 0) return;
+        releasePinsHold(hold);
+      });
+    },
+    off: () => {},
+  };
+  const offSaved = subscribeStagingSaved(() => hold.recheck());
+  const offChanged = subscribeAllStaging(() => hold.recheck());
+  hold.off = () => {
+    offSaved();
+    offChanged();
+  };
+  pinsHold = hold;
+  notifyPinsHold();
+}
+
+function reloadUnlessPinsAtRisk(reason: string): void {
+  if (pinsHold !== null || pinsAnswersAtRisk()) {
+    holdForPins("swap", reason);
+    return;
+  }
+  reloadNow(reason);
+}
+
+/**
+ * #7310 (Task 11, Q6-1): THE reload after a worker swap (the controllerchange
+ * reload, the missed-takeover reload, and activateSwUpdate's no-waiting
+ * reload). With no chat send pending it saves the unsent bubbles and reloads
+ * in the same turn, as before; otherwise it waits for every keyed send to
+ * settle (at most 30 s), then does the same. F1: either way it then waits for
+ * staged Pins answers that exist only in memory.
+ */
+function reloadAfterSwap(reason: string): void {
+  if (pendingChatSends(queryClient) === 0) {
+    reloadUnlessPinsAtRisk(reason);
+    return;
+  }
+  void waitForChatSendsToSettle(queryClient).then(() =>
+    reloadUnlessPinsAtRisk(reason)
+  );
+}
+
+/**
+ * #7310 (F1): a guarded reload that waits while staged Pins answers exist only
+ * in memory (the tap's stall fallback and main.tsx's chunk-load recovery). Not
+ * held for a chat send (R9).
+ */
+export function reloadWhenPinsSaved(reason: string): void {
+  if (pinsHold !== null || pinsAnswersAtRisk()) {
+    holdForPins("plain", reason);
+    return;
+  }
+  reloadWhenVisible(reason);
+}
+
+/** #7310 (F1): true while a reload waits for unsaved Pins answers. */
+export function isReloadHeldForPins(): boolean {
+  return pinsHold !== null;
+}
+
+/** #7310 (F1): told when that hold begins or ends. */
+export function subscribeReloadHeldForPins(listener: () => void): () => void {
+  pinsHoldListeners.add(listener);
+  return () => {
+    pinsHoldListeners.delete(listener);
+  };
+}
+
+/**
+ * #7310 (F1): a Pins Submit dialog is open; the hold is not released until it
+ * closes, so its result or Resume view is not reloaded away. Returns the close.
+ */
+export function markPinsSubmitDialogOpen(): () => void {
+  openPinsSubmitDialogs += 1;
+  let closed = false;
+  return () => {
+    if (closed) return;
+    closed = true;
+    openPinsSubmitDialogs = Math.max(0, openPinsSubmitDialogs - 1);
+    pinsHold?.recheck();
+  };
+}
 
 /** True once a waiting SW has been detected (read by the update surfaces on mount). */
 export function isSwUpdatePending(): boolean {
@@ -160,9 +391,26 @@ export function registerServiceWorker(): void {
     }
     if (controllerReloadFired) return;
     controllerReloadFired = true;
-    reloadWhenVisible("sw-update");
+    reloadAfterSwap("sw-update");
   };
   swContainer.addEventListener("controllerchange", onControllerChange);
+
+  // #7310 (4a, R4): a takeover that happened before the listener above existed
+  // (during the boot's awaits) fires no controllerchange here. A takeover
+  // before this module evaluated leaves bootController reading the new worker;
+  // the page's chunk-load recovery covers that stretch (main.tsx).
+  const current = swContainer.controller;
+  if (
+    bootController !== null &&
+    current !== null &&
+    current !== bootController &&
+    !controllerReloadFired &&
+    !missedTakeoverReloadedRecently(Date.now())
+  ) {
+    controllerReloadFired = true;
+    stampMissedTakeover(Date.now());
+    reloadAfterSwap("sw-update-missed");
+  }
 
   // vite-plugin-pwa serves the dev-mode SW at a fixed virtual path under
   // `bun run dev`; the built worker is always /sw.js (injectManifest,
@@ -180,6 +428,43 @@ export function registerServiceWorker(): void {
       void activeReg.update().catch(() => {});
     }
   };
+
+  // #7310 (4b, R5, Q2): a deploy restarts the server and the event stream
+  // reconnects, so check for a fresh worker on every stream connect after the
+  // first, at most once per 30 s, with one trailing check at the end of the
+  // 30 s so a reconnect inside it is not dropped (FX-12). It fires on every
+  // reconnect after an error or a stream end, the browser's online event while
+  // the stream is down, and every auth token change (about every 14 minutes);
+  // the App dispatches it (App.tsx handleSseConnect).
+  let sseConnectSeen = false;
+  let lastReconnectCheckAt = Number.NEGATIVE_INFINITY;
+  let trailingCheckTimer: ReturnType<typeof setTimeout> | null = null;
+  const runReconnectCheck = () => {
+    lastReconnectCheckAt = Date.now();
+    if (activeReg) void activeReg.update().catch(() => {});
+  };
+  const onSseConnected = () => {
+    if (!sseConnectSeen) {
+      sseConnectSeen = true;
+      return;
+    }
+    const since = Date.now() - lastReconnectCheckAt;
+    if (since >= RECONNECT_CHECK_INTERVAL_MS) {
+      if (trailingCheckTimer !== null) {
+        clearTimeout(trailingCheckTimer);
+        trailingCheckTimer = null;
+      }
+      runReconnectCheck();
+      return;
+    }
+    if (trailingCheckTimer === null) {
+      trailingCheckTimer = setTimeout(() => {
+        trailingCheckTimer = null;
+        runReconnectCheck();
+      }, RECONNECT_CHECK_INTERVAL_MS - since);
+    }
+  };
+  window.addEventListener("hapi:sseConnected", onSseConnected);
 
   const doRegister = () => {
     swContainer
@@ -243,6 +528,8 @@ export function registerServiceWorker(): void {
     swContainer.removeEventListener("controllerchange", onControllerChange);
     window.removeEventListener("load", doRegister);
     document.removeEventListener("visibilitychange", onVisibleUpdateCheck);
+    window.removeEventListener("hapi:sseConnected", onSseConnected);
+    if (trailingCheckTimer !== null) clearTimeout(trailingCheckTimer);
     if (updateTimer !== null) clearInterval(updateTimer);
   };
 }
@@ -252,8 +539,9 @@ export function registerServiceWorker(): void {
  * SW (sw.ts activates it); the resulting `controllerchange` is handled by
  * registerServiceWorker()'s single guarded listener → reloadWhenVisible. Edge
  * case: the waiting SW is already gone (e.g. another tab activated it while
- * this tab's guarded reload is still deferred) → reload directly through the
- * same guarded path.
+ * this tab's guarded reload is still deferred, or a worker took over by itself,
+ * #7310) → reload directly through the same guarded path, held for a chat send
+ * in flight like every reload after a swap (#7310 4c, FX-7).
  *
  * Stall fallback: if controllerchange has not arrived within
  * ACTIVATION_STALL_TIMEOUT_MS (iOS can silently drop the message to a
@@ -268,7 +556,7 @@ export function activateSwUpdate(): void {
 
   const waiting = waitingRegistration?.waiting ?? null;
   if (!waiting) {
-    reloadWhenVisible("sw-update");
+    reloadAfterSwap("sw-update");
     return;
   }
   waiting.postMessage({ type: "SKIP_WAITING" });
@@ -276,7 +564,7 @@ export function activateSwUpdate(): void {
   activationTimer = setTimeout(() => {
     activationTimer = null;
     activating = false;
-    reloadWhenVisible("sw-update-stalled");
+    reloadWhenPinsSaved("sw-update-stalled");
   }, ACTIVATION_STALL_TIMEOUT_MS);
 }
 
@@ -349,15 +637,30 @@ export function autoActivateSwUpdateForMismatch(pair: string): boolean {
 /**
  * Test-only reset of module state (mirrors ErrorReporter.dispose()'s test
  * intent). Removes the listeners/timer registerServiceWorker() installed so
- * they cannot accumulate across tests under isolate:false. Production never
- * calls this.
+ * they cannot accumulate across tests under isolate:false, and sets the
+ * captured boot controller (default null; #7310 4a). It drops the F1 hold,
+ * its recorded reasons, and the dialog-mark count. Production never calls
+ * this.
  */
-export function resetSwUpdateForTests(): void {
+export function resetSwUpdateForTests(
+  opts: { bootController?: ServiceWorker | null } = {}
+): void {
   reportedVersionMismatches.clear();
   try {
     sessionStorage.removeItem(MISMATCH_AUTO_KEY);
+    sessionStorage.removeItem(MISSED_TAKEOVER_KEY);
   } catch {
     // no store, nothing to clear
+  }
+  bootController = opts.bootController ?? null;
+  if (pinsHold !== null) {
+    pinsHold.off();
+    pinsHold = null;
+  }
+  openPinsSubmitDialogs = 0;
+  if (pagehideBubbleSaver !== null) {
+    window.removeEventListener("pagehide", pagehideBubbleSaver);
+    pagehideBubbleSaver = null;
   }
   swUpdatePending = false;
   waitingRegistration = null;

@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import { StatusDot, type StatusDotVariant } from "@/components/ui/StatusDot";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { formatFireRelative, formatFireTime } from "@/lib/loopCronTime";
+import { formatLoopStopReason } from "@/components/session/badgeFormat";
 
 /** loop-cron state → StatusDot variant (mint/amber/red). */
 function dotFor(state: LoopCronState): StatusDotVariant {
@@ -191,6 +192,8 @@ export function LoopCronModal({
                 {loops.map(loop => {
                   const enabled = loop.state !== "paused";
                   const fb = feedback[loop.id];
+                  // #6550 (R11): why loop-cron stopped it, on this row.
+                  const stopReason = formatLoopStopReason(loop);
                   return (
                     <div
                       key={loop.id}
@@ -218,7 +221,8 @@ export function LoopCronModal({
                           loop has no next fire → "—". */}
                       <p
                         data-testid={`loop-cron-modal-next-${loop.id}`}
-                        className="mt-1 pl-4 text-[length:var(--text-caption)] text-[var(--app-hint)]"
+                        className="mt-1 truncate pl-4 text-[length:var(--text-caption)] text-[var(--app-hint)]"
+                        title={stopReason ?? undefined}
                       >
                         Next fire{" "}
                         <span className="font-medium text-[var(--app-fg)]">
@@ -226,6 +230,17 @@ export function LoopCronModal({
                         </span>
                         {loop.nextFireAtMs != null && (
                           <> · {formatFireRelative(loop.nextFireAtMs, now)}</>
+                        )}
+                        {stopReason && (
+                          <>
+                            {" · "}
+                            <span
+                              data-testid={`loop-cron-modal-stop-${loop.id}`}
+                              className="text-[var(--app-badge-warning-text)]"
+                            >
+                              {stopReason}
+                            </span>
+                          </>
                         )}
                       </p>
 

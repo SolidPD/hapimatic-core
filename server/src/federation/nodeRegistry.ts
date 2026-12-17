@@ -1743,10 +1743,15 @@ export class NodeRegistry {
    * `metadata: null`. It does not write `effort` (a summary field since #6166): the
    * cached summary's effort refreshes at the next poll. `rawModel` is not a summary
    * field. In place, never evict (ruling A-D4; docs/internal/architecture/federation.md).
+   * It writes no Codex native field (#3962 L6): a summary never carries them
+   * (`toSessionSummary`), and the modal and chip read the owner's session detail.
    */
   updateCachedSessionConfig(
     sessionId: string,
-    config: { permissionMode?: PermissionMode; modelMode?: ModelMode }
+    config: {
+      permissionMode?: PermissionMode;
+      modelMode?: ModelMode;
+    }
   ): void {
     for (const cached of this.sessionCache.values()) {
       const session = cached.sessions.find(s => s.id === sessionId);
@@ -1893,6 +1898,18 @@ export class NodeRegistry {
       session.blockedOnTuiPrompt =
         (data.blockedOnTuiPrompt as {
           message: string;
+          since: number;
+        } | null) ?? null;
+    }
+    // Issue #7083 (mirrors #1647 rateLimited): carry the folder-gone delta from
+    // the owning node through the real-time bridge so a federated session's
+    // "folder gone" chip updates within an SSE cycle. The `in` guard tells
+    // "absent" (an older peer, or an emit that does not touch it: leave as-is)
+    // from a genuine null clear.
+    if ("workingFolderMissing" in data) {
+      session.workingFolderMissing =
+        (data.workingFolderMissing as {
+          path: string;
           since: number;
         } | null) ?? null;
     }

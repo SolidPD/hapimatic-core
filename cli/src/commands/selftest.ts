@@ -17,6 +17,10 @@ import type { CommandDefinition } from "./types";
  * `hapi selftest argv` (issue #5348): see `selftestArgv.ts`. The build and CI run it
  * on the binary they built, so the shipped binary's dispatch decisions are checked.
  *
+ * `hapi selftest tool-extraction` (issue #7324): see `selftestToolExtraction.ts`. The
+ * build runs it on every binary it can execute, so a binary that cannot unpack and
+ * run its bundled tools never ships.
+ *
  * The scratch database is a zero-byte file (SQLite reads it as an empty
  * database), so this command needs no SQLite module of its own.
  */
@@ -97,7 +101,22 @@ export const selftestCommand: CommandDefinition = {
       const { runArgvSelftest } = await import("./selftestArgv");
       process.exit(await runArgvSelftest());
     }
-    console.error("Usage: hapi selftest telemetry-worker|argv");
+    if (target === "tool-extraction") {
+      // Issue #7324 (R5): the binary's own tool archives, unpacked and run. Loaded
+      // on demand, as argv is.
+      const { runToolExtractionSelftest } =
+        await import("./selftestToolExtraction");
+      process.exit(await runToolExtractionSelftest());
+    }
+    if (target === "tool-server") {
+      // Issue #7319 (R12): the per-request tool server and the stdio bridge
+      // inside this runtime. Loaded on demand, like the argv target.
+      const { runToolServerSelftest } = await import("./selftestToolServer");
+      process.exit(await runToolServerSelftest());
+    }
+    console.error(
+      "Usage: hapi selftest telemetry-worker|argv|tool-extraction|tool-server"
+    );
     process.exit(2);
   },
 };

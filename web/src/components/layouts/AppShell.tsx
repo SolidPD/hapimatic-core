@@ -148,9 +148,14 @@ export function AppShell({
           : undefined
       }
     >
+      {/* The box iOS 26+ takes the status bar's colour from; while it is there
+          the system draws no blur over the top of the screen (index.css,
+          "iOS 26+ top-edge blur"). It paints nothing and takes no taps. */}
+      <div aria-hidden="true" className="ios-status-edge" />
+
       {/* Header region - handles safe area for iOS status bar */}
       {header != null && (
-        <div className="pt-[env(safe-area-inset-top)] flex-shrink-0 bg-[var(--brand-primary)]">
+        <div className="pt-[var(--safe-top,env(safe-area-inset-top,0px))] flex-shrink-0 bg-[var(--brand-primary)]">
           {header}
         </div>
       )}

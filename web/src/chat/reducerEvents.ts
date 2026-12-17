@@ -93,7 +93,12 @@ export function dedupeAgentEvents(blocks: ChatBlock[]): ChatBlock[] {
     // that already makes each record byte-distinct.
     // #4936: the same never-fold rule for spend-limit stop notices — each one is
     // a distinct failed turn, not a redundant repaint.
-    if (event.type === "gate-denied" || event.type === "spend-limit-reached") {
+    // #6550: and for harness notices: each is its own condition or episode.
+    if (
+      event.type === "gate-denied" ||
+      event.type === "spend-limit-reached" ||
+      event.type === "harness-notice"
+    ) {
       result.push(block);
       prevEventKey = null;
       prevTitleChangedTo = null;
