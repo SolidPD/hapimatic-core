@@ -220,7 +220,13 @@ function SessionsPage() {
     error,
     refetch,
   } = useSessions(api);
-  const { remoteSessions, localNode } = useFederatedSessions(api);
+  // #6253: per-session local state is pruned only against a list that holds
+  // every node's sessions, i.e. once the federated read has answered.
+  const {
+    remoteSessions,
+    localNode,
+    isSuccess: federatedReadOk,
+  } = useFederatedSessions(api);
 
   // Schedule data for unified list
   const { schedules } = useSchedules(api);
@@ -900,6 +906,7 @@ function SessionsPage() {
                 ) : null}
                 <SessionList
                   sessions={sessions}
+                  pruneReady={federatedReadOk}
                   localNodeId={localNode?.nodeId ?? LOCAL_NODE_ID}
                   onSelect={openFromPaneA}
                   onNewSession={() =>
@@ -986,6 +993,7 @@ function SessionsPage() {
                     ) : null}
                     <SessionList
                       sessions={sessions}
+                      pruneReady={federatedReadOk}
                       localNodeId={localNode?.nodeId ?? LOCAL_NODE_ID}
                       onSelect={sessionId =>
                         setPaneView("B", { type: "session", sessionId })

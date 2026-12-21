@@ -50,10 +50,54 @@ export function applyNotificationToCache(
     const rest = data.notifications.filter(n => n.id !== row.id);
     const next = drop ? rest : [merged, ...rest];
     next.sort((a, b) => b.lastAt - a.lastAt);
-    queryClient.setQueryData<NotificationListResponse>(queryKey, {
+    writeNotificationList(queryClient, queryKey, {
       ...data,
       notifications: next,
     });
+  }
+}
+
+/**
+ * Write one cached inbox list without hiding a failed refetch (#5796).
+ * setQueryData records a manual fetch success, which clears the error and so
+ * hides the inbox's "Couldn't refresh" note while the list GET still fails.
+ * It is kept anyway, not swapped for Query.setState: only a manual success
+ * moves the point an in-flight fetch goes back to when it is cancelled, so a
+ * row written during that fetch survives the cancel the inbox actions make
+ * first. A list whose last fetch failed is put back to its error right after.
+ */
+export function writeNotificationList(
+  queryClient: QueryClient,
+  queryKey: readonly unknown[],
+  data: NotificationListResponse
+): void {
+  const query = queryClient.getQueryCache().find({ queryKey, exact: true });
+  const before = query?.state;
+  queryClient.setQueryData<NotificationListResponse>(queryKey, data);
+  if (query && before?.status === "error") {
+    query.setState({ status: "error", error: before.error });
+  }
+}
+
+/**
+ * Cancel in-flight inbox list fetches before an optimistic write, without
+ * hiding a failed refetch (#5796). A cancel puts a list back to where its fetch
+ * started, or to the last write made during the fetch, and that write recorded
+ * a success; a list whose last fetch failed stays failed.
+ */
+export async function cancelNotificationLists(
+  queryClient: QueryClient
+): Promise<void> {
+  const failed = queryClient
+    .getQueryCache()
+    .findAll({ queryKey: queryKeys.notificationLists })
+    .filter(query => query.state.status === "error")
+    .map(query => ({ query, error: query.state.error }));
+  await queryClient.cancelQueries({ queryKey: queryKeys.notificationLists });
+  for (const { query, error } of failed) {
+    if (query.state.status !== "error") {
+      query.setState({ status: "error", error });
+    }
   }
 }
 

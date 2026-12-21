@@ -46,6 +46,26 @@ export function loadFederationConfig(
     );
   }
 
+  // Issue #6514 S3: the schema parse below strips keys it does not know, so a
+  // misspelled federation key, or the top-level turnMirrorDisabled an older doc
+  // named, would vanish without a word. Name each one in a warning.
+  const knownKeys = new Set([
+    ...Object.keys(FederationConfigSchema.shape),
+    "apiToken",
+  ]);
+  for (const key of Object.keys(raw)) {
+    if (!knownKeys.has(key)) {
+      console.warn(
+        `[federation] ignoring unknown key federation.${JSON.stringify(key)}: it is not a federation setting`
+      );
+    }
+  }
+  if ("turnMirrorDisabled" in settings) {
+    console.warn(
+      "[federation] ignoring settings.turnMirrorDisabled: the turn-mirror opt-out is read only as federation.turnMirrorDisabled"
+    );
+  }
+
   const merged = {
     enabled: true,
     role: (process.env.FEDERATION_ROLE ?? raw.role ?? "node") as

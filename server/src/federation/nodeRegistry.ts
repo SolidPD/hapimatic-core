@@ -1569,6 +1569,20 @@ export class NodeRegistry {
     }
   }
 
+  /** Issue #7405: the protected-seat flag after a proxied set or clear. */
+  updateCachedSessionProtectedSeat(
+    sessionId: string,
+    value: boolean | null
+  ): void {
+    for (const cached of this.sessionCache.values()) {
+      const session = cached.sessions.find(s => s.id === sessionId);
+      if (session) {
+        session.protectedSeat = value;
+        return;
+      }
+    }
+  }
+
   /**
    * Issue #6646: update a cached session's switch after a successful proxied
    * write, and stamp it so a poll that started earlier keeps this value.
@@ -1945,6 +1959,11 @@ export class NodeRegistry {
     if ("operatorFacing" in data) {
       session.operatorFacing =
         typeof data.operatorFacing === "boolean" ? data.operatorFacing : null;
+    }
+    // Issue #7405: the protected-seat flag, by the same guard.
+    if ("protectedSeat" in data) {
+      session.protectedSeat =
+        typeof data.protectedSeat === "boolean" ? data.protectedSeat : null;
     }
     // Issue #6646: the billable switch, by the same `in` guard. A malformed value
     // drops the field to "unknown", never to "off"; a change stamps the session so

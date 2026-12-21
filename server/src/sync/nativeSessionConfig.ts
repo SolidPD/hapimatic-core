@@ -43,6 +43,7 @@ import {
 } from "@hapi/protocol/schemas";
 import type { SessionCache } from "./sessionCache";
 import type { RpcGateway } from "./rpcGateway";
+import { isProtectedSeatRefusal } from "./protectedSeat";
 
 export const RUNNER_TOO_OLD = "runner_too_old";
 export const NATIVE_CONFIG_UNSUPPORTED = "native_config_unsupported";
@@ -69,7 +70,8 @@ export class NativeConfigError extends Error {
 
 /**
  * The session mutation result for an apply-config error on the owning node:
- * status 409, and the code of a `NativeConfigError`.
+ * status 409, and the code of a `NativeConfigError`; a protected-seat refusal
+ * keeps its own status and code (#7405 R13).
  */
 export function sessionConfigErrorResult(err: unknown): {
   type: "error";
@@ -77,6 +79,14 @@ export function sessionConfigErrorResult(err: unknown): {
   status: number;
   code?: string;
 } {
+  if (isProtectedSeatRefusal(err)) {
+    return {
+      type: "error",
+      message: err.message,
+      status: err.status,
+      code: err.code,
+    };
+  }
   return {
     type: "error",
     message: err instanceof Error ? err.message : String(err),

@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import type { ApiClient } from "@/api/client";
+import type { SessionSummary } from "@/types/api";
 import { BareButton } from "@/components/ui/BareButton";
 import { Spinner } from "@/components/Spinner";
 import { useToast } from "@/components/Toast";
@@ -552,6 +553,22 @@ function useDocumentVisible(): boolean {
 }
 
 /**
+ * #6184 S1: the server's `isBlockingThinking` (server/src/update/deferredApply.ts)
+ * on the client. A session counts as responding only while it is active and
+ * neither rate-limited nor blocked on a TUI prompt, because those can keep a
+ * stale `thinking` flag for hours (an offline peer's session is cached with
+ * `active: false`).
+ */
+export function isBlockingSession(s: SessionSummary): boolean {
+  return (
+    s.thinking === true &&
+    (s.active ?? true) &&
+    !s.blockedOnTuiPrompt &&
+    !s.rateLimited
+  );
+}
+
+/**
  * #3491: activate the waiting worker for a version mismatch the moment no
  * session is responding. Mounted by the engine only while that activation is
  * armed, so the session lists are read only then.
@@ -588,8 +605,8 @@ function MismatchAutoActivator({
     federated.isSuccess &&
     federated.error === null;
   const busy =
-    local.sessions.some(s => s.thinking) ||
-    federated.remoteSessions.some(s => s.thinking);
+    local.sessions.some(isBlockingSession) ||
+    federated.remoteSessions.some(isBlockingSession);
   const visible = useDocumentVisible();
 
   useEffect(() => {

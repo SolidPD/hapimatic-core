@@ -258,6 +258,18 @@ export function resolveFeedbackSenderConfig(): FeedbackSenderConfig {
     transport = "off";
   }
 
+  // #4660: an explicitly selected transport with missing credentials skips
+  // every send, so say so once at startup, not only per submission.
+  if (transport === "relay" && (!relayUrl || !relayToken)) {
+    console.warn(
+      "[feedback] FEEDBACK_TRANSPORT=relay but FEEDBACK_RELAY_URL or FEEDBACK_RELAY_TOKEN is not set; feedback email is off"
+    );
+  } else if (transport === "agentmail" && (!apiKey || !inboxId)) {
+    console.warn(
+      "[feedback] FEEDBACK_TRANSPORT=agentmail but AGENTMAIL_API_KEY or AGENTMAIL_INBOX_ID is not set; feedback email is off"
+    );
+  }
+
   return {
     transport,
     endpoint: process.env.AGENTMAIL_ENDPOINT || "https://api.agentmail.to",

@@ -111,7 +111,7 @@ export function ApiKeysSection(
 ) {
   const { api } = useAppContext();
 
-  const { data: allKeys = [], isLoading } = useApiKeys(api);
+  const { data: allKeys = [], isLoading, isError } = useApiKeys(api);
   const { listProviders } = props;
   const keys = listProviders
     ? allKeys.filter(k => listProviders(k.provider))
@@ -314,6 +314,16 @@ export function ApiKeysSection(
           {isLoading ? (
             <p className="text-[length:var(--text-label-strong)] text-[var(--app-hint)]">
               Loading…
+            </p>
+          ) : isError ? (
+            // #5338 (S4): a failed read is not an empty vault.
+            <p
+              className="text-[length:var(--text-label-strong)]"
+              style={{ color: "var(--status-hot)" }}
+              role="alert"
+              data-testid="api-keys-load-error"
+            >
+              Could not load the stored keys. Reload the page to try again.
             </p>
           ) : keys.length === 0 ? (
             <div

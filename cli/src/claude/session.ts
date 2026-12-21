@@ -323,6 +323,9 @@ export class Session extends AgentSessionBase<EnhancedMode> {
       logger.debug("[Session] Consumed the prompt after the -- marker");
       this.claudeTrailingArgs = undefined;
     }
+    // Issue #6643 A: no Claude was started, so none used `--resume <id>` or
+    // `--fork-session` either; keep them for the remote launcher or the next pass.
+    if (opts.promptDelivered === false) return;
     if (!this.claudeArgs) return;
 
     const before = this.claudeArgs;

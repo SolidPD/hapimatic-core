@@ -27,6 +27,11 @@ import {
   summarizeBulkDelete,
   type BulkToastType,
 } from "@/lib/bulkSessionToast";
+import {
+  protectedRefused,
+  protectedToastSuffix,
+  type ProtectedBulkRow,
+} from "@/lib/protectedSeatBulk";
 
 /**
  * Bulk Stop turn / Disconnect / Delete over a selection (#3815, epic #4406).
@@ -752,6 +757,12 @@ export async function runBulkDeleteInBackground(params: {
   disconnectedIds: readonly string[];
   snapshot: SessionListSnapshots;
   clock?: BulkDeleteClock;
+  /**
+   * #7405 PR-2 (Task 19): the protected rows the site left out, and the rows
+   * it sent (to name a seat refused as protected after the list was read).
+   */
+  protectedSkipped?: number;
+  rows?: readonly ProtectedBulkRow[];
 }): Promise<void> {
   const {
     api,
@@ -826,7 +837,14 @@ export async function runBulkDeleteInBackground(params: {
       failures,
       stillDeleting
     );
-    showToast(message, { type });
+    const suffix = protectedToastSuffix(
+      params.protectedSkipped ?? 0,
+      protectedRefused(
+        failures.map(f => ({ id: f.id, error: f.label })),
+        params.rows ?? []
+      )
+    );
+    showToast(`${message}${suffix}`, { type });
   } catch (err) {
     console.warn(
       "[useBulkSessionAction] Bulk delete failed:",

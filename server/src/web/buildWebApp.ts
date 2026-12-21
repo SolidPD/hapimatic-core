@@ -243,6 +243,7 @@ import {
   createScorecardIngestRoute,
 } from "./routes/scorecard";
 import { createFederationRoutes } from "./routes/federation";
+import { createFederationProtectedSeatNoticeRoutes } from "./routes/federation/protectedSeatNotice";
 import {
   localDaemonAccountConfigsShared,
   localDaemonIsMachineRotator,
@@ -259,6 +260,7 @@ import { resolveLocalNodeIdentity } from "../config/nodeLabel";
 import type { NodeRegistry } from "../federation/nodeRegistry";
 import type { NotificationService } from "../notifications/notificationService";
 import { createNotificationsRoutes } from "./routes/notifications";
+import { protectedSeatErrorResponse } from "./routes/protectedSeatGuard";
 import type { FileClaimSync } from "../federation/fileClaimSync";
 import type { HealthAggregator } from "../federation/healthAggregator";
 import type { PeerAnnouncer } from "../federation/peerAnnouncer";
@@ -517,6 +519,11 @@ export function buildWebApp(options: {
       }
       return err.getResponse();
     }
+
+    // #7405 (R13): a protected-seat refusal is the caller's answer, 403 (409
+    // busy), logged at warn so it never reaches Sentry.
+    const seatAnswer = protectedSeatErrorResponse(err, c, options.errorLogger);
+    if (seatAnswer) return seatAnswer;
 
     // #4056 R1: a settings.json writer reached with no try (PUT
     // /preferences/ceiling-guard, the heartbeat PUT/DELETE, the watchdog PUT)
@@ -1114,6 +1121,15 @@ export function buildWebApp(options: {
       errorLogger: options.errorLogger,
     })
   );
+  // #7405 Task 17: the peer-incoming protected-seat notice receiver (federation
+  // token + caller namespace; pushes to this node's own subscribers only).
+  app.route(
+    "/api",
+    createFederationProtectedSeatNoticeRoutes({
+      apiToken: options.federationApiToken,
+      errorLogger: options.errorLogger,
+    })
+  );
 
   // Telemetry ingestion — mounted BEFORE JWT middleware so hooks can POST
   // with CLI token auth (fire-and-forget, no JWT overhead).
@@ -1705,6 +1721,7 @@ export function buildWebApp(options: {
       getNodeRegistry: options.getNodeRegistry,
       federationApiToken: options.federationApiToken,
       errorLogger: options.errorLogger,
+      getStore: () => options.store, // #4194 (Task 5)
     })
   );
   // #3331 (Task 11 / GAP-1): approval-state read surface consumed by #3333's card.

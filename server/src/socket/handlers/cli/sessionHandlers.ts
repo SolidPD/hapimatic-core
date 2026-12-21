@@ -31,6 +31,10 @@ import {
   type ContextResetResult,
 } from "@hapi/protocol";
 import {
+  applyConsumedReport,
+  type ConsumedReportOutcome,
+} from "./consumedCursors";
+import {
   MESSAGE_WRITE_CATEGORY,
   errorMessage,
   isSqliteBusy,
@@ -69,6 +73,16 @@ type SessionAlivePayload = {
   // Issue #4383: background-agents snapshot riding the keepAlive runtime (K11 —
   // forwarded whole to syncEngine → sessionCache, which normalises null to absent).
   backgroundAgents?: BackgroundAgentsSnapshot | null;
+  // #4194 (Task 3): the consumed watermark's repair copy (SDK launcher only).
+  lastConsumedMessageId?: string | null;
+};
+
+/** #4194: one consumed report that passed the runner gate, and what came of it. */
+export type ConsumedReportEvent = {
+  sid: string;
+  id: string | null;
+  source: "ack" | "keepalive";
+  outcome: ConsumedReportOutcome;
 };
 
 type SessionEndPayload = {
@@ -252,6 +266,8 @@ export type SessionHandlersDeps = {
   afterDroppedReport?: (socket: SocketWithData) => void;
   /** #6559: the context-reset service (late-bound; null until constructed). */
   getContextReset?: () => ContextResetSocketPort | null;
+  /** #4194: told of each consumed report that passed the runner gate. */
+  onMessageConsumed?: (event: ConsumedReportEvent) => void;
 };
 
 /**
@@ -320,6 +336,12 @@ export function sanitizeBackgroundAgents(
   return { ok: true, value: value as BackgroundAgentsSnapshot };
 }
 
+/** #4194: the `message-consumed` payload. */
+const consumedEventSchema = z.object({
+  sid: z.string().min(1),
+  id: z.string().min(1).max(200).nullable(),
+});
+
 export function registerSessionHandlers(
   socket: SocketWithData,
   deps: SessionHandlersDeps
@@ -337,6 +359,7 @@ export function registerSessionHandlers(
     errorLogger,
     messageWriteRetryQueue,
     getContextReset,
+    onMessageConsumed,
   } = deps;
 
   // Issue #6647 (Tasks 6 and 12, R7, R11): the runner identity backstop, after
@@ -960,6 +983,69 @@ export function registerSessionHandlers(
     }
   });
 
+  // #4194 (Task 3): one consumed report into the Store-keyed cursor (memory
+  // only, never throws), then the observer. Kept apart from the store write
+  // rules of #3631: nothing here writes the database.
+  const consumedReport = (
+    sid: string,
+    id: string | null,
+    source: "ack" | "keepalive"
+  ): void => {
+    const outcome = applyConsumedReport(
+      store,
+      sid,
+      socket.data.runnerKey,
+      id,
+      source,
+      {
+        socketSessionId: socket.data.sessionId,
+        recordKey: () => {
+          const namespace = socket.data.namespace;
+          return namespace
+            ? (store.sessions.getRunnerRecord(sid, namespace)?.runnerKey ??
+                null)
+            : null;
+        },
+      }
+    );
+    if (outcome !== "applied") {
+      try {
+        errorLogger?.debug(`consumed report ${outcome}`, {
+          category: "message-consumed",
+          sessionId: sid,
+          context: { source },
+          persist: false,
+        });
+      } catch {
+        // never let a logging failure reach the socket
+      }
+    }
+    onMessageConsumed?.({ sid, id, source, outcome });
+  };
+
+  // #4194 (Task 3): the wrapper's consumed watermark after a real push. Gated
+  // like every report, then taken only from the cursor's own runner key.
+  // FAIL-OPEN: a throw here would end the server (#3631).
+  socket.on("message-consumed", (data: unknown) => {
+    try {
+      const parsed = consumedEventSchema.safeParse(data);
+      if (!parsed.success) return;
+      const { sid, id } = parsed.data;
+      const sessionAccess = resolveSessionAccess(sid);
+      if (!sessionAccess.ok) {
+        emitAccessError("session", sid, sessionAccess.reason);
+        return;
+      }
+      if (!gate(sid, "message-consumed")) {
+        dropped();
+        return;
+      }
+      consumedReport(sid, id, "ack");
+    } catch {
+      // fail open: the next keepalive repairs the cursor
+    }
+  });
+
   // #4657: sessions whose malformed `backgroundAgents` was already warned about
   // on this socket — the CLI resends its keepalive every 2 s, so warn once.
   const warnedBackgroundAgents = new Set<string>();
@@ -1006,6 +1092,14 @@ export function registerSessionHandlers(
             }
           );
         }
+      }
+      // #4194 (Task 3): the keepalive's repair copy of the consumed watermark;
+      // a key that is absent (an older CLI, a tmux or pty process) changes nothing.
+      if (
+        typeof data.lastConsumedMessageId === "string" ||
+        data.lastConsumedMessageId === null
+      ) {
+        consumedReport(data.sid, data.lastConsumedMessageId, "keepalive");
       }
       onSessionAlive?.(payload);
     } catch (err) {

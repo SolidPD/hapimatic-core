@@ -11,6 +11,8 @@
  *   reconnectSession() → poll for active → 1s buffer → ready to send
  */
 
+import type { ErrorLogger } from "../../logging/errorLogger";
+import { logProtectedSeat, seatIsGuarded } from "../../sync/protectedSeat";
 import type { SyncEngine } from "../../sync/syncEngine";
 import type { HeartbeatConfig, HeartbeatState } from "../../heartbeat/types";
 
@@ -23,7 +25,10 @@ const POST_ACTIVATION_BUFFER_MS = 1_000;
 export class HeartbeatSessionManager {
   private state: HeartbeatState;
 
-  constructor(private readonly syncEngine: SyncEngine) {
+  constructor(
+    private readonly syncEngine: SyncEngine,
+    private readonly errorLogger: ErrorLogger | null = null
+  ) {
     this.state = {
       sessionId: null,
       beatsSinceRotation: 0,
@@ -172,6 +177,19 @@ export class HeartbeatSessionManager {
   async rotate(
     config: HeartbeatConfig
   ): Promise<{ ok: true } | { ok: false; error: string }> {
+    // #7405 (Task 23, N12): the operator protected this heartbeat session, so
+    // it is kept: one audit line, the counter reset, nothing archived and no
+    // second session spawned beside it.
+    const old = this.state.sessionId
+      ? this.syncEngine.getSession(this.state.sessionId)
+      : undefined;
+    if (old && seatIsGuarded(old)) {
+      logProtectedSeat(this.errorLogger, old, "heartbeat-rotation", "warn");
+      this.state.beatsSinceRotation = 0;
+      this.state.lastRotationAt = Date.now();
+      return { ok: true };
+    }
+
     // Archive old session if it exists
     if (this.state.sessionId) {
       try {

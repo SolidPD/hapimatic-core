@@ -609,9 +609,12 @@ export function AccountSelectorModal({
     // #3880: filter first (composes with sort), then order. matchesFilters reads the
     // same envelope buildCardUsage feeds the sort; a no-usage account's synthesized
     // degraded envelope is HIDDEN under an active capacity filter (R4).
-    const filtered = accounts.filter(a =>
-      matchesFilters(buildCardUsage(a), filters)
-    );
+    // #5665 F5: the stored filters judge Anthropic usage; an OpenAI account has
+    // none, so an OpenAI-scoped list ignores them.
+    const filtered =
+      targetProvider === "openai"
+        ? accounts
+        : accounts.filter(a => matchesFilters(buildCardUsage(a), filters));
     // #3982: the OpenAI cards have no sort modes on the Accounts page — they
     // always follow their drag order — so an OpenAI-scoped list does too.
     if (manualActive || targetProvider === "openai") {

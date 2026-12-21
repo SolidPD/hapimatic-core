@@ -8,6 +8,7 @@ import type { FederationDeps } from "./shared";
 import { checkFederationToken } from "./shared";
 import { cataloged } from "../../../capabilities/cataloged";
 import { logAndJson } from "../routeErrorHelper";
+import { protectedSeatErrorResponse } from "../protectedSeatGuard";
 
 /**
  * Issue #1325: federation receivers for /federation/sessions/:id/queue/*.
@@ -118,6 +119,14 @@ export function createQueueMutationRoutes(
         });
         return c.json({ ok: true, result: result.result, row: result.row });
       } catch (error) {
+        // #7405 Task 26 (R13): a queued `/clear` to a protected seat is the
+        // caller's answer (403, its own code), never a 500.
+        const seatAnswer = protectedSeatErrorResponse(
+          error,
+          c,
+          deps.errorLogger ?? null
+        );
+        if (seatAnswer) return seatAnswer;
         return logAndJson(c, error, 500, {
           errorLogger: deps.errorLogger ?? null,
           category: "federation-queue-enqueue",
@@ -169,10 +178,8 @@ export function createQueueMutationRoutes(
       if (nsCheck) return nsCheck;
 
       try {
-        const messages = engine.listQueuedMessages(
-          sessionId,
-          session.namespace
-        );
+        // Fix round 4: the list the operator sees, held messages included.
+        const messages = engine.listQueueView(sessionId, session.namespace);
         return c.json({ ok: true, messages });
       } catch (error) {
         return logAndJson(c, error, 500, {
@@ -261,6 +268,14 @@ export function createQueueMutationRoutes(
         }
         return c.json({ ok: true, row });
       } catch (error) {
+        // #7405 fix round 4: an edit that would make a queued message a
+        // command on a protected seat is the caller's answer (403), never a 500.
+        const seatAnswer = protectedSeatErrorResponse(
+          error,
+          c,
+          deps.errorLogger ?? null
+        );
+        if (seatAnswer) return seatAnswer;
         return logAndJson(c, error, 500, {
           errorLogger: deps.errorLogger ?? null,
           category: "federation-queue-update",
@@ -443,6 +458,8 @@ export function createQueueMutationRoutes(
           remaining: result.remaining,
           // #6911: a drain held by a pending context reset says so.
           ...(result.held === true ? { held: true } : {}),
+          // #7405 fix round 4: only held messages are left, and why.
+          ...(result.queueHold ? { queueHold: result.queueHold } : {}),
         });
       } catch (error) {
         // Issue #1362: fallbackMessage only fires when the thrown value

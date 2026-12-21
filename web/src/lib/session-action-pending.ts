@@ -30,7 +30,14 @@
  * `onSettled` (+ the 90s TTL backstop), exactly like `switch`.
  */
 
-export type SessionAction = "archive" | "reconnect" | "switch" | "delete";
+export type SessionAction =
+  | "archive"
+  | "reconnect"
+  | "switch"
+  | "delete"
+  // #7405 (R9): a confirmed change to a protected session is in flight; every
+  // R3 control and the Apply read it. Never "delete", which hides the row.
+  | "protected-change";
 
 export type PendingActionEntry = {
   /** Stable key: `${sessionId}:${action}`. */
@@ -160,6 +167,11 @@ export function isActionPending(
   action: SessionAction
 ): boolean {
   return pending.has(key(sessionId, action));
+}
+
+/** #7405 (R9): a confirmed change to this protected session is in flight. */
+export function isProtectedChangePending(sessionId: string): boolean {
+  return pending.has(key(sessionId, "protected-change"));
 }
 
 /**

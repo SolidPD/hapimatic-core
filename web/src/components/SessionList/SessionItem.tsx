@@ -56,6 +56,7 @@ import {
   useCopySessionInfo,
 } from "@/hooks/useCopySessionInfo";
 import { useSessionActionPending } from "@/hooks/useSessionActionPending";
+import { useProtectedSeatToggle } from "@/hooks/useProtectedSeatGuard";
 import { useSessionStaleness } from "@/hooks/useSessionStaleness";
 import { queryKeys } from "@/lib/query-keys";
 import { getReconnectErrorToastOptions } from "@/lib/reconnectError";
@@ -238,7 +239,10 @@ export function SessionItem(props: {
     s.id,
     s.metadata?.flavor ?? null,
     onReconnect,
-    onSelect
+    onSelect,
+    undefined,
+    // #7405 PR-2: the row's flag and name, so its R3 actions ask first.
+    { protectedSeat: s.protectedSeat, name: getSessionTitle(s) }
   );
 
   // Issue #1902: cross-view in-progress state — a background archive/reconnect/
@@ -313,6 +317,9 @@ export function SessionItem(props: {
     nodeUrl: s.nodeUrl,
     branchName,
   });
+
+  // #7405 / #4469: the same Protect entry as the session header's kebab.
+  const protectEntry = useProtectedSeatToggle(api, s, sessionName);
 
   // #4480: the kebab's Copy Session Info entry. The card holds only the
   // SessionSummary, so opening the kebab prefetches the full record.
@@ -1080,6 +1087,7 @@ export function SessionItem(props: {
                 onKebabOpenChange,
                 onFanOut: fanOutMenu.onFanOut,
                 onPeers: fanOutMenu.onPeers,
+                extraKebabEntries: [protectEntry],
                 sessionName,
                 isPending,
                 notesValue: s.metadata?.notes,

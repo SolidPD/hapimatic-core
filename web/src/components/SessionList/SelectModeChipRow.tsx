@@ -19,6 +19,12 @@ import {
   removeSessionRows,
   snapshotSessionLists,
 } from "@/lib/sessionListOptimistic";
+import {
+  protectedRefused,
+  protectedSkipNote,
+  protectedToastSuffix,
+  splitProtected,
+} from "@/lib/protectedSeatBulk";
 import { useSendToSelected } from "@/hooks/mutations/useSendToSelected";
 import { BulkActionConfirm, type BulkConfirmCopy } from "./BulkActionConfirm";
 import { SendToSelectedDialog } from "./SendToSelectedDialog";
@@ -143,9 +149,16 @@ export function SelectModeChipRow({
     () => sessions.filter(s => selectedIds.has(s.id)),
     [sessions, selectedIds]
   );
-  const connectedSelected = useMemo(
-    () => selected.filter(s => s.active),
+  // #7405 PR-2 (Task 19, OD6): Stop turn, Disconnect and Delete leave a
+  // protected session out before they send (Delete before it removes rows)
+  // and name it in their confirm; Connect and Send act on every selection.
+  const { send: guardable, skipped: protectedSelected } = useMemo(
+    () => splitProtected(selected),
     [selected]
+  );
+  const connectedSelected = useMemo(
+    () => guardable.filter(s => s.active),
+    [guardable]
   );
   const disconnectedSelected = useMemo(
     () => selected.filter(s => !s.active),
@@ -153,15 +166,30 @@ export function SelectModeChipRow({
   );
   // Stop turn acts only on sessions that are mid-turn (the server skips the rest).
   const thinkingSelected = useMemo(
-    () => selected.filter(s => s.active && s.thinking),
-    [selected]
+    () => guardable.filter(s => s.active && s.thinking),
+    [guardable]
   );
+  const protectedSkippedBy: Record<ConfirmKind, SessionSummary[]> = {
+    abort: protectedSelected.filter(s => s.active && s.thinking),
+    archive: protectedSelected.filter(s => s.active),
+    delete: protectedSelected,
+  };
   // Selected ids the current filter hides — left out of every action.
   const hiddenCount = selectedIds.size - selected.length;
 
-  const report = (action: BulkToastAction, results: BulkSessionResult) => {
+  const report = (
+    action: BulkToastAction,
+    results: BulkSessionResult,
+    guarded?: { skipped: readonly SessionSummary[]; rows: SessionSummary[] }
+  ) => {
     const { message, type } = summarizeBulkSessionResult(action, results);
-    showToast(message, { type });
+    const suffix = guarded
+      ? protectedToastSuffix(
+          guarded.skipped.length,
+          protectedRefused(results, guarded.rows)
+        )
+      : "";
+    showToast(`${message}${suffix}`, { type });
   };
 
   const invalidate = () => {
@@ -212,7 +240,10 @@ export function SelectModeChipRow({
         thinkingSelected.map(s => s.id)
       );
       onRefresh();
-      report("abort", results);
+      report("abort", results, {
+        skipped: protectedSkippedBy.abort,
+        rows: thinkingSelected,
+      });
     } finally {
       setIsPending(false);
       // Sessions stay connected and keep their ids — stay in Select Mode.
@@ -228,7 +259,10 @@ export function SelectModeChipRow({
         connectedSelected.map(s => s.id)
       );
       onRefresh();
-      report("archive", results);
+      report("archive", results, {
+        skipped: protectedSkippedBy.archive,
+        rows: connectedSelected,
+      });
     } finally {
       setIsPending(false);
       // ids are stable after archive — stay in Select Mode so the user can chain
@@ -242,11 +276,11 @@ export function SelectModeChipRow({
   // deleted, with one toast that names why. A session whose disconnect fails
   // is still running and is NEVER sent to delete (#3815-17).
   const handleDelete = async () => {
-    if (!api || selected.length === 0) return;
+    if (!api || guardable.length === 0) return;
     const snapshot = await snapshotSessionLists(queryClient);
     removeSessionRows(
       queryClient,
-      selected.map(s => s.id)
+      guardable.map(s => s.id)
     );
     onExit();
     void runBulkDeleteInBackground({
@@ -255,8 +289,10 @@ export function SelectModeChipRow({
       showToast,
       clearToast,
       connectedIds: connectedSelected.map(s => s.id),
-      disconnectedIds: disconnectedSelected.map(s => s.id),
+      disconnectedIds: guardable.filter(s => !s.active).map(s => s.id),
       snapshot,
+      protectedSkipped: protectedSelected.length,
+      rows: guardable,
     });
   };
 
@@ -283,6 +319,14 @@ export function SelectModeChipRow({
     hiddenCount > 0
       ? `${selected.length} in the current view, ${hiddenCount} selected but hidden — left out.`
       : null;
+  // #7405 PR-2: the protected sessions this action leaves out, beside it.
+  const confirmNote =
+    [
+      hiddenNote,
+      confirm ? protectedSkipNote(protectedSkippedBy[confirm]) : null,
+    ]
+      .filter(Boolean)
+      .join(" ") || null;
 
   const confirmProps = ((): {
     count: number;
@@ -294,7 +338,7 @@ export function SelectModeChipRow({
   } | null => {
     if (confirm === "abort") {
       const n = thinkingSelected.length;
-      const idle = selected.length - n;
+      const idle = selected.length - n - protectedSkippedBy.abort.length;
       return {
         count: n,
         first: {
@@ -340,7 +384,7 @@ export function SelectModeChipRow({
       };
     }
     if (confirm === "delete") {
-      const n = selected.length;
+      const n = guardable.length;
       return {
         count: n,
         first: {
@@ -408,7 +452,7 @@ export function SelectModeChipRow({
         label="Delete"
         tone="danger"
         onClick={() => setConfirm("delete")}
-        disabled={!hasSelection || isPending}
+        disabled={guardable.length === 0 || isPending}
       />
       <Chip
         label="Send"
@@ -431,7 +475,7 @@ export function SelectModeChipRow({
         <BulkActionConfirm
           isOpen
           onClose={() => setConfirm(null)}
-          note={hiddenNote}
+          note={confirmNote}
           isPending={isPending}
           {...confirmProps}
         />

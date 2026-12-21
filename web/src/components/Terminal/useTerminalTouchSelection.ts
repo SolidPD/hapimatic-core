@@ -122,6 +122,9 @@ export function useTerminalTouchSelection(
   }, []);
 
   const dismiss = useCallback(() => {
+    // #4609 SK-10: cancel a pending long-press too, so a dismiss (for example a
+    // #4517 re-attach reset) cannot fire a line selection on the new screen.
+    clearTimer();
     setMenu(null);
     setHandles(null);
     try {
@@ -129,7 +132,7 @@ export function useTerminalTouchSelection(
     } catch {
       // terminal gone — nothing to clear.
     }
-  }, [terminalRef, setMenu]);
+  }, [terminalRef, setMenu, clearTimer]);
 
   // Map a client (x, y) to an absolute buffer cell using the .xterm-screen rect.
   const toCell = useCallback(

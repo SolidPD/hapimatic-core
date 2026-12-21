@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ApiClient, ApiSessionClient } from "@/lib";
-import { MessageQueue2 } from "@/utils/MessageQueue2";
+import {
+  ConsumedWatermark,
+  MessageQueue2,
+  type MessageIdentity,
+} from "@/utils/MessageQueue2";
 import type {
   Metadata,
   SessionModelMode,
@@ -131,6 +135,12 @@ export class AgentSessionBase<Mode> {
   // Issue #6169: the prompt-cache keep-alive state, published by the SDK remote
   // launcher (the only one with a control channel); null elsewhere.
   private promptCacheReporter: (() => PromptCacheState | null) | null = null;
+  // Issue #4194 (Task 2): the consumed-message ack. Only the SDK launcher
+  // declares it (the hub then counts the backlog and floors a respawn at the
+  // watermark); tmux, pty, codex and gemini never do, so their keepalive never
+  // carries the field. Per process, across launcher iterations.
+  private consumedAckDeclared = false;
+  private readonly consumedWatermark = new ConsumedWatermark();
   // Issue #1469: first-order context window + live usage, pushed per turn from
   // get_context_usage (see onContextUsage). Propagated via keepAlive runtime.
   protected contextWindowTokens?: number;
@@ -486,6 +496,9 @@ export class AgentSessionBase<Mode> {
     // always-assign contract — the keep-alive scheduler must never read a cache
     // clock left behind by an ended query.
     promptCache: PromptCacheState | null;
+    // Issue #4194 (Task 2): present only once the SDK launcher declared the
+    // consumed ack; absent means not capable (the hub keeps today's floor).
+    lastConsumedMessageId?: string | null;
   } {
     return {
       permissionMode: this.permissionMode,
@@ -507,8 +520,50 @@ export class AgentSessionBase<Mode> {
       rateLimited: this.rateLimited,
       backgroundAgents: this.backgroundAgentTracker.snapshot(),
       promptCache: this.promptCacheReporter?.() ?? null,
+      ...(this.consumedAckDeclared
+        ? { lastConsumedMessageId: this.consumedWatermark.id }
+        : {}),
     };
   }
+
+  /**
+   * Issue #4194 (Task 2): the SDK launcher declares the consumed ack. The
+   * keepalive carries the watermark from now on; one is sent at once, so the
+   * hub learns it without waiting for the next tick.
+   */
+  declareConsumedAck(): void {
+    if (this.consumedAckDeclared) return;
+    this.consumedAckDeclared = true;
+    this.client.keepAlive(this.thinking, this.mode, this.getKeepAliveRuntime());
+  }
+
+  /**
+   * Issue #4194 (Task 2): the SDK launcher's claudeRemote callbacks. Declares
+   * the ack (idempotent), so only a session that runs this launcher reports.
+   */
+  consumedAck(): {
+    onMessageConsumed: (identity: MessageIdentity | undefined) => void;
+    onConsumedRewind: (first: MessageIdentity) => void;
+  } {
+    this.declareConsumedAck();
+    return {
+      onMessageConsumed: this.noteMessageConsumed,
+      onConsumedRewind: this.rewindConsumed,
+    };
+  }
+
+  /** Issue #4194 (Task 2): a message was pushed into the child (or taken). */
+  noteMessageConsumed = (identity: MessageIdentity | undefined): void => {
+    if (!this.consumedAckDeclared || !identity) return;
+    this.client.sendMessageConsumed(this.consumedWatermark.consume(identity));
+  };
+
+  /** Issue #4194 (Task 2): a bounce handed back messages from `first` on. */
+  rewindConsumed = (first: MessageIdentity): void => {
+    if (!this.consumedAckDeclared) return;
+    const id = this.consumedWatermark.rewindBefore(first);
+    if (id !== undefined) this.client.sendMessageConsumed(id);
+  };
 
   /** Issue #6169: the SDK remote launcher publishes (and on teardown clears) its tracker. */
   setPromptCacheReporter(fn: (() => PromptCacheState | null) | null): void {

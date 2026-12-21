@@ -56,6 +56,8 @@ function legacyExecCopy(text: string): boolean {
   textArea.style.position = "fixed";
   textArea.style.opacity = "0";
   textArea.setAttribute("readonly", "");
+  // #5363: the focus the copy takes is given back (the Terminal's input would lose it).
+  const previous = document.activeElement;
   document.body.appendChild(textArea);
   textArea.focus();
   textArea.select();
@@ -63,6 +65,7 @@ function legacyExecCopy(text: string): boolean {
     return document.execCommand("copy");
   } finally {
     document.body.removeChild(textArea);
+    if (previous instanceof HTMLElement) previous.focus();
   }
 }
 
@@ -71,8 +74,9 @@ export async function safeCopyToClipboard(text: string): Promise<void> {
   // representation is attached and the user gesture is preserved (#5313).
   if (isIosWebKit()) {
     if (legacyExecCopy(text)) return;
-    // Legacy unexpectedly failed — fall through to the async APIs as a last resort.
-    console.warn("[Clipboard] iOS legacy copy failed, trying async clipboard");
+    // #5363: never fall through to the async APIs here: on iOS they attach the uri-list and the
+    // paste comes out URL-encoded while the UI says Copied. A failed copy is reported instead.
+    throw new Error("execCommand copy failed on iOS");
   }
 
   // Other platforms: the Async Clipboard API is clean here and is the modern,

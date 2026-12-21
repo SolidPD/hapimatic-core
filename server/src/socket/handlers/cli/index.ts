@@ -31,6 +31,7 @@ import {
 } from "./claudePtyHandlers";
 import type { RunnerIdentity } from "../../../sync/runnerIdentity";
 import type { AfterDroppedReportFn, GateReportFn } from "./reportGate";
+import type { ConsumedReportEvent } from "./sessionHandlers";
 
 type SessionAlivePayload = {
   sid: string;
@@ -53,6 +54,8 @@ type SessionAlivePayload = {
   contextPercentage?: number;
   // Issue #4383: background-agents snapshot forwarded whole (K11).
   backgroundAgents?: BackgroundAgentsSnapshot | null;
+  // #4194 (Task 3): the consumed watermark's repair copy (SDK launcher only).
+  lastConsumedMessageId?: string | null;
 };
 
 type SessionEndPayload = {
@@ -88,6 +91,8 @@ export type CliHandlersDeps = {
   runnerIdentity?: RunnerIdentity | null;
   /** #6559: the context-reset service (late-bound; null until constructed). */
   getContextReset?: () => ContextResetSocketPort | null;
+  /** #4194: told of each consumed report that passed the runner gate. */
+  onMessageConsumed?: (event: ConsumedReportEvent) => void;
 };
 
 /**
@@ -230,6 +235,7 @@ export function registerCliHandlers(
     gateReport,
     afterDroppedReport,
     getContextReset: deps.getContextReset,
+    onMessageConsumed: deps.onMessageConsumed,
   });
   registerMachineHandlers(socket, {
     store,

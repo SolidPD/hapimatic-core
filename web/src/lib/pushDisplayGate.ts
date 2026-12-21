@@ -53,12 +53,16 @@ export function getPreferenceKeyForType(
   }
 }
 
+/** #7405: the push type of every notice about a protected session (`push/protectedSeatNotice.ts`). */
+export const PROTECTED_SEAT_PUSH_TYPE = "protected-seat";
+
 /**
  * True when the service worker should display this push:
  * - never while the user has disabled notifications (`globalOptOut`);
  * - never when the push's type toggle is off;
  * - never for a muted session (issue #87) — account-global pushes (usage,
- *   job alerts) carry no sessionId and are never muted per-session.
+ *   job alerts) carry no sessionId and are never muted per-session; a
+ *   protected-seat notice is never muted per-session either (#7405, OP-8).
  */
 export function shouldDisplayPush(
   prefs: PushDisplayPreferences,
@@ -70,7 +74,15 @@ export function shouldDisplayPush(
   const preferenceKey = getPreferenceKeyForType(payloadType);
   if (preferenceKey && prefs[preferenceKey] === false) return false;
 
-  if (sessionId && prefs.mutedSessions?.includes(sessionId)) return false;
+  // #7405 (OP-8, the operator's answer): a notice about a protected session
+  // shows also for a muted session; the global switch still silences it.
+  if (
+    sessionId &&
+    payloadType !== PROTECTED_SEAT_PUSH_TYPE &&
+    prefs.mutedSessions?.includes(sessionId)
+  ) {
+    return false;
+  }
 
   return true;
 }

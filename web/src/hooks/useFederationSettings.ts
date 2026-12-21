@@ -236,7 +236,20 @@ export function useFederationSettings(
           adoptServerView(fresh);
         })
         .catch(() => {
-          /* best-effort: the optimistic value stays; the next hydrate reconciles */
+          // #4629: a failed PUT puts back the value the server last confirmed,
+          // so the control never shows a value the server never adopted.
+          if (epochRef.current !== epoch) return; // a newer edit owns the view
+          const confirmed = confirmedRef.current;
+          setView(prev => {
+            if (!prev) return prev;
+            const values = { ...prev.values };
+            if (confirmed && key in confirmed.values) {
+              values[key] = confirmed.values[key];
+            } else {
+              delete values[key];
+            }
+            return { ...prev, values };
+          });
         })
         .finally(() => {
           pendingRef.current -= 1;

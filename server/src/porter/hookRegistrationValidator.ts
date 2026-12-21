@@ -185,6 +185,9 @@ function toDestPath(token: string, claudeDir: string): string {
   const home = homedir();
   t = t.replace(/^\$HOME(?=\/|$)/, home);
   t = t.replace(/^~(?=\/|$)/, home);
+  // #5706 (SINK-3): `${HOME}` before a name character (`${HOME}_bin/…`, also
+  // `"$HOME"_bin/…` after readHomeSpellings) is the home dir too.
+  t = t.replace(/^\$\{HOME\}/, home);
   return t;
 }
 

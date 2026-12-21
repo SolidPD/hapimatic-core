@@ -158,9 +158,9 @@ export function isKeepaliveShaped(
  * no key outside {@link KEEPALIVE_KEYS}, `row` exists and is active, and every
  * keepalive field equals the row (a key absent from `data` counts as
  * `undefined`, because the server emits the full key set and JSON drops
- * `undefined`). When the session detail is cached, `effort`, `rawModel`, the
- * applied read-back (#6166) and the full `backgroundAgents` snapshot must also
- * match it.
+ * `undefined`). When the session detail is cached, the same summary fields,
+ * `effort`, `rawModel`, the applied read-back (#6166) and the full
+ * `backgroundAgents` snapshot must also match it.
  */
 export function isKeepaliveOnlyUpdate(
   data: unknown,
@@ -189,6 +189,12 @@ export function isKeepaliveOnlyUpdate(
   }
 
   if (detail) {
+    // #6314 S1: a keepalive absorbed after a list fetch must not leave a cached
+    // detail on an older summary value (e.g. `thinking`) until its own poll.
+    const detailFields = detail as unknown as Record<string, unknown>;
+    for (const key of SUMMARY_COMPARED_KEYS) {
+      if (!sameValue(data[key], detailFields[key])) return false;
+    }
     if (!sameValue(data.effort, detail.effort)) return false;
     if (!sameValue(data.rawModel, detail.rawModel)) return false;
     if (!sameValue(backgroundAgents, detail.backgroundAgents)) return false;

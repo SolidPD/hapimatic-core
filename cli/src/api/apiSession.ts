@@ -55,8 +55,8 @@ import {
   CONTEXT_RESET_EVENTS,
   RUNNER_SUPERSEDED,
   RUNNER_SUPERSEDED_EVENT,
-  ContextResetArmResultSchema,
   abandonedArmIds,
+  readContextResetArmAnswer,
   type ContextResetArmRequest,
   type ContextResetArmResult,
   type ContextResetResult,
@@ -618,6 +618,10 @@ export class ApiSessionClient extends EventEmitter {
       ...(typeof message.createdAt === "number"
         ? { createdAt: message.createdAt }
         : {}),
+      // #4194 (Task 1, R-a): the identity only when the frame carries both.
+      ...(message.id !== undefined && seq !== null
+        ? { identity: { id: message.id, seq } }
+        : {}),
     });
   }
 
@@ -975,6 +979,8 @@ export class ApiSessionClient extends EventEmitter {
       backgroundAgents?: BackgroundAgentsSnapshot | null;
       // Issue #6169: prompt-cache keep-alive state (always present, null when none).
       promptCache?: PromptCacheState | null;
+      // Issue #4194 (Task 2): the consumed watermark, only once declared.
+      lastConsumedMessageId?: string | null;
     }
   ): void {
     // Reliable keepalive - do NOT use .volatile as dropped keepalives cause
@@ -987,6 +993,22 @@ export class ApiSessionClient extends EventEmitter {
       mode,
       ...(runtime ?? {}),
     });
+  }
+
+  /**
+   * Issue #4194 (Task 2): the consumed watermark, sent right after a real push
+   * and at a bounce rewind. Fire-and-forget: a lost emit is repaired by the
+   * next keepalive, and Socket.IO buffers it while disconnected.
+   */
+  sendMessageConsumed(id: string | null): void {
+    try {
+      this.socket.emit("message-consumed", { sid: this.sessionId, id });
+    } catch (error) {
+      logger.debug(
+        "[apiSession] sendMessageConsumed failed (swallowed)",
+        error
+      );
+    }
   }
 
   sendSessionDeath(): void {
@@ -1031,8 +1053,7 @@ export class ApiSessionClient extends EventEmitter {
         sid: this.sessionId,
         ...request,
       });
-    const parsed = ContextResetArmResultSchema.safeParse(answer);
-    return parsed.success ? parsed.data : { armed: false };
+    return readContextResetArmAnswer(answer);
   }
 
   /** Issue #6559 (Task 5): withdraws an arm that got no answer in time. */

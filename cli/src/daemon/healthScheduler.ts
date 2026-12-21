@@ -49,6 +49,13 @@ import {
   reconcileOrphanWindows,
 } from "./tmuxSpawnAdapter";
 import { rotationLeaseManager } from "@/accounts/rotationLeaseManager";
+import { createSessionStore } from "@/sessionPersistence";
+import { prunedSideFilePath } from "@/sessionPersistence/sessionStore";
+import {
+  formatPruneSummary,
+  resolvePruneMode,
+  runPrunePass,
+} from "@/sessionPersistence/prunePolicy";
 import { TmuxManager } from "@/tmux";
 import {
   describeOwnershipFailure,
@@ -131,6 +138,22 @@ export function createHealthScheduler(
     process.env.HAPI_MCP_POLL_ESCALATE_BACKOFF || "10",
     10
   );
+  // Issue #4320 R6: the heartbeat's store prune pass runs at most once per
+  // HAPI_STORE_PRUNE_INTERVAL_MS (default one hour), read once here. A value
+  // that is not a non-negative number falls back to the default, because NaN
+  // would stop every pass after the first.
+  const storePruneIntervalEnv =
+    process.env.HAPI_STORE_PRUNE_INTERVAL_MS?.trim();
+  const storePruneIntervalParsed = storePruneIntervalEnv
+    ? Number(storePruneIntervalEnv)
+    : NaN;
+  const STORE_PRUNE_INTERVAL_MS =
+    Number.isFinite(storePruneIntervalParsed) && storePruneIntervalParsed >= 0
+      ? storePruneIntervalParsed
+      : 3_600_000;
+  // When the last heartbeat prune pass RAN (a skipped pass never sets it, so
+  // the next heartbeat tries again).
+  let lastPruneAt: number | undefined;
   const mcpPollFailureCounts = new Map<string, number>();
   // Issue #2683: per-window consecutive death-orphan observation count for the
   // orphan reconciliation reaper's debounce (see reconcileOrphanWindows). Held
@@ -170,6 +193,95 @@ export function createHealthScheduler(
   // its generation guard replaces the former heartbeatRunning reentrancy flag,
   // and it self-heals + reports status into the daemon job registry (visible in
   // the System Jobs portal). The maintenance body below is unchanged.
+  /**
+   * Issue #4320 Task 6 (R1, R6, R7, R8): the heartbeat's store prune pass, at
+   * most once per STORE_PRUNE_INTERVAL_MS, from the Phase-2 block's own
+   * `/cli/sessions` response (`responseReceivedAt` is when it arrived). An
+   * empty session list skips. Liveness comes from ONE
+   * `listWindowsWithIdentity()` (a throw skips, D11) plus the tags of every
+   * tracked session; `report` (the default) only logs, `apply` removes through
+   * the store's locked prune (backup, side file, then the store, D10). Never
+   * throws: a failure is reported under `daemon-store-prune`.
+   */
+  const maybeRunStorePrunePass = async (
+    serverSessionTags: Set<string>,
+    responseReceivedAt: number
+  ): Promise<void> => {
+    if (
+      lastPruneAt !== undefined &&
+      Date.now() - lastPruneAt < STORE_PRUNE_INTERVAL_MS
+    ) {
+      return;
+    }
+    if (serverSessionTags.size === 0) {
+      logger.debug(
+        "[DAEMON RUN] Store prune skipped: /cli/sessions listed no session"
+      );
+      return;
+    }
+    try {
+      // The hapi tags of tracked sessions (the values stamped as
+      // @hapi_identity), from both maps; never an RPC session id.
+      const trackedIds = new Set<string>();
+      for (const session of [
+        ...pidToTrackedSession.values(),
+        ...shellPidToTrackedSession.values(),
+      ]) {
+        if (session.tmuxSessionId) trackedIds.add(session.tmuxSessionId);
+        if (session.persistedHapiSessionId) {
+          trackedIds.add(session.persistedHapiSessionId);
+        }
+      }
+      const store = createSessionStore(configuration.happyHomeDir);
+      const sideFile = prunedSideFilePath(
+        `${configuration.happyHomeDir}/sessions-state.json`
+      );
+      const tmux = new TmuxManager({
+        sessionName: configuration.tmuxSessionName,
+        socketName: configuration.tmuxSessionName,
+      });
+      const result = await runPrunePass(
+        {
+          readRecords: () => store.getAllStrict(),
+          listLiveWindows: async () =>
+            (await tmux.listWindowsWithIdentity()).map(w => ({
+              id: w.id,
+              identity: w.identity,
+            })),
+          prune: select => store.prune(select, sideFile),
+        },
+        {
+          mode: resolvePruneMode(),
+          trackedIds,
+          serverTags: serverSessionTags,
+          now: responseReceivedAt,
+        }
+      );
+      if (result.status === "skipped") {
+        if (result.error !== undefined) {
+          const detail =
+            result.error instanceof Error
+              ? result.error.message
+              : String(result.error);
+          logger.warn(
+            `[DAEMON RUN] Store prune skipped (${result.why}): ${detail}`
+          );
+        } else {
+          logger.debug(`[DAEMON RUN] Store prune skipped (${result.why})`);
+        }
+        return;
+      }
+      lastPruneAt = Date.now();
+      const line = formatPruneSummary(result);
+      if (line) logger.info(`[DAEMON RUN] Store prune: ${line}`);
+    } catch (error) {
+      logger.debug("[DAEMON RUN] Store prune pass failed:", error);
+      logger.reportCaught(error, {
+        category: "daemon-store-prune",
+        severity: "warn",
+      });
+    }
+  };
   // #4196: ticks in a row whose ownership read was "unknown" (unreadable file).
   let unreadableTicks = 0;
   const maintenanceTick = async () => {
@@ -602,7 +714,13 @@ export function createHealthScheduler(
             headers["Authorization"] = `Bearer ${configuration.cliApiToken}`;
           }
 
-          const lookupResponse = await fetch(lookupUrl, { headers });
+          // #4320 Task 6: bounded, so a hung server cannot stall the tick.
+          const lookupResponse = await fetch(lookupUrl, {
+            headers,
+            signal: AbortSignal.timeout(10_000),
+          });
+          // #4320: the prune pass's `now` is when this response arrived.
+          const lookupReceivedAt = Date.now();
           if (!lookupResponse.ok) {
             logger.debug(
               `[DAEMON RUN] Failed to lookup sessions for tmux sync: ${lookupResponse.status}`
@@ -672,6 +790,10 @@ export function createHealthScheduler(
                 });
               }
             }
+
+            // #4320 R6: the hourly store prune pass, after the detector's
+            // write-back, from this same response. It catches its own errors.
+            await maybeRunStorePrunePass(serverSessionTags, lookupReceivedAt);
           }
         } catch (error) {
           logger.debug(

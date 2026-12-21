@@ -569,8 +569,17 @@ async function buildIsolatedClaudeJson(
       unknown
     >;
   } catch (err) {
+    // #5694: never log the parser message - a malformed host file can put a
+    // bare-word secret in it. Name the path and the error code or name only.
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    const reason =
+      typeof code === "string"
+        ? code
+        : err instanceof Error
+          ? err.name
+          : "unknown error";
     logger.warn(
-      `[ACCOUNT_CONFIG_DIR] host ~/.claude.json unreadable; seeding minimal config for ${account.accountUuid} (session may lack MCP servers): ${err instanceof Error ? err.message : String(err)}`
+      `[ACCOUNT_CONFIG_DIR] host ~/.claude.json unreadable (${reason}) at ${hostClaudeConfigPath}; seeding minimal config for ${account.accountUuid} (session may lack MCP servers)`
     );
   }
 

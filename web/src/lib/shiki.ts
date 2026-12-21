@@ -3,6 +3,7 @@ import type { HighlighterCore, LanguageInput, ThemeInput } from "shiki/core";
 import { useState, useEffect, useMemo, type ReactNode } from "react";
 import { toJsxRuntime } from "hast-util-to-jsx-runtime";
 import { jsx, jsxs, Fragment } from "react/jsx-runtime";
+import { errorReporter } from "./error-reporter";
 
 // #3098: shiki loads when the first code block highlights, not when this module
 // loads. That covers the engine (a static import before, so it sat in the main
@@ -96,6 +97,8 @@ export const langAlias: Record<string, string> = {
 
 // Singleton highlighter instance
 let highlighterPromise: Promise<HighlighterCore> | null = null;
+// A failed load is reported once per page: every code block retries it.
+let loadFailureReported = false;
 
 async function createHighlighter(): Promise<HighlighterCore> {
   // Start the themes and grammars together with the engine (one wait, not two).
@@ -124,8 +127,16 @@ export function getHighlighter(): Promise<HighlighterCore> {
     // cached it) must not disable highlighting for the whole session: forget the
     // failed attempt so a later code block tries again. A stale deploy is not
     // fixed by a retry; main.tsx's vite:preloadError handler reloads the app.
-    pending.catch(() => {
+    pending.catch((error: unknown) => {
       if (highlighterPromise === pending) highlighterPromise = null;
+      if (loadFailureReported) return;
+      loadFailureReported = true;
+      errorReporter.report({
+        message: `Syntax highlighter failed to load: ${error instanceof Error ? error.message : String(error)}`,
+        category: "highlighter-load-error",
+        severity: "warn",
+        context: "shiki.getHighlighter",
+      });
     });
   }
   return highlighterPromise;

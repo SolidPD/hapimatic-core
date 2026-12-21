@@ -558,6 +558,8 @@ export class Store {
     // 0 = cleared). Read and written defensively (sessionsColumnExists), so a
     // failed ALTER never fails a registration or a spawn.
     this.migrateAddColumn("sessions", "operator_facing", "INTEGER");
+    // Issue #7405: the protected-seat flag (NULL or 0 = not protected; 1 = protected).
+    this.migrateAddColumn("sessions", "protected_seat", "INTEGER");
 
     // Denormalized user-message counter (#1032): removes the O(messages)
     // json_extract scan from /api/sessions. Maintained by MessageStore.addMessage.
@@ -2644,6 +2646,7 @@ export class Store {
                 manager_session_id TEXT,
                 manager_stamp_reason TEXT,
                 operator_facing INTEGER,
+                protected_seat INTEGER,
                 user_message_count INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_sessions_tag ON sessions(tag);

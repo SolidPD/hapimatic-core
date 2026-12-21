@@ -57,6 +57,8 @@ export interface ArmFacts {
   sessionTimers: number;
   /** A watermark handoff is armed or in flight. */
   handoffActive: boolean;
+  /** #7405 (OD3): the session is a protected seat and the guard is on. */
+  protectedSeat?: boolean;
   request: ContextResetArmRequest;
 }
 
@@ -72,6 +74,7 @@ function refuse(reason: ContextResetArmRefusal): ArmDecision {
 export function checkArm(facts: ArmFacts): ArmDecision {
   const { request } = facts;
   if (!facts.enabled) return refuse("disabled");
+  if (facts.protectedSeat === true) return refuse("protected_seat"); // #7405
   if (!facts.sessionActive) return refuse("session_inactive");
   if (facts.openTurnSeq === null) return refuse("no_open_turn");
   if (facts.launcherKind !== "sdk") return refuse("launcher_unsupported");

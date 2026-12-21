@@ -19,6 +19,12 @@ import type { ApiClient } from "@/api/client";
 import type { BulkSessionResult } from "@hapi/protocol/bulkSessionResult";
 import { useBulkSessionAction } from "@/hooks/mutations/useBulkSessionAction";
 import { summarizeBulkSessionResult } from "@/lib/bulkSessionToast";
+import {
+  protectedRefused,
+  protectedToastSuffix,
+  splitProtected,
+  type ProtectedBulkRow,
+} from "@/lib/protectedSeatBulk";
 import type { ExperimentPeer } from "./experiment";
 import type { RankedReport } from "./rankedReport";
 import { neutralizeGateTokens } from "./peerReply";
@@ -120,14 +126,21 @@ export type DisconnectSummary = ReturnType<
   typeof summarizeBulkSessionResult
 > & {
   results: BulkSessionResult;
+  /** #7405 PR-2: the protected peers left out before the send. */
+  skipped: ProtectedBulkRow[];
 };
+
+/** A peer to disconnect: its id, and its own session row when the view has it. */
+export type DisconnectPeer = { id: string; session?: ProtectedBulkRow };
 
 export function useExperimentActions(api: ApiClient | null): {
   choose: (
     winner: ChosenPeer,
     parentBranch: string | null
   ) => Promise<ChooseResult>;
-  disconnectOthers: (ids: readonly string[]) => Promise<DisconnectSummary>;
+  disconnectOthers: (
+    peers: readonly DisconnectPeer[]
+  ) => Promise<DisconnectSummary>;
   isDisconnecting: boolean;
 } {
   const { runBulkAction, isPending } = useBulkSessionAction(api);
@@ -143,10 +156,29 @@ export function useExperimentActions(api: ApiClient | null): {
     [api]
   );
 
+  // #7405 PR-2 (Task 19, N11): each peer's own session row is read, so a
+  // protected peer is left out before the send; the toast says so and names a
+  // peer refused as protected after the read.
   const disconnectOthers = useCallback(
-    async (ids: readonly string[]) => {
-      const results = await runBulkAction("archive", ids);
-      return { ...summarizeBulkSessionResult("archive", results), results };
+    async (peers: readonly DisconnectPeer[]) => {
+      const { send, skipped } = splitProtected(
+        peers.map(p => p.session ?? { id: p.id })
+      );
+      const results = await runBulkAction(
+        "archive",
+        send.map(s => s.id)
+      );
+      const summary = summarizeBulkSessionResult("archive", results);
+      const suffix = protectedToastSuffix(
+        skipped.length,
+        protectedRefused(results, send)
+      );
+      return {
+        ...summary,
+        message: `${summary.message}${suffix}`,
+        results,
+        skipped,
+      };
     },
     [runBulkAction]
   );

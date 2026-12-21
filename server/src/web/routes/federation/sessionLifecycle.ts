@@ -9,6 +9,16 @@ import type { TrackingReceiverDeps } from "./billableTrackingReceivers";
 import { logAndJson } from "../routeErrorHelper";
 import type { ArchiveOutcome } from "../../../sync/sessionLifecycleOps";
 import { archiveResponseBody } from "../pinRouteHelpers";
+import {
+  forwardedProtectedSeatConfirm,
+  protectedSeatRefusalResponse,
+  runMaybeForwardedConfirmed,
+} from "../protectedSeatGuard";
+import {
+  isProtectedSeatRefusal,
+  ProtectedSeatRefusal,
+  seatIsGuarded,
+} from "../../../sync/protectedSeat";
 import { spawnForPeer } from "./peerSpawn";
 import {
   dismissPendingSpawn,
@@ -107,41 +117,64 @@ export function createSessionLifecycleRoutes(
         return c.json({ error: "Session is inactive" }, 409);
       }
 
-      // #5655: what an archive of a folder-gone session did, for the hub to relay.
-      let outcome: ArchiveOutcome | undefined;
-      try {
-        // #1603: federation peer-archive is a TERMINAL archive — reap window B.
-        // #2245 [2245-4]: ALSO pass preserveForReconnect so window A is tagged
-        // `@hapi_archive` (parity with the local archive at sessions.ts:494-496).
-        // Without it, a cross-node archive left window A untagged, so the #2245
-        // recovery guard could not recognize it and this node's daemon restart
-        // would resurrect the archived session.
-        outcome = await engine.archiveSession(sessionId, {
-          reapRemoteWindow: true,
-          preserveForReconnect: true,
-        });
-      } catch (err) {
-        // archiveSession may throw if the CLI's killSession RPC handler
-        // isn't registered (e.g. test harness or already-exited process).
-        // The session is still marked inactive by handleSessionEnd, so
-        // we log the error but treat it as a successful archive.
-        deps.errorLogger?.warn(
-          `[Federation] archiveSession error for ${sessionId}`,
-          {
-            category: "federation-archive-session",
-            stack: err instanceof Error ? err.stack : null,
-            context: { sessionId },
-          }
+      // #7405 (R12): a protected seat without the forwarded confirm is refused
+      // HERE, before the try below, which reads any throw as a done archive;
+      // the hub then keeps the session active.
+      if (
+        seatIsGuarded(session) &&
+        !forwardedProtectedSeatConfirm(c, session)
+      ) {
+        return protectedSeatRefusalResponse(
+          c,
+          new ProtectedSeatRefusal(session, "archive")
         );
       }
-      // #6454: the open pins the session asked, for the hub to relay.
-      return c.json(
-        archiveResponseBody(
-          engine.pins,
-          sessionId,
-          deps.pinsEnabled === true,
-          outcome
-        )
+      return runMaybeForwardedConfirmed(
+        c,
+        { engine, errorLogger: deps.errorLogger ?? null },
+        session,
+        "archive",
+        "POST /api/federation/sessions/:id/archive",
+        async () => {
+          // #5655: what an archive of a folder-gone session did, for the hub to relay.
+          let outcome: ArchiveOutcome | undefined;
+          try {
+            // #1603: federation peer-archive is a TERMINAL archive — reap window B.
+            // #2245 [2245-4]: ALSO pass preserveForReconnect so window A is tagged
+            // `@hapi_archive` (parity with the local archive at sessions.ts:494-496).
+            // Without it, a cross-node archive left window A untagged, so the #2245
+            // recovery guard could not recognize it and this node's daemon restart
+            // would resurrect the archived session.
+            outcome = await engine.archiveSession(sessionId, {
+              reapRemoteWindow: true,
+              preserveForReconnect: true,
+            });
+          } catch (err) {
+            // #7405 (R12): a refusal is never a done archive.
+            if (isProtectedSeatRefusal(err)) throw err;
+            // archiveSession may throw if the CLI's killSession RPC handler
+            // isn't registered (e.g. test harness or already-exited process).
+            // The session is still marked inactive by handleSessionEnd, so
+            // we log the error but treat it as a successful archive.
+            deps.errorLogger?.warn(
+              `[Federation] archiveSession error for ${sessionId}`,
+              {
+                category: "federation-archive-session",
+                stack: err instanceof Error ? err.stack : null,
+                context: { sessionId },
+              }
+            );
+          }
+          // #6454: the open pins the session asked, for the hub to relay.
+          return c.json(
+            archiveResponseBody(
+              engine.pins,
+              sessionId,
+              deps.pinsEnabled === true,
+              outcome
+            )
+          );
+        }
       );
     }
   );
@@ -190,18 +223,31 @@ export function createSessionLifecycleRoutes(
         return c.json({ error: "Session is inactive" }, 409);
       }
 
-      try {
-        // Peer-incoming RPC: bypasses SessionService by design — see server/CLAUDE.md § "SessionService Audience Boundary"
-        await engine.abortSession(sessionId);
-      } catch (err) {
-        return logAndJson(c, err, 500, {
-          errorLogger: deps.errorLogger ?? null,
-          category: "federation-abort-session",
-          fallbackMessage: "Failed to abort session",
-          context: { sessionId },
-        });
-      }
-      return c.json({ ok: true });
+      return runMaybeForwardedConfirmed(
+        c,
+        { engine, errorLogger: deps.errorLogger ?? null },
+        session,
+        "abort",
+        "POST /api/federation/sessions/:id/abort",
+        async () => {
+          try {
+            // Peer-incoming RPC: bypasses SessionService by design — see server/CLAUDE.md § "SessionService Audience Boundary"
+            await engine.abortSession(sessionId);
+          } catch (err) {
+            // #7405 (R13): a protected-seat refusal is 403, never a 500.
+            if (isProtectedSeatRefusal(err)) {
+              return protectedSeatRefusalResponse(c, err);
+            }
+            return logAndJson(c, err, 500, {
+              errorLogger: deps.errorLogger ?? null,
+              category: "federation-abort-session",
+              fallbackMessage: "Failed to abort session",
+              context: { sessionId },
+            });
+          }
+          return c.json({ ok: true });
+        }
+      );
     }
   );
 
@@ -608,22 +654,35 @@ export function createSessionLifecycleRoutes(
         );
       }
 
-      try {
-        // Peer-incoming RPC: bypasses SessionService by design — see server/CLAUDE.md § "SessionService Audience Boundary"
-        // #6210: answer once the record is gone; tmux + worktree cleanup finish
-        // in the background. A hub bulk delete sends one of these per session
-        // with a 10 s timeout, and 55 awaited worktree cleanups held 53 of the
-        // answers for 40 s, so the hub reported deletes the peer then completed.
-        await engine.deleteSession(sessionId, { detachCleanup: true });
-        return c.json({ ok: true });
-      } catch (err) {
-        return logAndJson(c, err, 500, {
-          errorLogger: deps.errorLogger ?? null,
-          category: "federation-delete-session",
-          fallbackMessage: "Failed to delete session",
-          context: { sessionId },
-        });
-      }
+      return runMaybeForwardedConfirmed(
+        c,
+        { engine, errorLogger: deps.errorLogger ?? null },
+        session,
+        "delete",
+        "DELETE /api/federation/sessions/:id",
+        async () => {
+          try {
+            // Peer-incoming RPC: bypasses SessionService by design — see server/CLAUDE.md § "SessionService Audience Boundary"
+            // #6210: answer once the record is gone; tmux + worktree cleanup finish
+            // in the background. A hub bulk delete sends one of these per session
+            // with a 10 s timeout, and 55 awaited worktree cleanups held 53 of the
+            // answers for 40 s, so the hub reported deletes the peer then completed.
+            await engine.deleteSession(sessionId, { detachCleanup: true });
+            return c.json({ ok: true });
+          } catch (err) {
+            // #7405 (R13): a protected-seat refusal is 403, never a 500.
+            if (isProtectedSeatRefusal(err)) {
+              return protectedSeatRefusalResponse(c, err);
+            }
+            return logAndJson(c, err, 500, {
+              errorLogger: deps.errorLogger ?? null,
+              category: "federation-delete-session",
+              fallbackMessage: "Failed to delete session",
+              context: { sessionId },
+            });
+          }
+        }
+      );
     }
   );
 

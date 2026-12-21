@@ -4,6 +4,7 @@ import { Session } from "./session";
 import { RemoteModeDisplay } from "@/ui/ink/RemoteModeDisplay";
 import { claudeRemote } from "./claudeRemote";
 import { PermissionHandler } from "./utils/permissionHandler";
+import { PreRestartLatch } from "./utils/preRestartLatch";
 import {
   permissionNarrowingHolds,
   settleLaunchPermissionMode,
@@ -143,6 +144,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
    * stop that actually aborts the iteration names it.
    */
   private requestedStop: RequestedStop | null = null;
+  private readonly preRestartLatch = new PreRestartLatch(); // #4194 (Task 7): no queued message is taken before the hub's kill.
   private permissionHandler: PermissionHandler | null = null;
   private handleSessionFound: ((sessionId: string) => void) | null = null;
   /**
@@ -225,6 +227,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
    * #4193); the loop goes on, so the next message starts a new query.
    */
   private async stopCurrentIteration(reason: RequestedStop): Promise<void> {
+    this.preRestartLatch.arm(reason); // #4194 (Task 7): a restart origin only; before the await, iteration or not.
     abortNotice.finalizeInterrupted(this.session.turnReporter, reason);
     if (this.abortController && !this.abortController.signal.aborted) {
       this.requestedStop = reason;
@@ -826,6 +829,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
 
       let previousSessionId: string | null = null;
       while (!this.exitReason) {
+        if (await this.preRestartLatch.hold(() => this.exitReason)) break; // #4194 (Task 7): after the hub's pre-restart interrupt, no message before the kill (bounded).
         await this.endLeftoverChild("leftover-before-relaunch");
         logger.debug("[remote]: launch");
         messageBuffer.addMessage("═".repeat(40), "status");
@@ -938,6 +942,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
               return permissionHandler.isAborted(toolCallId);
             },
             nextMessage: session.tapNextMessage(async () => {
+              if (this.preRestartLatch.refusesFetch()) return null; // #4194 (Task 7): an interrupt that landed inside this iteration takes nothing.
               if (pending) {
                 let p = pending;
                 pending = null;
@@ -1009,10 +1014,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                   mode = { ...mode, permissionMode: live };
                   permissionHandler.handleModeChange(live);
                   this.keepalive.onPromptPushed();
-                  return {
-                    message: msg.message,
-                    mode,
-                  };
+                  return { message: msg.message, mode, identity: msg.identity };
                 }
                 // Apply spawn-time bypass on first message
                 const effectivePerm =
@@ -1025,10 +1027,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                 }
                 permissionHandler.handleModeChange(effectivePerm);
                 this.keepalive.onPromptPushed();
-                return {
-                  message: msg.message,
-                  mode,
-                };
+                return { message: msg.message, mode, identity: msg.identity };
               }
 
               this.keepalive.onInputEnded();
@@ -1037,16 +1036,18 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
             // Issue #6627 (R3): a message a fetch took after the end began goes
             // to the front of the queue; one parked in `pending` for a new mode
             // arrived after every handed-back message, so it goes behind them.
-            requeueMessage: (message, messageMode) => {
+            requeueMessage: (message, messageMode, identity) => {
               if (pending) {
                 session.queue.unshift(pending.message, pending.mode, {
                   isolate: pending.isolate,
                   control: pending.control,
+                  identity: pending.identity,
                 });
                 pending = null;
               }
-              session.queue.unshift(message, messageMode);
+              session.queue.unshift(message, messageMode, { identity });
             },
+            ...session.consumedAck(), // #4194 (Task 2, OD1-A): SDK only
             onSessionFound: sessionId => {
               session.onSessionFound(sessionId);
             },
@@ -1126,16 +1127,16 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
             logger.debug(
               `[remote]: fast return after a reset, a clear or a parked item (#6559) — not counted`
             );
-          } else if (stoppedBy !== null) {
+          } else if (stoppedBy !== null || this.preRestartLatch.refusedFirst) {
             // Issue #6617 (Matt 81a, 2026-11-12): a fast return because a stop
-            // was asked for (the user's, or the applier's mode-switch stop,
-            // R13) is not a failed start. It is not counted, writes no
+            // was asked for (the user's, the mode-switch stop R13, #4194's latch)
+            // is not a failed start. It is not counted, writes no
             // rapid-exit diagnostic and no error_logs entry, and leaves the count
             // of real failures where it was, so stops between crashes never
             // reset a crash loop's count.
             logger.debug(
               `[remote]: claudeRemote() returned in ${launchDurationMs}ms after a ` +
-                `requested stop (${stoppedBy}) — not a launch failure; the count ` +
+                `requested stop (${stoppedBy ?? "pre-restart latch"}) — not a launch failure; the count ` +
                 `stays at ${consecutiveLaunchFailures}/${MAX_CONSECUTIVE_LAUNCH_FAILURES}`
             );
           } else {

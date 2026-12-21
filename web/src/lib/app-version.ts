@@ -14,6 +14,34 @@
 const REAL_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/;
 
 /**
+ * Whether `version` has the form the client accepts (#6184 S6). The build runs
+ * it too, so a version this rejects fails the build instead of silently turning
+ * the mismatch flow off (getClientVersion() would return null).
+ */
+export function isRealVersion(version: string): boolean {
+  return REAL_VERSION.test(version);
+}
+
+/**
+ * The build's check on the version it embeds (#6184 S6), called from
+ * checkAppVersionParity in web/vite.config.ts. A version getClientVersion()
+ * would reject turns the whole mismatch flow off without a word, so a
+ * production build (`failOnBadForm`) throws on it and the dev server warns.
+ */
+export function checkBuildVersionForm(
+  version: string,
+  failOnBadForm: boolean,
+  warn: (message: string) => void = console.warn
+): void {
+  if (isRealVersion(version)) return;
+  const message =
+    `[app-version] version ${version} is not of the form N.N.N or ` +
+    "N.N.N-AA, so the client would treat its own version as unknown.";
+  if (failOnBadForm) throw new Error(message);
+  warn(message);
+}
+
+/**
  * The version this bundle was built from (the `__APP_VERSION__` define), or null
  * when the define is missing or is not a real version. Callers treat null as
  * "unknown", and an unknown client version is never a mismatch, so a build or a

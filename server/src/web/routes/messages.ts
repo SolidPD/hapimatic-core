@@ -17,7 +17,7 @@ import {
   deriveCallerOrigin,
   readRequestFacts,
 } from "../../sync/callerOrigin";
-import { defineCapability } from "@hapi/protocol";
+import { defineCapability, protectedSeatMessageAction } from "@hapi/protocol";
 import { requireSessionFromParam, requireSyncEngine } from "./guards";
 import { cataloged } from "../../capabilities/cataloged";
 import {
@@ -26,6 +26,12 @@ import {
   type CallerSessionLookup,
 } from "./agentEscalation";
 import { refuseWorkingFolderGoneSend } from "./workingFolderRefusal";
+import {
+  protectedSeatProxyHeaders,
+  sendMaybeConfirmedClear,
+} from "./protectedSeatGuard";
+import type { Store } from "../../store";
+import { pendingDeliveryField } from "../../socket/handlers/cli/consumedCursors";
 
 const querySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).optional(),
@@ -93,6 +99,8 @@ export function createMessagesRoutes(
     federationApiToken?: string | null;
     /** Logs federation proxy transport failures (#5404). */
     errorLogger?: ErrorLogger | null;
+    /** #4194 (Task 5): the Store the consumed cursors are keyed by. */
+    getStore?: () => Store | null | undefined;
   }
 ): Hono<WebAppEnv> {
   const app = new Hono<WebAppEnv>();
@@ -251,15 +259,27 @@ export function createMessagesRoutes(
         );
         if (folderGone) return c.json(folderGone);
 
-        const result = await engine.sendMessage(sessionResult.sessionId, {
-          text: parsed.data.text,
-          localId: parsed.data.localId,
-          sentFrom: "webapp",
-          // #3331 (Task 5): origin derived from the authenticated context, never
-          // the client body. The hardcoded sentFrom stays "webapp"; the origin
-          // field is what fixes the CLI-mislabel and carries provenance.
-          origin: deriveClientOrigin(c, engine),
-        });
+        // #7405 Task 26 (LP-5): an exact `/clear` runs as a maybe-confirmed
+        // context reset; the engine refuses it on a protected seat otherwise.
+        const sent = await sendMaybeConfirmedClear(
+          c,
+          { engine, errorLogger: options?.errorLogger ?? null },
+          { id: sessionResult.sessionId },
+          parsed.data.text,
+          "POST /api/sessions/:id/messages",
+          () =>
+            engine.sendMessage(sessionResult.sessionId, {
+              text: parsed.data.text,
+              localId: parsed.data.localId,
+              sentFrom: "webapp",
+              // #3331 (Task 5): origin derived from the authenticated context,
+              // never the client body. The hardcoded sentFrom stays "webapp";
+              // the origin field fixes the CLI-mislabel and carries provenance.
+              origin: deriveClientOrigin(c, engine),
+            })
+        );
+        if ("response" in sent) return sent.response;
+        const result = sent.result;
         // #3124: a gate-class message hook can DENY delivery. Surface the typed
         // denial instead of a bare {ok:true} — a silent {ok:true} would vanish the
         // user's message with no signal. The prompt-blocked toast also fires from
@@ -295,6 +315,12 @@ export function createMessagesRoutes(
             sessionResult.sessionId,
             session.namespace
           ).length,
+          // #4194 (Task 5): the messages still waiting in the wrapper, this one
+          // included; omitted unless the running process declared the ack.
+          ...pendingDeliveryField(
+            options?.getStore?.(),
+            sessionResult.sessionId
+          ),
           message: { id: result.message.id, seq: result.message.seq },
         });
       }
@@ -317,6 +343,12 @@ export function createMessagesRoutes(
             "Content-Type": "application/json",
             // #5291: the peer re-asserts the caller's namespace (#1097).
             "X-Hapi-Caller-Namespace": c.get("namespace"),
+            // #7405 Task 26: a confirmed session command (`/clear` and the
+            // rest, fix round 2) carries its confirm to the owner, only after
+            // this hub's own confirm test passed.
+            ...(protectedSeatMessageAction(parsed.data.text)
+              ? protectedSeatProxyHeaders(c, sessionId)
+              : {}),
           };
           if (options?.federationApiToken) {
             headers["Authorization"] = `Bearer ${options.federationApiToken}`;

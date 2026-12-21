@@ -17,6 +17,11 @@ import { exhaustedLimitText, readAccountExhausted } from "@/lib/accountLimit";
 import { apiErrorServerMessage } from "@/lib/apiErrorMessage";
 import { queryKeys } from "@/lib/query-keys";
 import { useToast } from "@/components/Toast";
+import {
+  cachedProtectedSeat,
+  guardedProtectedChange,
+  protectedConfirmArg,
+} from "@/hooks/useProtectedSeatGuard";
 import { reloginToastFromError } from "@/lib/reloginLink";
 import {
   markActionPending,
@@ -224,16 +229,23 @@ export function useAccountActions(
         throw new Error("API unavailable");
       }
       if (sessionId) {
+        // #7405 PR-2: inside a confirmed change, its confirm rides along.
+        const confirm = protectedConfirmArg(sessionId);
         if ("apiKeyId" in target) {
-          await api.setSessionPaymentMethod(sessionId, target);
+          await api.setSessionPaymentMethod(sessionId, target, ...confirm);
         } else if (target.forceAccount) {
           // #6742: the operator confirmed an account at its usage limit.
-          await api.setSessionPaymentMethod(sessionId, {
-            accountUuid: target.accountUuid,
-            forceAccount: true,
-          });
+          await api.setSessionPaymentMethod(
+            sessionId,
+            { accountUuid: target.accountUuid, forceAccount: true },
+            ...confirm
+          );
         } else {
-          await api.setSessionAccount(sessionId, target.accountUuid);
+          await api.setSessionAccount(
+            sessionId,
+            target.accountUuid,
+            ...confirm
+          );
         }
       } else if (nodeId) {
         if ("apiKeyId" in target) {
@@ -538,18 +550,33 @@ export function useAccountActions(
     },
   });
 
+  // #7405 PR-2 (Task 12, R8): a protected session's billing change asks
+  // first: a switch when it runs, a stage when it has stopped. A node scope
+  // is no session change and sends as before.
+  const select = async (
+    target: SetSessionPaymentMethodRequest & { provider?: ProviderId }
+  ): Promise<void> => {
+    if (!sessionId) return selectMutation.mutateAsync(target);
+    const seat = cachedProtectedSeat(queryClient, sessionId);
+    await guardedProtectedChange(
+      { id: sessionId, protectedSeat: seat?.protectedSeat },
+      seat?.active === false ? "payment-stage" : "payment-switch",
+      () => selectMutation.mutateAsync(target),
+      { sessionName: seat?.name ?? "" }
+    );
+  };
+
   return {
     selectAccount: (
       accountUuid: string,
       opts?: { provider?: ProviderId; forceAccount?: boolean }
     ) =>
-      selectMutation.mutateAsync({
+      select({
         accountUuid,
         ...(opts?.provider ? { provider: opts.provider } : {}),
         ...(opts?.forceAccount ? { forceAccount: true } : {}),
       }),
-    selectApiKey: (apiKeyId: string) =>
-      selectMutation.mutateAsync({ apiKeyId }),
+    selectApiKey: (apiKeyId: string) => select({ apiKeyId }),
     removeAccount: removeMutation.mutateAsync,
     removeAccountsFromNodes: removeAccountsFromNodesMutation.mutate,
     isRemovingFromNodes: removeAccountsFromNodesMutation.isPending,

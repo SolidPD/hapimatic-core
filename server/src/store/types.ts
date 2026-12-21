@@ -59,6 +59,8 @@ export type StoredSession = {
   managerStampReason: ManagerStampReason | null;
   /** Issue #7225: the operator-facing mark (null: not marked). */
   operatorFacing: boolean | null;
+  /** Issue #7405: the protected-seat flag (null: not protected). */
+  protectedSeat?: boolean | null;
 };
 
 export type StoredMachine = {

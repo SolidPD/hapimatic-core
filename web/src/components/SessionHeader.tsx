@@ -70,6 +70,10 @@ import { EmojiPickerPopover } from "@/components/EmojiPickerPopover";
 import { SessionTimer, TimeBlockGlyph } from "@/components/SessionTimer";
 import { BillableSwitchDialog } from "@/components/billableSwitch/BillableSwitchDialog";
 import { useBillableSessionSwitch } from "@/hooks/useBillableSwitch";
+import {
+  useProtectedSeatGuard,
+  useProtectedSeatToggle,
+} from "@/hooks/useProtectedSeatGuard";
 import { RecoveryStatusBadge } from "@/components/RecoveryStatusBadge";
 import { StatusDotPopover } from "@/components/StatusDotPopover";
 import { WorkingFolderMissingChip } from "@/components/WorkingFolderMissingChip";
@@ -267,6 +271,8 @@ export function SessionHeader(props: {
   // 2026-09-06): the Row-1 Account Badge opens THIS modal — the account selector
   // lives inside it — so the header no longer mounts its own AccountSelectorModal.
   const [editParamsOpen, setEditParamsOpen] = useState(false);
+  // #7405: the kebab's "Protect this session" / "Remove protection" entry.
+  const protectEntry = useProtectedSeatToggle(api, session, title);
 
   // Track reconnect-in-progress beyond the HTTP mutation lifecycle.
   // The mutation resolves when the hub acknowledges the spawn request,
@@ -336,7 +342,9 @@ export function SessionHeader(props: {
     // Issue #3516: back-link target for the delete rollback toast (this header has
     // router access; the hook does not).
     (id: string) =>
-      void navigate({ to: "/sessions/$sessionId", params: { sessionId: id } })
+      void navigate({ to: "/sessions/$sessionId", params: { sessionId: id } }),
+    // #7405 PR-2: the session's flag and name, so its R3 actions ask first.
+    { protectedSeat: session.protectedSeat, name: title }
   );
 
   // Issue #1902: cross-view in-progress state for non-blocking actions. Lets a
@@ -410,13 +418,20 @@ export function SessionHeader(props: {
     return () => clearInterval(timer);
   }, [showReconnectSpinner, queryClient, session.id]);
 
+  // #7405 PR-2 (Task 12): the header's flows that navigate away ask first.
+  const seatGuard = useProtectedSeatGuard(session, { sessionName: title });
+
   const handleDelete = async () => {
     // Issue #3516: navigate away FIRST, then fire the (optimistic) delete in the
     // background — the row is already gone from the cache, so there is nothing to
     // wait for. The mutation's onError/onSettled (rollback + toast) still run after
     // this header unmounts (TanStack keeps the mutation observer alive).
-    onSessionDeleted?.();
-    void deleteSession().catch(() => {});
+    // #7405 PR-2: a protected session asks BEFORE the navigation, and the
+    // delete runs inside that confirm; an unprotected one is as before.
+    await seatGuard.run("delete", async () => {
+      onSessionDeleted?.();
+      await deleteSession().catch(() => {});
+    });
   };
 
   // Inline edit handlers
@@ -852,8 +867,11 @@ export function SessionHeader(props: {
                 // then run the remove-then-archive-then-delete wrapper in the
                 // background — the row is already gone from the list caches.
                 onDisconnectAndDelete: async () => {
-                  onSessionDeleted?.();
-                  void archiveAndDeleteSession().catch(() => {});
+                  // #7405 PR-2: the confirm comes before the navigation.
+                  await seatGuard.run("delete", async () => {
+                    onSessionDeleted?.();
+                    await archiveAndDeleteSession().catch(() => {});
+                  });
                 },
                 onBranch: () => setBranchDialogOpen(true),
                 isBranching,
@@ -866,6 +884,7 @@ export function SessionHeader(props: {
                 // Peers needs a spawn child), the same rules as the card.
                 onFanOut: fanOutMenu.onFanOut,
                 onPeers: fanOutMenu.onPeers,
+                extraKebabEntries: [protectEntry],
                 sessionName: title,
                 isPending,
               }}
@@ -948,8 +967,9 @@ export function SessionHeader(props: {
             // Issue #3516: navigate away FIRST, then fire the optimistic cascade in
             // the background (parent + descendants are already removed from the
             // caches). The dialog closes immediately since this handler resolves at
-            // once; rollback + toast survive the unmount.
-            onSessionDeleted?.();
+            // once; rollback + toast survive the unmount. #7405 PR-2: the
+            // cascade keeps a protected root, so its page stays.
+            if (!seatGuard.isProtected) onSessionDeleted?.();
             void deleteSessionCascade().catch(() => {});
           }}
           isPending={isPending}

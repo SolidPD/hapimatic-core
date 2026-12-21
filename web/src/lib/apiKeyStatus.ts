@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type {
+  AvailableApiKey,
   AvailableApiKeysUnavailableReason,
   RedactedApiKey,
 } from "@hapi/protocol/schemas";
@@ -50,6 +51,30 @@ export function apiKeyDisplayNameWithHome(
   return key.local === false && key.homeNodeLabel
     ? `${name} · ${key.homeNodeLabel}`
     : name;
+}
+
+/**
+ * Issue #6771 (F3, ruling D5): a key's name as the session's Account row will
+ * read it once applied: "<label> (<home>)" for a key stored on a node other than
+ * the session's owner, else the label alone. It mirrors the owner's
+ * `displayIdentity` rule (`server/src/sync/switchTarget.ts`
+ * `resolveSharedKeyTarget`, and the daemon's for a new session), so the row
+ * does not change form at Apply. "Another node": the key's `homeNodeId` against
+ * `ownerNodeId` when the owner's id is known (a session another node owns),
+ * else the key's `local` flag (the list is relative to this node, the owner).
+ * The picker rows keep {@link apiKeyDisplayNameWithHome}'s "·" form.
+ */
+export function apiKeyBindingName(
+  key: Pick<
+    AvailableApiKey,
+    "label" | "maskedKey" | "local" | "homeNodeId" | "homeNodeLabel"
+  >,
+  ownerNodeId: string | null
+): string {
+  const name = apiKeyDisplayName(key);
+  const foreign =
+    ownerNodeId !== null ? key.homeNodeId !== ownerNodeId : key.local === false;
+  return foreign ? `${name} (${key.homeNodeLabel})` : name;
 }
 
 /** Issue #5127: one hint line for a node whose shared keys could not be listed. */

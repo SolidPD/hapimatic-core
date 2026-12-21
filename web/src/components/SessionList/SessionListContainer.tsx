@@ -147,6 +147,12 @@ const BRANCH_CHILDREN_CARD_WITH_SEPARATOR = `${BRANCH_CHILDREN_CARD} border-t-[c
 
 export function SessionList(props: {
   sessions: SessionSummary[];
+  /**
+   * #6253: false while `sessions` may lack other nodes' sessions (the federated
+   * read has not answered), so per-session local state is not pruned yet.
+   * Absent → prune as before.
+   */
+  pruneReady?: boolean;
   onSelect: (sessionId: string) => void;
   /**
    * Select Mode (#3292, epic #3285 S7) — lifted from SessionsPage (router.tsx) so the
@@ -398,12 +404,15 @@ export function SessionList(props: {
     // Don't prune when sessions list is empty - could be loading state
     // This prevents wiping all timer data when navigating back to list view
     if (props.sessions.length === 0) return;
+    // #6253: a local-only list on a federation hub would drop every remote
+    // session's muted, order, expanded and draft entries.
+    if (props.pruneReady === false) return;
 
     const validIds = new Set(props.sessions.map(s => s.id));
     pruneStaleEntries(validIds);
     pruneOrphanedSessions(validIds);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.sessions]);
+  }, [props.sessions, props.pruneReady]);
 
   // Group schedules by project directory to render within session groups.
   // Unmatched schedules get synthetic SessionGroup entries so they always

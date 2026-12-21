@@ -249,7 +249,7 @@ export function HappyComposer(props: {
   // open" bug.
   const { api: apiClient } = useAppContext();
   const {
-    messages: queuedMessages,
+    rawMessages: queuedMessages,
     length: queueLength,
     enqueue,
     clear: clearQueue,
@@ -570,8 +570,8 @@ export function HappyComposer(props: {
 
   const handleUpdateQueuedMessage = useCallback(
     (index: number, message: string) => {
-      void updateAt(index, message);
       haptic("light");
+      return updateAt(index, message);
     },
     [updateAt, haptic]
   );

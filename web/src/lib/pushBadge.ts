@@ -102,3 +102,54 @@ export async function clearOnAppOpen(
   };
   await Promise.all([applyBadge(nav, { kind: "clear" }), closeBanners()]);
 }
+
+/** The subset of a window client a notification tap uses. */
+export type TapClient = {
+  navigate?: (url: string) => Promise<unknown>;
+  focus: () => Promise<unknown>;
+};
+
+/** The subset of the service worker's `Clients` a notification tap uses. */
+export type TapClients = {
+  matchAll: (options: {
+    type: "window";
+    includeUncontrolled: boolean;
+  }) => Promise<ReadonlyArray<unknown>>;
+  openWindow: (url: string) => Promise<unknown>;
+};
+
+/**
+ * What a notification tap does (N1, #5909 item 1): clear the badge and open
+ * `url`, reusing a window when there is one. Opening the app clears the badge
+ * too, but a tap that focuses an already-visible tab fires no
+ * visibilitychange. The clear and the navigation are separate `waitUntil`
+ * promises, and the navigation never awaits the clear, so a Badging API that
+ * hangs cannot stop a tap from opening the session.
+ */
+export function onNotificationTap(
+  waitUntil: (work: Promise<unknown>) => void,
+  nav: BadgeNavigator | null | undefined,
+  clients: TapClients,
+  url: string
+): void {
+  waitUntil(applyBadge(nav, { kind: "clear" }));
+  waitUntil(
+    (async () => {
+      // Try to navigate an existing window instead of opening a new one
+      const windows = await clients.matchAll({
+        type: "window",
+        includeUncontrolled: false,
+      });
+      for (const client of windows) {
+        if (client && typeof client === "object" && "navigate" in client) {
+          const tab = client as TapClient;
+          await tab.navigate?.(url);
+          await tab.focus();
+          return;
+        }
+      }
+      // No existing window found - open a new one
+      await clients.openWindow(url);
+    })()
+  );
+}

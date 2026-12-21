@@ -31,6 +31,8 @@ import {
   MCP_SET_CAPABILITY,
   NATIVE_SELECTION_CAPABILITY,
   OPERATOR_FACING_CAPABILITY,
+  PROTECTED_SEAT_CAPABILITY,
+  PROTECTED_SEAT_NOTICE_CAPABILITY,
   KNOWN_AGENT_IDS,
   resolveToolCapabilities,
 } from "@hapi/protocol";
@@ -262,6 +264,12 @@ export function detectCapabilities(opts?: {
       // a spawn and serves its later-mark routes. An older peer would strip the
       // spawn field and report success without the mark.
       OPERATOR_FACING_CAPABILITY,
+      // Issue #7405: static too — this binary stores the protected-seat flag
+      // and refuses unconfirmed changes to a protected session.
+      PROTECTED_SEAT_CAPABILITY,
+      // Issue #7405 Task 17: static too — this binary takes a peer's
+      // protected-seat notice and pushes it to its own subscribers.
+      PROTECTED_SEAT_NOTICE_CAPABILITY,
       // Issue #7281: static too. This binary's daemon conveys a Codex native
       // model and reasoning effort on every spawn branch; an older peer's
       // daemon drops them unless the spawn carries a managed token.

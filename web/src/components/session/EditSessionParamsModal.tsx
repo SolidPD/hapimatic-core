@@ -91,6 +91,7 @@ import {
 } from "@/components/NewSession/spawnCommand";
 import { estimateCacheImpact, type EditableField } from "@/lib/cacheImpact";
 import { useSessionActions } from "@/hooks/mutations/useSessionActions";
+import { useProtectedApply } from "./useProtectedApply";
 import { useMcpCatalog } from "@/hooks/queries/useMcpCatalog";
 import { useSessionTokenStats } from "@/hooks/queries/useSessionTokenStats";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
@@ -122,7 +123,7 @@ import {
 import { useAvailableApiKeys } from "@/hooks/queries/useAvailableApiKeys";
 import { useFederationLocalNode } from "@/hooks/queries/useFederatedSessions";
 import {
-  apiKeyDisplayName,
+  apiKeyBindingName,
   sharedKeysUnavailableHint,
 } from "@/lib/apiKeyStatus";
 
@@ -599,6 +600,10 @@ function EditSessionParamsForm({
     stagedKind === "api-key"
       ? anthropicKeys.find(k => (k.bindingRef ?? k.id) === shownApiKeyId)
       : undefined;
+  // #6771 (F3): the staged key's name as the Account row reads it after Apply.
+  const stagedKeyName = stagedKey
+    ? apiKeyBindingName(stagedKey, isRemoteSession ? sessionNodeIdentity : null)
+    : "";
   // #6740: the picker marks the row that IS the shown key, in whatever form the
   // session's record holds it: the exact ref first, then the same key.
   const keyRefs = anthropicKeys.map(k => k.bindingRef ?? k.id);
@@ -727,6 +732,7 @@ function EditSessionParamsForm({
   }, [shown, current, mcpDelta, accountStaged, setSessionServers]);
 
   const hasChanges = changedFields.size > 0 || codexChange !== null;
+  const pApply = useProtectedApply(session, changedFields, isRemoteSession);
 
   // Prompt-cache impact (R8). Context ≈ the last turn's prompt tokens (input +
   // cache read + cache write); the model comes from the last turn or the session.
@@ -903,7 +909,12 @@ function EditSessionParamsForm({
       const stopped =
         code === "switch_failed_rolled_back" ||
         code === "switch_failed_rollback_failed";
-      if (nextSet && saveSetOnly && !isDisconnected && !stopped) {
+      // #6771 (R6): another payment-method change for this session is still
+      // running and may apply the set this Apply saved, so it stays. Kept apart
+      // from `stopped` (the server stopped THIS session, XR-17); a
+      // session_reconnected refusal comes before any kill and restores.
+      const keepsSavedSet = stopped || code === "switch_in_progress";
+      if (nextSet && saveSetOnly && !isDisconnected && !keepsSavedSet) {
         await actions
           .relaunchSession({
             mcpSet: restorableSessionSet(),
@@ -1091,18 +1102,22 @@ function EditSessionParamsForm({
                     ) : stagedKey ? (
                       <>
                         {/* #4823: a STAGED key names itself the way a bound key
-                        does — "Anthropic API · <label>" (label, else masked). */}
+                        does — "Anthropic API · <label>" (label, else masked).
+                        #6771 (F3): a key stored on another node than the
+                        session's owner adds its home, "<label> (<home>)", as
+                        the row reads after Apply; the owner's own id is passed
+                        only for a session another node owns (XR-9). */}
                         <span className="flex min-w-0 max-w-[60%] shrink-0">
                           <AccountChip
                             email={API_KEY_CHIP_IDENTITY}
-                            label={apiKeyDisplayName(stagedKey)}
+                            label={stagedKeyName}
                           />
                         </span>
                         <span
                           data-testid="config-account-api-key"
                           className="min-w-0 truncate text-[var(--app-hint)]"
                         >
-                          {apiKeyCredentialLabel(apiKeyDisplayName(stagedKey))}
+                          {apiKeyCredentialLabel(stagedKeyName)}
                         </span>
                       </>
                     ) : resolvedAccount.source === "api-key" &&
@@ -1398,10 +1413,8 @@ function EditSessionParamsForm({
             <Button
               type="button"
               variant="accent"
-              onClick={() => void handleApply()}
-              disabled={
-                !hasChanges || actions.isPending || accountActions.isPending
-              }
+              onClick={() => void pApply.apply(handleApply)}
+              disabled={!hasChanges || pApply.blocked(actions, accountActions)}
               data-testid="config-apply"
               className="inline-flex h-auto items-center gap-1.5 rounded-md px-3 py-1.5 text-xs text-[var(--app-accent-fg)] hover:opacity-100"
             >

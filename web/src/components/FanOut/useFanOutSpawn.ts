@@ -8,6 +8,7 @@ import {
   type SpawnInput,
 } from "@/hooks/mutations/useSpawnSession";
 import { queryKeys } from "@/lib/query-keys";
+import { apiErrorServerMessage } from "@/lib/apiErrorMessage";
 import { exhaustedLimitText, readAccountExhausted } from "@/lib/accountLimit";
 import { randomUuid } from "@/lib/randomUuid";
 import {
@@ -373,9 +374,10 @@ async function spawnLocalPeer(
       ...head,
       status: "refused",
       refusal,
+      // #5582 S4: the server's own `error` text, never the raw JSON body.
       message: exhausted
         ? `${exhaustedLimitText(exhausted.exhaustion)} Fan out again with another account, or pick this one for a peer and choose Use anyway.`
-        : errorMessage(err),
+        : (apiErrorServerMessage(err) ?? errorMessage(err)),
     };
   }
   if (result.type !== "success" || !result.sessionId) {

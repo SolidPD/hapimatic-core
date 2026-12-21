@@ -16,6 +16,13 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { useToast } from "@/components/Toast";
 import { summarizeBulkDelete } from "@/lib/bulkSessionToast";
 import {
+  archiveLeavingProtected,
+  protectedRefused,
+  protectedSkipNote,
+  protectedToastSuffix,
+  splitProtected,
+} from "@/lib/protectedSeatBulk";
+import {
   bulkDeleteProgressNote,
   runBulkDeleteRounds,
 } from "@/hooks/mutations/useBulkSessionAction";
@@ -225,8 +232,12 @@ export function ProjectHeader(props: {
   // Count connected and disconnected sessions.
   // Schedulers (ScheduledTask[]) are a separate data type rendered via
   // schedulesByGroupKey — they never appear in group.sessions.
-  const connectedSessions = group.sessions.filter(s => s.active);
-  const disconnectedSessions = group.sessions.filter(s => !s.active);
+  // #7405 PR-2 (Task 19, OD6): both bulk buttons leave a protected session
+  // out before they send; their counts and confirms are of the rest.
+  const { send: connectedSessions, skipped: connectedProtected } =
+    splitProtected(group.sessions.filter(s => s.active));
+  const { send: disconnectedSessions, skipped: disconnectedProtected } =
+    splitProtected(group.sessions.filter(s => !s.active));
   // #6660 (Matt's ROW-D pick): the pins waiting across the project's sessions.
   // Shown only above zero — "when there are no pins underneath the project
   // header, the pin icon and number just disappear" — and not while no session
@@ -238,10 +249,33 @@ export function ProjectHeader(props: {
     if (!api || connectedSessions.length === 0) return;
     setIsPending(true);
     try {
+      // #7405: one refused protected session no longer stops the loop before
+      // the others; the first failure is still thrown after. PR-2: the
+      // archive never opens the per-seat confirm, so a seat flagged after
+      // the list was read comes back as a named refusal in the toast.
+      const failures: Array<{ id: string; error: unknown }> = [];
       for (const session of connectedSessions) {
-        await api.archiveSession(session.id);
+        try {
+          await archiveLeavingProtected(api, session.id);
+        } catch (error) {
+          failures.push({ id: session.id, error });
+        }
       }
       onRefresh();
+      const suffix = protectedToastSuffix(
+        connectedProtected.length,
+        protectedRefused(failures, connectedSessions)
+      );
+      if (suffix) {
+        const done = connectedSessions.length - failures.length;
+        showToast(
+          failures.length > 0
+            ? `Disconnected ${done} of ${connectedSessions.length} sessions (${failures.length} failed)${suffix}`
+            : `Disconnected ${done} sessions${suffix}`,
+          { type: failures.length > 0 ? "error" : "success" }
+        );
+      }
+      if (failures.length > 0) throw failures[0].error;
     } finally {
       setIsPending(false);
       setDisconnectAllOpen(false);
@@ -276,7 +310,14 @@ export function ProjectHeader(props: {
         run.failures,
         run.stillDeleting
       );
-      showToast(message, { type });
+      const suffix = protectedToastSuffix(
+        disconnectedProtected.length,
+        protectedRefused(
+          run.failures.map(f => ({ id: f.id, error: f.label })),
+          disconnectedSessions
+        )
+      );
+      showToast(`${message}${suffix}`, { type });
     } finally {
       setIsPending(false);
       setDeleteDisconnectedOpen(false);
@@ -597,7 +638,12 @@ export function ProjectHeader(props: {
         onClose={() => setDisconnectAllOpen(false)}
         title="Disconnect All Sessions"
         description={withOpenPinsNote(
-          `Disconnect all ${connectedSessions.length} active session${connectedSessions.length === 1 ? "" : "s"} in "${projectName}"?`,
+          [
+            `Disconnect all ${connectedSessions.length} active session${connectedSessions.length === 1 ? "" : "s"} in "${projectName}"?`,
+            protectedSkipNote(connectedProtected),
+          ]
+            .filter(Boolean)
+            .join(" "),
           openPinsArchiveNote(sumOpenPins(connectedSessions), {
             several: connectedSessions.length > 1,
           })
@@ -613,7 +659,13 @@ export function ProjectHeader(props: {
         isOpen={deleteDisconnectedOpen}
         onClose={() => setDeleteDisconnectedOpen(false)}
         title="Delete Disconnected Sessions"
-        description={`Delete all ${disconnectedSessions.length} disconnected session${disconnectedSessions.length === 1 ? "" : "s"} in "${projectName}"? This action cannot be undone.`}
+        description={[
+          `Delete all ${disconnectedSessions.length} disconnected session${disconnectedSessions.length === 1 ? "" : "s"} in "${projectName}"?`,
+          protectedSkipNote(disconnectedProtected),
+          "This action cannot be undone.",
+        ]
+          .filter(Boolean)
+          .join(" ")}
         confirmLabel="Delete All"
         confirmingLabel="Deleting..."
         onConfirm={handleDeleteDisconnected}

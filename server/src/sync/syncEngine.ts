@@ -89,7 +89,11 @@ import {
 import type { TurnLifecycle } from "./turnLifecycle";
 import type { ClaudeRemoteLauncherKind } from "@hapi/protocol/launcherResolver";
 import type { EffortLevel } from "@hapi/protocol/effort";
-import type { InterruptOrigin } from "@hapi/protocol";
+import type {
+  InterruptOrigin,
+  ProtectedSeatPass,
+  ProtectedSeatQueueHold,
+} from "@hapi/protocol";
 import { McpBatchCoordinator } from "./mcpBatchCoordinator";
 import type { Server } from "socket.io";
 import type {
@@ -265,6 +269,37 @@ import {
 import type { ManagerStampWrite } from "../store/sessions";
 import { deriveManagerStamp } from "./managerStamp";
 import { createPmRoleHeadCheck } from "./pmRoleHead";
+import {
+  assertConfigRestartAtAct,
+  assertMessageAllowedOnSeat,
+  assertProtectedSeatAllows,
+  assertQueuedEditAllowedOnSeat,
+  assertQueuedMessageAllowedOnSeat,
+  assertRestartAtAct,
+  assertSeatFolderForRestart,
+  configChangeRestarts,
+  decideTokenRefreshOnSeat,
+  guardEnabled,
+  isProtectedSeatRefusal,
+  logProtectedSeat,
+  noteTokenRefreshOnSeat,
+  queuedMessageHold,
+  runConfigChange,
+  runRestartScope,
+  seatIsGuarded,
+  tokenRefreshRefusedAtAct,
+  type DaemonRenewalAnswer,
+} from "./protectedSeat";
+import { isDaemonTokenRefreshPending } from "../utils/daemonControlClient";
+
+/**
+ * Issue #7405: the archive facade's named pass, keyed by a symbol this module
+ * never exports, so no caller outside SyncEngine can set it. Given only by the
+ * two respawn callbacks below (`"respawn"`) and the force-kill's dead branch
+ * (`"dead-process"`); a source scan pins each to its one call site.
+ */
+const ARCHIVE_PASS: unique symbol = Symbol("protected-seat archive pass");
+type ArchivePassOpts = { [ARCHIVE_PASS]?: "respawn" | "dead-process" };
 import {
   isThisHostSession,
   probeWorkingFolder,
@@ -651,6 +686,18 @@ export type LinkedIssueListener = (
   previous: { repo: string; number: number } | null
 ) => void;
 
+/**
+ * The manual drain's answer (Send now). `held`: a pending context reset held
+ * it (#6911); `queueHold`: only held messages are left on a protected seat
+ * (#7405 fix round 4), with the first one's mark.
+ */
+export type QueueDrainAnswer = {
+  sent: boolean;
+  remaining: number;
+  held?: true;
+  queueHold?: ProtectedSeatQueueHold;
+};
+
 export class SyncEngine {
   private readonly store: Store;
   /** Issue #6918 (R5): the project-manager check, positive answers cached. */
@@ -876,6 +923,14 @@ export class SyncEngine {
   private readonly billableEffectiveMode: BillableMode;
   /** Issue #6647: the runner identity registry (null: no identity step). */
   private readonly runnerIdentity: RunnerIdentity | null;
+  /**
+   * #7405 Task 15: asks this node's daemon whether a protected seat's
+   * token-refresh restart is its own sign-in renewal. A test replaces it.
+   */
+  private daemonTokenRefreshPending: (
+    sessionId: string,
+    accountUuid: string
+  ) => Promise<DaemonRenewalAnswer> = isDaemonTokenRefreshPending;
   private readonly billableWrites: IntervalWriteService;
   private readonly billableTracker: BillableIntervalTracker;
 
@@ -959,6 +1014,15 @@ export class SyncEngine {
         // a respawn under the same session id may come up meanwhile.
         const armedActiveAt =
           this.sessionCache.getSession(sessionId)?.activeAt ?? null;
+        // #7405 R6: a protected seat archives only when the probe says dead
+        // (`alive === false`), by the pass `dead-process`. A hub-archived seat
+        // whose wrapper is still connected gets #6121's kill re-send and
+        // returns before this check. An uncertain probe (null, a throw, a
+        // missing machine id or tag), a cut-off seat, or a hub-archived seat
+        // with no socket is skipped, logged once per inactive episode.
+        const seat = this.sessionCache.getSession(sessionId);
+        const guardedSeat = seatIsGuarded(seat);
+        let seatDead = false;
         void (async () => {
           try {
             const session = this.sessionCache.getSession(sessionId);
@@ -969,6 +1033,7 @@ export class SyncEngine {
                 machineId,
                 tag
               );
+              seatDead = alive === false;
               // #6647 (Task 12a, R15): a wrapper the identity layer cut off is
               // alive with no socket and never comes back; it falls through to
               // the re-check and the terminal archive below, and Reconnect then
@@ -1077,15 +1142,28 @@ export class SyncEngine {
             );
             return;
           }
+          if (guardedSeat && seat && !seatDead) {
+            logProtectedSeat(
+              this.errorLogger,
+              seat,
+              "force-kill",
+              "warn",
+              undefined,
+              armedActiveAt ?? 0
+            );
+            return;
+          }
           // #1603: watchdog force-kill is a TERMINAL archive (no respawn
           // follows) — reap the launcher's hapimatic-remote window so window B's
           // claude does not orphan when the session is never deleted.
-          void this.archiveSession(sessionId, { reapRemoteWindow: true }).catch(
-            err =>
-              this.errorLogger?.warn(
-                `Force-kill watchdog: archiveSession failed for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
-                { category: "sync", sessionId }
-              )
+          void this.archiveSession(sessionId, {
+            reapRemoteWindow: true,
+            ...(guardedSeat ? { [ARCHIVE_PASS]: "dead-process" as const } : {}),
+          }).catch(err =>
+            this.errorLogger?.warn(
+              `Force-kill watchdog: archiveSession failed for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
+              { category: "sync", sessionId }
+            )
           );
         })();
       },
@@ -1334,7 +1412,16 @@ export class SyncEngine {
       errorLogger,
       getAccountService: () => this.accountService,
       archiveSession: async (sid, opts) => {
-        await this.archiveSession(sid, opts);
+        // #7405 Task 16: a protected seat whose folder is gone is refused here,
+        // before its archive (that branch never reaches markRespawning).
+        await assertSeatFolderForRestart(
+          this.sessionCache.getSession(sid),
+          "payment-switch",
+          this.errorLogger
+        );
+        // #7405: the respawn inside an authorized restart passes by name; the
+        // options (#6771's stillHolds included) reach the lifecycle op whole.
+        await this.archiveSession(sid, { ...opts, [ARCHIVE_PASS]: "respawn" });
       },
       spawnSession: opts => this.spawnSession(opts),
       // Issue #2002: close the mid-turn session's open telemetry turn around the
@@ -1402,10 +1489,27 @@ export class SyncEngine {
       errorLogger,
       handleSessionEnd: payload => this.handleSessionEnd(payload),
       spawnSession: opts => this.spawnSession(opts),
-      markRespawning: sid => this.respawnMarks.mark(sid),
+      // #7405 A1: a respawn inside the seat's own config change asks the
+      // guard here, right before the kill, after the delegate's awaits.
+      markRespawning: sid => {
+        assertConfigRestartAtAct(this.sessionCache.getSession(sid), sid);
+        // #7405 Task 16 (N13): a relaunch, switch or token refresh begun
+        // before the seat was protected is asked again here, at its kill.
+        assertRestartAtAct(this.sessionCache.getSession(sid), sid);
+        this.respawnMarks.mark(sid);
+      },
       // Issue #6070: read late — buildWebApp injects the resolver after this.
       getModelEffortLevelsResolver: () => this.resolveModelEffortLevels,
-      apiKeyPlacementRefusal: session => this.apiKeyPlacementRefusal(session),
+      // #7405 Task 16 (N4): the model restart's one check before its teardown
+      // also refuses a protected seat whose folder is gone.
+      apiKeyPlacementRefusal: async session => {
+        await assertSeatFolderForRestart(
+          session,
+          "config-restart",
+          this.errorLogger
+        );
+        return this.apiKeyPlacementRefusal(session);
+      },
     });
     // Issue #2149: session-relaunch delegate (launcher / safeMode teardown +
     // respawn). archiveSession + spawnSession stay facade callbacks (test spies on
@@ -1416,7 +1520,15 @@ export class SyncEngine {
       rpcGateway: this.rpcGateway,
       errorLogger,
       archiveSession: async (sid, opts) => {
-        await this.archiveSession(sid, opts);
+        // #7405 Task 16: as the AccountRestart callback, a gone folder first.
+        await assertSeatFolderForRestart(
+          this.sessionCache.getSession(sid),
+          "relaunch",
+          this.errorLogger
+        );
+        // #7405: the respawn inside an authorized restart passes by name; the
+        // options (#6771's stillHolds included) reach the lifecycle op whole.
+        await this.archiveSession(sid, { ...opts, [ARCHIVE_PASS]: "respawn" });
       },
       spawnSession: opts => this.spawnSession(opts),
       getTurnLifecycle: () => this.turnLifecycle,
@@ -2232,10 +2344,10 @@ export class SyncEngine {
    * session (the CLI connects to its own node's hub, so the agent file is local).
    *
    * The recorder records exactly the agents the finalize rollup excludes (T10):
-   * a meta `requestShape === "background"` records; an absent field falls back to
-   * the launching `Agent` tool_use in the main transcript (Task 1's flag and
-   * `async_launched` arms); anything else is a sync agent, already counted in its
-   * spawning turn, and is skipped. The row is a full-file recompute that REPLACES
+   * a meta `requestShape === "background"` records; otherwise the launching
+   * `Agent` tool_use in the main transcript decides (Task 1's flag and
+   * `async_launched` arms, #4622 S2); anything else is a sync agent, already
+   * counted in its spawning turn, and is skipped. The row is a full-file recompute that REPLACES
    * the previous one, so a resumed agent that notifies twice is counted once.
    * `description` / `agentType` come from the SCRUBBED cache entry (T11), never
    * the raw meta. The agent is priced with its OWN model at its first assistant
@@ -2253,8 +2365,17 @@ export class SyncEngine {
         // No turn row with a transcript path yet. The `workingDirectory`
         // reconstruction is never used: it resolves to host ~/.claude on an
         // account-isolated session (#1573) and would silently record nothing.
-        console.debug(
-          `[bg-agent-usage #4385] ${sessionId}: no transcript path yet — skipped ${agents.length} agent(s)`
+        // #4622 S5: this drops the whole batch, so warn (never debug-only).
+        this.errorLogger?.warn(
+          "background agent usage: no transcript path — batch not recorded",
+          {
+            category: "turns-lifecycle",
+            sessionId,
+            context: { agentIds: agents.map(a => a.id) },
+          }
+        );
+        console.warn(
+          `[bg-agent-usage #4385] ${sessionId}: no transcript path yet — skipped ${agents.length} agent(s): ${agents.map(a => a.id).join(", ")}`
         );
         return;
       }
@@ -2315,7 +2436,7 @@ export class SyncEngine {
 
   /**
    * #6264: classify, with ONE bounded read of the main transcript, every agent in
-   * the batch whose meta lacks `requestShape` — each used to cost a whole-file
+   * the batch whose meta is not `background` (#4622 S2) — each used to cost a whole-file
    * parse, all inside one callback on the event loop. Fail-open: `null` makes
    * `recordOneBackgroundAgent` classify per agent (each read is bounded too).
    */
@@ -2332,7 +2453,7 @@ export class SyncEngine {
         if (!isValidAgentId(agent.id)) continue;
         const meta = readAgentMeta(subagentsDir, agent.id);
         const toolUseId = agent.toolUseId ?? meta?.toolUseId ?? null;
-        if (meta?.requestShape === undefined && toolUseId !== null) {
+        if (meta?.requestShape !== "background" && toolUseId !== null) {
           ids.push(toolUseId);
         }
       }
@@ -2391,7 +2512,9 @@ export class SyncEngine {
     const meta = readAgentMeta(subagentsDir, agent.id);
     const toolUseId = agent.toolUseId ?? meta?.toolUseId ?? null;
     let background = meta?.requestShape === "background";
-    if (!background && meta?.requestShape === undefined) {
+    // #4622 S2: the parser excludes a launch when ANY arm says background, so
+    // a meta "foreground" must not veto a flagged or `async_launched` launch.
+    if (!background) {
       if (toolUseId !== null && mainPath !== null) {
         const launch =
           launchClasses?.get(toolUseId) ??
@@ -2401,7 +2524,7 @@ export class SyncEngine {
             this.launchClassifyOptions(hapiSessionId)
           );
         background = launch === "background";
-        if (launch === "unknown") {
+        if (launch === "unknown" && meta?.requestShape === undefined) {
           // #6264: the launch was not found (beyond the bounded scan, or an
           // unreadable transcript), so this agent's usage goes unrecorded.
           this.errorLogger?.warn(
@@ -2809,6 +2932,16 @@ export class SyncEngine {
       reason === "model-downgrade" &&
       (!session || !isSessionModelDowngraded(session))
     ) {
+      return;
+    }
+    // #7405 R6: the session-fatal auto-abort skips a protected seat.
+    if (seatIsGuarded(session)) {
+      logProtectedSeat(
+        this.errorLogger,
+        session!,
+        "session-fatal-abort",
+        "warn"
+      );
       return;
     }
     // Mark BEFORE the abort RPC (mirror checkModelDowngrade's "mark before side
@@ -3309,7 +3442,16 @@ export class SyncEngine {
       // via the zombie-reconnect path (X-4) — this mirrors the watchdog terminal
       // force-kill (syncEngine ~:441), NOT the manual UI archive (which passes
       // both flags). Fail-open `.catch()` (archiveSession async-throws on no-socket).
-      if (hardStop) {
+      // #7405 R6: on a protected seat the hard-stop logs instead of archiving.
+      const ceilingSeat = this.sessionCache.getSession(sessionId);
+      if (hardStop && seatIsGuarded(ceilingSeat)) {
+        logProtectedSeat(
+          this.errorLogger,
+          ceilingSeat!,
+          "ceiling-hard-stop",
+          "warn"
+        );
+      } else if (hardStop) {
         void this.archiveSession(sessionId, { reapRemoteWindow: true }).catch(
           err =>
             this.errorLogger?.warn(
@@ -3707,6 +3849,12 @@ export class SyncEngine {
       contextReset?: { armId: string };
     }
   ): Promise<SendMessageResult> {
+    // #7405 Task 26 (LP-5): every send path reaches this entry; an exact
+    // `/clear` to a protected seat needs the web app's confirm.
+    assertMessageAllowedOnSeat(
+      this.sessionCache.getSession(sessionId),
+      payload.text
+    );
     // #3124: forward the delivery result (a gate-class message hook can deny —
     // typed result, never a throw). Void-style callers ignore the return; the
     // web route + queue-drain paths inspect `delivered` to surface/handle a deny.
@@ -3817,6 +3965,17 @@ export class SyncEngine {
     // send would spin (drain → fail → requeue → drain → …).
     reason?: "enqueue" | "requeue";
   }): QueuedMessageEnqueueResult {
+    // #7405 Task 26: a queued `/clear` to a protected seat is refused here,
+    // when it is queued, never silently at its later delivery. Fix round 4
+    // (pin-z46jxcn9th): a send-failure requeue is never refused, because the
+    // message was already queued and a refusal must never remove it; on a
+    // guarded seat it comes back held and no drain sends it.
+    if (args.reason !== "requeue") {
+      assertQueuedMessageAllowedOnSeat(
+        this.sessionCache.getSession(args.sessionId),
+        args.body
+      );
+    }
     const result = this.store.queuedMessages.enqueue(args);
     this.eventPublisher.emit({
       type: "queue-changed",
@@ -3827,11 +3986,40 @@ export class SyncEngine {
     return result;
   }
 
+  /**
+   * The queued work to deliver, in order. Fix round 4 (pin-z46jxcn9th): a held
+   * message (a command on a guarded seat) is not work to deliver, so it is left
+   * out here; every reader that asks whether there is work or whether the seat
+   * is busy reads this (the state waiter, the keep-alive, the queue depth, the
+   * bulk counts). What shows, edits or removes the queue reads
+   * {@link listQueueView}, so a position means the same in both.
+   */
   listQueuedMessages(
     sessionId: string,
     namespace: string
   ): StoredQueuedMessage[] {
-    return this.store.queuedMessages.list(sessionId, namespace);
+    const rows = this.store.queuedMessages.list(sessionId, namespace);
+    const session = this.sessionCache.getSession(sessionId);
+    if (!session || !seatIsGuarded(session)) return rows;
+    return rows.filter(row => !queuedMessageHold(session, row.body));
+  }
+
+  /**
+   * The whole queue as the operator sees it, in order. Fix round 4: on a
+   * guarded seat each held message carries `held` (code, action, reason),
+   * derived from the message and the seat at this read and never stored.
+   */
+  listQueueView(
+    sessionId: string,
+    namespace: string
+  ): Array<StoredQueuedMessage & { held?: ProtectedSeatQueueHold }> {
+    const rows = this.store.queuedMessages.list(sessionId, namespace);
+    const session = this.sessionCache.getSession(sessionId);
+    if (!session || !seatIsGuarded(session)) return rows;
+    return rows.map(row => {
+      const held = queuedMessageHold(session, row.body);
+      return held ? { ...row, held } : row;
+    });
   }
 
   updateQueuedMessageAt(
@@ -3841,6 +4029,14 @@ export class SyncEngine {
     body: string,
     origin?: MessageOrigin
   ): StoredQueuedMessage | null {
+    // Fix round 4 (pin-z46jxcn9th): an edit cannot make a queued message a
+    // command on a guarded seat; an edit into plain words releases a held one.
+    const session = this.sessionCache.getSession(sessionId);
+    assertQueuedEditAllowedOnSeat(session, body);
+    const before = this.store.queuedMessages
+      .list(sessionId, namespace)
+      .find(r => r.position === position);
+    const released = Boolean(before && queuedMessageHold(session, before.body));
     const row = this.store.queuedMessages.updateAt(
       sessionId,
       namespace,
@@ -3853,7 +4049,10 @@ export class SyncEngine {
         type: "queue-changed",
         sessionId,
         namespace,
-        reason: "edit", // Issue #3235: an edit MUST NOT trigger a drain.
+        // Issue #3235: an edit MUST NOT trigger a drain. Fix round 4: an edit
+        // that releases a held message adds work to deliver, as an enqueue
+        // does, so it wakes the drain of an idle seat.
+        reason: released ? "enqueue" : "edit",
       });
     }
     return row;
@@ -3903,7 +4102,27 @@ export class SyncEngine {
    * shrink even though the dispatch happens server-side.
    */
   popHeadQueuedMessage(sessionId: string): StoredQueuedMessage | null {
-    const row = this.store.queuedMessages.popHead(sessionId);
+    // Fix round 4 (pin-z46jxcn9th): both drains pop here. On a guarded seat
+    // the pop takes the first message that is not held, in order; a held one
+    // keeps its place, so the drain neither stalls on it nor sends it. The
+    // list and the removal run in one synchronous block, with no await
+    // between, so nothing changes the queue in between.
+    const session = this.sessionCache.getSession(sessionId);
+    let row: StoredQueuedMessage | null;
+    if (session && seatIsGuarded(session)) {
+      const rows = this.store.queuedMessages.list(sessionId, session.namespace);
+      const next = rows.find(r => !queuedMessageHold(session, r.body));
+      // The head itself is deliverable: today's pop. A row behind a held one
+      // is taken by its id with no renumbering, so a position the operator
+      // read before this pop still names the same row, or none.
+      row = !next
+        ? null
+        : next.id === rows[0]?.id
+          ? this.store.queuedMessages.popHead(sessionId)
+          : this.store.queuedMessages.takeById(sessionId, next.id);
+    } else {
+      row = this.store.queuedMessages.popHead(sessionId);
+    }
     if (row) {
       this.eventPublisher.emit({
         type: "queue-changed",
@@ -3927,15 +4146,17 @@ export class SyncEngine {
    * QueueDrainObserver's drainOnce path exactly, just user-initiated
    * rather than transition-driven.
    *
-   * Returns `{sent: boolean, remaining: number, held?: true}`. `sent=false`
-   * in three cases: the queue was empty at pop time (`remaining` 0); a
-   * pending context reset held the drain (`held: true`, nothing popped); or a
-   * message hook denied the head, which is dropped (#3124).
+   * Returns `{sent: boolean, remaining: number, held?: true, queueHold?}`.
+   * `sent=false` in four cases: the queue was empty at pop time (`remaining`
+   * 0); a pending context reset held the drain (`held: true`, nothing
+   * popped); only held messages are left on a protected seat (fix round 4,
+   * `queueHold`: the first one's mark, nothing popped, never "data lost"); or
+   * a message hook denied the head, which is dropped (#3124).
    */
   async drainQueueHead(
     sessionId: string,
     namespace: string
-  ): Promise<{ sent: boolean; remaining: number; held?: true }> {
+  ): Promise<QueueDrainAnswer> {
     // #6559 (R13, one hold): a manual "send now" must not put a message into a
     // session whose context reset is pending or firing. Nothing is popped; the
     // queue drains after the request ends.
@@ -3962,7 +4183,20 @@ export class SyncEngine {
     }
     const row = this.popHeadQueuedMessage(sessionId);
     if (!row) {
-      return { sent: false, remaining: 0 };
+      // Fix round 4 (pin-z46jxcn9th): nothing deliverable. An empty queue
+      // answers as before; held messages stay where they are, and the answer
+      // says why, with the first one's mark.
+      const left = this.store.queuedMessages.list(sessionId, namespace);
+      if (left.length === 0) return { sent: false, remaining: 0 };
+      const session = this.sessionCache.getSession(sessionId);
+      const queueHold = left
+        .map(r => queuedMessageHold(session, r.body))
+        .find(hold => hold !== null);
+      return {
+        sent: false,
+        remaining: left.length,
+        ...(queueHold ? { queueHold } : {}),
+      };
     }
     try {
       // #3331 (Task 12b): a queued send carries NO origin (the route-side origin
@@ -4083,6 +4317,7 @@ export class SyncEngine {
     sessionId: string,
     origin: InterruptOrigin = "user"
   ): Promise<void> {
+    assertProtectedSeatAllows(this.sessionCache.getSession(sessionId), "abort"); // #7405 R3
     // #6559 (R6): an abort drops a pending context reset (`dropped:aborted`)
     // before the stop goes out, so the reason is the abort, not the interrupt
     // finalize that follows it.
@@ -4160,8 +4395,18 @@ export class SyncEngine {
       isRespawn?: boolean;
       /** #2683: deliberate archive-for-reconnect of a LIVE session — tag window A. */
       preserveForReconnect?: boolean;
-    }
+    } & ArchivePassOpts
   ): Promise<ArchiveOutcome> {
+    // #7405 (R3): a protected session is archived only inside a confirmed
+    // change or by a named pass; `isRespawn` no longer authorizes anything.
+    assertProtectedSeatAllows(
+      this.sessionCache.getSession(sessionId),
+      "archive",
+      {
+        pass: opts?.[ARCHIVE_PASS],
+        errorLogger: this.errorLogger,
+      }
+    );
     // #5655: what the archive did (folder gone, how its kill ended), for the
     // archive answers. Callers that need nothing ignore it.
     return this.sessionLifecycleOps.archiveSession(sessionId, opts);
@@ -4171,6 +4416,10 @@ export class SyncEngine {
     sessionId: string,
     to: "remote" | "local"
   ): Promise<void> {
+    assertProtectedSeatAllows(
+      this.sessionCache.getSession(sessionId),
+      "switch-mode"
+    ); // #7405 R3
     await this.rpcGateway.switchSession(sessionId, to);
   }
 
@@ -4673,6 +4922,11 @@ export class SyncEngine {
     // #6210: `detachCleanup` answers once the record is gone (sessionDeletion.ts).
     opts?: { detachCleanup?: boolean }
   ): Promise<void> {
+    // #7405 R3: the inactive record too (a deleted record can never reconnect).
+    assertProtectedSeatAllows(
+      this.sessionCache.getSession(sessionId),
+      "delete"
+    );
     await this.sessionDeletion.deleteSession(sessionId, opts);
     // Issue #1883 (in-path leak fix) — prune the model-downgrade + auto-abort
     // dedupe sets. `downgradeNotified` leaked one entry per downgraded session
@@ -4694,6 +4948,10 @@ export class SyncEngine {
     // #6210: `detachCleanup` answers once the records are gone.
     opts?: { detachCleanup?: boolean }
   ): Promise<{ deleted: string[]; skipped: string[] }> {
+    // #7405 R3: a backstop; the bulk route filters protected ids per item first.
+    for (const id of sessionIds) {
+      assertProtectedSeatAllows(this.sessionCache.getSession(id), "delete");
+    }
     const result = await this.sessionDeletion.deleteSessions(
       sessionIds,
       namespace,
@@ -4853,6 +5111,56 @@ export class SyncEngine {
     );
   }
 
+  /** Issue #7405 (R2): set or clear the protected-seat flag on this (the owning) node. Never throws. */
+  updateSessionProtectedSeat(
+    sessionId: string,
+    value: boolean,
+    route: string
+  ): { status: "applied" | "unchanged" | "not_found" | "failed" } {
+    const session = this.sessionCache.getSession(sessionId);
+    if (!session) return { status: "not_found" };
+    const old = session.protectedSeat ?? null;
+    if ((old === true) === value) return { status: "unchanged" };
+    if (
+      !this.store.sessions.updateSessionProtectedSeat(
+        session.id,
+        value,
+        session.namespace
+      )
+    ) {
+      return { status: "failed" };
+    }
+    session.protectedSeat = value;
+    logProtectedSeat(
+      this.errorLogger,
+      session,
+      "set-flag",
+      "info",
+      `protected-seat flag ${String(old)} -> ${String(value)} (${route})`
+    );
+    this.eventPublisher.emit({
+      type: "session-updated",
+      sessionId: session.id,
+      data: session,
+    });
+    // Fix round 4 (pin-z46jxcn9th): the flag decides which queued messages are
+    // held, so the clients read the queue's marks again; a clear makes held
+    // messages deliverable, so it wakes the drain of an idle seat ("enqueue").
+    // With the guard switched off nothing is held, and nothing is sent (R10).
+    if (
+      guardEnabled() &&
+      this.store.queuedMessages.list(session.id, session.namespace).length
+    ) {
+      this.eventPublisher.emit({
+        type: "queue-changed",
+        sessionId: session.id,
+        namespace: session.namespace,
+        reason: value ? "edit" : "enqueue",
+      });
+    }
+    return { status: "applied" };
+  }
+
   /**
    * Issue #1905: set or clear a session's per-session ceiling override — the
    * `applyLocal` of `CEILING_OVERRIDE_MUTATION`. Writes a partial
@@ -4903,7 +5211,15 @@ export class SyncEngine {
     // reported ("sdk" | "config"), threaded from sessionLifecycleOps; #3962
     // (L1, L10): and the native set the runner or the staging path applied.
   ): Promise<SessionConfigApplyResult> {
-    return this.sessionLifecycleOps.applySessionConfig(sessionId, config);
+    // #7405 R3/R5: only a change that restarts the session is guarded; A1:
+    // the delegate runs in the change's scope, so the restart's kill asks again.
+    const seat = this.sessionCache.getSession(sessionId);
+    if (seat && configChangeRestarts(seat, config)) {
+      assertProtectedSeatAllows(seat, "config-restart");
+    }
+    return runConfigChange(sessionId, () =>
+      this.sessionLifecycleOps.applySessionConfig(sessionId, config)
+    );
   }
 
   /**
@@ -4915,7 +5231,16 @@ export class SyncEngine {
     sessionId: string,
     overrides: RelaunchOverrides
   ): Promise<RelaunchResult> {
-    return this.sessionRelaunch.relaunchSession(sessionId, overrides);
+    // #7405 R3/R5: a live restart only; a persistOnly change or an inactive
+    // session only records.
+    const seat = this.sessionCache.getSession(sessionId);
+    if (seat?.active && !overrides.persistOnly) {
+      assertProtectedSeatAllows(seat, "relaunch");
+    }
+    // Task 16: the respawn's kill asks again (a seat protected meanwhile).
+    return runRestartScope({ sessionId, action: "relaunch" }, () =>
+      this.sessionRelaunch.relaunchSession(sessionId, overrides)
+    );
   }
 
   /**
@@ -5753,13 +6078,21 @@ export class SyncEngine {
     | { type: "error"; message: string; code?: string }
   > {
     const session = this.sessionCache.getSession(sessionId);
+    // #7405 R3: before any AccountRestart code (so before #6771's hold).
+    assertProtectedSeatAllows(
+      session,
+      session?.active ? "payment-switch" : "payment-stage"
+    );
     if (session && !session.active) {
       // #3633: stageAccount validates + persists the pair with NO kill/respawn,
       // so it takes no abort signal (nothing to cancel). The #2299 pre-kill wait
       // only applies to the live active-session switch below.
       return this.accountRestart.stageAccount(sessionId, accountUuid);
     }
-    return this.accountRestart.switchAccount(sessionId, accountUuid, signal);
+    // #7405 Task 16: the respawn's kill asks again (a seat protected meanwhile).
+    return runRestartScope({ sessionId, action: "payment-switch" }, () =>
+      this.accountRestart.switchAccount(sessionId, accountUuid, signal)
+    );
   }
 
   /**
@@ -5774,10 +6107,17 @@ export class SyncEngine {
     signal?: AbortSignal
   ): Promise<PaymentMethodSwitchResult | PaymentMethodStageResult> {
     const session = this.sessionCache.getSession(sessionId);
+    assertProtectedSeatAllows(
+      session,
+      session?.active ? "payment-switch" : "payment-stage"
+    ); // #7405 R3
     if (session && !session.active) {
       return this.accountRestart.stagePaymentMethod(sessionId, target);
     }
-    return this.accountRestart.switchPaymentMethod(sessionId, target, signal);
+    // #7405 Task 16: as the account switch, asked again at the kill.
+    return runRestartScope({ sessionId, action: "payment-switch" }, () =>
+      this.accountRestart.switchPaymentMethod(sessionId, target, signal)
+    );
   }
   /**
    * Issue #1507: restart a bound session with a freshly refreshed token
@@ -5793,11 +6133,65 @@ export class SyncEngine {
     | { type: "deferred"; reason: string }
     | { type: "error"; message: string; code?: string }
   > {
-    return this.accountRestart.tokenRefreshRestart(
-      sessionId,
-      accountUuid,
-      opts
-    );
+    // #7405 R6 (OD2: allowed), narrowed by Task 15: the restart of a guarded
+    // seat passes by its named reason only when this node's daemon says it is
+    // restarting the seat for a sign-in renewal of that account now; it comes
+    // before #6771's hold and meets it like any session. OP-7 (the operator's
+    // answer): a guarded seat is never forced mid-task; it waits until idle.
+    // An unguarded session never asks the daemon (R10).
+    const seat = this.sessionCache.getSession(sessionId);
+    let episode: number | null = null;
+    let verified: ProtectedSeatPass | undefined;
+    if (seat && seatIsGuarded(seat)) {
+      const decision = decideTokenRefreshOnSeat(
+        seat,
+        accountUuid,
+        await this.daemonTokenRefreshPending(sessionId, accountUuid),
+        { force: opts?.force, errorLogger: this.errorLogger }
+      );
+      if (decision.kind === "answer") return decision.result;
+      episode = decision.episode;
+      const passed = {
+        pass: "token-refresh",
+        errorLogger: this.errorLogger,
+        note: `account ${accountUuid}`,
+        episode,
+      } as const;
+      assertProtectedSeatAllows(seat, "token-refresh", passed);
+      verified = passed.pass;
+    }
+    // Task 16: the respawn's kill asks again; only the pass verified above
+    // carries over to it. A refusal there is answered, not thrown.
+    let result: Awaited<ReturnType<AccountRestart["tokenRefreshRestart"]>>;
+    try {
+      result = await runRestartScope(
+        {
+          sessionId,
+          action: "token-refresh",
+          ...(verified ? { pass: verified } : {}),
+        },
+        () =>
+          this.accountRestart.tokenRefreshRestart(
+            sessionId,
+            accountUuid,
+            episode === null ? opts : { ...opts, force: false }
+          )
+      );
+    } catch (err) {
+      const now = this.sessionCache.getSession(sessionId);
+      if (!isProtectedSeatRefusal(err) || !now) throw err;
+      return tokenRefreshRefusedAtAct(now, err, this.errorLogger);
+    }
+    if (seat && episode !== null) {
+      noteTokenRefreshOnSeat(
+        seat,
+        accountUuid,
+        episode,
+        result,
+        opts?.force === true
+      );
+    }
+    return result;
   }
   /**
    * Branch a session via Claude's --fork-session flag: create a NEW HAPI

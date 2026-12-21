@@ -133,7 +133,9 @@ export class LoopCronLifecycleCoupler {
         // flight; it resumes only the pauses already issued, so stop here and
         // leave the rest untouched rather than strand them paused.
         if (this.ledger.get(sessionId) !== entry) break;
-        entry.issued.push(l.id);
+        // #5050 CR-F1: a mid-resume hand-over may already have put this id in
+        // `issued`; a second copy would resume the loop twice on the next return.
+        if (!entry.issued.includes(l.id)) entry.issued.push(l.id);
         try {
           await this.serialize(l.id, () => host.loopCronPause(l.id));
         } catch (err) {

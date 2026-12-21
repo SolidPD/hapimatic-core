@@ -154,7 +154,17 @@ export function getEffectiveRawModel(session: SessionLike): string | undefined {
  * Get the display title for a session.
  * Priority: name > summary text > last path segment > truncated ID
  */
-export function getSessionTitle(session: SessionLike): string {
+/** The fields a session's title is read from; every protected-seat confirm names a seat by it (#7405). */
+export type SessionTitleSource = {
+  id: string;
+  metadata?: {
+    name?: string;
+    path?: string;
+    summary?: { text: string };
+  } | null;
+};
+
+export function getSessionTitle(session: SessionTitleSource): string {
   if (session.metadata?.name) {
     return session.metadata.name;
   }

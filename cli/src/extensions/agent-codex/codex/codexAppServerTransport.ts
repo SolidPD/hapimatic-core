@@ -959,6 +959,9 @@ export class CodexAppServerTransport implements CodexTransport {
 
     this.emit(event);
     if (type === "task_complete") this.threadHasCompletedTurn = true;
+    // A re-adopted turn's end was shown: record it, so its earlier stop's
+    // failed turn/interrupt posts no "may still be running" notice (#6573).
+    if (turnId && turn.readopted) this.markEnded(turnId, type);
     turn.settled = true;
     turn.deferred.resolve();
   }

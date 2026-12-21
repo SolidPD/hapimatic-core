@@ -219,9 +219,12 @@ function useKnownNodeIds(health: {
   isLoading: boolean;
   isError: boolean;
 }): readonly string[] | null {
-  const { nodes, isLoading, isError } = health;
+  const { nodes, isLoading } = health;
+  // #4575 S1: no `isError` gate. TanStack Query v5 keeps the last good `data` on
+  // a failed background refetch, so a retained list still ranks; a 503 or
+  // standalone node has no data, so `nodes` is empty and the key stays null.
   const liveKey =
-    !isLoading && !isError && nodes.length > 0
+    !isLoading && nodes.length > 0
       ? JSON.stringify(nodes.map(n => n.nodeId).sort())
       : null;
   useEffect(() => {

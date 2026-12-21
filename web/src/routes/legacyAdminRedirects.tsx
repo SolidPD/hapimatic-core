@@ -132,8 +132,13 @@ export function makeLegacyAdminRedirects<TRoot extends AnyRoute>(
     createRoute({
       getParentRoute: () => rootRoute,
       path: "/admin/preferences",
-      beforeLoad: () => {
-        throw redirect({ to: "/settings/preferences" });
+      // #5338 (S3): keep the hash, so /admin/preferences#notifications reaches
+      // the Notifications page through /settings/preferences' own redirect.
+      beforeLoad: ({ location }) => {
+        throw redirect({
+          to: "/settings/preferences",
+          hash: location.hash.replace(/^#/, ""),
+        });
       },
     }),
     createRoute({

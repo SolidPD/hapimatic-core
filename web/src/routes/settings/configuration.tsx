@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { FolderCog } from "lucide-react";
 import {
   SettingsSectionHeader,
@@ -71,7 +71,14 @@ export default function ConfigurationAdminPage() {
   // a remount, a second probe observer (the Settings drawer) or a reconnect
   // refetch read as a Retry and flashed "Couldn't check…".
   const [retryClicked, setRetryClicked] = useState(false);
-  const retrying = retryClicked && exposure === "loading";
+  // #5638 R-1: a refetch nobody asked for (a reconnect, a second observer) also
+  // sends an uncached query back to `pending`; keep the block while the last
+  // settled verdict was `unknown`. A withheld verdict still shows the loading line.
+  const lastSettled = useRef(exposure);
+  if (exposure !== "loading") lastSettled.current = exposure;
+  const retrying =
+    exposure === "loading" &&
+    (retryClicked || lastSettled.current === "unknown");
 
   const header = (
     <SettingsSectionHeader

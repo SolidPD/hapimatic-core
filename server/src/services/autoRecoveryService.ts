@@ -410,6 +410,10 @@ export class AutoRecoveryService {
     // sessions. Checked BEFORE shouldRecover so the class OFF cannot be
     // overridden by a session ON.
     if (classOverride === false) {
+      // #4963: like the terminal and notify-only paths, end any recovery in
+      // flight so its success timer cannot broadcast a false "recovered".
+      const outstanding = this.states.get(sessionId);
+      if (outstanding) this.abandonOutstandingRecovery(sessionId, outstanding);
       this.errorLogger.info(
         `recovery skipped: class "${canonicalClass}" opted out`,
         {
@@ -425,6 +429,9 @@ export class AutoRecoveryService {
     // is the fresh global master. Log BOTH inputs so a per-session opt-out
     // (override === false) is distinguishable from the global toggle being off.
     if (!this.shouldRecover(session, pref.enabled)) {
+      // #4963: same as the class opt-out above.
+      const outstanding = this.states.get(sessionId);
+      if (outstanding) this.abandonOutstandingRecovery(sessionId, outstanding);
       this.errorLogger.info("recovery skipped: disabled by preference", {
         category: RECOVERY_LOG.skipDisabled,
         sessionId,

@@ -64,24 +64,30 @@ export function lazyWithPreload<P extends object>(
     return pending;
   };
 
-  const LazyComponent = lazy(() =>
-    start().then(
-      component => ({ default: component }),
-      (error: unknown) => {
-        if (onLoadError) return { default: onLoadError };
-        throw error;
-      }
-    )
-  );
+  // React's lazy caches its first result, a failure included, so a failed
+  // attempt is replaced: a later mount then waits for the retry (#6517 T-F1).
+  const makeLazy = (): LazyExoticComponent<ComponentType<P>> =>
+    lazy(() =>
+      start().then(
+        component => ({ default: component }),
+        (error: unknown) => {
+          LazyComponent = makeLazy();
+          if (onLoadError) return { default: onLoadError };
+          throw error;
+        }
+      )
+    );
+  let LazyComponent = makeLazy();
 
   function Preloadable(props: P): ReactElement {
     // Chosen once per mount: switching from the Suspense path to the loaded
     // component on a later render would remount it and lose its state.
     const [Ready] = useState<ComponentType<P> | null>(() => loaded);
+    const [Lazy] = useState(() => LazyComponent);
     if (Ready) return <Ready {...props} />;
     return (
       <Suspense fallback={fallback}>
-        <LazyComponent {...props} />
+        <Lazy {...props} />
       </Suspense>
     );
   }

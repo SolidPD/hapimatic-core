@@ -36,3 +36,21 @@ export const INTERRUPT_ORIGINS = [
   "session-fatal",
 ] as const;
 export type InterruptOrigin = (typeof INTERRUPT_ORIGINS)[number];
+
+/**
+ * Issue #4194 (Task 7, KD4): the origins followed by a hard-kill restart, the
+ * subset the comment above names, held once. The hub's pre-kill interrupt
+ * sends only these (`server/src/sync/gracefulTurnInterrupt.ts`), and the SDK
+ * launcher latches on them so the doomed process takes no queued message.
+ */
+export const PRE_RESTART_ORIGINS = [
+  "account-switch",
+  "token-refresh",
+  "relaunch",
+] as const satisfies readonly InterruptOrigin[];
+export type PreRestartOrigin = (typeof PRE_RESTART_ORIGINS)[number];
+
+/** #4194: whether an interrupt is followed by a restart. */
+export function isPreRestartOrigin(origin: string): origin is PreRestartOrigin {
+  return (PRE_RESTART_ORIGINS as readonly string[]).includes(origin);
+}

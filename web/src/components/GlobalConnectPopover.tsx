@@ -14,6 +14,13 @@ import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/Toast";
 import { queryKeys } from "@/lib/query-keys";
 import {
+  archiveLeavingProtected,
+  protectedRefused,
+  protectedSkipNote,
+  protectedToastSuffix,
+  splitProtected,
+} from "@/lib/protectedSeatBulk";
+import {
   openPinsArchiveNote,
   sumOpenPins,
   withOpenPinsNote,
@@ -37,8 +44,13 @@ export function GlobalConnectPopover({
   const { showToast } = useToast();
 
   // Filter out sessions on offline nodes
-  const connectableSessions = useMemo(
-    () => sessions.filter(s => s.active && s.nodeStatus !== "offline"),
+  // #7405 PR-2 (Task 19, OD6): a protected session is left out before any
+  // send, named in the confirm, and counted in the toast.
+  const { send: connectableSessions, skipped: protectedSkipped } = useMemo(
+    () =>
+      splitProtected(
+        sessions.filter(s => s.active && s.nodeStatus !== "offline")
+      ),
     [sessions]
   );
   const reconnectableSessions = useMemo(
@@ -51,21 +63,33 @@ export function GlobalConnectPopover({
     setIsPending(true);
     try {
       const results = await Promise.allSettled(
-        connectableSessions.map(s => api.archiveSession(s.id))
+        connectableSessions.map(s => archiveLeavingProtected(api, s.id))
       );
       const succeeded = results.filter(r => r.status === "fulfilled").length;
       const failed = results.filter(r => r.status === "rejected").length;
+      const suffix = protectedToastSuffix(
+        protectedSkipped.length,
+        protectedRefused(
+          results.map((r, i) => ({
+            id: connectableSessions[i].id,
+            error: r.status === "rejected" ? r.reason : undefined,
+          })),
+          connectableSessions
+        )
+      );
       void queryClient.invalidateQueries({ queryKey: queryKeys.sessions });
       void queryClient.invalidateQueries({
         queryKey: queryKeys.federationAllSessions,
       });
       if (failed > 0) {
         showToast(
-          `Disconnected ${succeeded} of ${connectableSessions.length} sessions (${failed} failed)`,
+          `Disconnected ${succeeded} of ${connectableSessions.length} sessions (${failed} failed)${suffix}`,
           { type: "error" }
         );
       } else {
-        showToast(`Disconnected ${succeeded} sessions`, { type: "success" });
+        showToast(`Disconnected ${succeeded} sessions${suffix}`, {
+          type: "success",
+        });
       }
     } finally {
       setIsPending(false);
@@ -166,7 +190,12 @@ export function GlobalConnectPopover({
         onClose={() => setConfirmAction(null)}
         title="Disconnect All Sessions"
         description={withOpenPinsNote(
-          `Disconnect all ${connectableSessions.length} active session${connectableSessions.length === 1 ? "" : "s"}?`,
+          [
+            `Disconnect all ${connectableSessions.length} active session${connectableSessions.length === 1 ? "" : "s"}?`,
+            protectedSkipNote(protectedSkipped),
+          ]
+            .filter(Boolean)
+            .join(" "),
           openPinsArchiveNote(sumOpenPins(connectableSessions), {
             several: connectableSessions.length > 1,
           })

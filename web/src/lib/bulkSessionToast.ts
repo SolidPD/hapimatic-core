@@ -76,8 +76,15 @@ export function summarizeBulkSessionResult(
       if ((r.queued ?? 0) > 0) withQueuedPrompts += 1;
     } else if (r.skipped) {
       skipped.push(r.code ? REASON_LABEL[r.code] : "skipped");
+    } else if (r.code) {
+      failed.push(REASON_LABEL[r.code]);
     } else {
-      failed.push(r.code ? REASON_LABEL[r.code] : "error");
+      // #5207 F1: a missed deadline may still complete, so say so (no retry).
+      failed.push(
+        TIMEOUT_TEXT.test(r.error ?? "")
+          ? "timed out, may still complete"
+          : "error"
+      );
     }
   }
 

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { readProtectedSeatQueueHold } from "@hapi/protocol";
+
 /**
  * queueDrainToast — the composer's message after a manual Send queue (#6911).
  *
@@ -9,7 +11,9 @@
  *   - `remaining > 0`, not held: a message hook denied the head (#3124);
  *   - `remaining` 0, not held: the queue was empty.
  * Only `held === true` counts, so an older peer or server that never sends
- * the field reads as not held.
+ * the field reads as not held. A valid `queueHold` (#7405 fix round 4: only
+ * messages held on a protected seat are left, nothing was popped) shows its
+ * reason, which says how to release them; an invalid one reads as absent.
  *
  * Kept React-free so each branch is unit-testable without the composer
  * harness (`queueDrainToast.test.ts`).
@@ -18,7 +22,10 @@ export function queueDrainToast(result: {
   sent: boolean;
   remaining: number;
   held?: boolean;
+  queueHold?: unknown;
 }): string {
+  const queueHold = readProtectedSeatQueueHold(result.queueHold);
+  if (queueHold) return queueHold.reason;
   if (result.held === true) {
     return `Queue held while the context resets (${result.remaining} waiting)`;
   }

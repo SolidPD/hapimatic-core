@@ -74,6 +74,44 @@ interface PendingChain {
   /** Whether the forced-restart warning was already logged for this chain. */
   forced: boolean;
   timer: unknown;
+  /** The renewal this chain carries on (#7405 Task 15). */
+  renewal: Renewal;
+}
+
+/**
+ * #7405 Task 15: the sign-in renewals this daemon is restarting a session for,
+ * by session id. The hub asks it (`POST /token-refresh-pending` on the control
+ * server) before a protected session's token-refresh restart passes, so that
+ * restart serves this daemon's own renewal and nothing else. An entry is made
+ * before a renewal's first attempt and removed whenever that renewal ends.
+ */
+interface Renewal {
+  accountUuid: string;
+  startedAt: number;
+}
+const renewals = new Map<string, Renewal>();
+
+function endRenewal(sessionId: string, renewal: Renewal): void {
+  if (renewals.get(sessionId) === renewal) renewals.delete(sessionId);
+}
+
+/** When this daemon's pending renewal of `(sessionId, accountUuid)` began, or null. */
+export function tokenRefreshRenewalStartedAt(
+  sessionId: string,
+  accountUuid: string
+): number | null {
+  const renewal = renewals.get(sessionId);
+  return renewal && renewal.accountUuid === accountUuid
+    ? renewal.startedAt
+    : null;
+}
+
+/** Whether this daemon is restarting `sessionId` for a renewal of `accountUuid` now. */
+export function isTokenRefreshRestartPending(
+  sessionId: string,
+  accountUuid: string
+): boolean {
+  return tokenRefreshRenewalStartedAt(sessionId, accountUuid) !== null;
 }
 
 export function createBoundSessionRestarter(
@@ -104,6 +142,7 @@ export function createBoundSessionRestarter(
       cancel(chain.timer);
       pending.delete(sessionId);
     }
+    endRenewal(sessionId, chain.renewal);
   };
 
   /** Is `sessionId` still listed active? `null` when the list read failed. */
@@ -296,8 +335,11 @@ export function createBoundSessionRestarter(
         // R7: a newer rotation replaces any chain still pending for the session.
         const previous = pending.get(session.id);
         if (previous) dropChain(session.id, previous);
+        const renewal: Renewal = { accountUuid, startedAt: now() };
+        renewals.set(session.id, renewal);
         // The summary tallies the FIRST attempt per session (#1547).
         const result = await attempt(session.id, accountUuid, false);
+        if (result.kind !== "deferred") endRenewal(session.id, renewal);
         switch (result.kind) {
           case "restarted":
             summary.restarted++;
@@ -313,6 +355,7 @@ export function createBoundSessionRestarter(
               deferrals: 1,
               forced: false,
               timer: undefined,
+              renewal,
             };
             pending.set(session.id, chain);
             log.info(

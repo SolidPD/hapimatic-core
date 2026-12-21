@@ -28,8 +28,13 @@ import { computeApprovalState } from "../../../services/approvalTokens";
 import { loadApprovalHygieneConfig } from "../../../config/approvalHygieneConfig";
 import { loadApprovalTokensConfig } from "../../../config/approvalTokensConfig";
 import { refuseWorkingFolderGoneSend } from "../workingFolderRefusal";
+import { sendMaybeConfirmedClear } from "../protectedSeatGuard";
+import type { Store } from "../../../store";
+import { pendingDeliveryField } from "../../../socket/handlers/cli/consumedCursors";
 
-export function createSessionDataRoutes(deps: FederationDeps): Hono<WebAppEnv> {
+export function createSessionDataRoutes(
+  deps: FederationDeps & { getStore?: () => Store | null }
+): Hono<WebAppEnv> {
   const app = new Hono<WebAppEnv>();
 
   // ─── Helper: run an async function and catch errors ───────────
@@ -369,12 +374,25 @@ export function createSessionDataRoutes(deps: FederationDeps): Hono<WebAppEnv> {
       const folderGone = await refuseWorkingFolderGoneSend(engine, sessionId);
       if (folderGone) return c.json(folderGone);
 
-      const result = await engine.sendMessage(sessionId, {
-        text: body.text,
-        localId: typeof body.localId === "string" ? body.localId : undefined,
-        sentFrom: "webapp",
-        origin: federationOrigin,
-      });
+      // #7405 Task 26 (LP-5): an exact `/clear` runs inside the forwarded
+      // confirm, as the account receiver does; the engine refuses it otherwise.
+      const sent = await sendMaybeConfirmedClear(
+        c,
+        { engine, errorLogger: deps.errorLogger ?? null },
+        { session, forwarded: true },
+        body.text,
+        "POST /api/federation/sessions/:id/messages",
+        () =>
+          engine.sendMessage(sessionId, {
+            text: body.text,
+            localId:
+              typeof body.localId === "string" ? body.localId : undefined,
+            sentFrom: "webapp",
+            origin: federationOrigin,
+          })
+      );
+      if ("response" in sent) return sent.response;
+      const result = sent.result;
       // #3124: this receiver runs on the OWNING node, so it executes the message-
       // hook stage. Forward a gate denial to the proxying node as {ok:false,
       // denied} (the proxy in routes/messages.ts forwards it to the client).
@@ -405,6 +423,9 @@ export function createSessionDataRoutes(deps: FederationDeps): Hono<WebAppEnv> {
         expectedInjection: session.thinking ? "next-turn-boundary" : "now",
         queueDepth: engine.listQueuedMessages(sessionId, session.namespace)
           .length,
+        // #4194 (Task 5): the same field as the local route; the hub forwards
+        // this body verbatim, so a sender on another node sees it too.
+        ...pendingDeliveryField(deps.getStore?.(), sessionId),
         message: { id: result.message.id, seq: result.message.seq },
       });
     }

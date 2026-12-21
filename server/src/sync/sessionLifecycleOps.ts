@@ -133,13 +133,14 @@ export function parseEffortRefit(raw: unknown): EffortLevel | null | undefined {
  * Issue #5655: how an archive's kill of the session's own process ended.
  * `acked`: the CLI's killSession handler answered (it then exits on its own);
  * `already-gone`: no handler or socket, so no process was reachable;
- * `failed`: no answer after the retry; `not-connected`: the folder-gone
- * archive found no connected CLI and sent no kill.
+ * `failed`: no answer after the retry; `not-connected`: no kill was sent (the
+ * folder-gone archive found no connected CLI, or #6771's change lost its hold).
  */
 export type ArchiveStop = "acked" | "already-gone" | "failed" | "not-connected";
 
 /** Issue #5655: what an archive did, for the archive answers. */
 export type ArchiveOutcome = { cwdMissing: boolean; stop: ArchiveStop };
+const HOLD_LOST: ArchiveOutcome = { cwdMissing: false, stop: "not-connected" };
 
 type KillEnd = Exclude<ArchiveStop, "not-connected">;
 
@@ -640,6 +641,9 @@ export class SessionLifecycleOps {
        * death-orphan and make the reaper preserve the leak — #2683 finding 2).
        */
       preserveForReconnect?: boolean;
+      /** #6771 (R11, RES-1): read once the folder check returns, the respawn's
+       * last await before its kill. False: no kill, no mark, no end write. */
+      stillHolds?: () => boolean;
     }
   ): Promise<ArchiveOutcome> {
     // #1364: PROACTIVE CWD-gone check.
@@ -666,6 +670,7 @@ export class SessionLifecycleOps {
       } catch {
         cwdMissing = true;
       }
+      if (opts?.stillHolds?.() === false) return HOLD_LOST; // #6771 RES-1
       if (cwdMissing) {
         return await this.archiveCwdGoneSession(
           sessionId,

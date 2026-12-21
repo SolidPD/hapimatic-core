@@ -185,6 +185,7 @@ export function useTimeLogProjectGrouped(
   summary: TimeLogProjectGroupedSummary | null;
   isLoading: boolean;
   error: string | null;
+  refetch: () => Promise<unknown>;
 } {
   const query = useQuery({
     queryKey: queryKeys.timeLogProjectGrouped(startDate, endDate),
@@ -206,6 +207,7 @@ export function useTimeLogProjectGrouped(
         : query.error
           ? "Failed to load project summary"
           : null,
+    refetch: query.refetch,
   };
 }
 

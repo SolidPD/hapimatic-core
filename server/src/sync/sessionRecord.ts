@@ -119,6 +119,7 @@ export function buildSessionRecord(input: {
     // Carried on every rebuild, or the mark is stored but the turn check never
     // sees it.
     operatorFacing: stored.operatorFacing ?? null,
+    protectedSeat: stored.protectedSeat ?? null, // #7405, store-owned like the mark above
     // Issue #6646: the billable switch, present whatever the gate when the
     // node's switch storage is ready (the store leaves both out otherwise, so
     // the record and the summary read "unknown", never "non-billable").

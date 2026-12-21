@@ -285,11 +285,80 @@ import type {
   HarnessCheckResponse,
 } from "@/types/harnessUpdates";
 
+/**
+ * #7405 (R8): `PROTECTED_SEAT_CONFIRM_HEADER` and `PROTECTED_SEAT_REFUSED` from
+ * `@hapi/protocol`, copied because this module is in the main bundle, which
+ * leaves the Zod modules out; client.test.ts keeps them equal.
+ */
+export const PROTECTED_CONFIRM_HEADER = "X-Hapi-Protected-Confirm";
+export const PROTECTED_SEAT_REFUSED_CODE = "protected_seat_refused";
+/**
+ * #7405: the protected-seat answers the client does not file as error reports:
+ * every designed answer code of the ticket (the 500 write failure stays one).
+ */
+export const PROTECTED_SEAT_ANSWER_CODES: ReadonlySet<string> = new Set([
+  PROTECTED_SEAT_REFUSED_CODE,
+  "protected_seat_busy",
+  "protected_seat_unsupported",
+  "protected_seat_folder_gone",
+  "protected_seat_queue_clear",
+  "protected_seat_queue_held",
+]);
+
+/**
+ * #7405 (R8): what a 403 `protected_seat_refused` answer names: the session,
+ * the change (a `ProtectedSeatAction` as the server sends it) and its text.
+ */
+export type ProtectedSeatRefusalInfo = {
+  sessionId: string;
+  sessionName: string;
+  action: string;
+  error: string;
+};
+
+/** Asks the operator to confirm a refused change; true sends it once more. */
+export type ProtectedSeatRefusalHandler = (
+  refusal: ProtectedSeatRefusalInfo
+) => Promise<boolean>;
+
 type ApiClientOptions = {
   baseUrl?: string;
   getToken?: () => string | null;
   onUnauthorized?: () => Promise<string | null>;
+  onProtectedSeatRefused?: ProtectedSeatRefusalHandler;
 };
+
+/** A refusal body read from an answer, or null for any other answer. */
+function readProtectedSeatRefusal(
+  bodyText: string
+): ProtectedSeatRefusalInfo | null {
+  try {
+    const parsed = JSON.parse(bodyText) as unknown;
+    if (!parsed || typeof parsed !== "object") return null;
+    const body = parsed as Record<string, unknown>;
+    if (body.code !== PROTECTED_SEAT_REFUSED_CODE) return null;
+    if (typeof body.sessionId !== "string" || !body.sessionId) return null;
+    const text = (value: unknown): string =>
+      typeof value === "string" ? value : "";
+    return {
+      sessionId: body.sessionId,
+      sessionName: text(body.sessionName),
+      action: text(body.action),
+      error: text(body.error),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** #7405 (R3): the confirm header of a change the operator already confirmed. */
+function protectedConfirmInit(protectedConfirm: string | undefined): {
+  headers?: Record<string, string>;
+} {
+  return protectedConfirm === undefined
+    ? {}
+    : { headers: { [PROTECTED_CONFIRM_HEADER]: protectedConfirm } };
+}
 
 type ErrorPayload = {
   error?: unknown;
@@ -315,6 +384,11 @@ type ErrorPayload = {
 type RequestReportOptions = {
   /** Statuses that are designed responses for this endpoint — not reported. */
   expectedStatuses?: readonly number[];
+  /**
+   * #7405 PR-2 (Task 19): false = a protected seat's refusal throws back to
+   * the caller and never opens the per-seat confirm (the bulk sites name it).
+   */
+  protectedPrompt?: boolean;
 };
 
 /**
@@ -893,12 +967,32 @@ export class ApiClient {
   private readonly baseUrl: string | null;
   private readonly getToken: (() => string | null) | null;
   private readonly onUnauthorized: (() => Promise<string | null>) | null;
+  /**
+   * #7405 (R8): the operator's confirm for a change a protected session's node
+   * refused. The app's one confirm host sets it and clears it on unmount; with
+   * none set, the refusal throws as it always did.
+   */
+  onProtectedSeatRefused?: ProtectedSeatRefusalHandler;
 
   constructor(token: string, options?: ApiClientOptions) {
     this.token = token;
     this.baseUrl = options?.baseUrl ?? null;
     this.getToken = options?.getToken ?? null;
     this.onUnauthorized = options?.onUnauthorized ?? null;
+    this.onProtectedSeatRefused = options?.onProtectedSeatRefused;
+  }
+
+  /** The handler's answer; a missing or failing handler is a Cancel. */
+  private async confirmProtectedSeat(
+    refusal: ProtectedSeatRefusalInfo
+  ): Promise<boolean> {
+    const handler = this.onProtectedSeatRefused;
+    if (!handler) return false;
+    try {
+      return (await handler(refusal)) === true;
+    } catch {
+      return false;
+    }
   }
 
   private buildUrl(path: string): string {
@@ -1031,7 +1125,17 @@ export class ApiClient {
       // protects; the hub already logs the outage itself. The ApiError is still
       // thrown unchanged.
       const isTransientNodeError = isNodeUnavailableCode(parseErrorCode(body));
-      if (!isExpectedStatus && !isTransientNodeError) {
+      // #7405: a protected seat's refusal (and its "one change at a time") is
+      // the designed answer before the operator's confirm, not an error; a
+      // report each would spend the same 10/60 s budget. Still thrown below.
+      const isProtectedSeatAnswer = PROTECTED_SEAT_ANSWER_CODES.has(
+        parseErrorCode(body) ?? ""
+      );
+      if (
+        !isExpectedStatus &&
+        !isTransientNodeError &&
+        !isProtectedSeatAnswer
+      ) {
         errorReporter.report({
           message: `HTTP ${res.status} ${res.statusText}: ${body}`.slice(
             0,
@@ -1056,13 +1160,37 @@ export class ApiClient {
       } catch {
         // no headers to read
       }
-      throw new ApiError(
+      const apiError = new ApiError(
         `HTTP ${res.status} ${res.statusText}: ${body}`,
         res.status,
         parseErrorCode(body),
         body || undefined,
         parseRetryAfterMs(retryAfter)
       );
+      // #7405 (R8): the ONE client-level confirm. A protected session's node
+      // refused a change that carried no confirm: ask the operator, and on
+      // Confirm send the same request once more with the confirm naming the
+      // session. A request that already carried it never asks (no loop);
+      // Cancel, or no handler, throws the refusal exactly as before.
+      const refusal =
+        res.status === 403 &&
+        !headers.has(PROTECTED_CONFIRM_HEADER) &&
+        opts?.protectedPrompt !== false
+          ? readProtectedSeatRefusal(body)
+          : null;
+      if (refusal && (await this.confirmProtectedSeat(refusal))) {
+        const confirmed = new Headers(init?.headers);
+        confirmed.set(PROTECTED_CONFIRM_HEADER, refusal.sessionId);
+        return await this.request<T>(
+          path,
+          { ...init, headers: confirmed },
+          attempt,
+          overrideToken,
+          timeoutMs,
+          opts
+        );
+      }
+      throw apiError;
     }
 
     // Issue #1225: signal "transport works again" so any persisted error
@@ -1543,20 +1671,39 @@ export class ApiClient {
     return { ok: true };
   }
 
-  async abortSession(sessionId: string): Promise<void> {
+  // #7405 (R3): each change a protected session's node refuses without the
+  // operator's confirm takes an optional trailing `protectedConfirm` (the
+  // session's id), sent as the confirm header; absent, the request is as before.
+  async abortSession(
+    sessionId: string,
+    protectedConfirm?: string
+  ): Promise<void> {
     await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/abort`, {
       method: "POST",
       body: JSON.stringify({}),
+      ...protectedConfirmInit(protectedConfirm),
     });
   }
 
-  async archiveSession(sessionId: string): Promise<void> {
+  async archiveSession(
+    sessionId: string,
+    protectedConfirm?: string,
+    // #7405 PR-2 (Task 19): the bulk loops pass `protectedPrompt: false`.
+    options?: { protectedPrompt?: boolean }
+  ): Promise<void> {
     await this.request(
       `/api/sessions/${encodeURIComponent(sessionId)}/archive`,
       {
         method: "POST",
         body: JSON.stringify({}),
-      }
+        ...protectedConfirmInit(protectedConfirm),
+      },
+      0,
+      undefined,
+      ApiClient.DEFAULT_TIMEOUT_MS,
+      options?.protectedPrompt === false
+        ? { protectedPrompt: false }
+        : undefined
     );
   }
 
@@ -1585,12 +1732,16 @@ export class ApiClient {
     return response as { newSessionId: string };
   }
 
-  async switchSession(sessionId: string): Promise<void> {
+  async switchSession(
+    sessionId: string,
+    protectedConfirm?: string
+  ): Promise<void> {
     await this.request(
       `/api/sessions/${encodeURIComponent(sessionId)}/switch`,
       {
         method: "POST",
         body: JSON.stringify({}),
+        ...protectedConfirmInit(protectedConfirm),
       }
     );
   }
@@ -1608,7 +1759,11 @@ export class ApiClient {
     );
   }
 
-  async setModelMode(sessionId: string, model: ModelMode): Promise<void> {
+  async setModelMode(
+    sessionId: string,
+    model: ModelMode,
+    protectedConfirm?: string
+  ): Promise<void> {
     // Issue #3769 (R6, ruling D6): one diagnostic line per Apply at the single
     // client choke point (NOT useSessionActions.ts — kept out of #3704's footprint).
     console.debug(
@@ -1617,13 +1772,15 @@ export class ApiClient {
     await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/model`, {
       method: "POST",
       body: JSON.stringify({ model }),
+      ...protectedConfirmInit(protectedConfirm),
     });
   }
 
   /** Issue #2456: set the session's reasoning-effort level in-session. */
   async setSessionEffort(
     sessionId: string,
-    effort: EffortLevel
+    effort: EffortLevel,
+    protectedConfirm?: string
   ): Promise<void> {
     // Issue #3769 (R6, ruling D6): one diagnostic line per Apply (see setModelMode).
     console.debug(
@@ -1631,7 +1788,11 @@ export class ApiClient {
     );
     await this.request(
       `/api/sessions/${encodeURIComponent(sessionId)}/effort`,
-      { method: "POST", body: JSON.stringify({ effort }) }
+      {
+        method: "POST",
+        body: JSON.stringify({ effort }),
+        ...protectedConfirmInit(protectedConfirm),
+      }
     );
   }
 
@@ -1674,14 +1835,22 @@ export class ApiClient {
   }
 
   /** Issue #2456: pin a specific raw Claude model id in-session ("More models"). */
-  async setSessionRawModel(sessionId: string, rawModel: string): Promise<void> {
+  async setSessionRawModel(
+    sessionId: string,
+    rawModel: string,
+    protectedConfirm?: string
+  ): Promise<void> {
     // Issue #3769 (R6, ruling D6): one diagnostic line per Apply (see setModelMode).
     console.debug(
       `[client #3769] setSessionRawModel session=${sessionId} rawModel=${rawModel}`
     );
     await this.request(
       `/api/sessions/${encodeURIComponent(sessionId)}/raw-model`,
-      { method: "POST", body: JSON.stringify({ rawModel }) }
+      {
+        method: "POST",
+        body: JSON.stringify({ rawModel }),
+        ...protectedConfirmInit(protectedConfirm),
+      }
     );
   }
 
@@ -1695,11 +1864,16 @@ export class ApiClient {
    */
   async relaunchSession(
     sessionId: string,
-    overrides: RelaunchRequest
+    overrides: RelaunchRequest,
+    protectedConfirm?: string
   ): Promise<void> {
     await this.request(
       `/api/sessions/${encodeURIComponent(sessionId)}/relaunch`,
-      { method: "POST", body: JSON.stringify(overrides) }
+      {
+        method: "POST",
+        body: JSON.stringify(overrides),
+        ...protectedConfirmInit(protectedConfirm),
+      }
     );
   }
 
@@ -2001,9 +2175,14 @@ export class ApiClient {
 
   async setSessionAccount(
     sessionId: string,
-    accountUuid: string
+    accountUuid: string,
+    protectedConfirm?: string
   ): Promise<SetSessionAccountResponse> {
-    return await this.setSessionPaymentMethod(sessionId, { accountUuid });
+    return await this.setSessionPaymentMethod(
+      sessionId,
+      { accountUuid },
+      protectedConfirm
+    );
   }
 
   /**
@@ -2015,11 +2194,36 @@ export class ApiClient {
    */
   async setSessionPaymentMethod(
     sessionId: string,
-    target: SetSessionPaymentMethodRequest
+    target: SetSessionPaymentMethodRequest,
+    protectedConfirm?: string
   ): Promise<SetSessionAccountResponse> {
     return await this.request<SetSessionAccountResponse>(
       `/api/sessions/${encodeURIComponent(sessionId)}/account`,
-      { method: "POST", body: JSON.stringify(target) }
+      {
+        method: "POST",
+        body: JSON.stringify(target),
+        ...protectedConfirmInit(protectedConfirm),
+      }
+    );
+  }
+
+  /**
+   * #7405 (R2): set or clear a session's protected-seat flag. The route refuses
+   * every request without the operator's confirm, so the caller asks first and
+   * passes the session's id as `protectedConfirm`.
+   */
+  async setProtectedSeat(
+    sessionId: string,
+    protectedSeat: boolean,
+    protectedConfirm: string
+  ): Promise<{ ok: boolean; protectedSeat: boolean }> {
+    return await this.request<{ ok: boolean; protectedSeat: boolean }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/protected-seat`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ protectedSeat }),
+        ...protectedConfirmInit(protectedConfirm),
+      }
     );
   }
 
@@ -3444,9 +3648,13 @@ export class ApiClient {
     );
   }
 
-  async deleteSession(sessionId: string): Promise<void> {
+  async deleteSession(
+    sessionId: string,
+    protectedConfirm?: string
+  ): Promise<void> {
     await this.request(`/api/sessions/${encodeURIComponent(sessionId)}`, {
       method: "DELETE",
+      ...protectedConfirmInit(protectedConfirm),
     });
   }
 

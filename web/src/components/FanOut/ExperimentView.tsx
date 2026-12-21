@@ -67,6 +67,8 @@ const NUMSTAT_STALE_MS = 10_000;
 
 export type ExperimentParent = {
   id: string;
+  /** False for an archived parent: its queue drains only once it is reconnected (#5865). */
+  active?: boolean;
   metadata?: { machineId?: string } | null;
 };
 
@@ -96,10 +98,12 @@ function numstatQueryFn(
 /** The R4 label for a peer's changed-files count. */
 export function changedFilesLabel(
   peer: Pick<ExperimentPeer, "status">,
-  numstat: GitCommandResponse | undefined
+  numstat: GitCommandResponse | undefined,
+  failed = false
 ): string {
   if (peer.status === "disconnected") return "unknown";
-  if (!numstat) return "…";
+  // #5865: a failed read is not a read still loading.
+  if (!numstat) return failed ? "unknown (could not be read)" : "…";
   if (!numstat.success) return "unknown";
   const count = parseNumStat(numstat.stdout ?? "").files.length;
   const files = `${count} file${count === 1 ? "" : "s"}`;
@@ -159,6 +163,17 @@ function PeerFileDiff(props: {
         No diff for this file.
       </div>
     );
+  }
+  // #5865: a binary or mode-only change has no hunk, so it would draw an empty diff.
+  if (!/^@@ /m.test(data.stdout)) {
+    const kind = /^Binary files /m.test(data.stdout)
+      ? "Binary file: there is no text diff to show."
+      : /^old mode /m.test(data.stdout)
+        ? "Mode change only: the content is unchanged."
+        : null;
+    if (kind) {
+      return <div className="text-xs text-[var(--app-hint)]">{kind}</div>;
+    }
   }
   const parsed = parseUnifiedDiff(data.stdout);
   return (
@@ -235,6 +250,9 @@ export function ExperimentView(props: {
   const numstatById = new Map(
     peers.map((p, i) => [p.id, numstats[i]?.data] as const)
   );
+  const numstatFailed = new Set(
+    peers.filter((_, i) => numstats[i]?.isError === true).map(p => p.id)
+  );
 
   const parentMessages = useQuery({
     queryKey: queryKeys.fanOutParentMessages(parent.id),
@@ -270,6 +288,14 @@ export function ExperimentView(props: {
 
   async function submitReview(): Promise<void> {
     if (!api || latched || selectedPeers.length === 0) return;
+    if (parent.active === false) {
+      setReview({
+        kind: "error",
+        message:
+          "this session is archived. Reconnect it first, then request the review.",
+      });
+      return;
+    }
     setReview({ kind: "pending" });
     try {
       const inputs = await Promise.all(
@@ -391,7 +417,11 @@ export function ExperimentView(props: {
                             setExpandedFile(null);
                           }}
                         >
-                          {changedFilesLabel(peer, numstat)}
+                          {changedFilesLabel(
+                            peer,
+                            numstat,
+                            numstatFailed.has(peer.id)
+                          )}
                         </Button>
                         <span data-testid="experiment-peer-rank">
                           rank: {rank ? rank.rank : "not reported"}
@@ -476,6 +506,15 @@ export function ExperimentView(props: {
               data-testid="experiment-readiness"
             >
               {readiness.text}
+            </div>
+          ) : null}
+          {parentMessages.isError && !parentMessages.data ? (
+            <div
+              className="text-[var(--app-badge-error-text)]"
+              data-testid="experiment-ranking-error"
+            >
+              The ranking could not be loaded: this session&apos;s messages did
+              not load.
             </div>
           ) : null}
           {reading.kind === "unreadable" ? (
@@ -620,7 +659,10 @@ export function ExperimentView(props: {
           confirmingLabel="Disconnecting..."
           isPending={isDisconnecting}
           onConfirm={async () => {
-            const { message, type } = await disconnectOthers(disconnectIds);
+            // #7405 PR-2: the peers, so each one's own row is read.
+            const { message, type } = await disconnectOthers(
+              disconnectIds.map(id => peers.find(p => p.id === id) ?? { id })
+            );
             showToast(message, { type });
           }}
         />

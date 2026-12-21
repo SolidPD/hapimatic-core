@@ -9,6 +9,7 @@ import {
   listQueuedMessages,
   popHeadQueuedMessage,
   removeQueuedMessageAt,
+  takeQueuedMessageById,
   updateQueuedMessageAt,
   type EnqueueResult,
   type StoredQueuedMessage,
@@ -43,6 +44,11 @@ export class QueuedMessageStore {
 
   popHead(sessionId: string): StoredQueuedMessage | null {
     return popHeadQueuedMessage(this.db, sessionId);
+  }
+
+  /** #7405 fix round 4: take one row by its id, with no renumbering. */
+  takeById(sessionId: string, id: string): StoredQueuedMessage | null {
+    return takeQueuedMessageById(this.db, sessionId, id);
   }
 
   updateAt(

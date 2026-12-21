@@ -7,7 +7,7 @@ import {
   type UseMutationOptions,
 } from "@tanstack/react-query";
 import { isPermissionModeAllowedForFlavor } from "@hapi/protocol";
-import type { EffortLevel } from "@hapi/protocol";
+import type { EffortLevel, ProtectedSeatAction } from "@hapi/protocol";
 import type {
   NativeSessionConfigApplied,
   RelaunchRequest,
@@ -27,6 +27,12 @@ import {
 } from "@/lib/federation-mutation-overrides";
 import { useToast } from "@/components/Toast";
 import {
+  cachedProtectedSeat,
+  configChangeEffect,
+  guardedProtectedChange,
+  protectedConfirmArg,
+} from "@/hooks/useProtectedSeatGuard";
+import {
   markActionPending,
   clearActionPending,
 } from "@/lib/session-action-pending";
@@ -38,6 +44,14 @@ import {
   type SessionListSnapshots,
 } from "@/lib/sessionListOptimistic";
 import { summarizeBulkDelete } from "@/lib/bulkSessionToast";
+import {
+  archiveLeavingProtected,
+  protectedRefused,
+  protectedRootKeptNote,
+  protectedToastSuffix,
+  splitProtected,
+  type ProtectedBulkRow,
+} from "@/lib/protectedSeatBulk";
 import {
   bulkDeleteProgressNote,
   runBulkDeleteRounds,
@@ -128,7 +142,10 @@ export function useSessionActions(
   // Issue #3516: navigate to a session by id — used by the delete rollback toast's
   // back-link. Passed by SessionHeader (which has router access); the hook itself
   // has none. Optional so the many router-less test/consumer call sites are unchanged.
-  onNavigateToSession?: (sessionId: string) => void
+  onNavigateToSession?: (sessionId: string) => void,
+  // #7405 PR-2 (Task 12): the row's protected flag and name, when the caller
+  // holds the row; else the session query's (the chat's abort and switch).
+  seat?: { protectedSeat?: boolean | null; name?: string }
 ): {
   abortSession: () => Promise<void>;
   archiveSession: () => Promise<void>;
@@ -280,7 +297,7 @@ export function useSessionActions(
       if (!api || !sessionId) {
         throw new Error("Session unavailable");
       }
-      await api.abortSession(sessionId);
+      await api.abortSession(sessionId, ...protectedConfirmArg(sessionId));
     },
     onSuccess: () => void invalidateSession(),
   });
@@ -290,7 +307,7 @@ export function useSessionActions(
       if (!api || !sessionId) {
         throw new Error("Session unavailable");
       }
-      await api.archiveSession(sessionId);
+      await api.archiveSession(sessionId, ...protectedConfirmArg(sessionId));
     },
     onMutate: () => {
       // Issue #1902: mark archive in-progress in the shared store so the chain
@@ -363,7 +380,7 @@ export function useSessionActions(
       if (!api || !sessionId) {
         throw new Error("Session unavailable");
       }
-      await api.switchSession(sessionId);
+      await api.switchSession(sessionId, ...protectedConfirmArg(sessionId));
     },
     onSuccess: () => void invalidateSession(),
   });
@@ -416,7 +433,11 @@ export function useSessionActions(
       if (!api || !sessionId) {
         throw new Error("Session unavailable");
       }
-      await api.setModelMode(sessionId, mode);
+      await api.setModelMode(
+        sessionId,
+        mode,
+        ...protectedConfirmArg(sessionId)
+      );
     },
     ...optimisticSessionPatch<ModelMode>({
       caches: [
@@ -449,7 +470,11 @@ export function useSessionActions(
       if (!api || !sessionId) {
         throw new Error("Session unavailable");
       }
-      await api.setSessionEffort(sessionId, effort);
+      await api.setSessionEffort(
+        sessionId,
+        effort,
+        ...protectedConfirmArg(sessionId)
+      );
     },
     ...optimisticSessionPatch<EffortLevel>({
       caches: [
@@ -493,7 +518,11 @@ export function useSessionActions(
       if (!api || !sessionId) {
         throw new Error("Session unavailable");
       }
-      await api.setSessionRawModel(sessionId, rawModel);
+      await api.setSessionRawModel(
+        sessionId,
+        rawModel,
+        ...protectedConfirmArg(sessionId)
+      );
     },
     ...optimisticSessionPatch<string>({
       caches: [
@@ -546,7 +575,11 @@ export function useSessionActions(
       if (!api || !sessionId) {
         throw new Error("Session unavailable");
       }
-      await api.relaunchSession(sessionId, overrides);
+      await api.relaunchSession(
+        sessionId,
+        overrides,
+        ...protectedConfirmArg(sessionId)
+      );
     },
     onSettled: async () => {
       await invalidateSession();
@@ -867,7 +900,7 @@ export function useSessionActions(
     }
     try {
       // Raw fetch promise — NOT observer-tied, so it settles after the unmount.
-      await api.deleteSession(sessionId);
+      await api.deleteSession(sessionId, ...protectedConfirmArg(sessionId));
       // Success: drop the per-session caches (#1902; #2556 optimistic-bubble store).
       dropSessionDetailCaches(queryClient, [sessionId]);
     } catch (err) {
@@ -906,7 +939,7 @@ export function useSessionActions(
     const snap = await snapshotSessionLists(queryClient);
     removeSessionRows(queryClient, [sessionId]);
     try {
-      await api.archiveSession(sessionId);
+      await api.archiveSession(sessionId, ...protectedConfirmArg(sessionId));
     } catch (err) {
       // The archive failed, so the session is still live and undeletable: put
       // the row back, drop the mark, and toast with a back-link.
@@ -942,10 +975,29 @@ export function useSessionActions(
       ...(prevFederation?.sessions ?? []),
     ]);
     const descendantIds = findDescendantIds(sessionId, unique);
-    const ids = Array.from(new Set([sessionId, ...descendantIds]));
-    const activeDescendantIds = unique
-      .filter(s => descendantIds.includes(s.id) && s.active)
+    // #7405 PR-2 (Task 12, Task 19): a protected session in the subtree is
+    // left out before any row leaves and before any archive; a protected root
+    // is kept, and the toast says to delete it alone.
+    const byId = new Map(unique.map(s => [s.id, s]));
+    const { send, skipped } = splitProtected(
+      Array.from(new Set([sessionId, ...descendantIds])).map(
+        (id): ProtectedBulkRow & { active?: boolean } => byId.get(id) ?? { id }
+      )
+    );
+    const ids = send.map(s => s.id);
+    const activeDescendantIds = send
+      .filter(s => s.id !== sessionId && s.active)
       .map(s => s.id);
+    const rootKept = skipped.find(s => s.id === sessionId);
+    const keptNote = rootKept ? `; ${protectedRootKeptNote(rootKept)}` : "";
+    if (ids.length === 0) {
+      setIsDeleting(false);
+      showToast(
+        `Nothing deleted${protectedToastSuffix(skipped.length, [])}${keptNote}`,
+        { type: "warning", ...viewSessionToastAction() }
+      );
+      return;
+    }
 
     // Optimistic removal from BOTH list caches + the route-guard / refetch mark
     // for every removed session. Cleared for the whole set in the finally.
@@ -956,11 +1008,14 @@ export function useSessionActions(
       // Select mode's round loop (#6681 R13: chunked by the 100-id server cap,
       // ids the hub did not send go again in later rounds). Per-descendant
       // archive failures are swallowed (a still-active descendant comes back
-      // as `session_active` below).
+      // as `session_active` below). #7405 PR-2: never the per-seat prompt; a
+      // seat flagged after the read is named in the toast.
+      const archiveFailures: Array<{ id: string; error: unknown }> = [];
       for (const id of activeDescendantIds) {
         try {
-          await api.archiveSession(id);
+          await archiveLeavingProtected(api, id);
         } catch (err) {
+          archiveFailures.push({ id, error: err });
           console.warn(
             `[useSessionActions] Failed to archive descendant ${id}:`,
             err instanceof Error ? err.message : err
@@ -984,14 +1039,22 @@ export function useSessionActions(
         ...run.failures.map(f => f.id),
         ...run.stillDeleting.map(s => s.id),
       ];
-      if (kept.length > 0) {
+      const refused = protectedRefused(
+        [
+          ...archiveFailures,
+          ...run.failures.map(f => ({ id: f.id, error: f.label })),
+        ],
+        send
+      );
+      const suffix = `${protectedToastSuffix(skipped.length, [...new Set(refused)])}${keptNote}`;
+      if (kept.length > 0 || suffix) {
         restoreSessionRowsById(queryClient, snap, kept);
         const { message, type } = summarizeBulkDelete(
           run.deleted.length,
           run.failures,
           run.stillDeleting
         );
-        showToast(message, { type, ...viewSessionToastAction() });
+        showToast(`${message}${suffix}`, { type, ...viewSessionToastAction() });
       }
     } catch (err) {
       // Full failure: roll the whole optimistic removal back + toast (R3/R4).
@@ -1013,26 +1076,60 @@ export function useSessionActions(
     }
   };
 
+  // #7405 PR-2 (Task 12, R8): each R3 change asks BEFORE its request on a
+  // protected session (and before any optimistic row removal); an
+  // unprotected one sends as before (R10). Inside a running confirmed change
+  // (the Apply) a call carries its confirm and asks nothing.
+  const guarded =
+    <A extends unknown[]>(
+      action: ProtectedSeatAction,
+      send: (...args: A) => Promise<void>
+    ) =>
+    async (...args: A): Promise<void> => {
+      if (!sessionId) return send(...args);
+      const cached = cachedProtectedSeat(queryClient, sessionId);
+      // Fix round 2 (A-1): a model or effort change names what it really does;
+      // a seat of another node keeps the either-way line (N5, round 3's D2).
+      const remote = action === "config-restart" && cached?.remote === true;
+      const effect =
+        action === "config-restart" && cached && !remote
+          ? configChangeEffect(cached)
+          : undefined;
+      await guardedProtectedChange(
+        {
+          id: sessionId,
+          protectedSeat: seat?.protectedSeat ?? cached?.protectedSeat,
+        },
+        action,
+        () => send(...args),
+        {
+          sessionName: seat?.name ?? cached?.name ?? "",
+          ...(effect ? { effect } : {}),
+          ...(remote ? { uncertain: true } : {}),
+        }
+      );
+    };
+
   return {
-    abortSession: abortMutation.mutateAsync,
-    archiveSession: archiveMutation.mutateAsync,
+    abortSession: guarded("abort", abortMutation.mutateAsync),
+    archiveSession: guarded("archive", archiveMutation.mutateAsync),
     reconnectSession: reconnectMutation.mutateAsync,
     branchSession: branchMutation.mutateAsync,
-    switchSession: switchMutation.mutateAsync,
+    switchSession: guarded("switch-mode", switchMutation.mutateAsync),
     setPermissionMode: permissionMutation.mutateAsync,
-    setModelMode: modelMutation.mutateAsync,
-    setSessionEffort: effortMutation.mutateAsync,
-    setSessionRawModel: rawModelMutation.mutateAsync,
+    setModelMode: guarded("config-restart", modelMutation.mutateAsync),
+    setSessionEffort: guarded("config-restart", effortMutation.mutateAsync),
+    setSessionRawModel: guarded("config-restart", rawModelMutation.mutateAsync),
     setCodexNativeSelection: codexNativeMutation.mutateAsync,
     setMcpDesired: mcpMutation.mutateAsync,
-    relaunchSession: relaunchMutation.mutateAsync,
+    relaunchSession: guarded("relaunch", relaunchMutation.mutateAsync),
     renameSession: renameMutation.mutateAsync,
     setEmoji: emojiMutation.mutateAsync,
     setNeedsReviewOverride: needsReviewOverrideMutation.mutateAsync,
     setAutoRecoverFromApiError: autoRecoverFromApiErrorMutation.mutateAsync,
-    deleteSession,
+    deleteSession: guarded("delete", deleteSession),
     deleteSessionCascade,
-    archiveAndDeleteSession,
+    archiveAndDeleteSession: guarded("delete", archiveAndDeleteSession),
     isPending:
       abortMutation.isPending ||
       archiveMutation.isPending ||

@@ -175,6 +175,30 @@ export function popHeadQueuedMessage(
   return txn();
 }
 
+/**
+ * Issue #7405 fix round 4: take one queued message by its id and delete it,
+ * with NO renumbering, as popHeadQueuedMessage does, so a position read before
+ * the take still names the same row, or none. The drain takes a row this way
+ * on a protected session when a held message sits ahead of it.
+ */
+export function takeQueuedMessageById(
+  db: Database,
+  sessionId: string,
+  id: string
+): StoredQueuedMessage | null {
+  const txn = db.transaction((): StoredQueuedMessage | null => {
+    const row = db
+      .prepare(
+        "SELECT * FROM queued_messages WHERE session_id = ? AND id = ? LIMIT 1"
+      )
+      .get(sessionId, id) as QueuedMessageRow | undefined;
+    if (!row) return null;
+    db.prepare("DELETE FROM queued_messages WHERE id = ?").run(row.id);
+    return rowToStored(row);
+  });
+  return txn();
+}
+
 export function updateQueuedMessageAt(
   db: Database,
   sessionId: string,

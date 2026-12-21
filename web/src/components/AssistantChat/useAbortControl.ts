@@ -148,9 +148,19 @@ export function useAbortControl({
   // disarms on every resolution path — thread stopped, session switch (#4773),
   // inactive, unmount. A layout effect, like the #4773 disarm below, so a
   // switch disarms in its own commit. Going offline disarms the bound
-  // (isAborting persists); reconnecting re-arms a fresh full timeout.
+  // (isAborting persists); reconnecting arms only what is left of the window
+  // measured from when the stop was issued, so a flapping link cannot keep
+  // restarting it (#4780 SF-F4).
+  const abortIssuedAtRef = useRef<number | null>(null);
   useLayoutEffect(() => {
-    if (!isAborting || !active) return;
+    if (!isAborting) {
+      abortIssuedAtRef.current = null;
+      return;
+    }
+    if (!active) return;
+    abortIssuedAtRef.current ??= Date.now();
+    const elapsed = Date.now() - abortIssuedAtRef.current;
+    const remaining = Math.max(0, ABORT_IN_FLIGHT_TIMEOUT_MS - elapsed);
     const timer = setTimeout(() => {
       setIsAborting(false);
       if (threadIsRunningRef.current) {
@@ -158,7 +168,7 @@ export function useAbortControl({
           type: "error",
         });
       }
-    }, ABORT_IN_FLIGHT_TIMEOUT_MS);
+    }, remaining);
     return () => clearTimeout(timer);
   }, [isAborting, active, sessionId]);
 
@@ -180,8 +190,15 @@ export function useAbortControl({
   }, [threadIsRunning, clearSendInFlightTimer]);
 
   // #706 (extended by #4750): an inactive session clears every pending intent.
+  // A queued stop dropped this way says so, so the tap never vanishes (#4780 F5).
   useEffect(() => {
     if (active) return;
+    if (abortQueuedRef.current) {
+      abortQueuedRef.current = false;
+      showToastRef.current("Stop request dropped: the session went offline", {
+        type: "error",
+      });
+    }
     setAbortQueued(false);
     setSendInFlight(false);
     clearSendInFlightTimer();

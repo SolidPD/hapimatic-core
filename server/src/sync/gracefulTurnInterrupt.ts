@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { InterruptOrigin } from "@hapi/protocol";
+import type { PreRestartOrigin } from "@hapi/protocol";
 import type { TurnLifecycle } from "./turnLifecycle";
 import type { RpcGateway } from "./rpcGateway";
 import type { ErrorLogger } from "../logging/errorLogger";
@@ -7,12 +7,10 @@ import type { ErrorLogger } from "../logging/errorLogger";
 /**
  * #4193: the interrupt origins that are followed by a hard-kill restart, the
  * only ones this helper sends (the user's Stop and the session-fatal
- * auto-abort interrupt a turn without a restart).
+ * auto-abort interrupt a turn without a restart). #4194 (Task 7): derived from
+ * the one list, `PRE_RESTART_ORIGINS` in `shared/src/interruptOrigin.ts`.
  */
-export type PreRestartInterruptOrigin = Extract<
-  InterruptOrigin,
-  "account-switch" | "token-refresh" | "relaunch"
->;
+export type PreRestartInterruptOrigin = PreRestartOrigin;
 
 /** Dependencies for {@link gracefulTurnInterruptBeforeKill}. */
 export interface GracefulTurnInterruptDeps {

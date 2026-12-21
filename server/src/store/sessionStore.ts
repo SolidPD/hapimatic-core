@@ -35,6 +35,7 @@ import {
   updateSessionParentRelationship,
   setManagerStamp,
   updateSessionOperatorFacing,
+  updateSessionProtectedSeat,
   type ManagerStampWrite,
   getChildBranchCount,
   getChildBranchCounts,
@@ -332,6 +333,15 @@ export class SessionStore {
     namespace: string
   ): boolean {
     return updateSessionOperatorFacing(this.db, id, value, namespace);
+  }
+
+  /** Issue #7405: write the protected-seat flag. See store fn docs. */
+  updateSessionProtectedSeat(
+    id: string,
+    value: boolean | null,
+    namespace: string
+  ): boolean {
+    return updateSessionProtectedSeat(this.db, id, value, namespace);
   }
 
   getChildBranchCount(parentSessionId: string): number {

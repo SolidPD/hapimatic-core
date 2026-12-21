@@ -219,6 +219,12 @@ export interface TmuxSpawnResult {
    * (which calls stopTmuxSession) must not run against the live session.
    */
   reattached?: boolean;
+  /**
+   * Issue #7392 (R9): true only on the success of a spawn whose create branch
+   * ran (the tag's window was missing, so this spawn created `tmuxWindowId`);
+   * absent on a reused window and on a re-attach. Returned, never stored.
+   */
+  createdWindow?: boolean;
   errorMessage?: string;
 }
 
@@ -1133,6 +1139,10 @@ export async function spawnSessionInTmux(
   // #4443: a named spawn's claim on its window name, held until this function
   // returns (released in the `finally` below).
   let nameReservation: WindowNameReservation | null = null;
+  // #6139: the hop's env file and script, once written, so a throw that lands
+  // in the generic catch removes them as every explicit failure return does.
+  let writtenEnvFile: string | null = null;
+  let writtenScript: string | null = null;
 
   try {
     // Use provided session ID (for reconnect) or generate a new one
@@ -1447,6 +1457,7 @@ export async function spawnSessionInTmux(
     // `flag: "wx"` (O_EXCL) refuses to follow a pre-existing symlink — a
     // symlink-redirect attack fails closed; `0o600` is owner read/write only.
     await fs.writeFile(envFilePath, envFileBody, { mode: 0o600, flag: "wx" });
+    writtenEnvFile = envFilePath;
 
     logger.debug(`[TmuxSpawnAdapter] Full command: ${fullCommand}`);
 
@@ -1464,6 +1475,7 @@ export async function spawnSessionInTmux(
       mode: 0o600,
       flag: "wx",
     });
+    writtenScript = tmpScript;
     logger.debug(`[TmuxSpawnAdapter] Temp script: ${tmpScript}`);
 
     // When used as a window's initial process (new-window or respawn-pane),
@@ -1775,10 +1787,19 @@ export async function spawnSessionInTmux(
       tmuxWindow: tmuxWindowName,
       tmuxWindowIndex: capturedWindowIndex,
       tmuxWindowId: capturedWindowId, // #3734
+      ...(createdTarget !== null ? { createdWindow: true } : {}), // #7392 R9
     };
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     logger.warn(`[TmuxSpawnAdapter] Failed to spawn session: ${errorMessage}`);
+    // #6139: no pane runs, so no chain's `rm -f` removes the token file; the
+    // original error is still the one returned.
+    if (writtenScript !== null) {
+      await fs.unlink(writtenScript).catch(() => {});
+    }
+    if (writtenEnvFile !== null) {
+      await fs.unlink(writtenEnvFile).catch(() => {});
+    }
     return {
       type: "error",
       errorMessage: `Failed to spawn tmux session: ${errorMessage}`,
@@ -2436,6 +2457,64 @@ export async function killWindowWithTree(
   await tmux.resetWindowTerminal(verified);
   await sleep(100);
   return tmux.killWindow(verified);
+}
+
+/** Issue #7392 (R9): what `endOwnStartupWindow` did. */
+export type OwnStartupWindowOutcome =
+  | "ended"
+  | "not-owned"
+  | "pane-replaced"
+  | "fault";
+
+/**
+ * Issue #7392 (R9, Lead PM ruling D-A): a failed startup attempt that created
+ * its own window and skipped the tag cleanup ends exactly that window, by its
+ * own `@N` and never by the tag, and only while the pane is still the shell the
+ * attempt launched (`expectedPanePid`): a newer attempt that respawned into
+ * the window has replaced it, and then nothing is killed. Never touches the
+ * store record, another window, the tag's identity duplicates or the remote
+ * socket. DAEMON socket only. Best-effort: never throws. Known limit: tmux has
+ * no compare-and-kill, so a respawn landing between the last pane read and the
+ * kill (about 100 ms) is not excluded.
+ */
+export async function endOwnStartupWindow(
+  windowId: string,
+  tag: string,
+  expectedPanePid: number,
+  deps: {
+    tmux?: TmuxManager;
+    killTree?: (pid: number) => Promise<unknown>;
+  } = {}
+): Promise<OwnStartupWindowOutcome> {
+  try {
+    const tmux =
+      deps.tmux ??
+      new TmuxManager({
+        sessionName: configuration.tmuxSessionName,
+        socketName: configuration.tmuxSessionName,
+      });
+    const owned = await resolveOwnedWindow(tmux, windowId, tag);
+    if (owned.kind === "fault") return "fault";
+    if (owned.kind !== "owned") return "not-owned";
+    const verified = owned.target;
+    const paneBefore = await tmux.getWindowPid(verified);
+    if (paneBefore === null) return "fault";
+    if (paneBefore !== expectedPanePid) return "pane-replaced";
+    await (deps.killTree ?? killProcessTree)(expectedPanePid);
+    const paneAfter = await tmux.getWindowPid(verified);
+    if (paneAfter !== null && paneAfter !== expectedPanePid) {
+      return "pane-replaced";
+    }
+    if (paneAfter === expectedPanePid && !(await tmux.killWindow(verified))) {
+      return "fault";
+    }
+    return "ended";
+  } catch (error) {
+    logger.warn(
+      `[TmuxSpawnAdapter] #7392: ending ${tag}'s own startup window ${windowId} failed: ${error instanceof Error ? error.message : String(error)}`
+    );
+    return "fault";
+  }
 }
 
 /**
@@ -3173,7 +3252,14 @@ export async function detectTmuxNameChanges(
       // state-machine paths and left untouched here.
     }
     if (updatedSessions.length > 0) {
-      await store.saveAll(updatedSessions);
+      // #4320 R4: update-only. The snapshot above was read unlocked, so a
+      // record another writer removed meanwhile is skipped, never re-inserted.
+      const skipped = await store.updateExisting(updatedSessions);
+      for (const id of skipped) {
+        logger.debug(
+          `[TmuxSpawnAdapter] Not writing back ${id}: removed from the store during the sweep`
+        );
+      }
       // Refresh sessions list after first pass for the second pass
       sessions = await store.getAll();
     }
@@ -3284,7 +3370,13 @@ export async function detectTmuxNameChanges(
   }
 
   if (sessionsToUpdate.length > 0) {
-    await store.saveAll(sessionsToUpdate);
+    // #4320 R4: update-only, as in the first pass.
+    const skipped = await store.updateExisting(sessionsToUpdate);
+    for (const id of skipped) {
+      logger.debug(
+        `[TmuxSpawnAdapter] Not writing back ${id}: removed from the store during the sweep`
+      );
+    }
   }
 
   return changes;
@@ -3348,6 +3440,24 @@ export async function cleanupGhostWindows(): Promise<number> {
     }
   }
 
+  // #4320 R9: spare a window whose `@hapi_identity` names a record still in
+  // the store, and every `@hapi_archive` window. Until now a dead record's
+  // stale index claim spared such windows by coincidence; after a prune those
+  // claims are gone, and the pane env read below reads a tmux fault as "no
+  // session". ONE identity listing per cleanup; a fault kills nothing. Its rows
+  // carry `@N` but no index and `listWindows()` rows the reverse, so the two
+  // are joined by name: a name held by exactly one identity row takes its
+  // identity, and a name held by none or several cannot be joined and spares
+  // its window. This only removes kills; it adds none.
+  const identityRows = await listIdentityRowsSafe(tmux, "ghost-window cleanup");
+  if (identityRows === null) return 0; // warned by listIdentityRowsSafe
+  const identityRowsByName = new Map<string, IdentityRows>();
+  for (const row of identityRows) {
+    const same = identityRowsByName.get(row.name);
+    if (same) same.push(row);
+    else identityRowsByName.set(row.name, [row]);
+  }
+
   let cleaned = 0;
 
   for (const window of windows) {
@@ -3357,6 +3467,28 @@ export async function cleanupGhostWindows(): Promise<number> {
     // sessions without an index are spared by name).
     if (claimedWindowIndexes.has(window.index)) continue;
     if (legacyClaimedNames.has(window.name)) continue;
+
+    // #4320 R9: an archive-for-reconnect window is never a ghost.
+    if (window.archiveTag) {
+      logger.debug(
+        `[TmuxSpawnAdapter] Sparing tmux window "${window.name}" (index ${window.index}): tagged @hapi_archive`
+      );
+      continue;
+    }
+    const joined = identityRowsByName.get(window.name) ?? [];
+    if (joined.length !== 1) {
+      logger.debug(
+        `[TmuxSpawnAdapter] Sparing tmux window "${window.name}" (index ${window.index}): its name matches ${joined.length} identity rows, so its identity is unknown`
+      );
+      continue;
+    }
+    const identity = joined[0].identity;
+    if (identity && knownSessionIds.has(identity)) {
+      logger.debug(
+        `[TmuxSpawnAdapter] Sparing tmux window "${window.name}" (index ${window.index}): its @hapi_identity ${identity} is a stored session`
+      );
+      continue;
+    }
 
     // Unclaimed window — check if it has a live process with a valid session ID.
     // #3734: address the SPECIFIC window by its index, not a name first-match.

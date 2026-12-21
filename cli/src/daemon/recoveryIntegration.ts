@@ -574,6 +574,36 @@ export interface RecoveredSessionInfo {
  * sessions. This ensures MAX_CONCURRENT_SESSIONS counts recovered sessions
  * even after daemon restarts. (Issue #603)
  */
+/**
+ * The daemon-start ghost-window cleanup (#4320 R5). Skipped, killing nothing,
+ * when this boot's strict store read failed: an unreadable or missing store
+ * reads as no sessions, and every window would then look like a ghost.
+ * Returns the number cleaned, or null when skipped.
+ */
+export async function runBootGhostCleanup(
+  storeReadable: boolean,
+  cleanup: () => Promise<number> = cleanupGhostWindows
+): Promise<number | null> {
+  if (!storeReadable) {
+    logger.warn(
+      "[RecoveryIntegration] Ghost window cleanup skipped: the store was not readable at boot"
+    );
+    return null;
+  }
+  try {
+    const ghostsCleaned = await cleanup();
+    if (ghostsCleaned > 0) {
+      logger.info(
+        `[RecoveryIntegration] Cleaned up ${ghostsCleaned} ghost tmux window(s)`
+      );
+    }
+    return ghostsCleaned;
+  } catch (error) {
+    logger.debug(`[RecoveryIntegration] Ghost window cleanup failed:`, error);
+    return 0;
+  }
+}
+
 export async function initializeRecovery(): Promise<RecoveredSessionInfo[]> {
   if (!isTmuxPersistenceEnabled()) {
     logger.debug(
@@ -613,17 +643,9 @@ export async function initializeRecovery(): Promise<RecoveredSessionInfo[]> {
   );
 
   // Clean up ghost tmux windows (e.g. from tmux-resurrect) that don't belong
-  // to any known session — prevents false rename detections
-  try {
-    const ghostsCleaned = await cleanupGhostWindows();
-    if (ghostsCleaned > 0) {
-      logger.info(
-        `[RecoveryIntegration] Cleaned up ${ghostsCleaned} ghost tmux window(s)`
-      );
-    }
-  } catch (error) {
-    logger.debug(`[RecoveryIntegration] Ghost window cleanup failed:`, error);
-  }
+  // to any known session, which prevents false rename detections. #4320 R5: not
+  // when this boot's strict store read failed.
+  await runBootGhostCleanup(recoveryService.storeReadableAtBoot());
 
   // After recovery, sync any detected renames to the server
   // This handles cases where tmux window was renamed while daemon was stopped

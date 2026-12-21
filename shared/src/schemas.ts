@@ -1056,6 +1056,15 @@ export const SessionSchema = z
      * Absent and `null` both mean "not marked" (today's managed-peer rule).
      */
     operatorFacing: z.boolean().nullable().optional(),
+    /**
+     * Issue #7405: the protected-seat flag, stored in the owning node's
+     * `sessions` row. `true` makes the owning node refuse every change that
+     * restarts, ends, interrupts or re-bills the session unless the operator
+     * confirmed it in the web app (`isProtectedSeat`, `protectedSeat.ts`). Set
+     * and cleared only through `PUT /api/sessions/:id/protected-seat` with
+     * that confirm; no spawn sets it. #7228's lead-session mark takes it over.
+     */
+    protectedSeat: z.boolean().nullable().optional(),
   })
   .passthrough();
 

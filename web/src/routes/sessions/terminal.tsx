@@ -215,9 +215,13 @@ export default function TerminalPage() {
       connectOnceRef.current = false;
       return;
     }
+    // #6244: on a reopen the replayed exit can land before this effect runs
+    // for the `connected` commit; an exited shell keeps its banner until
+    // "Start new shell", which clears exitedRef and exitInfo itself.
     if (
-      terminalState.status === "connecting" ||
-      terminalState.status === "connected"
+      (terminalState.status === "connecting" ||
+        terminalState.status === "connected") &&
+      !exitedRef.current
     ) {
       setExitInfo(null);
     }
@@ -310,18 +314,29 @@ export default function TerminalPage() {
   // safeCopyToClipboard, then close the menu as the menu's own Copy does; with
   // no selection, select all and open the menu. The key carries `data-selkeep`
   // so pressing it does not dismiss (and clear) the selection before release.
+  // #4609 SK-4: toast only after the copy settles, so a failed copy says so
+  // (and leaves no unhandled rejection) instead of a false "Copied".
+  const copySelection = useCallback(
+    (text: string) => {
+      safeCopyToClipboard(text).then(
+        () => showToast("Copied", { type: "success" }),
+        () => showToast("Failed to copy text", { type: "error" })
+      );
+    },
+    [showToast]
+  );
+
   const handleCopyKey = useCallback(() => {
     const terminal = terminalRef.current;
     if (!terminal) return;
     if (terminal.hasSelection()) {
-      void safeCopyToClipboard(terminal.getSelection());
-      showToast("Copied", { type: "success" });
+      copySelection(terminal.getSelection());
       selection.dismiss();
     } else {
       terminal.selectAll();
       selection.openAtSelection();
     }
-  }, [showToast, selection]);
+  }, [copySelection, selection]);
 
   // Bar key (R2): emit the xterm byte sequence, honouring application-cursor
   // mode. The fixed-sequence keys in STICKY_EXEMPT_IDS (the ^X one-tap
@@ -371,12 +386,9 @@ export default function TerminalPage() {
 
   const handleMenuCopy = useCallback(() => {
     const terminal = terminalRef.current;
-    if (terminal?.hasSelection()) {
-      void safeCopyToClipboard(terminal.getSelection());
-      showToast("Copied", { type: "success" });
-    }
+    if (terminal?.hasSelection()) copySelection(terminal.getSelection());
     selection.dismiss();
-  }, [showToast, selection]);
+  }, [copySelection, selection]);
 
   const handleMenuSelectAll = useCallback(() => {
     terminalRef.current?.selectAll();

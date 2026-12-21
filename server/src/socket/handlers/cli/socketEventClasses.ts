@@ -64,6 +64,8 @@ export const CLI_SOCKET_EVENT_CLASSES: Readonly<
       kind: "context-reset:result",
     },
     "claude:pty-output": { class: "gated", kind: "claude:pty-output" },
+    // #4194 (Task 3): also checked against the cursor's own runner key.
+    "message-consumed": { class: "gated", kind: "message-consumed" },
     "rpc-register": {
       class: "exempt",
       reason:

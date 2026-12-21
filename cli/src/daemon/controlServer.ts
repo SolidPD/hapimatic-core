@@ -29,6 +29,7 @@ import {
 import { setSpawnPaused } from "./spawnPauseState";
 import { EFFORT_LEVELS, type EffortLevel } from "@hapi/protocol";
 import { resolveNodeSpawnEffort } from "./nodeSpawnDefaults";
+import { tokenRefreshRenewalStartedAt } from "./boundSessionRestart";
 
 export function startDaemonControlServer({
   getChildren,
@@ -430,6 +431,38 @@ export function startDaemonControlServer({
         setSpawnPaused(paused);
         logger.debug(`[CONTROL SERVER] spawn-paused set to ${paused}`);
         return { ok: true, paused };
+      }
+    );
+
+    // #7405 Task 15: the hub asks, before a protected session's token-refresh
+    // restart passes, whether this daemon is restarting that session for a
+    // sign-in renewal of that account now; it answers when the renewal began.
+    typed.post(
+      "/token-refresh-pending",
+      {
+        schema: {
+          body: z
+            .object({
+              sessionId: z.string().min(1),
+              accountUuid: z.string().min(1),
+            })
+            .strict(),
+          response: {
+            200: z.object({
+              pending: z.boolean(),
+              startedAt: z.number().optional(),
+            }),
+          },
+        },
+      },
+      async req => {
+        const startedAt = tokenRefreshRenewalStartedAt(
+          req.body.sessionId,
+          req.body.accountUuid
+        );
+        return startedAt === null
+          ? { pending: false }
+          : { pending: true, startedAt };
       }
     );
 

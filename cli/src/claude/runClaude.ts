@@ -881,7 +881,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
       logger.debug("[start] Detected /compact command");
       messageQueue.pushIsolateAndClear(
         specialCommand.originalMessage || message.content.text,
-        enhancedMode
+        enhancedMode,
+        { identity: frame.identity }
       );
       logger.debugLargeJson(
         "[start] /compact command pushed to queue:",
@@ -894,14 +895,18 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
       logger.debug("[start] Detected /clear command");
       messageQueue.pushIsolateAndClear(
         specialCommand.originalMessage || message.content.text,
-        enhancedMode
+        enhancedMode,
+        { identity: frame.identity }
       );
       logger.debugLargeJson("[start] /clear command pushed to queue:", message);
       return;
     }
 
-    // Push with resolved permission mode, model, system prompts, and tools
-    messageQueue.push(message.content.text, enhancedMode);
+    // Push with resolved permission mode, model, system prompts, and tools.
+    // Issue #4194 (Task 1): the stored message's identity rides the item.
+    messageQueue.push(message.content.text, enhancedMode, {
+      identity: frame.identity,
+    });
     logger.debugLargeJson("User message pushed to queue:", message);
   });
 
@@ -1339,9 +1344,10 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
           queueSize: () => messageQueue.size(),
           backgroundAgents: () =>
             sessionInstance.backgroundAgentTracker.snapshot(),
-          pushReset: (text, mode) =>
+          pushReset: (text, mode, identity) =>
             messageQueue.pushIsolate(text, mode as EnhancedMode, {
               control: "reset",
+              identity,
             }),
           emitResult: result =>
             sessionInstance.client.sendContextResetResult(result),

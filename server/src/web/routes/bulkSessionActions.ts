@@ -21,6 +21,7 @@ import type {
 } from "@hapi/protocol/bulkSessionResult";
 import type { SessionSummary } from "@hapi/protocol";
 import type { Session, SyncEngine } from "../../sync/syncEngine";
+import { ProtectedSeatRefusal, seatIsGuarded } from "../../sync/protectedSeat";
 import {
   listFederationForNamespace,
   listForNamespace,
@@ -448,6 +449,12 @@ export async function runBulkDelete(params: {
       // (sessionDeletion.ts; the in-call fix is #4000's E15).
       if (target.session.active && !engine.isSessionOrphaned(id)) {
         byId.set(id, { id, ok: false, skipped: true, code: "session_active" });
+      } else if (seatIsGuarded(target.session)) {
+        // #7405 (R3, R13): a protected seat is refused per item, before the
+        // batch call, so it never fails the other ids; code-less by design
+        // (a new enum code would turn the whole answer into a 500).
+        const refusal = new ProtectedSeatRefusal(target.session, "delete");
+        byId.set(id, { id, ok: false, error: refusal.message });
       } else {
         localIds.push(id);
       }

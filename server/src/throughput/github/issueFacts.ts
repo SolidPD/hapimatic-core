@@ -483,6 +483,17 @@ export function issueTypeOf(title: string): string | null {
   return title.match(TITLE_TYPE)?.[0].toLowerCase() ?? null;
 }
 
+/**
+ * #6654 (S1): the run events whose failure counts as a failed CI run. A red
+ * scheduled or hand-started (workflow_dispatch) run tests no change, so it is
+ * not counted.
+ */
+export const CI_COUNTED_EVENTS: ReadonlySet<string> = new Set([
+  "push",
+  "pull_request",
+  "merge_group",
+]);
+
 /** Distinct failed runs per issue: by its PRs, or by an `issue-N` branch. */
 export function ciFailuresByIssue(
   runs: readonly CiRunRecord[],
@@ -491,7 +502,8 @@ export function ciFailuresByIssue(
   const failedByPr = new Map<number, Set<number>>();
   const failedByBranch = new Map<number, Set<number>>();
   for (const run of runs) {
-    if (run.conclusion !== "failure") continue;
+    if (run.conclusion !== "failure" || !CI_COUNTED_EVENTS.has(run.event ?? ""))
+      continue;
     for (const pr of run.prNumbers) {
       let s = failedByPr.get(pr);
       if (!s) failedByPr.set(pr, (s = new Set()));

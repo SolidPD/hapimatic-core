@@ -921,6 +921,10 @@ export class SessionRespawn {
       // with no recorded level yields a child on the node default, not the
       // binary default.
       effort: session.metadata?.effort,
+      // Issue #6313 (item 3): a branched child keeps its parent's model pin, as
+      // reconnect does (#2434); without it a branch spawns on the default model.
+      modelMode: session.metadata?.modelMode,
+      rawModel: session.metadata?.rawModel,
       // Issue #6171: a branched child keeps its parent's output style and MCP
       // set (the style was dropped here before #6171).
       ...inheritedSessionPins(session),

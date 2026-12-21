@@ -6,7 +6,7 @@ import { CacheFirst, NetworkFirst } from "workbox-strategies";
 import { ExpirationPlugin } from "workbox-expiration";
 import { getCacheNameForServiceWorker } from "@/lib/storage-keys";
 import { decidePushAction } from "@/lib/pushDisplayGate";
-import { PUSH_BADGE, applyBadge } from "@/lib/pushBadge";
+import { PUSH_BADGE, applyBadge, onNotificationTap } from "@/lib/pushBadge";
 import { withoutWebManifest } from "@/lib/precacheEntries";
 import {
   boundedFetchPlugin,
@@ -348,29 +348,12 @@ self.addEventListener("notificationclick", event => {
   const data = event.notification.data as { url?: string } | undefined;
   const url = data?.url ?? "/";
 
-  event.waitUntil(
-    (async () => {
-      // A tap clears the badge (N1). Opening the app clears it too, but a tap
-      // that focuses an already-visible tab fires no visibilitychange.
-      await applyBadge(self.navigator, { kind: "clear" });
-
-      // Try to navigate an existing window instead of opening a new one
-      const clients = await self.clients.matchAll({
-        type: "window",
-        includeUncontrolled: false,
-      });
-
-      // Find an existing visible client window to reuse
-      for (const client of clients) {
-        if ("navigate" in client) {
-          await client.navigate(url);
-          await client.focus();
-          return;
-        }
-      }
-
-      // No existing window found - open a new one
-      await self.clients.openWindow(url);
-    })()
+  // The badge clear and the navigation are separate waitUntil promises, so a
+  // Badging API that hangs cannot stop the tap from opening the session (#5909).
+  onNotificationTap(
+    work => event.waitUntil(work),
+    self.navigator,
+    self.clients,
+    url
   );
 });

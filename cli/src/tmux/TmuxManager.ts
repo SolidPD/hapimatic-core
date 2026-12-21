@@ -201,10 +201,11 @@ export function paneEnvScrubNames(sandboxOn: boolean): string[] {
  * `env` is an external command looked up on `PATH`, so no shell can skip it the
  * way fish skips `unset`, and the filter and the program are one exec, so no
  * separate removal step can fail while the launch goes on. The names are fixed identifiers (a test pins it),
- * so they need no quoting.
+ * so they need no quoting. Issue #5964: `/usr/bin/env` by absolute path, because pwsh runs the first `env` on
+ * PATH even when it is not executable (uv leaves a mode-644 `~/.local/bin/env`), which killed every pane.
  */
 export function buildPaneEnvFilter(sandboxOn: boolean): string {
-  return `env ${paneEnvScrubNames(sandboxOn)
+  return `/usr/bin/env ${paneEnvScrubNames(sandboxOn)
     .map(name => `-u ${name}`)
     .join(" ")}`;
 }

@@ -113,7 +113,7 @@ export class BackgroundAgentUsageStore {
            tok_cache_write = excluded.tok_cache_write,
            cost_total      = excluded.cost_total,
            started_at_ms   = COALESCE(excluded.started_at_ms, started_at_ms),
-           ended_at_ms     = excluded.ended_at_ms,
+           ended_at_ms     = COALESCE(excluded.ended_at_ms, ended_at_ms),
            status          = excluded.status,
            node_id         = excluded.node_id,
            namespace       = COALESCE(excluded.namespace, namespace)`

@@ -28,7 +28,7 @@ import { createCliApiKeyRoutes } from "./cliApiKeys";
 import {
   backfillAfterSeq,
   getMessagesQuerySchema,
-  sessionCreateResponse,
+  attachAnswer,
 } from "./cliMessageDelivery";
 import { logAndJson } from "./routeErrorHelper";
 import { stampOAuthDeathNode, type LocalNodeRef } from "./cliErrorNodeStamp";
@@ -326,7 +326,7 @@ export function createCliRoutes(
         )
       );
       if ("refused" in attached) return c.json(attached.refused, 409);
-      return c.json(sessionCreateResponse(engine, attached.session)); // #4682
+      return c.json(attachAnswer(engine, attached.session, store, parsed));
     }
   );
 

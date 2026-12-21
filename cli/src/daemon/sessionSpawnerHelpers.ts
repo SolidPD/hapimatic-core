@@ -44,8 +44,17 @@ export async function cloneRepoForSpawn(
   try {
     const entries = await fs.readdir(directory);
     destNonEmpty = entries.length > 0;
-  } catch {
-    // Directory does not exist yet — gh repo clone will create it.
+  } catch (err) {
+    // Only a missing path means "clone into it". Any other error (ENOTDIR when
+    // a file sits at the path, EACCES, ...) must refuse: the failure cleanup
+    // below would otherwise delete whatever is at the path (#6334).
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      return {
+        ok: false,
+        errorMessage: `Cannot clone '${cloneRepo}' into '${directory}': ${code ?? String(err)}`,
+      };
+    }
     destNonEmpty = false;
   }
 
@@ -165,6 +174,8 @@ export interface VaultKeyEntry {
    *  `settings.json` raw, so the field is present on every entry that has it;
    *  absent means not shared (#5819 reads it for a cross-node placement). */
   shareAcrossNodes?: boolean;
+  /** #3808: the account this key belongs to; absent for a provider's unbound key. */
+  accountUuid?: string | null;
 }
 
 /**
@@ -404,6 +415,9 @@ export function computeAuthBinding(input: {
    *  key on another node, "<label> (<home node>)". Wins over the vault lookup,
    *  which cannot see a key stored elsewhere. */
   claudeApiKeyLabel?: string;
+  /** #7287: the Google account a gemini spawn is bound to, so the label names the
+   *  same vault entry the spawn injects (sessionSpawner's gemini arm). */
+  geminiBoundAccountUuid?: string;
 }): AuthBinding {
   const agent = input.agent || "claude";
   const apiKeys = input.apiKeys ?? [];
@@ -494,17 +508,25 @@ export function computeAuthBinding(input: {
     // decision EXACTLY (derivable from apiKeys alone): a non-empty vault key →
     // api-key + its label; otherwise the node-local env fallback (or nothing) →
     // inherited (R7 — never fabricate an identity Hapimatic did not deliver).
+    // #7287: same tiers as the spawn: the bound account's entry, then the
+    // provider's unbound entry ("gemini" before "google").
+    const bound = input.geminiBoundAccountUuid;
+    const match = (prov: string, uuid: string | undefined) =>
+      apiKeys.find(
+        k =>
+          k.provider === prov &&
+          (k.accountUuid ?? undefined) === uuid &&
+          k.key?.trim()
+      );
     const vaultEntry =
-      apiKeys.find(k => k.provider === "gemini" && k.key?.trim()) ??
-      apiKeys.find(k => k.provider === "google" && k.key?.trim());
+      (bound ? match("gemini", bound) : undefined) ??
+      match("gemini", undefined) ??
+      (bound ? match("google", bound) : undefined) ??
+      match("google", undefined);
     if (vaultEntry) {
       return {
         kind: "api-key",
-        displayIdentity: resolveApiKeyDisplayLabel({
-          apiKeys,
-          provider: vaultEntry.provider,
-          providerDisplayName: "Gemini",
-        }),
+        displayIdentity: vaultEntry.label?.trim() || "Gemini",
         providerId: "google",
       };
     }

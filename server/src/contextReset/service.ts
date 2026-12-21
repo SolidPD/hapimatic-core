@@ -59,6 +59,7 @@ import { join } from "node:path";
 import {
   CONTEXT_RESET_DEFAULTS,
   CONTEXT_RESET_SENT_FROM,
+  PROTECTED_SEAT_REFUSAL_CATEGORY,
   SupervisedLoop,
   abandonedArmIds,
   type ContextResetArmRefusal,
@@ -73,6 +74,7 @@ import {
 import type { Session, SyncEvent } from "@hapi/protocol/types";
 
 import type { ErrorLogger } from "../logging/errorLogger";
+import { logProtectedSeat, seatIsGuarded } from "../sync/protectedSeat";
 import type {
   ContextResetRequestRow,
   NewContextResetRequest,
@@ -511,10 +513,22 @@ export class ContextResetService {
       },
       sessionTimers: request.wrapperFacts?.sessionTimers ?? 0,
       handoffActive: this.opts.isHandoffHeld(sessionId),
+      protectedSeat: seatIsGuarded(session), // #7405 (OD3)
       request,
     });
     const contextBefore = session?.contextUsedTokens ?? null;
     if (!decision.armed) {
+      if (decision.reason === "protected_seat" && session) {
+        logProtectedSeat(
+          this.opts.errorLogger,
+          session,
+          "context-reset-arm",
+          "warn",
+          undefined,
+          undefined,
+          PROTECTED_SEAT_REFUSAL_CATEGORY // #7405 Task 18: a refusal
+        );
+      }
       this.refusedEvent(sessionId, openTurnSeq, request, decision.reason, {
         trigger,
         contextBefore,
@@ -929,6 +943,18 @@ export class ContextResetService {
     }
     if (abandonedArmIds(session.metadata).includes(row.armId)) {
       this.drop(row, "abandoned");
+      return;
+    }
+    // #7405 A2 (OD3): a reset armed before the operator protected the seat
+    // never fires; the arm's refusal alone left it open until its deadline.
+    if (seatIsGuarded(session)) {
+      logProtectedSeat(
+        this.opts.errorLogger,
+        session,
+        "context-reset-evaluate",
+        "warn"
+      );
+      this.drop(row, "protected_seat");
       return;
     }
 

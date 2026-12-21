@@ -38,6 +38,12 @@ import {
 } from "../cliOperatorFacing";
 import { forwardedPinCaller } from "../pinRouteHelpers";
 import {
+  protectedSeatRefusalResponse,
+  registerProtectedSeatReceiver,
+  runMaybeForwardedConfirmed,
+} from "../protectedSeatGuard";
+import { isProtectedSeatRefusal } from "../../../sync/protectedSeat";
+import {
   NativeConfigError,
   nativeConfigProblem,
   pickNativeConfig,
@@ -366,6 +372,9 @@ export function createSessionMutationRoutes(
       return c.json(result.page);
     }
   );
+
+  // Issue #7405 (R2): the protected-seat flag's receiver (protectedSeatGuard.ts).
+  registerProtectedSeatReceiver(app, deps);
 
   // ─── Node-to-node endpoint: PUT /federation/sessions/:id/operator-facing ─
   // Issue #7225 (R6, R7; expert review XF4): hand-written, never the generic
@@ -822,153 +831,177 @@ export function createSessionMutationRoutes(
         );
       }
 
-      // Issue #6740: a key target has no headroom check. The engine resolves the
-      // key once, requires it shared, and stamps the #5819 marker for a key on
-      // this node; a peer's `originatingNodeId` only names the placer.
-      if (parsed.data.apiKeyId !== undefined) {
-        const { apiKeyId, originatingNodeId } = parsed.data;
-        const placedBy = isUsableNodeIdForSharing(originatingNodeId)
-          ? originatingNodeId
-          : "peer";
-        try {
-          const result = await engine.switchPaymentMethod(sessionId, {
-            kind: "api-key",
-            apiKeyId,
-            placedBy,
-          });
-          if (result.type === "success" && result.paymentMethod === "api-key") {
-            deps.errorLogger?.info("[Federation] API-key switch", {
-              category: "federation-account-switch",
-              context: {
-                sessionId,
-                apiKeyId: apiKeyRefVaultId(result.apiKeyId),
+      // #7405: a confirmed change opens the context the payment facade reads.
+      return runMaybeForwardedConfirmed(
+        c,
+        { engine, errorLogger: deps.errorLogger ?? null },
+        session,
+        session.active ? "payment-switch" : "payment-stage",
+        "POST /api/federation/sessions/:id/account",
+        async () => {
+          // Issue #6740: a key target has no headroom check. The engine resolves the
+          // key once, requires it shared, and stamps the #5819 marker for a key on
+          // this node; a peer's `originatingNodeId` only names the placer.
+          if (parsed.data.apiKeyId !== undefined) {
+            const { apiKeyId, originatingNodeId } = parsed.data;
+            const placedBy = isUsableNodeIdForSharing(originatingNodeId)
+              ? originatingNodeId
+              : "peer";
+            try {
+              const result = await engine.switchPaymentMethod(sessionId, {
+                kind: "api-key",
+                apiKeyId,
                 placedBy,
-              },
-            });
-            const staged = "staged" in result && result.staged;
-            return c.json({
-              ok: true,
-              restartRequired: !staged,
-              ...(staged ? { staged: true } : {}),
-              apiKeyId: result.apiKeyId,
-              apiKeyLabel: result.apiKeyLabel,
-              authBinding: result.authBinding,
-            });
+              });
+              if (
+                result.type === "success" &&
+                result.paymentMethod === "api-key"
+              ) {
+                deps.errorLogger?.info("[Federation] API-key switch", {
+                  category: "federation-account-switch",
+                  context: {
+                    sessionId,
+                    apiKeyId: apiKeyRefVaultId(result.apiKeyId),
+                    placedBy,
+                  },
+                });
+                const staged = "staged" in result && result.staged;
+                return c.json({
+                  ok: true,
+                  restartRequired: !staged,
+                  ...(staged ? { staged: true } : {}),
+                  apiKeyId: result.apiKeyId,
+                  apiKeyLabel: result.apiKeyLabel,
+                  authBinding: result.authBinding,
+                });
+              }
+              const refusal: {
+                message: string;
+                code?: string;
+                httpStatus?: number;
+              } =
+                result.type === "error"
+                  ? result
+                  : { message: "Unexpected switch result" };
+              const code = refusal.code ?? "unknown";
+              const status =
+                refusal.httpStatus ??
+                (code === "session_not_found" || code === "api_key_not_found"
+                  ? 404
+                  : code === "unknown"
+                    ? 500
+                    : 409);
+              return c.json(
+                { ok: false, error: refusal.message, code },
+                status as 400 | 403 | 404 | 409 | 500 | 502 | 503
+              );
+            } catch (err) {
+              // #7405 (R13): a protected-seat refusal is 403, never 500 `unknown`.
+              if (isProtectedSeatRefusal(err)) {
+                return protectedSeatRefusalResponse(c, err);
+              }
+              // The class only: a thrown message can carry what it was handling.
+              deps.errorLogger?.warn(
+                `[Federation] API-key switch failed (${errorClass(err)})`,
+                {
+                  category: "federation-account-switch",
+                  context: { sessionId },
+                }
+              );
+              return c.json(
+                {
+                  ok: false,
+                  error: "The switch failed on this session's node.",
+                  code: "unknown",
+                },
+                500
+              );
+            }
           }
-          const refusal: {
-            message: string;
-            code?: string;
-            httpStatus?: number;
-          } =
-            result.type === "error"
-              ? result
-              : { message: "Unexpected switch result" };
-          const code = refusal.code ?? "unknown";
-          const status =
-            refusal.httpStatus ??
-            (code === "session_not_found" || code === "api_key_not_found"
-              ? 404
-              : code === "unknown"
-                ? 500
-                : 409);
-          return c.json(
-            { ok: false, error: refusal.message, code },
-            status as 400 | 403 | 404 | 409 | 500 | 502 | 503
-          );
-        } catch (err) {
-          // The class only: a thrown message can carry what it was handling.
-          deps.errorLogger?.warn(
-            `[Federation] API-key switch failed (${errorClass(err)})`,
-            { category: "federation-account-switch", context: { sessionId } }
-          );
-          return c.json(
-            {
-              ok: false,
-              error: "The switch failed on this session's node.",
-              code: "unknown",
-            },
-            500
-          );
-        }
-      }
-      const accountUuid = parsed.data.accountUuid!;
+          const accountUuid = parsed.data.accountUuid!;
 
-      // Issue #5879: THIS node owns the session and holds the account, so it
-      // decides headroom — before the kill, so a refusal leaves the session as is.
-      const verdict = await checkAccountHeadroom(
-        {
-          usageService: deps.getUsageService?.() ?? null,
-          accountService: deps.getAccountService(),
-          nodeIdentity: resolveLocalNodeIdentity(deps.federationConfig),
-          errorLogger: deps.errorLogger ?? null,
-        },
-        {
-          accountUuid,
-          modelFamily: sessionModelFamily(session),
-          forceAccount: parsed.data.forceAccount === true,
+          // Issue #5879: THIS node owns the session and holds the account, so it
+          // decides headroom — before the kill, so a refusal leaves the session as is.
+          const verdict = await checkAccountHeadroom(
+            {
+              usageService: deps.getUsageService?.() ?? null,
+              accountService: deps.getAccountService(),
+              nodeIdentity: resolveLocalNodeIdentity(deps.federationConfig),
+              errorLogger: deps.errorLogger ?? null,
+            },
+            {
+              accountUuid,
+              modelFamily: sessionModelFamily(session),
+              forceAccount: parsed.data.forceAccount === true,
+            }
+          );
+          if (verdict.kind === "exhausted" && !verdict.forced) {
+            return c.json(
+              {
+                ok: false,
+                error: verdict.message,
+                code: ACCOUNT_EXHAUSTED_CODE,
+                exhaustion: verdict.exhaustion,
+              },
+              409
+            );
+          }
+          const rebindWarnings = headroomWarnings(verdict);
+
+          try {
+            const result = await engine.switchAccount(sessionId, accountUuid);
+            if (result.type === "success") {
+              // Issue #1517: return the new accountUuid + claudeAccount so the HUB's
+              // SessionService.switchAccount can update its NodeRegistry cache for
+              // this peer-owned session (R6) — else other clients stay stale ~10s.
+              // Issue #4823: plus the new `authBinding`, so a key→account switch of
+              // a peer-owned key session stops naming the key in the hub cache. The
+              // body carries no key field: an account binds the session now.
+              return c.json(
+                {
+                  ok: true,
+                  restartRequired: true,
+                  accountEmail: result.accountEmail,
+                  accountUuid: result.accountUuid,
+                  claudeAccount: result.claudeAccount,
+                  authBinding: result.authBinding,
+                  ...(rebindWarnings.length > 0
+                    ? { warnings: rebindWarnings }
+                    : {}),
+                },
+                200
+              );
+            }
+            const code = result.code ?? "unknown";
+            return c.json(
+              { ok: false, error: result.message, code },
+              code === "account_not_found" || code === "session_not_found"
+                ? 404
+                : code === "unknown"
+                  ? 500
+                  : 409
+            );
+          } catch (err) {
+            // #7405 (R13): a protected-seat refusal is 403, never 409 `transport_failed`.
+            if (isProtectedSeatRefusal(err)) {
+              return protectedSeatRefusalResponse(c, err);
+            }
+            deps.errorLogger?.warn("[Federation] switchAccount failed", {
+              category: "federation-account-switch",
+              stack: err instanceof Error ? err.stack : null,
+              context: { sessionId },
+            });
+            return c.json(
+              {
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+                code: "transport_failed",
+              },
+              409
+            );
+          }
         }
       );
-      if (verdict.kind === "exhausted" && !verdict.forced) {
-        return c.json(
-          {
-            ok: false,
-            error: verdict.message,
-            code: ACCOUNT_EXHAUSTED_CODE,
-            exhaustion: verdict.exhaustion,
-          },
-          409
-        );
-      }
-      const rebindWarnings = headroomWarnings(verdict);
-
-      try {
-        const result = await engine.switchAccount(sessionId, accountUuid);
-        if (result.type === "success") {
-          // Issue #1517: return the new accountUuid + claudeAccount so the HUB's
-          // SessionService.switchAccount can update its NodeRegistry cache for
-          // this peer-owned session (R6) — else other clients stay stale ~10s.
-          // Issue #4823: plus the new `authBinding`, so a key→account switch of
-          // a peer-owned key session stops naming the key in the hub cache. The
-          // body carries no key field: an account binds the session now.
-          return c.json(
-            {
-              ok: true,
-              restartRequired: true,
-              accountEmail: result.accountEmail,
-              accountUuid: result.accountUuid,
-              claudeAccount: result.claudeAccount,
-              authBinding: result.authBinding,
-              ...(rebindWarnings.length > 0
-                ? { warnings: rebindWarnings }
-                : {}),
-            },
-            200
-          );
-        }
-        const code = result.code ?? "unknown";
-        return c.json(
-          { ok: false, error: result.message, code },
-          code === "account_not_found" || code === "session_not_found"
-            ? 404
-            : code === "unknown"
-              ? 500
-              : 409
-        );
-      } catch (err) {
-        deps.errorLogger?.warn("[Federation] switchAccount failed", {
-          category: "federation-account-switch",
-          stack: err instanceof Error ? err.stack : null,
-          context: { sessionId },
-        });
-        return c.json(
-          {
-            ok: false,
-            error: err instanceof Error ? err.message : String(err),
-            code: "transport_failed",
-          },
-          409
-        );
-      }
     }
   );
 
@@ -1040,45 +1073,58 @@ export function createSessionMutationRoutes(
         );
       }
 
-      try {
-        const result = await engine.relaunchSession(sessionId, parsed.data);
-        if (result.type === "success") {
-          return c.json({ ok: true }, 200);
+      return runMaybeForwardedConfirmed(
+        c,
+        { engine, errorLogger: deps.errorLogger ?? null },
+        session,
+        "relaunch",
+        "POST /api/federation/sessions/:id/relaunch",
+        async () => {
+          try {
+            const result = await engine.relaunchSession(sessionId, parsed.data);
+            if (result.type === "success") {
+              return c.json({ ok: true }, 200);
+            }
+            const code = result.code ?? "unknown";
+            return c.json(
+              {
+                ok: false,
+                error: result.message,
+                code,
+                // Issue #6171: the servers a project-disabled refusal names.
+                ...(result.servers ? { servers: result.servers } : {}),
+              },
+              code === "not_found"
+                ? 404
+                : code === "relaunch_and_rollback_failed"
+                  ? 502
+                  : code === "unknown"
+                    ? 500
+                    : MCP_SET_BAD_REQUEST_CODES.has(code)
+                      ? 400
+                      : 409
+            );
+          } catch (err) {
+            // #7405 (R13): a protected-seat refusal is 403, never 409 `transport_failed`.
+            if (isProtectedSeatRefusal(err)) {
+              return protectedSeatRefusalResponse(c, err);
+            }
+            deps.errorLogger?.warn("[Federation] relaunch failed", {
+              category: "federation-relaunch",
+              stack: err instanceof Error ? err.stack : null,
+              context: { sessionId },
+            });
+            return c.json(
+              {
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+                code: "transport_failed",
+              },
+              409
+            );
+          }
         }
-        const code = result.code ?? "unknown";
-        return c.json(
-          {
-            ok: false,
-            error: result.message,
-            code,
-            // Issue #6171: the servers a project-disabled refusal names.
-            ...(result.servers ? { servers: result.servers } : {}),
-          },
-          code === "not_found"
-            ? 404
-            : code === "relaunch_and_rollback_failed"
-              ? 502
-              : code === "unknown"
-                ? 500
-                : MCP_SET_BAD_REQUEST_CODES.has(code)
-                  ? 400
-                  : 409
-        );
-      } catch (err) {
-        deps.errorLogger?.warn("[Federation] relaunch failed", {
-          category: "federation-relaunch",
-          stack: err instanceof Error ? err.stack : null,
-          context: { sessionId },
-        });
-        return c.json(
-          {
-            ok: false,
-            error: err instanceof Error ? err.message : String(err),
-            code: "transport_failed",
-          },
-          409
-        );
-      }
+      );
     }
   );
 
@@ -1176,37 +1222,59 @@ export function createSessionMutationRoutes(
         );
       }
 
-      try {
-        // Issue #3769 (Task 1d): forward the owning node's live-apply method to
-        // the hub additively, so a remote-owned session's /model route can report
-        // {ok:true, method:"sdk"} just like a local one.
-        const result = await engine.applySessionConfig(sessionId, parsed.data);
-        // Issue #3962 (R13): the runner's applied native fields, which the hub
-        // checks before it counts the change as applied.
-        const applied = pickNativeConfig(cfg)
-          ? readAppliedNativeFields(result)
-          : undefined;
-        return c.json(
-          { ok: true, method: result.method, ...(applied ? { applied } : {}) },
-          200
-        );
-      } catch (err) {
-        deps.errorLogger?.warn("[Federation] apply-config failed", {
-          category: "federation-apply-config",
-          stack: err instanceof Error ? err.stack : null,
-          context: { sessionId },
-        });
-        return c.json(
-          {
-            ok: false,
-            error: err instanceof Error ? err.message : String(err),
-            // Issue #3962: a named native-config refusal keeps its code.
-            code:
-              err instanceof NativeConfigError ? err.code : "transport_failed",
-          },
-          409
-        );
-      }
+      return runMaybeForwardedConfirmed(
+        c,
+        { engine, errorLogger: deps.errorLogger ?? null },
+        session,
+        "config-restart",
+        "POST /api/federation/sessions/:id/apply-config",
+        async () => {
+          try {
+            // Issue #3769 (Task 1d): forward the owning node's live-apply method to
+            // the hub additively, so a remote-owned session's /model route can report
+            // {ok:true, method:"sdk"} just like a local one.
+            const result = await engine.applySessionConfig(
+              sessionId,
+              parsed.data
+            );
+            // Issue #3962 (R13): the runner's applied native fields, which the hub
+            // checks before it counts the change as applied.
+            const applied = pickNativeConfig(cfg)
+              ? readAppliedNativeFields(result)
+              : undefined;
+            return c.json(
+              {
+                ok: true,
+                method: result.method,
+                ...(applied ? { applied } : {}),
+              },
+              200
+            );
+          } catch (err) {
+            // #7405 (R13): a protected-seat refusal is 403, never 409 `transport_failed`.
+            if (isProtectedSeatRefusal(err)) {
+              return protectedSeatRefusalResponse(c, err);
+            }
+            deps.errorLogger?.warn("[Federation] apply-config failed", {
+              category: "federation-apply-config",
+              stack: err instanceof Error ? err.stack : null,
+              context: { sessionId },
+            });
+            return c.json(
+              {
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+                // Issue #3962: a named native-config refusal keeps its code.
+                code:
+                  err instanceof NativeConfigError
+                    ? err.code
+                    : "transport_failed",
+              },
+              409
+            );
+          }
+        }
+      );
     }
   );
 

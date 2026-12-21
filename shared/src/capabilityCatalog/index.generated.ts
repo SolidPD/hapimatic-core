@@ -8504,6 +8504,26 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "operator"
     },
+    "description": "Push a protected session's notice from its owning node to this node's own subscribers in the caller namespace, answering the counts.",
+    "domain": "notifications",
+    "id": "notifications.federation-protected-seat-notice",
+    "invocation": {
+      "kind": "rest",
+      "method": "POST",
+      "path": "/api/federation/protected-seat/notices"
+    },
+    "probe": "skip",
+    "riskTier": "mutating",
+    "surface": "rest",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "When the node that owns a protected session sends a notice about it to every node the operator subscribed at."
+  },
+  {
+    "auth": "federation-token",
+    "availability": {
+      "scope": "operator"
+    },
     "description": "Mark one of this node's notifications read for the caller namespace; 404 when the id is not in that namespace here.",
     "domain": "notifications",
     "id": "notifications.federation-read",
@@ -11343,6 +11363,26 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "operator"
     },
+    "description": "Set or clear a session's protected-seat flag on the node that owns it, only with the confirm its hub forwarded (#7405). Peer-incoming receiver.",
+    "domain": "session-lifecycle",
+    "id": "session-lifecycle.api-federation-sessions-protected-seat",
+    "invocation": {
+      "kind": "rest",
+      "method": "PUT",
+      "path": "/api/federation/sessions/:id/protected-seat"
+    },
+    "probe": "safe",
+    "riskTier": "mutating",
+    "surface": "rest",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "When the protected-seat flag of a session whose process lives on a remote federation node is set or cleared from the web app."
+  },
+  {
+    "auth": "federation-token",
+    "availability": {
+      "scope": "operator"
+    },
     "description": "Relaunch a session on the node that owns it, applying a new launcher, safe-mode or MCP set selection and restarting the process. Peer-incoming receiver for a remote-owned session.",
     "domain": "session-lifecycle",
     "id": "session-lifecycle.api-federation-sessions-relaunch",
@@ -12843,6 +12883,26 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "telemetry": "sampled",
     "trusted": true,
     "whenToUse": "When the user types into the composer without sending yet."
+  },
+  {
+    "auth": "jwt",
+    "availability": {
+      "scope": "operator"
+    },
+    "description": "Set or clear a session's protected-seat flag (#7405), only with the web app's confirm; its node then refuses restarts, payment changes, archive, abort and delete without one.",
+    "domain": "session-lifecycle",
+    "id": "session-lifecycle.protected-seat",
+    "invocation": {
+      "kind": "rest",
+      "method": "PUT",
+      "path": "/api/sessions/:id/protected-seat"
+    },
+    "probe": "safe",
+    "riskTier": "mutating",
+    "surface": "rest",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "When the operator protects the Lead PM's session (or removes the protection) in the web app."
   },
   {
     "auth": "jwt",

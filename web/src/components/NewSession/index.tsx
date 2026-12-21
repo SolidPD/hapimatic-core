@@ -39,6 +39,7 @@ import {
   markSpawnFailed,
 } from "@/lib/pending-spawns";
 import { apiErrorMessage } from "@/lib/apiErrorMessage";
+import { randomUuid } from "@/lib/randomUuid";
 import { exhaustedLimitText, readAccountExhausted } from "@/lib/accountLimit";
 import { beginSpawnHandover, takeRetryForm } from "@/lib/spawn-draft";
 import { buildClaimedIssueIndex } from "@/lib/claimedIssues";
@@ -1507,8 +1508,9 @@ export const NewSession = forwardRef<
       const nodeLabel =
         props.remoteNodes?.find(n => n.nodeId === spawnTarget.nodeId)
           ?.nodeLabel ?? spawnTarget.nodeId;
-      // Generate a correlation ID for reliable stub-to-session matching (issue #933)
-      spawnCorrelationId = crypto.randomUUID();
+      // Generate a correlation ID for reliable stub-to-session matching (issue #933).
+      // #5610 S3: randomUuid, because crypto.randomUUID throws on a plain-HTTP origin.
+      spawnCorrelationId = randomUuid();
       pendingSpawnId = addPendingSpawn({
         nodeId: spawnTarget.nodeId,
         nodeLabel,

@@ -394,8 +394,10 @@ PIDS=$(targets)
 if [ -n "$PIDS" ]; then
   kill -TERM $PIDS 2>/dev/null
   sleep 1
-  PIDS=$(targets)
-  [ -n "$PIDS" ] && kill -KILL $PIDS 2>/dev/null
+  # A descendant whose parent the TERM pass killed is reparented and no longer
+  # matches, so the KILL pass also covers the first pass's list (#5350 S11).
+  LEFT=$(targets)
+  kill -KILL $PIDS $LEFT 2>/dev/null
 fi
 rm -rf "$RUN_DIR"
 exit 0

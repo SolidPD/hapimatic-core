@@ -783,6 +783,11 @@ export function start(opts: {
       settings: opts.settings,
       warn: line => log("warn", line),
     });
+    // #7098 (E1): name each ignored boot setting (an invalid HAPI_RECORD_KEEPER
+    // included), as throughput does; an entry never holds the value.
+    for (const entry of cfg.rejected) {
+      log("warn", `[record-keeper] ignored invalid setting: ${entry}`);
+    }
     const ownerNamespace =
       parseAccessToken(opts.config.cliApiToken)?.namespace ?? null;
     const registry = opts.jobRegistry;

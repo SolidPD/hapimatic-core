@@ -33,6 +33,18 @@ function isTruthyEnv(v: string | undefined): boolean {
   return s === "1" || s === "true" || s === "yes" || s === "on";
 }
 
+const FALSY_ENV = new Set(["", "0", "false", "no", "off"]);
+
+// Issue #6514 S4: this config is read again on every throughput summary, so
+// each bad env value is named once per process, not on every read.
+const warnedEnv = new Set<string>();
+function warnEnvOnce(name: string, value: string, rule: string): void {
+  const key = `${name}=${value}`;
+  if (warnedEnv.has(key)) return;
+  warnedEnv.add(key);
+  console.warn(`[federation] ignoring invalid ${name}: ${rule}`);
+}
+
 /**
  * Compute the mirror config from the already-loaded FederationConfig + env.
  * Sync (federationConfig is loaded at boot and never reloaded); loaded fresh
@@ -41,7 +53,19 @@ function isTruthyEnv(v: string | undefined): boolean {
 export function loadTurnMirrorConfig(
   federationConfig: FederationConfig | null
 ): TurnMirrorConfig {
-  const envDisabled = isTruthyEnv(process.env.FEDERATION_TURN_MIRROR_DISABLED);
+  const rawEnvDisabled = process.env.FEDERATION_TURN_MIRROR_DISABLED;
+  const envDisabled = isTruthyEnv(rawEnvDisabled);
+  if (
+    rawEnvDisabled !== undefined &&
+    !envDisabled &&
+    !FALSY_ENV.has(rawEnvDisabled.trim().toLowerCase())
+  ) {
+    warnEnvOnce(
+      "FEDERATION_TURN_MIRROR_DISABLED",
+      rawEnvDisabled,
+      "use 1, true, yes or on to disable the turn mirror, so it stays on"
+    );
+  }
   const settingsDisabled = federationConfig?.turnMirrorDisabled === true;
 
   let pollIntervalMs = DEFAULT_POLL_INTERVAL_MS;
@@ -50,6 +74,12 @@ export function loadTurnMirrorConfig(
     const parsed = parseInt(rawEnvMs, 10);
     if (Number.isFinite(parsed) && parsed > 0) {
       pollIntervalMs = Math.max(MIN_POLL_INTERVAL_MS, parsed);
+    } else {
+      warnEnvOnce(
+        "FEDERATION_TURN_MIRROR_POLL_MS",
+        rawEnvMs,
+        "it must be a positive number of milliseconds, so the default 60000 is used"
+      );
     }
   }
 

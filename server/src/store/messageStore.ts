@@ -6,6 +6,8 @@ import {
   addMessage,
   getMessages,
   getMessagesAfter,
+  countPendingUserMessages,
+  seqOfMessage,
   getLatestMessagesForSessions,
   hasMessageWithLocalId,
 } from "./messages";
@@ -73,6 +75,16 @@ export class MessageStore {
     limit: number = 200
   ): StoredMessage[] {
     return getMessagesAfter(this.db, sessionId, afterSeq, limit);
+  }
+
+  /** #4194 (Task 4): the current seq of a session's message, or null. */
+  seqOfMessage(sessionId: string, id: string): number | null {
+    return seqOfMessage(this.db, sessionId, id);
+  }
+
+  /** #4194 (Task 4): user rows after `afterSeq` the wrapper takes as input. */
+  countPendingUserMessages(sessionId: string, afterSeq: number): number {
+    return countPendingUserMessages(this.db, sessionId, afterSeq);
   }
 
   getLatestMessagesForSessions(

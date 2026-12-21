@@ -43,6 +43,8 @@ for row in "${ASSETS[@]}"; do
     bin=git-lfs
     [ "$platform" = x64-win32 ] && bin=git-lfs.exe
     install -m 755 "$(find "$dir/x" -type f -name "$bin" | head -1)" "$dir/pkg/git-lfs-bin/$bin"
+    # The folder's mode goes into the tar header, and mkdir -p takes it from the umask (#6277).
+    chmod 775 "$dir/pkg/git-lfs-bin"
     tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='2026-01-01 00:00:00Z' \
         -C "$dir/pkg" -cf - git-lfs-bin | gzip -9n > "$OUT/git-lfs-$platform.tar.gz"
     printf '%s %s %s bytes\n' "$(sha256sum "$OUT/git-lfs-$platform.tar.gz" | cut -d' ' -f1)" "git-lfs-$platform.tar.gz" "$(wc -c < "$OUT/git-lfs-$platform.tar.gz")"

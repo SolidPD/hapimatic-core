@@ -59,6 +59,8 @@ type DbSessionRow = {
   manager_stamp_reason?: string | null;
   // Issue #7225: absent on a database whose operator-facing migration failed.
   operator_facing?: number | null;
+  // Issue #7405: absent on a database whose protected-seat migration failed.
+  protected_seat?: number | null;
   // Issue #6646: absent on a database whose billable migration failed.
   billable?: number | null;
   billable_confirm?: string | null;
@@ -143,6 +145,8 @@ function toStoredSession(
     // "not marked", exactly as auto_recover_from_api_error maps.
     operatorFacing:
       row.operator_facing == null ? null : row.operator_facing === 1,
+    // Issue #7405: read defensively like the operator-facing mark.
+    protectedSeat: row.protected_seat == null ? null : row.protected_seat === 1,
   };
 }
 
@@ -988,6 +992,40 @@ export function updateSessionOperatorFacing(
   } catch (error) {
     console.warn(
       `[operator-facing] could not write the mark of session ${id}: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+    return false;
+  }
+}
+
+/**
+ * Issue #7405: set or clear the protected-seat flag (`null` clears it). Its own
+ * guarded statement in the operator-facing shape: on a node whose migration
+ * failed it returns false and never throws. Only the operator-confirmed
+ * `PUT .../protected-seat` route reaches it; no spawn writes it.
+ */
+export function updateSessionProtectedSeat(
+  db: Database,
+  id: string,
+  value: boolean | null,
+  namespace: string
+): boolean {
+  try {
+    if (!sessionsColumnExists(db, "protected_seat")) return false;
+    const result = db
+      .prepare(
+        "UPDATE sessions SET protected_seat = @protected_seat, seq = seq + 1 WHERE id = @id AND namespace = @namespace"
+      )
+      .run({
+        id,
+        namespace,
+        protected_seat: value == null ? null : value ? 1 : 0,
+      });
+    return result.changes === 1;
+  } catch (error) {
+    console.warn(
+      `[protected-seat] could not write the flag of session ${id}: ${
         error instanceof Error ? error.message : String(error)
       }`
     );

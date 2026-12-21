@@ -54,6 +54,7 @@ import type { NodeRegistry } from "../federation/nodeRegistry";
 import type { ErrorLogger } from "../logging/errorLogger";
 import type { AutoSwitchConfig } from "../config/autoSwitchConfig";
 import { readAutoSwitchOnRateLimitPreference } from "../web/routes/preferences";
+import { logProtectedSeat, seatIsGuarded } from "../sync/protectedSeat";
 
 /**
  * The durable `auto-switch-*` category family for the error_logs accounting rows
@@ -66,6 +67,8 @@ const SWITCH_LOG = {
   noop: "auto-switch-noop",
   failedRolledBack: "auto-switch-failed-rolled-back",
   failedRollbackFailed: "auto-switch-failed-rollback-failed",
+  // #6771: another payment-method change took the session over; it owns the outcome.
+  superseded: "auto-switch-superseded",
   skipInactive: "auto-switch-skip-inactive",
   skipNotOwner: "auto-switch-skip-not-owner",
   skipDisabled: "auto-switch-skip-disabled",
@@ -107,6 +110,8 @@ const PRE_KILL_CODES = new Set<string>([
   "account_unrefreshable",
   "no_change",
   "at_capacity",
+  // #6771: another payment-method change holds the session; refused before any kill.
+  "switch_in_progress",
 ]);
 
 /** Minimal structural view of the shared server UsageService (test seam). */
@@ -499,6 +504,16 @@ export class AutoSwitchOnRateLimitService {
       return;
     }
 
+    // #7405 R6: never moves a protected seat (its facade would refuse it too).
+    if (seatIsGuarded(session)) {
+      logProtectedSeat(
+        this.errorLogger,
+        session,
+        "rate-limit-auto-switch",
+        "warn"
+      );
+      return;
+    }
     // #4568 (R6): an API-key session binds no account, so `source` below would be
     // undefined and fall through to a pick — moving a session billed to a key onto
     // a subscription (or vice versa) is never automatic. Leave it alone.
@@ -624,6 +639,23 @@ export class AutoSwitchOnRateLimitService {
           `reconnectable; liveness is NOT guaranteed at this edge (${result.message})`,
         {
           category: SWITCH_LOG.failedRollbackFailed,
+          sessionId: id,
+          context: { source, target, code },
+        }
+      );
+      return;
+    }
+    if (code === "switch_superseded") {
+      // #6771: this switch ran past the hold's 6-minute ceiling and another
+      // payment-method change took the session over; that change owns the
+      // outcome. The answer does not say whether this switch's kill was sent,
+      // so it counts toward the cap as a kill (the cap errs on the side of
+      // fewer kills). Warn, not error: the session is not lost by it. No retry.
+      this.postKillTimestamps.push(now);
+      this.errorLogger.warn(
+        `auto-switch stopped: another payment-method change took over this session and owns the outcome (${result.message})`,
+        {
+          category: SWITCH_LOG.superseded,
           sessionId: id,
           context: { source, target, code },
         }

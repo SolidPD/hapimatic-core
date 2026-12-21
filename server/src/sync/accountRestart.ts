@@ -23,19 +23,24 @@
  * `engine.rpcGateway.spawnSession` still apply.
  */
 
-import {
-  accountProviderOf,
-  claudeAccountInfoFromStored,
-  isNativeAnthropicAccount,
-  isQualifiedApiKeyRef,
-  parseApiKeyRef,
-  type StoredAccount,
-} from "@hapi/protocol";
 import { sessionBusyReason } from "@hapi/protocol/sessionBusy";
-import { isTenantVm } from "@hapi/protocol/tenantMode";
-import { nativeSwitchRefusal } from "../services/nativeSignInState";
 import { buildRespawnBase } from "./respawnBase";
 import { gracefulTurnInterruptBeforeKill } from "./gracefulTurnInterrupt";
+import {
+  ACCOUNT_SWITCH_SLOT_WAIT_DEADLINE_MS,
+  resolveSwitchTarget,
+  waitForCapacityBeforeKill,
+  type SwitchTargetDeps,
+} from "./switchTarget";
+import { isHubArchiveHeld } from "./archiveHold";
+import {
+  SessionSwitchGuard,
+  sessionReconnectedError,
+  switchInProgressError,
+  switchSupersededError,
+  type ChangeRun,
+  type SwitchKind,
+} from "./sessionSwitchGuard";
 import type {
   AuthBinding,
   ClaudeAccountInfo,
@@ -56,9 +61,6 @@ import type {
   ApiKeyRefusal,
   ResolvedApiKey,
 } from "../services/sharedApiKeyService";
-// A fixed, non-secret label for a thrown error (never its message). syncEngine.ts
-// already imports this module, so the edge adds no new sync → routes dependency.
-import { errorClass } from "../web/routes/apiKeys";
 import {
   accountUnrefreshableNotification,
   type ProducerNotification,
@@ -76,7 +78,13 @@ type SpawnSessionFn = (
 
 type ArchiveSessionFn = (
   sessionId: string,
-  opts?: { reapRemoteWindow?: boolean; isRespawn?: boolean }
+  // #6771 (RES-1): `stillHolds` reaches sessionLifecycleOps through the
+  // SyncEngine facade, which passes its options on unchanged.
+  opts?: {
+    reapRemoteWindow?: boolean;
+    isRespawn?: boolean;
+    stillHolds?: () => boolean;
+  }
 ) => Promise<void>;
 
 /**
@@ -90,24 +98,9 @@ export type ApiKeyRefResolver = (
   opts: { sessionId: string; requireShared?: boolean }
 ) => Promise<ResolvedApiKey | ApiKeyRefusal>;
 
-/**
- * Issue #2299 (Task 4): the bound on switchAccount's PRE-KILL wait-for-slot loop.
- * The switch keeps the session RUNNING while it polls the daemon capacity probe;
- * if no slot frees (and the session's own slot is not creditable) within this
- * window it returns `at_capacity` WITHOUT killing. Shared with #2301's post-kill
- * bounded retry so both halves of the switch-resilience chain use one deadline
- * (import this constant there rather than redeclaring it). Env-overridable for the
- * live capacity test + operator tuning; 30–60s per the 2026-08-17 expert ruling.
- */
-export const ACCOUNT_SWITCH_SLOT_WAIT_DEADLINE_MS = (() => {
-  const raw = parseInt(
-    process.env.HAPI_ACCOUNT_SWITCH_SLOT_WAIT_MS || "45000",
-    10
-  );
-  // Clamp to the expert-ruled 30–60s band; a bad env value degrades to 45s.
-  if (!Number.isFinite(raw)) return 45_000;
-  return Math.max(30_000, Math.min(60_000, raw));
-})();
+// #6771 D11: the constant moved with the wait that reads it; its importers keep
+// importing it from here.
+export { ACCOUNT_SWITCH_SLOT_WAIT_DEADLINE_MS };
 
 export interface AccountRestartDeps {
   sessionCache: SessionCache;
@@ -163,7 +156,7 @@ export type PaymentMethodTarget =
   | { kind: "api-key"; apiKeyId: string; placedBy?: string };
 
 /** `httpStatus`: a shared-key refusal's own status (#6542), when it has one. */
-type SwitchError = {
+export type SwitchError = {
   type: "error";
   message: string;
   code?: string;
@@ -201,7 +194,7 @@ export type PaymentMethodStageResult =
   | SwitchError;
 
 /** A validated switch target, resolved before anything is killed or written. */
-type ResolvedTarget =
+export type ResolvedTarget =
   | {
       kind: "account";
       accountUuid: string;
@@ -266,6 +259,8 @@ export class AccountRestart {
   ) => Promise<RedactedApiKey | null>;
   private readonly getApiKeyRefResolver: () => ApiKeyRefResolver | null;
   private readonly notifyUser: (input: ProducerNotification) => void;
+  /** Issue #6771 (D3): one payment-method change per session at a time. */
+  private readonly switchGuard = new SessionSwitchGuard();
 
   constructor(deps: AccountRestartDeps) {
     this.sessionCache = deps.sessionCache;
@@ -306,85 +301,81 @@ export class AccountRestart {
   }
 
   /**
-   * Issue #2299 (Task 4 — E's pre-check, R1/R6): a bounded PRE-KILL wait-for-slot
-   * loop. Polls the owning daemon's read-only capacity probe (the SAME credited
-   * count the spawn gate uses) until it reports the session's own reused-window
-   * respawn WOULD be admitted, the deadline expires, or the request aborts — with
-   * the session still RUNNING throughout (nothing is killed here, so the no-worse
-   * guarantee holds by construction).
-   *
-   * Returns:
-   *   "admit"       — proceed to the kill + respawn (immediately, or after a slot
-   *                   freed mid-wait).
-   *   "at_capacity" — deadline expired or the request aborted with wouldAdmit
-   *                   still false → the caller returns `at_capacity` WITHOUT killing.
-   *
-   * A `null` probe is UNCERTAIN (RPC error / daemon offline / malformed) and
-   * returns "admit" — an unverifiable capacity must NEVER strand a live session
-   * behind an at_capacity it cannot confirm (Fallback Preservation Rule; the
-   * existing kill+respawn + R4 rollback still guard a genuine failure, and the
-   * daemon-side own-slot credit already makes a counted session's own respawn
-   * admissible). Because a currently-counted session is always self-creditable
-   * (KD-3), the COMMON switch-at-capacity case returns "admit" on the first probe
-   * and never actually waits; the loop only engages in the rare genuinely-
-   * un-creditable edge.
+   * The fields switchTarget.ts reads (#6771 D11: its helpers read them through
+   * `this` here). Built at each call, never once in the constructor, because
+   * tests replace fields on the instance after construction (`getApiKeyById`,
+   * `errorLogger`), and the call must read the field as it is then.
    */
-  private async waitForCapacityBeforeKill(
-    machineId: string,
-    creditHapiSessionId: string,
-    signal?: AbortSignal,
-    // Issue #2301 (Task 5, R4): invoked ONCE when the pre-kill wait actually
-    // begins, so switchAccount can surface the shared "waiting for a slot…" status
-    // (this is the PRIMARY capacity wait for a switch — session still running).
-    onWaitingForSlot?: () => void
-  ): Promise<"admit" | "at_capacity"> {
-    const deadline = Date.now() + ACCOUNT_SWITCH_SLOT_WAIT_DEADLINE_MS;
-    let waited = false;
-    for (;;) {
-      if (signal?.aborted) return "at_capacity";
-      const probe = await this.rpcGateway.probeCapacity(
-        machineId,
-        creditHapiSessionId
+  private switchTargetDeps(): SwitchTargetDeps {
+    return {
+      rpcGateway: this.rpcGateway,
+      errorLogger: this.errorLogger,
+      getAccountService: this.getAccountService,
+      getApiKeyById: this.getApiKeyById,
+      getApiKeyRefResolver: this.getApiKeyRefResolver,
+    };
+  }
+
+  /**
+   * Issue #6771 (D3, R1, R11): take the session's change hold, synchronously,
+   * keyed on the resolved id (XR-13). Refused: `switch_in_progress`, logged. A
+   * hold ended past the running ceiling is logged as an error naming the old
+   * holder's kind and age.
+   */
+  private enterChange(
+    session: Session,
+    kind: SwitchKind,
+    label: string
+  ): ChangeRun | SwitchError {
+    const entry = this.switchGuard.tryEnter(session.id, kind, session.active);
+    const ctx = { category: "sync", sessionId: session.id };
+    if (!entry.ok) {
+      this.errorLogger?.warn(
+        `${label} ${session.id}: a ${entry.kind} payment-method change is ${entry.reason}, so this one is refused (switch_in_progress, #6771)`,
+        ctx
       );
-      if (probe === null || probe.wouldAdmit) {
-        if (waited) {
-          this.errorLogger?.warn(
-            `switchAccount ${creditHapiSessionId}: capacity freed after a pre-kill wait (${probe === null ? "probe uncertain — proceeding" : "wouldAdmit"}); proceeding with the switch`,
-            { category: "sync" }
-          );
-        }
-        return "admit";
-      }
-      if (Date.now() >= deadline) return "at_capacity";
-      if (!waited) {
-        waited = true;
-        // #2301 (Task 5, R4): surface the client-facing "waiting for a slot…"
-        // status (the shared #1531 SSE toast) in addition to the server log, so a
-        // capacity-throttled switch reads as in-progress rather than a silent stall.
-        onWaitingForSlot?.();
-        this.errorLogger?.info(
-          `switchAccount ${creditHapiSessionId}: at capacity and own slot not creditable — waiting up to ${ACCOUNT_SWITCH_SLOT_WAIT_DEADLINE_MS}ms for a slot before killing (session stays running)`,
-          { category: "sync" }
-        );
-      }
-      // Poll every ~2.5–4s (jitter), clamped so we never sleep past the deadline.
-      const remaining = deadline - Date.now();
-      const waitMs = Math.max(
-        0,
-        Math.min(2_500 + Math.floor(Math.random() * 1_500), remaining)
-      );
-      await new Promise<void>(resolve => {
-        const timer = setTimeout(() => {
-          signal?.removeEventListener("abort", onAbort);
-          resolve();
-        }, waitMs);
-        const onAbort = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        signal?.addEventListener("abort", onAbort, { once: true });
-      });
+      return switchInProgressError();
     }
+    if (entry.tookOver) {
+      // #6771 (RES-3): the hold is already taken and the caller's `try` has
+      // not begun, so this line must not throw past it.
+      try {
+        this.errorLogger?.error(
+          `${label} ${session.id}: took over a ${entry.tookOver.kind} payment-method change still running after ${entry.tookOver.ageMs} ms, past the ceiling; that change acts on nothing further (#6771 R11)`,
+          ctx
+        );
+      } catch {
+        // The take-over goes on without its log line.
+      }
+    }
+    return { holder: entry.holder, label, respawnStarted: false, lost: false };
+  }
+
+  /** Issue #6771 (R11): null while the change holds its session, else its refusal (logged once). */
+  private lostHold(
+    sessionId: string,
+    run: ChangeRun,
+    step: string
+  ): SwitchError | null {
+    if (this.switchGuard.owns(run.holder)) return null;
+    if (!run.lost) {
+      run.lost = true;
+      this.errorLogger?.error(
+        `${run.label} ${sessionId}: lost its hold past the running ceiling, so it stopped before ${step} and acts on nothing further (switch_superseded, #6771 R11)`,
+        { category: "sync", sessionId }
+      );
+    }
+    return switchSupersededError();
+  }
+
+  /**
+   * Issue #6771 (R9): the session left during the change's waits: gone, not
+   * active, or carrying the hub archive mark (a UI archive writes it before its
+   * own kill and stays active until that kill returns).
+   */
+  private leftDuringWaits(sessionId: string): boolean {
+    const fresh = this.sessionCache.getSession(sessionId);
+    return !fresh || !fresh.active || isHubArchiveHeld(fresh.metadata);
   }
 
   /**
@@ -433,202 +424,6 @@ export class AccountRestart {
   }
 
   /**
-   * Issue #4823: validate a switch target WITHOUT touching the session — shared
-   * by the live switch and the staged (disconnected) path so both refuse the
-   * same targets. An account target keeps #1456's checks. A key target must be a
-   * Claude session on the SDK launcher (a missing `launcherKind` is refused: the
-   * respawn would run on the node's default launcher, which may be PTY/tmux and
-   * would strip the key — D-4568-2 A) and not in local mode (live switch only —
-   * the terminal owns a local-mode session's process). Then, by reference form
-   * (#6542, ruling D1): a bare id must be an `anthropic` entry in this node's
-   * vault; a reference containing `@` is resolved through #5127's shared-key
-   * service. Returns the redacted values the binding writer needs; never key
-   * material.
-   */
-  private async resolveSwitchTarget(
-    session: {
-      metadata?: Session["metadata"];
-      agentState?: Session["agentState"];
-    },
-    target: PaymentMethodTarget,
-    opts: { liveSwitch: boolean; sessionId: string }
-  ): Promise<ResolvedTarget | SwitchError> {
-    if (target.kind === "account") {
-      // R1: validate the target account BEFORE killing anything. Fail-closed if
-      // the validator was never injected (production wires it in web/server.ts).
-      const accountService = this.getAccountService();
-      if (!accountService) {
-        return {
-          type: "error",
-          message: "Account service unavailable",
-          code: "unknown",
-        };
-      }
-      const raw = accountService.getRawAny
-        ? accountService.getRawAny(target.accountUuid)
-        : accountService.getRaw(target.accountUuid);
-      if (!raw || accountProviderOf(raw) !== "anthropic") {
-        return {
-          type: "error",
-          message: "Account not found",
-          code: "account_not_found",
-        };
-      }
-      // #5354 (R3): a native (in-VM) account, on a tenant VM only and only while its
-      // sign-in lasts; refused before anything is killed. Binds CLAUDE_CONFIG_DIR only.
-      // R-1: a sign-in that could not be read is refused too, with a line that
-      // claims no end.
-      if (isNativeAnthropicAccount(raw)) {
-        const refusal = nativeSwitchRefusal(
-          raw.emailAddress,
-          accountService.nativeSignInVerdict?.(raw.accountUuid) ??
-            (accountService.nativeSignInEnded?.(raw.accountUuid) === true
-              ? "ended"
-              : "live"),
-          isTenantVm()
-        );
-        if (refusal) return { type: "error", ...refusal };
-        return {
-          kind: "account",
-          accountUuid: target.accountUuid,
-          accountEmail: raw.emailAddress,
-          claudeAccount: claudeAccountInfoFromStored(raw),
-        };
-      }
-      const account = raw as StoredAccount;
-      if (account.unrefreshable) {
-        return {
-          type: "error",
-          message: `Account ${account.emailAddress} is unrefreshable — user must re-login before it can be used`,
-          code: "account_unrefreshable",
-        };
-      }
-      return {
-        kind: "account",
-        accountUuid: target.accountUuid,
-        accountEmail: account.emailAddress,
-        claudeAccount: claudeAccountInfoFromStored(account),
-      };
-    }
-
-    if ((session.metadata?.flavor ?? "claude") !== "claude") {
-      return {
-        type: "error",
-        message: "API-key billing is available for Claude Code sessions only",
-        code: "api_key_agent_unsupported",
-      };
-    }
-    const launcherKind = session.metadata?.launcherKind;
-    if (launcherKind !== "sdk") {
-      return {
-        type: "error",
-        message: `API-key sessions run on the SDK launcher (this session: ${launcherKind ?? "unrecorded"}) — start a new session on an API key`,
-        code: "api_key_launcher_unsupported",
-      };
-    }
-    if (opts.liveSwitch && session.agentState?.controlledByUser === true) {
-      return {
-        type: "error",
-        message:
-          "This session is in local mode — return it to remote mode to switch to an API key",
-        code: "api_key_local_mode_unsupported",
-      };
-    }
-    // #6542 (ruling D1): split by reference form, as the daemon and the
-    // placement re-check do. A bare id keeps this node's vault read, unchanged.
-    // #6740: a key another node places here goes there in every form.
-    if (
-      target.placedBy !== undefined ||
-      parseApiKeyRef(target.apiKeyId)?.homeNodeId !== null
-    ) {
-      return this.resolveSharedKeyTarget(target, opts.sessionId);
-    }
-    const key = await this.getApiKeyById(target.apiKeyId);
-    if (!key || key.provider !== "anthropic") {
-      return {
-        type: "error",
-        message:
-          "No Anthropic API key with that id is stored on this node. To use a key stored on another node, pick it in Session Configuration or send its bindingRef from GET /api/api-keys/available.",
-        code: "api_key_not_found",
-      };
-    }
-    return {
-      kind: "api-key",
-      apiKeyId: key.id,
-      apiKeyMasked: key.maskedKey,
-      // The daemon's spawn-time label rule (resolveApiKeyDisplayLabelById).
-      displayIdentity: key.label?.trim() || key.maskedKey,
-    };
-  }
-
-  /**
-   * Issue #6542: resolve a key reference containing `@` through the shared-key
-   * service (#5127) — the same check a new session on that key gets, so the
-   * switch, the spawn and the reconnect refuse the same keys with the same
-   * messages. Fails closed: no resolver, a refusal or a throw changes nothing.
-   * The binding is the CANONICAL ref (a ref homed on this node comes back bare),
-   * the exact string the secret route later compares (`cliApiKeys.ts`).
-   * #6740: with `placedBy` the key must be shared, its own node's keys included.
-   */
-  private async resolveSharedKeyTarget(
-    { apiKeyId: ref, placedBy }: { apiKeyId: string; placedBy?: string },
-    sessionId: string
-  ): Promise<ResolvedTarget | SwitchError> {
-    const resolver = this.getApiKeyRefResolver();
-    if (!resolver) {
-      return {
-        type: "error",
-        message: "This node cannot use API keys stored on other nodes",
-        code: "api_key_shared_unavailable",
-        httpStatus: 503,
-      };
-    }
-    let outcome: ResolvedApiKey | ApiKeyRefusal;
-    try {
-      outcome = await resolver(ref, {
-        sessionId,
-        ...(placedBy !== undefined ? { requireShared: true } : {}),
-      });
-    } catch (error) {
-      // The class only: a thrown error's message can carry what it was handling.
-      this.errorLogger?.error(
-        `switchPaymentMethod ${sessionId}: the API-key check threw (${errorClass(error)})`,
-        { category: "sync", sessionId }
-      );
-      return {
-        type: "error",
-        message:
-          "The API key could not be checked, so nothing was changed. Try again.",
-        code: "api_key_vault_unreadable",
-        httpStatus: 503,
-      };
-    }
-    if (!outcome.ok) {
-      return {
-        type: "error",
-        message: outcome.message,
-        code: outcome.code,
-        httpStatus: outcome.httpStatus,
-      };
-    }
-    const name = outcome.label?.trim() || outcome.maskedKey;
-    return {
-      kind: "api-key",
-      apiKeyId: outcome.canonicalRef,
-      apiKeyMasked: outcome.maskedKey,
-      // The daemon's label for a new session on the same key (sessionSpawner.ts).
-      displayIdentity: isQualifiedApiKeyRef(outcome.canonicalRef)
-        ? `${name} (${outcome.homeNodeLabel})`
-        : name,
-      // #5819: only a key on this node needs the marker; a foreign key's home
-      // re-checks sharing on every call.
-      ...(placedBy !== undefined && !isQualifiedApiKeyRef(outcome.canonicalRef)
-        ? { apiKeyPlacedBy: placedBy || "peer" }
-        : {}),
-    };
-  }
-
-  /**
    * Issue #4823: switch an ACTIVE session's payment method — onto a subscription
    * account (the #1456 account switch) or onto a node-vault Anthropic API key —
    * through ONE validate → capacity gate → interrupt → archive → persist the new
@@ -650,6 +445,29 @@ export class AccountRestart {
         code: "session_not_found",
       };
     }
+    // Issue #6771 (D3): one change per session at a time, held before the first
+    // await. Every return after this line is inside the `try`, so every exit
+    // releases the hold; a refusal another ticket adds (#7405) sits before
+    // `enterChange` or inside the `try`.
+    const run = this.enterChange(session, "switch", "switchPaymentMethod");
+    if ("type" in run) return run;
+    try {
+      return await this.runSwitch(sessionId, session, target, run, signal);
+    } finally {
+      this.switchGuard.leave(run.holder, {
+        respawnStarted: run.respawnStarted,
+      });
+    }
+  }
+
+  /** Issue #6771: the live switch's body, run while its change holds the session. */
+  private async runSwitch(
+    sessionId: string,
+    session: Session,
+    target: PaymentMethodTarget,
+    run: ChangeRun,
+    signal?: AbortSignal
+  ): Promise<PaymentMethodSwitchResult> {
     if (!session.active) {
       return {
         type: "error",
@@ -658,10 +476,15 @@ export class AccountRestart {
       };
     }
 
-    const resolved = await this.resolveSwitchTarget(session, target, {
-      liveSwitch: true,
-      sessionId,
-    });
+    const resolved = await resolveSwitchTarget(
+      this.switchTargetDeps(),
+      session,
+      target,
+      {
+        liveSwitch: true,
+        sessionId,
+      }
+    );
     if ("type" in resolved) {
       return resolved;
     }
@@ -761,7 +584,8 @@ export class AccountRestart {
     // connected (the no-worse guarantee). This is the fail-safe atop the
     // daemon-side own-slot credit (Tasks 1-2). The graceful-interrupt, archive,
     // respawn, and R4 rollback below are untouched (Fallback Preservation Rule).
-    const capacityGate = await this.waitForCapacityBeforeKill(
+    const capacityGate = await waitForCapacityBeforeKill(
+      this.switchTargetDeps(),
       machineId,
       sessionTag,
       signal,
@@ -804,12 +628,36 @@ export class AccountRestart {
     // mid-turn Claude can close its turn (clean transcript boundary + `interrupted`
     // telemetry) rather than being killed mid-record. Falls through on timeout.
     // #4193: account and API-key switches both send account-switch.
+    // #6771 (R11): a change that lost its hold acts on nothing further.
+    let lost = this.lostHold(sessionId, run, "the turn interrupt");
+    if (lost) return lost;
     await this.gracefulTurnInterruptBeforeKill(sessionId, "account-switch");
 
+    // #6771 (R11, R9): no await between these checks and the kill, so a session
+    // that left during the waits above (ended, or a hub archive in progress)
+    // stays as it is; the graceful interrupt above is harmless there.
+    lost = this.lostHold(sessionId, run, "the kill");
+    if (lost) return lost;
+    if (this.leftDuringWaits(sessionId)) {
+      return {
+        type: "error",
+        message: "Session is not active; use reconnect instead",
+        code: "not_active",
+      };
+    }
     // Disconnect the current process (keeps the tmux window) — the clean kill.
     // #2453 (Task 7): a respawn — do NOT auto-pause the session's loops (same
     // uuid respawns immediately; reconnectSession is never reached).
-    await this.archiveSession(sessionId, { isRespawn: true });
+    // #6771 (RES-1): an archive that wakes after this change lost its hold
+    // sends no kill and writes nothing.
+    await this.archiveSession(sessionId, {
+      isRespawn: true,
+      stillHolds: () => this.switchGuard.owns(run.holder),
+    });
+    // #6771 (R11): the kill may have waited past the ceiling; a change that lost
+    // its hold meanwhile touches nothing more, its turn clean-up included.
+    lost = this.lostHold(sessionId, run, "the turn clean-up after the kill");
+    if (lost) return lost;
 
     // #2002 (R1a): killSession emits no turn:finalize — terminally orphan any turn
     // still tracked open for this session (backstop for the interrupt above;
@@ -850,6 +698,10 @@ export class AccountRestart {
     // so this record write is what persists the switch (#1517). Each writer drops
     // the other kind's fields: a record holding an account AND a key makes every
     // later respawn refuse (`api_key_with_account`).
+    // #6771 (R11): no await since the check after the kill and none in the
+    // writer, so no case can fail this check; an await added there needs one.
+    lost = this.lostHold(sessionId, run, "the record write");
+    if (lost) return lost;
     const persisted = await this.persistBinding(sessionId, resolved);
     if (!persisted) {
       // The write did not land, so the record still names the ORIGINAL binding —
@@ -863,7 +715,8 @@ export class AccountRestart {
         sessionId,
         respawnBase,
         agent,
-        "the new binding could not be saved on the session"
+        "the new binding could not be saved on the session",
+        run
       );
     }
 
@@ -875,8 +728,14 @@ export class AccountRestart {
     // so a long wait here can't widen the disconnected window (R6). The two-tier
     // --resume/spawn-fresh fallback and the R4 rollback below are preserved.
     const spawnResult = await spawnWithRetry(
-      () =>
-        this.spawnSession({
+      async (): Promise<SpawnSessionResult | SwitchError> => {
+        // #6771 (R11, R4): every attempt checks the hold (a refusal is
+        // deterministic, so no retry follows); a sent spawn leaves the settle
+        // window behind, whatever it answers.
+        const lostAtSpawn = this.lostHold(sessionId, run, "the respawn");
+        if (lostAtSpawn) return lostAtSpawn;
+        run.respawnStarted = true;
+        return this.spawnSession({
           ...respawnBase,
           agent,
           // Issue #4568/#4823: the switch TARGET replaces the binding the base
@@ -892,7 +751,8 @@ export class AccountRestart {
           // session's own node, or a foreign ref, whose home re-checks sharing).
           apiKeyPlacedBy:
             resolved.kind === "api-key" ? resolved.apiKeyPlacedBy : undefined,
-        }),
+        });
+      },
       {
         capacityMode: "tail",
         signal,
@@ -951,6 +811,8 @@ export class AccountRestart {
       // the hub's NodeRegistry cache for a peer-owned session (R6).
       return switchSuccess(sessionId, resolved);
     }
+    // #6771 (R11): a respawn refused for a lost hold is not a failed respawn.
+    if (spawnResult.code === "switch_superseded") return spawnResult;
 
     // R4: respawn under the new binding failed — roll back to the original so the
     // session stays alive. Issue #4823 (R5): restore the ORIGINAL binding on the
@@ -961,6 +823,8 @@ export class AccountRestart {
       `switchAccount ${sessionId}: respawn under ${targetLabel} failed (${spawnResult.message}); rolling back to the original binding`,
       { category: "sync", sessionId }
     );
+    lost = this.lostHold(sessionId, run, "the rollback record write");
+    if (lost) return lost;
     const restored = await this.sessionCache.restoreSessionBinding(
       sessionId,
       originalBinding
@@ -980,7 +844,8 @@ export class AccountRestart {
       sessionId,
       respawnBase,
       agent,
-      spawnResult.message
+      spawnResult.message,
+      run
     );
   }
 
@@ -1031,14 +896,21 @@ export class AccountRestart {
     sessionId: string,
     respawnBase: ReturnType<typeof buildRespawnBase>,
     agent: SpawnSessionOptions["agent"],
-    reason: string
+    reason: string,
+    run: ChangeRun
   ): Promise<SwitchError> {
     const rollback = await spawnWithRetry(
-      () =>
-        this.spawnSession({
-          ...respawnBase,
-          agent,
-        }),
+      async (): Promise<SpawnSessionResult | SwitchError> => {
+        // #6771 (R11, R4): as the switch's own respawn.
+        const lostAtSpawn = this.lostHold(
+          sessionId,
+          run,
+          "the rollback respawn"
+        );
+        if (lostAtSpawn) return lostAtSpawn;
+        run.respawnStarted = true;
+        return this.spawnSession({ ...respawnBase, agent });
+      },
       {
         capacityMode: "none",
       }
@@ -1050,6 +922,7 @@ export class AccountRestart {
         code: "switch_failed_rolled_back",
       };
     }
+    if (rollback.code === "switch_superseded") return rollback;
     // R4 edge: rollback respawn ALSO failed. Session is disconnected but
     // reconnectable (not data-loss) — surface a loud error.
     this.errorLogger?.error(
@@ -1131,17 +1004,50 @@ export class AccountRestart {
     }
     // No `!active` guard here — staging IS the disconnected path (#3633). The
     // live switchAccount keeps the `not_active` backstop for active-only callers.
+    // Issue #6771 (D3): the same hold as the live switch; every return after
+    // this line is inside the `try` (#7405: refuse before `enterChange` or inside).
+    const run = this.enterChange(session, "stage", "stagePaymentMethod");
+    if ("type" in run) return run;
+    try {
+      return await this.runStage(sessionId, session, target, run);
+    } finally {
+      this.switchGuard.leave(run.holder, { respawnStarted: false });
+    }
+  }
 
+  /** Issue #6771: the stage's body, run while its change holds the session. */
+  private async runStage(
+    sessionId: string,
+    session: Session,
+    target: PaymentMethodTarget,
+    run: ChangeRun
+  ): Promise<PaymentMethodStageResult> {
     // Validate the target BEFORE writing anything (mirrors the live switch, so a
     // deleted/unrefreshable account or a missing key fails at Save time, not late
     // inside the launcher at reconnect).
-    const resolved = await this.resolveSwitchTarget(session, target, {
-      liveSwitch: false,
-      sessionId,
-    });
+    const resolved = await resolveSwitchTarget(
+      this.switchTargetDeps(),
+      session,
+      target,
+      {
+        liveSwitch: false,
+        sessionId,
+      }
+    );
     if ("type" in resolved) {
       return resolved;
     }
+    // Issue #6771 (ER-8, R5): the check above awaits; re-read the session. One
+    // that reconnected meanwhile runs its old credential, so write nothing.
+    const fresh = this.sessionCache.getSession(sessionId);
+    if (!fresh) {
+      return {
+        type: "error",
+        message: "Session not found",
+        code: "session_not_found",
+      };
+    }
+    if (fresh.active) return sessionReconnectedError();
 
     const success: PaymentMethodStageResult = {
       ...switchSuccess(sessionId, resolved),
@@ -1150,7 +1056,7 @@ export class AccountRestart {
 
     // Idempotent success (D1-A): staging the binding the session already holds is
     // a no-op success, NOT the live switch's no_change 409.
-    if (this.isCurrentBinding(session, resolved)) {
+    if (this.isCurrentBinding(fresh, resolved)) {
       return success;
     }
 
@@ -1160,6 +1066,8 @@ export class AccountRestart {
     // `active`. The account PAIR is written together (never uuid alone — every
     // account surface reads `claudeAccount.email`); each writer drops the other
     // kind's fields so the record never holds both an account and a key.
+    const lost = this.lostHold(sessionId, run, "the record write");
+    if (lost) return lost;
     const persisted = await this.persistBinding(sessionId, resolved);
     if (!persisted) {
       return {
@@ -1207,7 +1115,7 @@ export class AccountRestart {
   ): Promise<
     | { type: "success" }
     | { type: "deferred"; reason: string }
-    | { type: "error"; message: string; code?: string }
+    | { type: "error"; message: string; code?: string; httpStatus?: number }
   > {
     const session = this.sessionCache.getSession(sessionId);
     if (!session) {
@@ -1241,6 +1149,58 @@ export class AccountRestart {
         code: "api_key_session",
       };
     }
+    // Issue #6771 (R10): a restart for an account the session has left (a
+    // refresh deferred during a switch, retried after it) is refused; the
+    // daemon reads this as failed and ends its retry chain.
+    if (session.metadata?.accountUuid !== accountUuid) {
+      return {
+        type: "error",
+        message:
+          "The session is no longer bound to this account, so it was not restarted.",
+        code: "account_changed",
+      };
+    }
+    // Issue #6771 (D3, R3): the same hold as a switch. Refused while another
+    // change holds the session: deferred, forced or not (the daemon retries
+    // every deferral). Every return after this line is inside the `try`.
+    const run = this.enterChange(
+      session,
+      "token-refresh",
+      "tokenRefreshRestart"
+    );
+    if ("type" in run) {
+      return {
+        type: "deferred",
+        reason: "a payment-method change for this session is still running",
+      };
+    }
+    try {
+      return await this.runTokenRefresh(
+        sessionId,
+        session,
+        accountUuid,
+        run,
+        opts
+      );
+    } finally {
+      this.switchGuard.leave(run.holder, {
+        respawnStarted: run.respawnStarted,
+      });
+    }
+  }
+
+  /** Issue #6771: the token-refresh restart's body, run while it holds the session. */
+  private async runTokenRefresh(
+    sessionId: string,
+    session: Session,
+    accountUuid: string,
+    run: ChangeRun,
+    opts?: { force?: boolean }
+  ): Promise<
+    | { type: "success" }
+    | { type: "deferred"; reason: string }
+    | { type: "error"; message: string; code?: string; httpStatus?: number }
+  > {
     // R6 (+ #4679): never interrupt a busy session unless the daemon forces it
     // (its token is already rotated, so the turn cannot complete). The daemon
     // retries a deferral until the session is idle.
@@ -1369,14 +1329,34 @@ export class AccountRestart {
     }
 
     // #2002 (R1a-opt): bounded graceful turn interrupt before the hard kill.
+    // #6771 (R11): a change that lost its hold acts on nothing further.
+    let lost = this.lostHold(sessionId, run, "the turn interrupt");
+    if (lost) return lost;
     await this.gracefulTurnInterruptBeforeKill(sessionId, "token-refresh");
+    // #6771 (R11, R9): as the switch, no await between these checks and the kill.
+    lost = this.lostHold(sessionId, run, "the kill");
+    if (lost) return lost;
+    if (this.leftDuringWaits(sessionId)) {
+      return {
+        type: "error",
+        message: "Session not active",
+        code: "not_active",
+      };
+    }
 
     // Clean kill, then respawn with --resume + the SAME account. sessionType
     // "simple" is MANDATORY (#1248/#1425): a reconnect-style respawn must NEVER
     // create a worktree. accountUuid -> HAPI_ACCOUNT_UUID -> D's token injection
     // picks up the freshly-refreshed stored token.
     // #2453 (Task 7): a respawn — do NOT auto-pause the session's loops.
-    await this.archiveSession(sessionId, { isRespawn: true });
+    // #6771 (RES-1): as the switch, a late archive after a lost hold kills nothing.
+    await this.archiveSession(sessionId, {
+      isRespawn: true,
+      stillHolds: () => this.switchGuard.owns(run.holder),
+    });
+    // #6771 (R11): as the switch, nothing more after a hold lost during the kill.
+    lost = this.lostHold(sessionId, run, "the turn clean-up after the kill");
+    if (lost) return lost;
 
     // #2002 (R1a): backstop — orphan any turn still tracked open after the kill
     // (killSession emits no turn:finalize). Best-effort telemetry.
@@ -1394,6 +1374,12 @@ export class AccountRestart {
       claudeSessionId,
     });
 
+    // #6771 (R11, R4): checked before each spawn; a sent spawn settles. No
+    // await since the check after the kill, so no case can fail this check; an
+    // await added above needs one.
+    lost = this.lostHold(sessionId, run, "the respawn");
+    if (lost) return lost;
+    run.respawnStarted = true;
     const result = await this.spawnSession({
       ...respawnBase,
       agent,
@@ -1439,6 +1425,8 @@ export class AccountRestart {
     );
     // #1532 retry: bare base + overrides, SAME account, single retry over the
     // already-archived session (Fallback Preservation Rule).
+    lost = this.lostHold(sessionId, run, "the respawn retry");
+    if (lost) return lost;
     const rollback = await this.spawnSession({
       ...respawnBase,
       agent,

@@ -399,13 +399,17 @@ export function TimeLogModalBody({ api }: TimeLogModalBodyProps) {
   // ── Data fetching ──
 
   // Day: project-grouped summary for selected date
-  const { summary: dayProjectSummary, isLoading: dayProjectLoading } =
-    useTimeLogProjectGrouped(
-      api,
-      selectedDate,
-      selectedDate,
-      activeTab === "day"
-    );
+  const {
+    summary: dayProjectSummary,
+    isLoading: dayProjectLoading,
+    error: dayProjectError,
+    refetch: refetchDayProject,
+  } = useTimeLogProjectGrouped(
+    api,
+    selectedDate,
+    selectedDate,
+    activeTab === "day"
+  );
 
   // Day: raw entries for export/delete (only when day tab active)
   const dayFilters = useMemo(
@@ -615,13 +619,19 @@ export function TimeLogModalBody({ api }: TimeLogModalBodyProps) {
     Boolean(dayEntriesError) &&
     dayEntries.length === 0 &&
     mergedDayProjectSummary === null;
+  // Issue #6705: the archive breakdown is the Day body on a day with no turns,
+  // so its failure shows the error when it left nothing to show.
+  const dayProjectFailed =
+    Boolean(dayProjectError) && mergedDayProjectSummary === null;
   const dayError =
     (derivedDayFailed ? derivedDayError : null) ??
+    (dayProjectFailed ? dayProjectError : null) ??
     (dayEntriesFailed ? dayEntriesError : null);
   const retryDay = useCallback(() => {
     void refetchDayEntries();
     void refetchDerivedDay();
-  }, [refetchDayEntries, refetchDerivedDay]);
+    void refetchDayProject();
+  }, [refetchDayEntries, refetchDerivedDay, refetchDayProject]);
 
   const sessionCount = useMemo(
     () =>

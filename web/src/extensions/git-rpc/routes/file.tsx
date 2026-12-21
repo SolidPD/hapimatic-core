@@ -346,6 +346,11 @@ export default function FilePage() {
   }, [diffSuccess, diffFailed, diffContent, editing, preview]);
 
   const loading = diffQuery.isLoading || fileQuery.isLoading;
+  // #6353: offline, both queries pause, and a paused query is neither loading
+  // nor in error, so the viewer fell through to "No changes to display.".
+  const paused =
+    (diffQuery.fetchStatus === "paused" && diffQuery.data === undefined) ||
+    (fileQuery.fetchStatus === "paused" && fileQuery.data === undefined);
   // #6224: a thrown error (a 403 from the path guard, a 502 from an unreachable
   // node) used to leave fileQuery.data empty and render "File is empty.".
   const fileError =
@@ -474,6 +479,10 @@ export default function FilePage() {
           {missingPath ? (
             <div className="text-sm text-[var(--app-hint)]">
               No file path provided.
+            </div>
+          ) : paused ? (
+            <div className="text-sm text-[var(--app-hint)]" role="status">
+              Waiting for network…
             </div>
           ) : loading ? (
             <FileContentSkeleton />

@@ -541,9 +541,10 @@ export function createCapabilityTools(deps: CapabilityToolDeps) {
    * with a bare body that has no `ok` field (`{ sessions }`, `{ schedule }`, the
    * spawn route's `{ type: "success", sessionId }`), so `ok !== true` would flag a
    * success as an error and invite a retry (a duplicate spawn or schedule). A
-   * result is an error when the HTTP status is not 2xx, the body says
-   * `ok: false`, or it carries the spawn route's `type: "error"` (which it can
-   * return with status 200). Also closes #5590 S1.
+   * result is an error when the HTTP status is not 2xx, the body is `null` (the
+   * invoker relays a target body it cannot parse as `null` with the target's
+   * status), the body says `ok: false`, or it carries the spawn route's
+   * `type: "error"` (which it can return with status 200). Also closes #5590 S1.
    */
   async function call(args: TypedCallRequest): Promise<CapabilityToolResult> {
     return postWithProvenance(`/api/capabilities/call`, {
@@ -569,10 +570,17 @@ export function createCapabilityTools(deps: CapabilityToolDeps) {
         headers: { "X-Hapi-Session-Id": deps.selfSessionId },
         body: JSON.stringify(body),
       });
-      const result = (await resp.json()) as { ok?: unknown; type?: unknown };
+      const result = (await resp.json()) as {
+        ok?: unknown;
+        type?: unknown;
+      } | null;
       return {
         content: [{ type: "text", text: JSON.stringify(result) }],
-        isError: !resp.ok || result?.ok === false || result?.type === "error",
+        isError:
+          !resp.ok ||
+          result === null ||
+          result?.ok === false ||
+          result?.type === "error",
       };
     } catch (err) {
       return toolTransportError(err);

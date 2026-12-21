@@ -49,6 +49,7 @@ import { ThroughputPricer, keepaliveLedgerCost } from "./pricing";
 import { trunkRedMs } from "./github/ciLogs";
 import type { GithubRepoConfig } from "./github/collector";
 import {
+  CI_COUNTED_EVENTS,
   STAGE_SPANS,
   ciFailuresByIssue,
   deriveIssueRow,
@@ -640,7 +641,11 @@ export class ThroughputSummaryService {
       if (!cfg.ciWorkflow) continue;
       const runs = github.listRuns(cfg.repo, window.fromMs, window.toMs);
       for (const run of runs) {
-        if (run.conclusion !== "failure") continue;
+        if (
+          run.conclusion !== "failure" ||
+          !CI_COUNTED_EVENTS.has(run.event ?? "")
+        )
+          continue;
         ciFailedRuns += 1;
         if (run.event === "pull_request") prFailedRuns += 1;
       }

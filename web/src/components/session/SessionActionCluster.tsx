@@ -87,6 +87,9 @@ export type SessionActionClusterProps = {
   /** #4469: opens the Experiment view of this session's peers. Both surfaces;
    *  `useFanOutMenu` sets it only when the session has spawn children. */
   onPeers?: () => void;
+  /** #7405: entries the container adds after all of the above (the instance
+   *  header's "Protect this session"). */
+  extraKebabEntries?: SessionKebabEntry[];
 
   // Dialog copy + pending state for the R5 confirm.
   sessionName: string;
@@ -116,6 +119,7 @@ export function SessionActionCluster({
   onViewFiles,
   onFanOut,
   onPeers,
+  extraKebabEntries = [],
   sessionName,
   isPending,
   notesValue,
@@ -199,6 +203,7 @@ export function SessionActionCluster({
           },
         ]
       : []),
+    ...extraKebabEntries,
   ];
 
   return (

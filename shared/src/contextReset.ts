@@ -145,6 +145,7 @@ export const CONTEXT_RESET_ARM_REFUSALS = [
   "session_inactive",
   "missing_stage",
   "invalid_stage",
+  "protected_seat", // #7405: a protected seat's own arm is refused (OD3)
   /** Answered by the wrapper's tool, never by the server. */
   "not_main_chain",
 ] as const;
@@ -205,6 +206,8 @@ export const CONTEXT_RESET_DROP_REASONS = [
   "send_failed",
   "delivery_id_collision",
   "session_ended",
+  // #7405 (A2): armed before the seat was protected; dropped, never sent.
+  "protected_seat",
 ] as const;
 export type ContextResetDropReason =
   (typeof CONTEXT_RESET_DROP_REASONS)[number];
@@ -351,6 +354,22 @@ export const ContextResetArmResultSchema = z
   })
   .passthrough();
 export type ContextResetArmResult = z.infer<typeof ContextResetArmResultSchema>;
+
+/**
+ * The wrapper's reader of the arm's answer (`cli/src/api/apiSession.ts`,
+ * `armContextReset`; #7405 test6): an answer that does not parse reads as not
+ * armed, never a throw, so an older wrapper meeting a newer refusal value
+ * (`protected_seat`) stays safe. `schema` is for the older-reader test.
+ */
+export function readContextResetArmAnswer(
+  answer: unknown,
+  schema: z.ZodTypeAny = ContextResetArmResultSchema
+): ContextResetArmResult {
+  const parsed = schema.safeParse(answer);
+  return parsed.success
+    ? (parsed.data as ContextResetArmResult)
+    : { armed: false };
+}
 
 /** Wrapper → server: withdraw an arm. */
 export const ContextResetDisarmSchema = z

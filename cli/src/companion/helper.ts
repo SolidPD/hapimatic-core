@@ -17,6 +17,7 @@ import {
   existsSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -371,11 +372,14 @@ export async function runCompanionStart(
     );
     out(lines.join("\n"));
     try {
+      // Temp file and rename, so `stop` and `status` never read a half-written state.json (#5373).
+      const tmp = join(runDir, "state.json.tmp");
       writeFileSync(
-        join(runDir, "state.json"),
+        tmp,
         JSON.stringify({ pairingId, principals, updatedAt: Date.now() }),
         { mode: 0o600 }
       );
+      renameSync(tmp, join(runDir, "state.json"));
     } catch {
       // the run directory is going away
     }
@@ -570,15 +574,19 @@ export function findRuns(base: string = tmpdir()): RunInfo[] {
         listenAddress?: unknown;
       };
       if (typeof helper.pid !== "number") continue;
-      const statePath = join(runDir, "state.json");
+      // state.json is read on its own: a missing or unreadable state never hides a live run (#5373).
+      let state: unknown = null;
+      try {
+        state = JSON.parse(readFileSync(join(runDir, "state.json"), "utf8"));
+      } catch {
+        // no state yet
+      }
       runs.push({
         runDir,
         pid: helper.pid,
         server: String(helper.server ?? ""),
         listenAddress: String(helper.listenAddress ?? ""),
-        state: existsSync(statePath)
-          ? JSON.parse(readFileSync(statePath, "utf8"))
-          : null,
+        state,
       });
     } catch {
       // not a complete run directory
@@ -593,19 +601,29 @@ function isHelperProcess(pid: number): boolean {
   return Boolean(row && /\bcompanion\b/.test(row.args));
 }
 
-export async function runCompanionStop(): Promise<number> {
-  const runs = findRuns().filter(r => isHelperProcess(r.pid));
+/** Where to look and how long to wait; tests shorten these (#5373). */
+export type StopOptions = {
+  base?: string;
+  termWaitMs?: number;
+  killWaitMs?: number;
+};
+
+export async function runCompanionStop(
+  options: StopOptions = {}
+): Promise<number> {
+  const runs = findRuns(options.base).filter(r => isHelperProcess(r.pid));
   if (runs.length === 0) {
     out("No companion helper is running for this account.");
     return 0;
   }
+  let code = 0;
   for (const run of runs) {
     try {
       process.kill(run.pid, "SIGTERM");
     } catch {
-      continue;
+      // Already gone: the wait below still decides whether the stop worked (#5373).
     }
-    const deadline = Date.now() + 10_000;
+    const deadline = Date.now() + (options.termWaitMs ?? 10_000);
     while (Date.now() < deadline && existsSync(run.runDir)) await delay(200);
     if (existsSync(run.runDir) && isHelperProcess(run.pid)) {
       // It did not stop in time: kill it; the watchdog then removes everything.
@@ -614,16 +632,19 @@ export async function runCompanionStop(): Promise<number> {
       } catch {
         // gone
       }
-      const after = Date.now() + 5_000;
+      const after = Date.now() + (options.killWaitMs ?? 5_000);
       while (Date.now() < after && existsSync(run.runDir)) await delay(200);
     }
+    // Read once, so the exit code and the message always agree.
+    const survived = existsSync(run.runDir);
+    if (survived) code = 1; // a run that survives is a failed stop (#5373)
     out(
-      existsSync(run.runDir)
+      survived
         ? `Helper ${run.pid}: stop requested; its run directory is still present.`
         : `Helper ${run.pid}: stopped.`
     );
   }
-  return 0;
+  return code;
 }
 
 export function runCompanionStatus(): number {

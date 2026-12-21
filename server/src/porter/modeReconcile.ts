@@ -295,8 +295,9 @@ export async function reconcileExistingModes(
 
 /**
  * Undo applied chmods, newest first. A file that was since removed, replaced
- * (different inode or device) or turned into a symlink has nothing of ours
- * left to undo. Returns the paths whose mode could not be restored, each with
+ * (different inode or device), turned into a symlink or whose parent folder
+ * was replaced (ENOTDIR, as {@link applyOne} reads it, #5786) has nothing of
+ * ours left to undo. Returns the paths whose mode could not be restored, each with
  * its cause (#3022), so the caller reports a PARTIAL rollback (#2563).
  */
 export async function restoreModes(
@@ -309,7 +310,7 @@ export async function restoreModes(
       fh = await open(a.destPath, OPEN_FLAGS);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
-      if (code !== "ENOENT" && code !== "ELOOP") {
+      if (code !== "ENOENT" && code !== "ELOOP" && code !== "ENOTDIR") {
         failed.push({ path: a.destPath, cause: restoreCause(err) });
       }
       continue;

@@ -60,7 +60,13 @@ const NAV_KEYS = new Set([
 const COMPENSATION_CAUSES: ReadonlySet<string> = new Set([
   "reading-anchor-compensation",
   "text-scale-restore",
+  "user-nav-correction",
 ]);
+/**
+ * Writes that neither keep the text in place nor move the view on purpose: the edge nudge
+ * (usePreventRubberBand) moves the view by a pixel and leaves the reader where they were.
+ */
+const NEUTRAL_CAUSES: ReadonlySet<string> = new Set(["rubber-band-nudge"]);
 /**
  * Message-level elements, in document order; a strip sits at or below its message root's top,
  * so their tops never decrease.
@@ -289,7 +295,7 @@ export function recordScrollWrite(
   reg.lastTagged = { after, t: now(), index };
   if (COMPENSATION_CAUSES.has(cause))
     reg.compensationSinceProbe += after - before;
-  else reg.navWriteSinceProbe = true;
+  else if (!NEUTRAL_CAUSES.has(cause)) reg.navWriteSinceProbe = true;
 }
 
 /** Log a non-write event (load-older lifecycle, follow changes, anchor events, timings). */
@@ -559,6 +565,23 @@ function checkAndReprobe(reg: Registration): void {
         )
       );
     }
+  } else if (
+    probe &&
+    !el &&
+    !reg.navWriteSinceProbe &&
+    !reg.getState().following
+  ) {
+    // A re-render replaced the held probe: say the check was skipped, so the log shows the gap.
+    const top = reg.viewport.scrollTop;
+    push(
+      entryFor(
+        reg,
+        "shift-check-skipped",
+        top,
+        top,
+        `probe-gone anchor=${probe.id.slice(-8)}`
+      )
+    );
   }
   reg.probe = findProbe(reg);
   reg.compensationSinceProbe = 0;

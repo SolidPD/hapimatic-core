@@ -8,7 +8,7 @@
  */
 
 import fs from "fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 import { logger } from "@/ui/logger";
 import { TmuxManager } from "@/tmux";
@@ -18,6 +18,12 @@ import {
 } from "@/tmux/windowOwnership";
 import { createSessionStore } from "@/sessionPersistence";
 import type { PersistedSession, SessionStatus } from "@/sessionPersistence";
+import { prunedSideFilePath } from "@/sessionPersistence/sessionStore";
+import {
+  formatPruneSummary,
+  resolvePruneMode,
+  runPrunePass,
+} from "@/sessionPersistence/prunePolicy";
 import {
   createSourceBranchFetchCoalescer,
   type SourceBranchFetch,
@@ -52,6 +58,14 @@ export class RecoveryService {
 
   private initialized = false;
 
+  /**
+   * #4320 R5: whether this boot's strict store read (taken before
+   * `markAllOffline`) succeeded with no `.corrupted.*` file beside the store.
+   * When false, the prune pass and the Codex-home GC were skipped this boot,
+   * and `initializeRecovery` skips `cleanupGhostWindows` too.
+   */
+  private storeReadable = true;
+
   constructor(options: RecoveryServiceOptions) {
     this.hapiHome = options.hapiHome;
     this.tmuxSessionName = options.tmuxSessionName;
@@ -77,12 +91,31 @@ export class RecoveryService {
 
     const store = createSessionStore(this.hapiHome);
 
+    // #4320 R2: remove temp files a writer left when it died before its rename.
+    await store.sweepStaleTemps().catch(err => {
+      logger.debug(`[RecoveryService] Stale temp sweep failed: ${err}`);
+    });
+
+    // #4320 R5: read the store strictly BEFORE markAllOffline, because every
+    // locked writer replaces a missing or unparseable store with a valid empty
+    // one, which a later strict read would accept. A store that cannot be read,
+    // or a `.corrupted.*` file beside it, holds back this boot's destructive
+    // steps (the prune pass, the Codex-home GC, the ghost-window cleanup).
+    // #4320 fix round 3: when the strict read itself failed, this boot also
+    // writes nothing to the store (no offline marking, no recovery walk), so
+    // the next boot meets the same store and holds back again, until the store
+    // reads again.
+    const boot = await this.checkStoreReadable(store, serverSessionTags);
+    this.storeReadable = boot.cleanupAllowed;
+
     // Mark all sessions as offline initially
-    await store.markAllOffline();
-    logger.debug("[RecoveryService] Marked all sessions as offline");
+    if (boot.storeRead) {
+      await store.markAllOffline();
+      logger.debug("[RecoveryService] Marked all sessions as offline");
+    }
 
     // If server validation is provided, mark invalid sessions as error BEFORE recovery
-    if (serverSessionTags) {
+    if (serverSessionTags && boot.storeRead) {
       const sessions = await store.getAll();
       for (const session of sessions) {
         if (!serverSessionTags.has(session.hapiSessionId)) {
@@ -94,20 +127,176 @@ export class RecoveryService {
       }
     }
 
+    // #4320 R1/R6: one prune pass at daemon start, before the recovery walk,
+    // only with server data and a store that read cleanly. `report` (the
+    // default) logs what it would remove and writes nothing.
+    if (this.storeReadable && serverSessionTags) {
+      await this.runBootPrunePass(store, serverSessionTags).catch(err => {
+        logger.warn(`[RecoveryService] Store prune pass failed: ${err}`);
+      });
+    }
+
     // Issue #1082 (ruling D4 / Task 6): GC orphan durable CODEX_HOME dirs whose
     // hapiSessionId no longer has ANY PersistedSession record (the session is
     // gone). Sessions that merely need reconnect KEEP their dir — its sessions/
-    // JSONL IS the resume history. Best-effort; never blocks init.
-    await this.gcOrphanCodexHomes(store).catch(err => {
-      logger.debug(`[RecoveryService] Orphan CODEX_HOME GC failed: ${err}`);
-    });
+    // JSONL IS the resume history. Best-effort; never blocks init. #4320 R5:
+    // skipped when the boot's strict read failed.
+    if (this.storeReadable) {
+      await this.gcOrphanCodexHomes(store).catch(err => {
+        logger.debug(`[RecoveryService] Orphan CODEX_HOME GC failed: ${err}`);
+      });
+    }
 
-    if (this.autoRecover) {
+    if (this.autoRecover && boot.storeRead) {
       await this.recoverAllSessions();
     }
 
     this.initialized = true;
     logger.info("[RecoveryService] Initialization complete");
+  }
+
+  /** #4320 R5: whether this boot's strict store read succeeded (see `storeReadable`). */
+  storeReadableAtBoot(): boolean {
+    return this.storeReadable;
+  }
+
+  /**
+   * #4320 R5: one strict read of the store and a look for a `.corrupted.*`
+   * file beside it. On a failure: one warn naming the file, one report to the
+   * hub's error log (category `daemon-store-unreadable`), and
+   * `cleanupAllowed` false. A node holding an old `.corrupted.*` file runs
+   * neither the prune nor the GC nor the ghost cleanup until the operator
+   * checks that file and moves it away. `storeRead` is false only when the
+   * strict read itself failed (fix round 3: the boot then writes nothing to
+   * the store, so a missing or unreadable store holds the cleanup back at
+   * every boot until it reads again).
+   */
+  private async checkStoreReadable(
+    store: ReturnType<typeof createSessionStore>,
+    serverSessionTags: Set<string> | undefined
+  ): Promise<{ storeRead: boolean; cleanupAllowed: boolean }> {
+    const storePath = join(this.hapiHome, "sessions-state.json");
+    const problems: string[] = [];
+    try {
+      const corruptedPrefix = `${basename(storePath)}.corrupted.`;
+      const beside = (await fs.readdir(dirname(storePath))).filter(name =>
+        name.startsWith(corruptedPrefix)
+      );
+      if (beside.length > 0) {
+        problems.push(
+          `${join(dirname(storePath), beside[0]!)} is beside the store`
+        );
+      }
+    } catch (err) {
+      problems.push(`cannot list ${dirname(storePath)}: ${err}`);
+    }
+    let storeRead = true;
+    let missing = false;
+    try {
+      await store.getAllStrict();
+    } catch (err) {
+      storeRead = false;
+      missing = (err as NodeJS.ErrnoException).code === "ENOENT";
+      problems.push(`${storePath} could not be read: ${err}`);
+    }
+    if (problems.length === 0) return { storeRead, cleanupAllowed: true };
+
+    const message =
+      `[RecoveryService] Store not readable at boot (${problems.join("; ")}); ` +
+      `this boot skips the store prune, the Codex-home GC and the ghost-window ` +
+      `cleanup${storeRead ? "" : ", and writes nothing to the store"}`;
+    // A fresh node has no store until its first spawn and no Codex home to
+    // protect: an info line, no hub report (#4320, finding fd894b4b). It is
+    // fresh only when no session window and no hub session record shows
+    // otherwise; a window listing that fails, or a hub list that could not be
+    // read, counts as not fresh (#4320, findings 27a74d4f and 86b098ee).
+    const codexHomes = await fs
+      .readdir(join(this.hapiHome, "codex-homes"))
+      .catch(() => []);
+    if (
+      missing &&
+      problems.length === 1 &&
+      codexHomes.length === 0 &&
+      serverSessionTags?.size === 0 &&
+      (await this.noSessionWindow())
+    ) {
+      logger.info(message);
+      return { storeRead, cleanupAllowed: false };
+    }
+    logger.warn(message);
+    logger.reportError({
+      message,
+      category: "daemon-store-unreadable",
+      severity: "warn",
+    });
+    return { storeRead, cleanupAllowed: false };
+  }
+
+  /**
+   * #4320 (finding 27a74d4f): true only when the daemon's tmux session holds
+   * no window but `control`. A listing that fails returns false.
+   */
+  private async noSessionWindow(): Promise<boolean> {
+    const tmux = new TmuxManager({
+      sessionName: this.tmuxSessionName,
+      socketName: this.tmuxSessionName,
+    });
+    try {
+      return (await tmux.listWindowsWithIdentity()).every(
+        w => w.name === "control" && w.identity === null
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * #4320 R1/R6/R7/R8: the daemon-start prune pass. Liveness from ONE
+   * `listWindowsWithIdentity()` (a throw skips); no session is tracked yet at
+   * boot. `report` logs the would-prune line; `apply` removes through the
+   * store's locked prune (backup, side file, then the store).
+   */
+  private async runBootPrunePass(
+    store: ReturnType<typeof createSessionStore>,
+    serverSessionTags: Set<string>
+  ): Promise<void> {
+    const tmux = new TmuxManager({
+      sessionName: this.tmuxSessionName,
+      socketName: this.tmuxSessionName,
+    });
+    const sideFile = prunedSideFilePath(
+      join(this.hapiHome, "sessions-state.json")
+    );
+    const result = await runPrunePass(
+      {
+        readRecords: () => store.getAllStrict(),
+        listLiveWindows: async () =>
+          (await tmux.listWindowsWithIdentity()).map(w => ({
+            id: w.id,
+            identity: w.identity,
+          })),
+        prune: select => store.prune(select, sideFile),
+      },
+      {
+        mode: resolvePruneMode(),
+        trackedIds: new Set(),
+        serverTags: serverSessionTags,
+        now: Date.now(),
+      }
+    );
+    if (result.status === "skipped") {
+      const detail = result.error ? `: ${result.error}` : "";
+      if (result.error) {
+        logger.warn(
+          `[RecoveryService] Store prune skipped (${result.why})${detail}`
+        );
+      } else {
+        logger.debug(`[RecoveryService] Store prune skipped (${result.why})`);
+      }
+      return;
+    }
+    const line = formatPruneSummary(result);
+    if (line) logger.info(`[RecoveryService] Store prune: ${line}`);
   }
 
   /**
@@ -128,10 +317,30 @@ export class RecoveryService {
       // Dir absent (no codex tmux session ever created one) — nothing to GC.
       return;
     }
-    const liveIds = new Set((await store.getAll()).map(s => s.hapiSessionId));
+    // #4320 R5: a strict read. A missing or unparseable store must never read
+    // as "no records", which would remove every Codex home.
+    let records: PersistedSession[];
+    try {
+      records = await store.getAllStrict();
+    } catch (err) {
+      logger.warn(
+        `[RecoveryService] Codex-home GC skipped: the store could not be read (${err})`
+      );
+      return;
+    }
+    // #4320 R5: a session pruned within the last 7 days keeps its home, so a
+    // wrong prune can be restored from the side file with its resume history.
+    const pruned = await store.recentlyPrunedIds(Date.now());
+    if (pruned.kind === "keep-all") {
+      logger.warn(
+        `[RecoveryService] Codex-home GC keeps every dir this pass: ${pruned.why}`
+      );
+      return;
+    }
+    const liveIds = new Set(records.map(s => s.hapiSessionId));
     for (const entry of entries) {
-      if (liveIds.has(entry)) {
-        continue; // has a record (any status) — keep the dir.
+      if (liveIds.has(entry) || pruned.ids.has(entry)) {
+        continue; // has a record (any status) or was pruned recently: keep the dir.
       }
       const orphanDir = join(codexHomesBase, entry);
       await fs

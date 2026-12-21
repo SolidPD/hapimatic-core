@@ -49,6 +49,7 @@ export * from "./contextUsage";
 export * from "./mcpSet";
 export * from "./nativeModelSelectionGuard";
 export * from "./managedPeer";
+export * from "./protectedSeat";
 export * from "./predictionAccuracy";
 export * from "./conflictSeverity";
 export * from "./mcpListParse";

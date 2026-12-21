@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 import { VitePWA } from "vite-plugin-pwa";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { checkBuildVersionForm } from "./src/lib/app-version";
 import { findChunkCycle, vendorChunkFor } from "./src/lib/vendorChunks";
 
 const base = process.env.VITE_BASE_URL || "/";
@@ -70,6 +71,8 @@ function checkAppVersionParity(version: string, failOnMismatch: boolean): void {
   const rootPackage = JSON.parse(
     readFileSync(resolve(__dirname, "../package.json"), "utf-8")
   ) as { version?: string };
+  // #6184 S6: a version the client rejects fails the build (warns in dev).
+  checkBuildVersionForm(version, failOnMismatch);
   if (rootPackage.version === version) return;
   const message =
     `[app-version] server/src/version.generated.ts says ${version} but ` +

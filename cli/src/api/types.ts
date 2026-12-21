@@ -350,8 +350,15 @@ export interface ClientToServerEvents {
     // blockedOnTuiPrompt/rateLimited (they flow untyped); backgroundAgents is
     // typed here honestly so the wire field is documented.
     backgroundAgents?: BackgroundAgentsSnapshot | null;
+    // Issue #4194 (Task 2): the consumed watermark's message id, the repair
+    // copy of `message-consumed`. Sent only by a process that declared the ack
+    // (the SDK launcher); `null` = declared, nothing consumed yet.
+    lastConsumedMessageId?: string | null;
   }) => void;
   "session-end": (data: { sid: string; time: number }) => void;
+  // Issue #4194 (Task 2): the consumed watermark after a real push (or a
+  // bounce rewind); `id` is the consumed message with the highest seq.
+  "message-consumed": (data: { sid: string; id: string | null }) => void;
   // Issue #1664 (epic #1662, Sub B): per-turn telemetry boundaries. The event
   // name discriminates open vs finalize; a client `turnLocalId` lets the server
   // dedup replays (R7). The server allocates the persisted `seq`.

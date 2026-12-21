@@ -300,3 +300,33 @@ export async function getDaemonSpawnDefaults(): Promise<DaemonSpawnDefaultsResul
   }
   return { effort: effort as EffortLevel };
 }
+
+/** The daemon's answer to whether a token-refresh restart is its own renewal. */
+export type DaemonTokenRefreshPending =
+  | { pending: true; startedAt: number }
+  | { pending: false };
+
+/**
+ * #7405 Task 15: ask the local daemon whether it is restarting `sessionId` for
+ * a sign-in renewal of `accountUuid` now, and when that renewal began. `null`
+ * on any failure (no state file, a dead daemon, a timeout, a non-2xx, an older
+ * daemon's 404, a malformed answer); never throws. Only the daemon process
+ * answers on its control port, behind its control token (L7: an agent of the
+ * same user can read that token).
+ */
+export async function isDaemonTokenRefreshPending(
+  sessionId: string,
+  accountUuid: string
+): Promise<DaemonTokenRefreshPending | null> {
+  const res = await postDaemonControl("/token-refresh-pending", {
+    sessionId,
+    accountUuid,
+  });
+  if ("error" in res) return null;
+  const data = res.data as { pending?: unknown; startedAt?: unknown } | null;
+  if (data?.pending === false) return { pending: false };
+  if (data?.pending === true && typeof data.startedAt === "number") {
+    return { pending: true, startedAt: data.startedAt };
+  }
+  return null;
+}

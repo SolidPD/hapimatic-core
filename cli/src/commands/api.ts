@@ -523,6 +523,15 @@ export function resolveWaitUntilRequest(
   return { path, clientTimeoutMs: serverTimeoutMs + 5_000 };
 }
 
+/**
+ * #5633 U2: the exit status of a wait-until reply. A wait that timed out exits
+ * 2, so `wait-until X --state idle && send X ...` does not go on; a match is 0.
+ */
+export function waitUntilExitCode(body: unknown): number {
+  const data = (body as { data?: { result?: unknown } } | null)?.data;
+  return data?.result === "timeout" ? 2 : 0;
+}
+
 async function handleSessions(args: string[]): Promise<void> {
   const action = args[0];
 
@@ -758,6 +767,10 @@ async function handleSessions(args: string[]): Promise<void> {
       timeout: resolved.clientTimeoutMs,
     });
     writeStdout(JSON.stringify(resp.data, null, 2));
+    const exitCode = waitUntilExitCode(resp.data);
+    if (exitCode !== 0) {
+      process.exit(exitCode);
+    }
     return;
   }
 
@@ -912,7 +925,8 @@ ${chalk.bold("Notes:")}
   - 'abort' interrupts the current Claude query but the session stays active
   - 'archive' kills the session process, marking it inactive (required before delete)
   - 'wait-until' states: idle, busy, blocked, rate-limited, completed, errored. It
-    prints { ok: true, data: { result: "matched"|"timeout", state, sessionId } }.
+    prints { ok: true, data: { result: "matched"|"timeout", state, sessionId } }
+    and exits 2 on a timeout, 0 on a match.
     idle must hold 3 s, so a --timeout under 3000 never matches idle. After
     sending work, wait busy then idle. Same-node only: a session on another
     node answers 409 federation_unsupported, so poll it instead

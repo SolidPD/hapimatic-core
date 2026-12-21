@@ -45,6 +45,7 @@ import { ToastProvider, useToast } from "@/components/Toast";
 import { NotificationListener } from "@/components/NotificationListener";
 import { RemoteSpawnFailedToastListener } from "@/components/RemoteSpawnFailedToastListener";
 import { TrackedStartListener } from "@/components/TrackedStartListener";
+import { ProtectedSeatConfirmHost } from "@/components/session/ProtectedSeatConfirmDialog";
 import { ReloginLinkListener } from "@/components/ReloginLinkListener";
 import { SettingsDrawer } from "@/components/SettingsDrawer";
 import { OnboardingHost } from "@/components/onboarding/OnboardingHost";
@@ -596,6 +597,7 @@ export function App() {
         {/* #6780: the read-back after a tracked Create; inside the context
             because it reads the session's record with `api`. */}
         <TrackedStartListener />
+        <ProtectedSeatConfirmHost api={api} />
         <ExtensionHostProvider>
           {/* #3638: lifts SessionChat's full-screen flag up to BrandedFrame so
               the app bar can hide in single-view page mode. */}

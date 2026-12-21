@@ -121,9 +121,20 @@ export class FixedWindowCounter {
  */
 export function parseEnvInt(
   envValue: string | undefined,
-  fallback: number
+  fallback: number,
+  name?: string,
+  warn: (msg: string) => void = console.warn
 ): number {
   if (envValue == null || envValue === "") return fallback;
-  const parsed = parseInt(envValue, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+  // #6419: accept only a value that is entirely a positive integer, so
+  // "10_000", "30s" or "1e4" no longer parse as 10, 30 or 1.
+  const trimmed = envValue.trim();
+  const parsed = /^[0-9]+$/.test(trimmed) ? Number(trimmed) : NaN;
+  if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+  if (name) {
+    warn(
+      `${name}=${JSON.stringify(envValue)} is not a positive integer; using ${fallback}`
+    );
+  }
+  return fallback;
 }

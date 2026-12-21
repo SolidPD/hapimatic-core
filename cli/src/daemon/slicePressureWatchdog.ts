@@ -581,11 +581,28 @@ export function createSlicePressureWatchdog(deps: WatchdogDeps = {}) {
     }
   };
 
+  /** The node slice is there but its PSI is not: warned once until it reads again. */
+  let warnedNoPsi = false;
   const nodeSlicePath = (): string | null => {
     const sliceConfig = resolveSessionSliceConfig(env);
     if (!sliceConfig.enabled || uid === null) return null;
     const path = nodeSliceCgroupDir(cgroupRoot, uid, sliceConfig.slice);
-    return io.readText(`${path}/memory.pressure`) === null ? null : path;
+    if (io.readText(`${path}/memory.pressure`) !== null) {
+      warnedNoPsi = false;
+      return path;
+    }
+    // #6357: the slice exists (its memory.events reads) but memory.pressure does
+    // not, e.g. a kernel booted with psi=0. That is not "no slice": say so once.
+    if (!warnedNoPsi && io.readText(`${path}/memory.events`) !== null) {
+      warnedNoPsi = true;
+      const line = `[SlicePressure] ${sliceConfig.slice} exists but its memory.pressure cannot be read (is PSI off?), so the slice-pressure watchdog cannot act on this node (#6357)`;
+      logger.warn(line);
+      logger.reportCaught(new Error(line), {
+        category: "slice-pressure-watchdog",
+        severity: "warn",
+      });
+    }
+    return null;
   };
 
   /** Every cgroup directory under `root` (root included), depth-first. */

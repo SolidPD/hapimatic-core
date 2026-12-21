@@ -2,12 +2,14 @@
 import {
   AccountExhaustionSchema,
   MCP_SET_CAPABILITY,
+  readProtectedSeatQueueHold,
   SpawnWarningSchema,
   type AccountExhaustion,
   type SpawnWarning,
 } from "@hapi/protocol";
-import type { SyncEngine } from "../sync/syncEngine";
+import type { QueueDrainAnswer, SyncEngine } from "../sync/syncEngine";
 import type { PaymentMethodTarget } from "../sync/accountRestart";
+import { protectedSeatForwardHeaders } from "../sync/protectedSeat";
 import type { NodeRegistry } from "../federation/nodeRegistry";
 import { resolveLocalNodeIdentity } from "../config/nodeLabel";
 import {
@@ -98,7 +100,7 @@ export type QueueClearServiceResult =
   | { type: "error"; message: string; status: number };
 
 export type QueueDrainServiceResult =
-  | { type: "success"; sent: boolean; remaining: number; held?: true }
+  | ({ type: "success" } & QueueDrainAnswer)
   | { type: "not-found" }
   | { type: "error"; message: string; status: number };
 
@@ -366,6 +368,7 @@ export class SessionService {
   ): Promise<ProxyResult> {
     const headers: Record<string, string> = {
       ...extraHeaders,
+      ...protectedSeatForwardHeaders(), // #7405: a confirmed change's confirm
       "Content-Type": "application/json",
       // Issue #1097: forward the caller's JWT namespace so the receiver can
       // re-assert namespace ownership (federation token authenticates the
@@ -1359,7 +1362,7 @@ export class SessionService {
     namespace: string
   ): Promise<QueueListServiceResult> {
     if (this.isLocalSession(sessionId)) {
-      const messages = this.engine.listQueuedMessages(sessionId, namespace);
+      const messages = this.engine.listQueueView(sessionId, namespace);
       return { type: "success", messages };
     }
 
@@ -1481,11 +1484,14 @@ export class SessionService {
     );
     if (result.type === "success") {
       const data = result.data as { sent: boolean; remaining: number };
+      const queueHold = readProtectedSeatQueueHold(result.data.queueHold);
       return {
         type: "success",
         sent: data.sent ?? false,
         remaining: data.remaining ?? 0,
         ...(result.data.held === true ? { held: true as const } : {}),
+        // #7405 fix round 4: only held messages are left; the owner says why.
+        ...(queueHold ? { queueHold } : {}),
       };
     }
     return result;

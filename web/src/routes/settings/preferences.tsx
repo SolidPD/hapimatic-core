@@ -470,7 +470,6 @@ export default function AdminPreferencesPage() {
   const { api } = useAppContext();
   useDocumentTitle("Preferences - Hapimatic");
   useEmojiFavicon(null);
-  useScrollToLocationHash();
 
   const { density, setDensity } = useDensity();
   const {
@@ -540,7 +539,11 @@ export default function AdminPreferencesPage() {
   const { localNode, remoteNodes } = useFederatedSessions(api);
   // #4906 D2: the Backup Key section's gate, the same fail-closed derivation the
   // retired Keys page used.
-  const backupEligible = isBackupProvisioned(useBackupIdentityStatus(api).data);
+  const backupStatus = useBackupIdentityStatus(api);
+  const backupEligible = isBackupProvisioned(backupStatus.data);
+  // #5338 (S2): the Backup Key section mounts only after its status read, so a
+  // cold #backup-key link waits for that read before it scrolls.
+  useScrollToLocationHash(!backupStatus.isLoading);
 
   // #2624 (B): whenever the 🌐 view refreshes (mount hydrate or a toggle
   // response), push the federated effective values into the value hooks via

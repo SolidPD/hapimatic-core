@@ -72,6 +72,7 @@ import {
   buildMessageHooksEnv,
   stopTmuxSession,
   getTmuxSessionPid,
+  endOwnStartupWindow,
 } from "./tmuxSpawnAdapter";
 import { isEnvTokenAccount } from "@hapi/protocol/accounts";
 import { HAPI_INSTANCE_KIND_ENV } from "@hapi/protocol/instanceKind";
@@ -173,11 +174,15 @@ function explicitWorktreeGitProbeMessage(probe: GitRepoProbeFailure): string {
     case "git-unavailable":
       return "Git is not installed or not on the Hapimatic daemon's PATH, so a worktree cannot be created — install Git, or choose 'Basic' (simple) to start the session in this folder.";
     case "probe-failed": {
-      const ownedPath = /dubious ownership in repository at '([^']+)'/.exec(
+      // #5154 (5106-S1): git prints the raw path between quotes, so a folder
+      // name with an apostrophe must be matched to the LAST quote and
+      // shell-quoted in the suggested command.
+      const ownedPath = /dubious ownership in repository at '(.+)'$/.exec(
         probe.detail
       )?.[1];
       if (ownedPath) {
-        return `Git refuses to read this repository because a different user owns it — as the user that runs Hapimatic, run: git config --global --add safe.directory '${ownedPath}' — or choose 'Basic' (simple) to start the session in this folder.`;
+        const quoted = `'${ownedPath.replace(/'/g, "'\\''")}'`;
+        return `Git refuses to read this repository because a different user owns it — as the user that runs Hapimatic, run: git config --global --add safe.directory ${quoted} — or choose 'Basic' (simple) to start the session in this folder.`;
       }
       return `Git reported a problem with the selected directory: ${probe.detail} — fix that, or choose 'Basic' (simple) to start the session in this folder.`;
     }
@@ -234,6 +239,75 @@ async function resolveWorktreeSourceBranch(
 }
 
 /**
+ * Issue #7392: the wrapper a failed tmux startup attempt must not end. Returns
+ * the first tracked entry of `tag` that registered after the attempt began (not
+ * in `before`, a snapshot of object identities taken at attempt start, which
+ * holds the stale entry a pre-respawn wrapper leaves until the heartbeat prunes
+ * it), carries a session id, whose process is alive and, when the tag's panes
+ * could be read (`inTagPane` not null), runs under one of them. The metadata
+ * tag also matches a wrapper that registered as "external" because its PID did
+ * not descend from the tracked shell (`sessionTracker.ts`). The pane test
+ * excludes a wrapper a respawn displaced that is still exiting or a zombie
+ * (`isProcessAlive` reads both as alive).
+ */
+export function findLiveWrapperSince(
+  tracked: Iterable<TrackedSession>,
+  tag: string,
+  before: ReadonlySet<TrackedSession>,
+  isAlive: (pid: number) => boolean,
+  inTagPane: ((pid: number) => boolean) | null
+): TrackedSession | null {
+  for (const entry of tracked) {
+    if (before.has(entry) || !entry.happySessionId) continue;
+    const ofTag =
+      entry.tmuxSessionId === tag ||
+      entry.persistedHapiSessionId === tag ||
+      entry.happySessionMetadataFromLocalWebhook?.hapiSessionTag === tag;
+    if (!ofTag || !isAlive(entry.pid)) continue;
+    if (inTagPane !== null && !inTagPane(entry.pid)) continue;
+    return entry;
+  }
+  return null;
+}
+
+/** Issue #7392: what a failed tmux startup attempt does with the tag's window. */
+export type StartupCleanupDecision =
+  | "skip-superseded"
+  | "skip-live-wrapper"
+  | "cleanup";
+
+/**
+ * Issue #7392: a newer completed respawn of the tag wins first (R2), then a
+ * live wrapper registered since the attempt began (R1); otherwise the attempt
+ * cleans up exactly as #1202 does (R5).
+ */
+export function decideStartupCleanup(input: {
+  superseded: boolean;
+  liveWrapper: boolean;
+}): StartupCleanupDecision {
+  if (input.superseded) return "skip-superseded";
+  if (input.liveWrapper) return "skip-live-wrapper";
+  return "cleanup";
+}
+
+/** Issue #7392: one tmux startup attempt's bookkeeping (spawner memory only). */
+interface StartupAttempt {
+  readonly id: number;
+  /** The spawner's own `hapiSessionId`, which the adapter returns unchanged. */
+  readonly tag: string;
+  /** Wrappers already registered when the attempt began (object identities). */
+  readonly trackedBefore: ReadonlySet<TrackedSession>;
+  /** Settles this attempt's `adapterDoneByAttempt` promise (idempotent). */
+  readonly markAdapterDone: () => void;
+  /** The fire-and-forget return handed the attempt to its background chain. */
+  handedToBackground: boolean;
+  ended: boolean;
+}
+
+/** Issue #7392: how long a failed attempt waits for a newer one's adapter call. */
+const STARTUP_DEFER_MAX_MS = 15_000;
+
+/**
  * Build the session spawner bound to `ctx` (shared maps) and `tracker` (the
  * cap/exit/liveness helpers `spawnSession` calls). Call once during daemon init
  * after the tracker exists; the returned `spawnSession` is wired into the
@@ -250,6 +324,275 @@ export function createSessionSpawner(
   // one-session memory reservation until the new session has grown.
   const spawnReservations = createSpawnReservations();
 
+  // Issue #7392: overlapping tmux startup attempts of one tag (two payment
+  // switches, or a switch and its rollback respawn) can read one shell PID.
+  // Each attempt gets an id; `pidToAwaiter` holds ONE dispatcher per shell PID
+  // that resolves every attempt of the reporting tag registered on it (R3).
+  // The three per-tag registries let a failed attempt see a newer respawn of
+  // its tag (R2); they live only while an attempt of the tag is pending.
+  type AttemptAwaiter = (session: TrackedSession) => void | Promise<void>;
+  interface ShellAttempts {
+    readonly dispatcher: (session: TrackedSession) => Promise<void>;
+    readonly attempts: Map<number, { tag: string; awaiter: AttemptAwaiter }>;
+  }
+  let startupAttemptSeq = 0;
+  const shellAttemptAwaiters = new Map<number, ShellAttempts>();
+  const completedRespawnsByTag = new Map<string, Set<number>>();
+  const pendingAttemptsByTag = new Map<string, Set<number>>();
+  const adapterDoneByAttempt = new Map<number, Promise<void>>();
+
+  const installShellDispatcher = (
+    shellPid: number,
+    attempts: ShellAttempts["attempts"]
+  ): void => {
+    const entry: ShellAttempts = {
+      attempts,
+      dispatcher: async completedSession => {
+        // The tracker deleted this shell's `pidToAwaiter` key before calling.
+        if (shellAttemptAwaiters.get(shellPid) === entry) {
+          shellAttemptAwaiters.delete(shellPid);
+        }
+        // The webhook's own tag first: the slot object belongs to the last
+        // attempt to register on the shell, which may be another tag's (#4218).
+        const reportedTag =
+          completedSession.happySessionMetadataFromLocalWebhook
+            ?.hapiSessionTag ?? completedSession.tmuxSessionId;
+        const settled: Array<void | Promise<void>> = [];
+        const otherTags: ShellAttempts["attempts"] = new Map();
+        for (const [id, attempt] of attempts) {
+          if (!reportedTag || attempt.tag === reportedTag) {
+            settled.push(attempt.awaiter(completedSession));
+          } else {
+            otherTags.set(id, attempt);
+          }
+        }
+        if (otherTags.size > 0) installShellDispatcher(shellPid, otherTags);
+        if (settled.length === 0) {
+          logger.warn(
+            `[DAEMON RUN] #7392: a webhook of ${reportedTag} matched shell PID ${shellPid}, but no startup attempt of that tag waits on it; the waiting attempts keep their timers`
+          );
+        }
+        await Promise.all(settled);
+      },
+    };
+    shellAttemptAwaiters.set(shellPid, entry);
+    pidToAwaiter.set(shellPid, entry.dispatcher);
+  };
+
+  const addShellAwaiter = (
+    shellPid: number,
+    attempt: StartupAttempt,
+    awaiter: AttemptAwaiter
+  ): void => {
+    const existing = shellAttemptAwaiters.get(shellPid);
+    if (existing && pidToAwaiter.get(shellPid) === existing.dispatcher) {
+      existing.attempts.set(attempt.id, { tag: attempt.tag, awaiter });
+      return;
+    }
+    if (existing) {
+      logger.warn(
+        `[DAEMON RUN] #7392: shell PID ${shellPid}'s dispatcher was replaced outside the spawner; ${existing.attempts.size} earlier attempt(s) on it keep only their timers`
+      );
+    }
+    installShellDispatcher(
+      shellPid,
+      new Map([[attempt.id, { tag: attempt.tag, awaiter }]])
+    );
+  };
+
+  /** R4: removes only `attemptId`; the shell's dispatcher goes with its last attempt. */
+  const releaseShellAttempt = (shellPid: number, attemptId: number): void => {
+    const entry = shellAttemptAwaiters.get(shellPid);
+    if (!entry) return;
+    entry.attempts.delete(attemptId);
+    if (entry.attempts.size > 0) return;
+    shellAttemptAwaiters.delete(shellPid);
+    if (pidToAwaiter.get(shellPid) === entry.dispatcher) {
+      pidToAwaiter.delete(shellPid);
+    }
+  };
+
+  const beginStartupAttempt = (tag: string): StartupAttempt => {
+    const id = ++startupAttemptSeq;
+    let pending = pendingAttemptsByTag.get(tag);
+    if (!pending) {
+      pending = new Set();
+      pendingAttemptsByTag.set(tag, pending);
+    }
+    pending.add(id);
+    let resolveDone!: () => void;
+    adapterDoneByAttempt.set(
+      id,
+      new Promise<void>(resolve => {
+        resolveDone = resolve;
+      })
+    );
+    return {
+      id,
+      tag,
+      trackedBefore: new Set(pidToTrackedSession.values()),
+      markAdapterDone: () => {
+        adapterDoneByAttempt.delete(id);
+        resolveDone();
+      },
+      handedToBackground: false,
+      ended: false,
+    };
+  };
+
+  /**
+   * Records the adapter's answer, THEN settles its promise, so an older attempt
+   * waiting on it (R2) already sees the completed respawn when it decides. A
+   * re-attach or an error is not a completed respawn: the window stays the
+   * older attempt's to clean up (R5).
+   */
+  const settleStartupAdapter = <
+    T extends { type: string; reattached?: boolean } | undefined,
+  >(
+    attempt: StartupAttempt,
+    result: T
+  ): T => {
+    if (result?.type === "success" && !result.reattached) {
+      let done = completedRespawnsByTag.get(attempt.tag);
+      if (!done) {
+        done = new Set();
+        completedRespawnsByTag.set(attempt.tag, done);
+      }
+      done.add(attempt.id);
+    }
+    attempt.markAdapterDone();
+    return result;
+  };
+
+  /**
+   * Every exit of an attempt, after its guard decided. A thrown attempt also
+   * takes back its completed respawn, so no older attempt defers to a respawn
+   * whose attempt is gone. When the tag has no pending attempt left, its
+   * registries go: any later attempt has a higher id than every ended one.
+   */
+  const endStartupAttempt = (
+    attempt: StartupAttempt | undefined,
+    threw = false
+  ): void => {
+    if (!attempt || attempt.ended) return;
+    attempt.ended = true;
+    attempt.markAdapterDone();
+    if (threw) completedRespawnsByTag.get(attempt.tag)?.delete(attempt.id);
+    const pending = pendingAttemptsByTag.get(attempt.tag);
+    pending?.delete(attempt.id);
+    if (!pending || pending.size === 0) {
+      pendingAttemptsByTag.delete(attempt.tag);
+      completedRespawnsByTag.delete(attempt.tag);
+    }
+  };
+
+  /**
+   * R1's pane condition: one read of the tag's windows (identity = tag) and
+   * their pane PIDs. Null when the read faults or a pane PID cannot be read,
+   * which drops the condition (Fallback Preservation).
+   */
+  const readTagPaneTest = async (
+    tag: string
+  ): Promise<((pid: number) => boolean) | null> => {
+    try {
+      const tmux = new TmuxManager({
+        sessionName: configuration.tmuxSessionName,
+        socketName: configuration.tmuxSessionName,
+      });
+      const panePids: number[] = [];
+      for (const row of await tmux.listWindowsWithIdentity()) {
+        if (row.identity !== tag || !row.id) continue;
+        const panePid = await tmux.getWindowPid(row.id);
+        if (panePid == null) {
+          logger.warn(
+            `[DAEMON RUN] #7392: could not read the pane of ${tag}'s window ${row.id}; the pane condition is dropped`
+          );
+          return null;
+        }
+        panePids.push(panePid);
+      }
+      return pid =>
+        panePids.some(
+          panePid => pid === panePid || isPidDescendantOf(pid, panePid)
+        );
+    } catch (err) {
+      logger.warn(
+        `[DAEMON RUN] #7392: could not read ${tag}'s windows (${err}); the pane condition is dropped`
+      );
+      return null;
+    }
+  };
+
+  /**
+   * R2 then R1: first wait (at most 15 s) for every newer attempt of the tag
+   * still inside its adapter call, then decide. A newer attempt never waits for
+   * an older one, so there is no cycle.
+   */
+  const decideStartupAttemptCleanup = async (
+    attempt: StartupAttempt
+  ): Promise<{
+    decision: StartupCleanupDecision;
+    live: TrackedSession | null;
+    paneChecked: boolean;
+  }> => {
+    const newerInAdapter: Promise<void>[] = [];
+    for (const id of pendingAttemptsByTag.get(attempt.tag) ?? []) {
+      const done = id > attempt.id ? adapterDoneByAttempt.get(id) : undefined;
+      if (done) newerInAdapter.push(done);
+    }
+    if (newerInAdapter.length > 0) {
+      logger.info(
+        `[DAEMON RUN] #7392: a failed startup attempt of ${attempt.tag} waits (at most ${STARTUP_DEFER_MAX_MS / 1000} s) for ${newerInAdapter.length} newer attempt(s) still inside the tmux adapter`
+      );
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const capped = await Promise.race([
+        Promise.all(newerInAdapter).then(() => false),
+        new Promise<boolean>(resolve => {
+          timer = setTimeout(() => resolve(true), STARTUP_DEFER_MAX_MS);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (capped) {
+        logger.warn(
+          `[DAEMON RUN] #7392: the newer attempt(s) of ${attempt.tag} did not leave the tmux adapter within ${STARTUP_DEFER_MAX_MS / 1000} s; deciding without them`
+        );
+      }
+    }
+    const superseded = [
+      ...(completedRespawnsByTag.get(attempt.tag) ?? []),
+    ].some(id => id > attempt.id);
+    const inTagPane = await readTagPaneTest(attempt.tag);
+    const live = findLiveWrapperSince(
+      pidToTrackedSession.values(),
+      attempt.tag,
+      attempt.trackedBefore,
+      isProcessAlive,
+      inTagPane
+    );
+    return {
+      decision: decideStartupCleanup({
+        superseded,
+        liveWrapper: live !== null,
+      }),
+      live,
+      paneChecked: inTagPane !== null,
+    };
+  };
+
+  /** R9: whether a wrapper under this attempt's own shell registered since it began. */
+  const ownWrapperRegistered = (
+    attempt: StartupAttempt,
+    shellPid: number
+  ): boolean => {
+    for (const entry of pidToTrackedSession.values()) {
+      if (attempt.trackedBefore.has(entry)) continue;
+      if (entry.pid === shellPid || isPidDescendantOf(entry.pid, shellPid)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   // Spawn a new session (sessionId reserved for future --resume functionality)
   // Issue #5202 (U2): the body below records a silent worktree → simple
   // downgrade in `downgrade`; this wrapper puts it on a success result, so the
@@ -262,12 +605,25 @@ export function createSessionSpawner(
   ): Promise<SpawnSessionResult> => {
     const downgrade: { value?: SessionTypeDowngrade } = {};
     const reservation: { release?: () => void } = {};
+    // Issue #7392: the tmux arm records its startup attempt here; every exit
+    // ends it after its guard decided, except the fire-and-forget return, whose
+    // background chain ends it.
+    const startup: { attempt?: StartupAttempt } = {};
     let result: SpawnSessionResult;
     try {
-      result = await spawnSessionBody(requested, downgrade, reservation);
+      result = await spawnSessionBody(
+        requested,
+        downgrade,
+        reservation,
+        startup
+      );
     } catch (err) {
       reservation.release?.();
+      endStartupAttempt(startup.attempt, true);
       throw err;
+    }
+    if (!startup.attempt?.handedToBackground) {
+      endStartupAttempt(startup.attempt);
     }
     if (result.type !== "success") reservation.release?.();
     return result.type === "success" && downgrade.value
@@ -278,7 +634,8 @@ export function createSessionSpawner(
   const spawnSessionBody = async (
     requested: SpawnSessionOptions,
     downgrade: { value?: SessionTypeDowngrade },
-    reservation: { release?: () => void }
+    reservation: { release?: () => void },
+    startup: { attempt?: StartupAttempt }
   ): Promise<SpawnSessionResult> => {
     logger.debugLargeJson("[DAEMON RUN] Spawning session", requested);
     // Issue #4349 (R3): a TENANT VM never injects CLAUDE_CODE_OAUTH_TOKEN into a Claude session —
@@ -2060,6 +2417,11 @@ export function createSessionSpawner(
       }
       warnAmbientTokenOnBoundSpawn(ambientTokenSources);
 
+      // Issue #7392: this attempt's id, its pending entry and the snapshot of
+      // the wrappers already registered, taken before the adapter call.
+      const startupAttempt = beginStartupAttempt(hapiSessionId);
+      startup.attempt = startupAttempt;
+
       const tmuxResult = await spawnSessionInTmux({
         directory: spawnDirectory,
         agent,
@@ -2170,7 +2532,13 @@ export function createSessionSpawner(
         // daemon-local map the adapter cannot reach directly).
         killLivePane,
         isWrapperAlive: isTmuxWindowWrapperAlive,
-      });
+      }).then(
+        result => settleStartupAdapter(startupAttempt, result),
+        (err: unknown) => {
+          startupAttempt.markAdapterDone();
+          throw err;
+        }
+      );
 
       // Issue #1661: re-attach short-circuit. When the adapter detected a
       // genuinely-live wrapper and SKIPPED the respawn (reattached=true), there
@@ -2215,6 +2583,73 @@ export function createSessionSpawner(
         };
       }
 
+      // Issue #7392: the four post-tmux failure sites below (no-shell-pid,
+      // no-children, and webhook-timeout on both branches) go through this
+      // guard. It skips the tag cleanup when a newer respawn of the tag has
+      // completed (R2) or a wrapper registered since this attempt began is
+      // alive under one of the tag's panes (R1); a skip ends only this
+      // attempt's own created window (R9) and keeps every worktree. Otherwise
+      // it cleans up exactly as #1202 does (R5). Return values are the
+      // callers' and do not change (R6).
+      const cleanupTmuxStartupFailure = async (
+        reason: string,
+        failedShellPid: number | null,
+        afterSuccessReturned = false
+      ): Promise<void> => {
+        const where = `startup ${reason} for ${hapiSessionId} (shell PID ${failedShellPid ?? "none"})`;
+        let verdict: Awaited<ReturnType<typeof decideStartupAttemptCleanup>>;
+        try {
+          verdict = await decideStartupAttemptCleanup(startupAttempt);
+        } catch (err) {
+          // Fallback Preservation: a guard that cannot decide cleans up as #1202.
+          logger.warn(
+            `[DAEMON RUN] #7392: ${where}: the cleanup guard failed (${err}); cleaning up as before`
+          );
+          verdict = { decision: "cleanup", live: null, paneChecked: false };
+        }
+        const { decision, live, paneChecked } = verdict;
+        if (decision === "cleanup") {
+          logger.info(
+            `[DAEMON RUN] #7392: ${where}: no newer respawn completed and no live wrapper registered since the attempt began${paneChecked ? "" : " (pane not verified)"}; cleaning up the session`
+          );
+          if (afterSuccessReturned) {
+            // R7: the caller was already told this respawn started.
+            logger.warn(
+              `[DAEMON RUN] #7392: the 60 s startup timer of ${hapiSessionId} (shell PID ${failedShellPid ?? "none"}) expired after its respawn was reported started; cleaning up the session`
+            );
+          }
+          await cleanupTmuxSpawnFailure(
+            reason,
+            tmuxResult.hapiSessionId ?? null
+          );
+          return;
+        }
+        logger.info(
+          `[DAEMON RUN] #7392: startup ${reason} for ${hapiSessionId} (shell PID ${failedShellPid ?? "none"}) skipped its cleanup: ${
+            decision === "skip-superseded"
+              ? "superseded by a newer respawn"
+              : `live wrapper PID ${live?.pid} registered${paneChecked ? "" : " (pane not verified)"}`
+          }`
+        );
+        if (tmuxResult.createdWindow !== true) return;
+        const ownWindowId = tmuxResult.tmuxWindowId;
+        if (!ownWindowId || failedShellPid === null) {
+          logger.warn(
+            `[DAEMON RUN] #7392: ${hapiSessionId}'s skipped startup attempt created window ${ownWindowId ?? tmuxResult.tmuxWindow ?? "(unknown)"}, but its ${ownWindowId ? "shell PID" : "window id"} is unknown, so that window is left running`
+          );
+          return;
+        }
+        if (ownWrapperRegistered(startupAttempt, failedShellPid)) return;
+        const ended = await endOwnStartupWindow(
+          ownWindowId,
+          hapiSessionId,
+          failedShellPid
+        );
+        logger.info(
+          `[DAEMON RUN] #7392: own startup window ${ownWindowId} of ${hapiSessionId} (shell PID ${failedShellPid}): ${ended}`
+        );
+      };
+
       // Get the shell PID from the tmux window.
       //
       // Prefer index-based lookup (`getWindowPidByIndex`) when the spawn
@@ -2240,10 +2675,7 @@ export function createSessionSpawner(
 
       if (!shellPid) {
         logger.debug(`[DAEMON RUN] Failed to get shell PID for tmux window`);
-        await cleanupTmuxSpawnFailure(
-          "no-shell-pid",
-          tmuxResult.hapiSessionId ?? null
-        );
+        await cleanupTmuxStartupFailure("no-shell-pid", null);
         return {
           type: "error",
           errorMessage: "Failed to get shell PID from tmux window",
@@ -2270,10 +2702,7 @@ export function createSessionSpawner(
 
       if (!hasChildren) {
         logger.debug(`[DAEMON RUN] No child processes started within timeout`);
-        await cleanupTmuxSpawnFailure(
-          "no-children",
-          tmuxResult.hapiSessionId ?? null
-        );
+        await cleanupTmuxStartupFailure("no-children", shellPid);
         return {
           type: "error",
           errorMessage: "Claude process did not start within timeout",
@@ -2301,7 +2730,12 @@ export function createSessionSpawner(
         tmuxWindowId: tmuxResult.tmuxWindowId, // #3734
       };
 
-      // Register in shellPidToTrackedSession for descendant matching
+      // Register in shellPidToTrackedSession for descendant matching.
+      // Issue #7392: the slot belongs to the LAST attempt to register on this
+      // shell. Every tmux attempt has the same 60 s budget (the webhook timer
+      // below), so earlier registrants time out first and never delete it (the
+      // timer deletes only its own entry); a change that gives attempts
+      // different budgets must repoint the slot to a remaining attempt.
       shellPidToTrackedSession.set(shellPid, trackedSession);
 
       // Link TrackedSession to PersistedSession for webhook handler correlation.
@@ -2353,8 +2787,12 @@ export function createSessionSpawner(
         // booting. The server-RPC ack (75s) and web request (90s) sit above
         // this so they never pre-empt a slow-but-valid spawn.
         const timeout = setTimeout(() => {
-          pidToAwaiter.delete(shellPid);
-          shellPidToTrackedSession.delete(shellPid);
+          // Issue #7392 (R4): delete only this attempt's own entries; another
+          // attempt on the same shell keeps its awaiter and its slot.
+          releaseShellAttempt(shellPid, startupAttempt.id);
+          if (shellPidToTrackedSession.get(shellPid) === trackedSession) {
+            shellPidToTrackedSession.delete(shellPid);
+          }
           logger.debug(
             `[DAEMON RUN] Session webhook timeout for tmux shell PID ${shellPid}`
           );
@@ -2364,8 +2802,10 @@ export function createSessionSpawner(
           });
         }, 60_000);
 
-        // Register awaiter keyed by shell PID
-        pidToAwaiter.set(shellPid, async completedSession => {
+        // Register this attempt's awaiter under the shell PID's dispatcher
+        // (#7392 R3): a second attempt on the same shell neither replaces nor
+        // deletes it, and the webhook resolves every attempt of its tag.
+        addShellAwaiter(shellPid, startupAttempt, async completedSession => {
           clearTimeout(timeout);
           logger.debug(
             `[DAEMON RUN] Tmux session ${completedSession.happySessionId} fully spawned with webhook`
@@ -2454,14 +2894,29 @@ export function createSessionSpawner(
       // switchAccount is preserved — a no-child-started failure returns error
       // from waitForAnyChild above (never reaching here) and still rolls back.
       if (awaitWebhook === false) {
-        void webhookPromise.then(async r => {
-          if (r.type !== "success") {
-            await cleanupTmuxSpawnFailure(
-              "webhook-timeout",
-              tmuxResult.hapiSessionId ?? null
+        // Issue #7392: the attempt stays pending until its background chain
+        // ends, so an older attempt of the tag still defers to it (D1).
+        startupAttempt.handedToBackground = true;
+        void webhookPromise
+          .then(async r => {
+            if (r.type !== "success") {
+              await cleanupTmuxStartupFailure(
+                "webhook-timeout",
+                shellPid,
+                true
+              );
+            }
+          })
+          .catch((err: unknown) => {
+            logger.warn(
+              `[DAEMON RUN] #7392: the background startup cleanup of ${hapiSessionId} (shell PID ${shellPid}) threw: ${err}`
             );
-          }
-        });
+            logger.reportCaught(err, {
+              category: "daemon-startup-cleanup",
+              severity: "warn",
+            });
+          })
+          .finally(() => endStartupAttempt(startupAttempt));
         return { type: "success", sessionId: hapiSessionId };
       }
 
@@ -2473,10 +2928,7 @@ export function createSessionSpawner(
       // the non-tmux path's spawn-error cleanup (line ~1422 in the
       // post-tmux branch) so retries land at the unsuffixed worktree path.
       if (spawnResult.type !== "success") {
-        await cleanupTmuxSpawnFailure(
-          "webhook-timeout",
-          tmuxResult.hapiSessionId ?? null
-        );
+        await cleanupTmuxStartupFailure("webhook-timeout", shellPid);
       }
       return spawnResult;
     }
@@ -3025,6 +3477,9 @@ export function createSessionSpawner(
           claudeApiKeyId: apiKeyBinding?.id,
           // Issue #5127: the label resolved at spawn (see the tmux site).
           claudeApiKeyLabel: apiKeyBinding?.label,
+          // #7287: label the gemini key the spawn injected for the bound account.
+          geminiBoundAccountUuid:
+            spawnProvider === "google" ? accountUuid : undefined,
         });
         extraEnv = {
           ...extraEnv,

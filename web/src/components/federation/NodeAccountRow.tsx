@@ -120,8 +120,9 @@ export type HoldNaming = {
 
 /**
  * One account's member. Its name: the UI host's nickname (`/api/accounts`),
- * else the node's own `nickname` (an account held only by a peer), else the
- * email's local part. Its monogram likewise.
+ * else the host's `displayName` (the precedence `resolveAccountLabelByUuid`
+ * uses, #6897), else the node's own `nickname` (an account held only by a
+ * peer), else the email's local part. Its monogram likewise.
  */
 export function nodeAccountMember(
   entry: AccountHealthEntry,
@@ -132,6 +133,7 @@ export function nodeAccountMember(
   const host = labels.get(entry.accountUuid);
   const label =
     host?.nickname?.trim() ||
+    host?.displayName?.trim() ||
     (entry.nickname ?? "").trim() ||
     accountShortName(entry.emailAddress);
   const signIn = pickSignInAgeInput(entry);

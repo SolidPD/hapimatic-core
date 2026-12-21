@@ -58,6 +58,7 @@ import {
   type FanOutPeerOutcome,
   type FanOutPeerRequest,
 } from "./useFanOutSpawn";
+import { REVIEW_PROMPT_MAX_CHARS } from "./reviewPrompt";
 
 /**
  * Fan-out dialog (#3818 Slice 2, ruling D3 = A). Launched from the session
@@ -220,7 +221,12 @@ export function FanOutDialog(props: {
     ? (parent.metadata?.flavor as AgentType)
     : "claude";
 
-  const { machines, isLoading: machinesLoading } = useMachines(api, isOpen);
+  const {
+    machines,
+    isLoading: machinesLoading,
+    error: machinesError,
+    refetch: refetchMachines,
+  } = useMachines(api, isOpen);
   const { accounts, isLoading: accountsLoading } = useAccounts(api, isOpen);
   const { activeAccount } = useNodeActiveAccount(api, LOCAL_NODE_ID, isOpen);
   const { globalDefaultLauncher } = useLauncherSelection();
@@ -446,10 +452,14 @@ export function FanOutDialog(props: {
     (_, i) => formStates[i]?.effective.sessionType !== "worktree"
   );
   const trimmed = prompt.trim();
+  // #5582 S7: the queue route refuses a longer prompt, so refuse it before any
+  // peer is spawned rather than after every peer is.
+  const tooLong = trimmed.length > REVIEW_PROMPT_MAX_CHARS;
   const canSubmit =
     !isPending &&
     submitted === null &&
     trimmed.length > 0 &&
+    !tooLong &&
     parentDirectory.length > 0 &&
     peers.length >= FAN_OUT_MIN &&
     peers.every(p => p.machineId || p.nodeId) &&
@@ -604,6 +614,16 @@ export function FanOutDialog(props: {
                 disabled={isPending}
                 autoFocus
               />
+              {tooLong ? (
+                <p
+                  className="mt-1 text-sm text-red-400"
+                  data-testid="fan-out-prompt-too-long"
+                >
+                  The prompt is {trimmed.length.toLocaleString()} characters; a
+                  queued prompt holds at most{" "}
+                  {REVIEW_PROMPT_MAX_CHARS.toLocaleString()}.
+                </p>
+              ) : null}
             </div>
             <p
               className="mt-2 text-[length:var(--text-caption)] text-[var(--app-hint)]"
@@ -812,6 +832,23 @@ export function FanOutDialog(props: {
             {error ? (
               <div className="mt-3 rounded-md bg-red-900/20 p-3 text-sm text-red-400">
                 {error}
+              </div>
+            ) : null}
+
+            {machinesError ? (
+              <div
+                className="mt-3 rounded-md bg-red-900/20 p-3 text-sm text-red-400"
+                data-testid="fan-out-machines-error"
+              >
+                Could not load the machines, so no peer has a target:{" "}
+                {machinesError}{" "}
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={() => void refetchMachines()}
+                >
+                  Retry
+                </Button>
               </div>
             ) : null}
 

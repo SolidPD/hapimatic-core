@@ -321,6 +321,8 @@ export type SessionSummary = {
   /** Issue #7225: the operator-facing mark (null or absent: not marked). The
    *  managed-peer line itself is `isManagedPeerSession` in `managedPeer.ts`. */
   operatorFacing?: boolean | null;
+  /** Issue #7405: the protected-seat flag (null or absent: not protected). */
+  protectedSeat?: boolean | null;
   /** Branching: user-provided label for this branch */
   branchLabel?: string | null;
   /** Branching: timestamp when this branch was created */
@@ -452,6 +454,7 @@ export function toSessionSummary(
       : {}),
     // Issue #7225: the operator-facing mark rides the summary to the hub poll.
     operatorFacing: session.operatorFacing ?? null,
+    protectedSeat: session.protectedSeat ?? null, // #7405
     branchLabel: session.branchLabel ?? null,
     branchCreatedAt: session.branchCreatedAt ?? null,
     childBranchCount: childBranchCount ?? 0,

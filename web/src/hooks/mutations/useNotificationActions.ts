@@ -3,7 +3,11 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ApiError, type ApiClient } from "@/api/client";
 import type { NotificationListResponse, StoredNotification } from "@/types/api";
 import { useToast } from "@/components/Toast";
-import { applyNotificationToCache } from "@/lib/notificationCache";
+import {
+  applyNotificationToCache,
+  cancelNotificationLists,
+  writeNotificationList,
+} from "@/lib/notificationCache";
 import { queryKeys } from "@/lib/query-keys";
 
 /**
@@ -57,8 +61,7 @@ export function useNotificationActions(api: ApiClient | null): {
   const queryClient = useQueryClient();
   const { showToast } = useToast();
 
-  const cancelLists = () =>
-    queryClient.cancelQueries({ queryKey: queryKeys.notificationLists });
+  const cancelLists = () => cancelNotificationLists(queryClient);
   const invalidateLists = () =>
     void queryClient.invalidateQueries({
       queryKey: queryKeys.notificationLists,
@@ -145,7 +148,7 @@ export function useNotificationActions(api: ApiClient | null): {
       });
       for (const [queryKey, data] of lists) {
         if (!data) continue;
-        queryClient.setQueryData<NotificationListResponse>(queryKey, {
+        writeNotificationList(queryClient, queryKey, {
           ...data,
           notifications: [],
         });

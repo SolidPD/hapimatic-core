@@ -34,6 +34,7 @@ import type { ErrorLogger } from "../logging/errorLogger";
 import type { ContextWatermarkConfig } from "../config/contextWatermarkConfig";
 import { evaluateBoundary } from "../watermark/boundaryGate";
 import type { FinalizeStep, FinalizeStepContext } from "./turnLifecycle";
+import { logProtectedSeat, seatIsGuarded } from "./protectedSeat";
 
 /** The subset of ContextWatermarkService the step drives (fakeable in tests). */
 export interface WatermarkStateController {
@@ -114,6 +115,19 @@ export function createSuccessorHandoffStep(
 
       const config = deps.service.getConfig();
       const session = deps.getSession(predecessorId);
+      // #7405 R6 (OD4): a protected seat never starts a handoff (no successor
+      // spawned, no packet delivered, no roster moved), logged once per arming.
+      if (seatIsGuarded(session)) {
+        logProtectedSeat(
+          deps.errorLogger,
+          session!,
+          "successor-handoff",
+          "warn",
+          undefined,
+          state.armedAtMs ?? 0
+        );
+        return {};
+      }
 
       const gate = evaluateBoundary({
         armed: state.armed,

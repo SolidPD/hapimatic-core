@@ -258,6 +258,91 @@ export function getMessagesAfter(
   return rows.map(toStoredMessage);
 }
 
+/**
+ * #4194 (Task 4): the CURRENT seq of message `id` in the session, or null when
+ * the session has no such message. The #952 late-arrival insert moves seqs,
+ * never ids, so a consumed cursor is kept as an id and read here.
+ */
+export function seqOfMessage(
+  db: Database,
+  sessionId: string,
+  id: string
+): number | null {
+  const row = db
+    .prepare("SELECT seq FROM messages WHERE id = ? AND session_id = ? LIMIT 1")
+    .get(id, sessionId) as { seq: number } | undefined;
+  return row ? row.seq : null;
+}
+
+/**
+ * #4194 (Task 4): the backlog count's query. It reads through the role
+ * expression index (`idx_messages_session_role`, store/index.ts), so it visits
+ * only the session's user rows (small prompts) and never parses the agent rows
+ * of a busy turn, which can be large tool output; the same index refuses a row
+ * that is not JSON on insert, so no row here needs a json_valid guard.
+ */
+export const PENDING_USER_COUNT_SQL = `SELECT COUNT(*) AS n FROM messages INDEXED BY idx_messages_session_role
+  WHERE session_id = ? AND json_extract(content, '$.role') = 'user' AND seq > ?
+    AND COALESCE(json_extract(content, '$.meta.sentFrom'), '') != 'cli'`;
+
+/**
+ * #4194 (fix round 2, F-A): the same count for a database created before the
+ * role index existed (#826, 2026-04-03). Only `createSchema` makes that index
+ * and an existing database runs migrations only, so on such a hub the hinted
+ * form above fails to prepare ("no such index"). This form names no index; the
+ * planner reads `idx_messages_session (session_id, seq)`, which every database
+ * has had since the first schema, so it visits only the session's rows above
+ * `seq` (the backlog and the current turn's agent rows) and never the whole
+ * table. Such a table can hold a row that is not JSON, so each `json_extract`
+ * reads the content only when `json_valid` passes (CASE evaluates only the
+ * branch it takes; `json_extract(NULL, …)` is NULL).
+ */
+export const PENDING_USER_COUNT_SQL_NO_ROLE_INDEX = `SELECT COUNT(*) AS n FROM messages
+  WHERE session_id = ? AND seq > ?
+    AND json_extract(CASE WHEN json_valid(content) THEN content END, '$.role') = 'user'
+    AND COALESCE(json_extract(CASE WHEN json_valid(content) THEN content END, '$.meta.sentFrom'), '') != 'cli'`;
+
+/** One `sqlite_master` read per database (each `Store` opens its own). */
+const roleIndexPresent = new WeakMap<Database, boolean>();
+
+/**
+ * #4194 (fix round 2, F-A): the count query this database can run: the role
+ * index form where `idx_messages_session_role` exists, else the form that names
+ * no index. Read once per database and cached; no migration builds the index.
+ */
+export function pendingUserCountSql(db: Database): string {
+  let present = roleIndexPresent.get(db);
+  if (present === undefined) {
+    const row = db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_session_role' LIMIT 1"
+      )
+      .get();
+    present = row !== null && row !== undefined;
+    roleIndexPresent.set(db, present);
+  }
+  return present
+    ? PENDING_USER_COUNT_SQL
+    : PENDING_USER_COUNT_SQL_NO_ROLE_INDEX;
+}
+
+/**
+ * #4194 (Task 4): user messages stored after `afterSeq` that a session wrapper
+ * takes as input: role `user` and not written by the wrapper's own side
+ * (`sentFrom: "cli"`, the test #4682 uses to skip them), so terminal prompts
+ * and agent rows never count.
+ */
+export function countPendingUserMessages(
+  db: Database,
+  sessionId: string,
+  afterSeq: number
+): number {
+  const row = db
+    .prepare(pendingUserCountSql(db))
+    .get(sessionId, Number.isFinite(afterSeq) ? afterSeq : 0) as { n: number };
+  return row.n;
+}
+
 const CHUNK_SIZE = 900;
 
 export function getLatestMessagesForSessions(

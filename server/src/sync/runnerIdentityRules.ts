@@ -55,6 +55,8 @@ export const GATED_REPORT_KINDS = [
   "context-reset:disarm",
   "context-reset:result",
   "claude:pty-output",
+  // #4194 (Task 3): the wrapper's consumed watermark.
+  "message-consumed",
 ] as const;
 
 export type GatedReportKind = (typeof GATED_REPORT_KINDS)[number];

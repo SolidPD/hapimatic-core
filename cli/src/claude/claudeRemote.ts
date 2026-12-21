@@ -40,7 +40,7 @@ import {
   checkWorkingFolder,
   WorkingFolderMissingError,
 } from "@/utils/workingFolder";
-import type { QueueControl } from "@/utils/MessageQueue2";
+import type { MessageIdentity, QueueControl } from "@/utils/MessageQueue2";
 
 /**
  * Issue #6627: how long the end of claudeRemote() waits for a resolved fetch's
@@ -98,15 +98,33 @@ export async function claudeRemote(opts: {
     mode: EnhancedMode;
     /** Issue #6559: on the initial item only; "reset" starts a fresh conversation. */
     control?: QueueControl;
+    /** Issue #4194: the stored message the item came from, when it has one. */
+    identity?: MessageIdentity;
   } | null>;
   /**
    * Issue #6627 (R3): hands back a message that a fetch took after this call
    * began to end its claude child, so it reaches the next child, never the
    * ended one. The launcher puts it back at the front of the session queue.
    */
-  requeueMessage?: (message: string, mode: EnhancedMode) => void;
+  requeueMessage?: (
+    message: string,
+    mode: EnhancedMode,
+    identity?: MessageIdentity
+  ) => void;
   onReady: () => void;
   isAborted: (toolCallId: string) => boolean;
+  /**
+   * Issue #4194 (Task 2): a message this call consumed: called right after its
+   * push into the child, or when the call takes it with no push (a `/clear`, a
+   * working-folder refusal). Never for a handed-back message. Must not block.
+   */
+  onMessageConsumed?: (identity: MessageIdentity | undefined) => void;
+  /**
+   * Issue #4194 (Task 2): the bounce exit hands back messages that were pushed
+   * and reported; this names the first one, so the report is lowered to what
+   * was consumed before it.
+   */
+  onConsumedRewind?: (first: MessageIdentity) => void;
 
   // Callbacks
   onSessionFound: (id: string) => void;
@@ -278,6 +296,15 @@ export async function claudeRemote(opts: {
     }
     process.env.DISABLE_AUTOUPDATER = "1";
 
+    // Issue #4194 (Task 2): the consumed report never reaches the loop as a throw.
+    const reportConsumed = (identity: MessageIdentity | undefined): void => {
+      try {
+        opts.onMessageConsumed?.(identity);
+      } catch (error) {
+        logger.debug(`${debugPrefix} the consumed report failed`, error);
+      }
+    };
+
     // Get initial message
     let initial;
     try {
@@ -303,6 +330,9 @@ export async function claudeRemote(opts: {
     // to the spawn as today. The launcher answers the throw with one chat line
     // and waits for the next message.
     if ((await checkWorkingFolder(opts.path)) === "missing") {
+      // Issue #4194: the message is taken and answered with one line, so it is
+      // consumed and must not come back after a respawn.
+      reportConsumed(initial.identity);
       throw new WorkingFolderMissingError(opts.path); // the outer finally restores
     }
 
@@ -323,6 +353,7 @@ export async function claudeRemote(opts: {
 
     // Handle /clear command
     if (specialCommand.type === "clear") {
+      reportConsumed(initial.identity); // #4194: handled with no push
       if (opts.onCompletionEvent) {
         opts.onCompletionEvent("Context was reset");
       }
@@ -497,6 +528,7 @@ export async function claudeRemote(opts: {
         content: initialContent,
       },
     });
+    reportConsumed(initial.identity); // #4194 (Task 2): after the real push
 
     // Issue #6617 (R1, finding 6617-M2): read the start mode HERE, after the
     // image read above (the one await between the message pull and the query),
@@ -547,13 +579,17 @@ export async function claudeRemote(opts: {
 
     // Issue #6627 (R3): a message that must not go to the child this call is
     // ending goes back to the front of the session queue, for the next child.
-    type QueuedMessage = { message: string; mode: EnhancedMode };
+    type QueuedMessage = {
+      message: string;
+      mode: EnhancedMode;
+      identity?: MessageIdentity;
+    };
     const handBack = (next: QueuedMessage, why: string): void => {
       try {
         if (!opts.requeueMessage) {
           throw new Error("no requeueMessage was supplied");
         }
-        opts.requeueMessage(next.message, next.mode);
+        opts.requeueMessage(next.message, next.mode, next.identity);
         logger.debug(`${debugPrefix} message handed back (${why})`);
       } catch (error) {
         logger.warn(
@@ -631,6 +667,7 @@ export async function claudeRemote(opts: {
               type: "user",
               message: { role: "user", content: nextContent },
             });
+            reportConsumed(next.identity); // #4194 (Task 2): after the real push
             if (consecutiveEmptyResults > 0) pushedDuringEmptyStreak.push(next);
           } finally {
             fetchedInFlight = null;
@@ -984,6 +1021,18 @@ export async function claudeRemote(opts: {
       // The bounce exit: messages pushed during the empty streak got no answer
       // and ran no tool. Unshifted newest first, so they keep their order.
       if (exitReason === "bounce-reset") {
+        // Issue #4194 (Task 2): these were pushed and reported; lower the report
+        // to what was consumed before the first of them, then hand them back.
+        const firstReported = pushedDuringEmptyStreak.find(
+          queued => queued.identity !== undefined
+        )?.identity;
+        if (firstReported) {
+          try {
+            opts.onConsumedRewind?.(firstReported);
+          } catch (error) {
+            logger.debug(`${debugPrefix} the consumed rewind failed`, error);
+          }
+        }
         for (const queued of [...pushedDuringEmptyStreak].reverse()) {
           handBack(queued, "pushed during the empty results of a bounce");
         }

@@ -286,6 +286,16 @@ import {
   startTrackingReconcileRetry,
   trackingStartupGateFlag,
 } from "./billableSwitch/trackingStartup";
+import {
+  initProtectedSeatGuard,
+  logProtectedSeat,
+  seatIsGuarded,
+  setProtectedSeatNoticeSender,
+} from "./sync/protectedSeat";
+import {
+  createProtectedSeatNoticeSender,
+  setProtectedSeatNoticePush,
+} from "./push/protectedSeatNotice";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyBunServer = BunServer<any>;
@@ -405,6 +415,7 @@ async function main() {
 
   // Load configuration (async - loads from env/file with persistence)
   const config = await createConfiguration();
+  initProtectedSeatGuard(); // #7405 R11: read once at start, boot line when off
   // Issue #6756 (R13): the instance kind is read before any account consumer starts (the
   // usage sampler below runs long before buildWebApp), so a test instance's inherited
   // store is hidden from the very first read. buildWebApp re-reads it and logs it.
@@ -700,6 +711,13 @@ async function main() {
       ),
     // Archive session after CLI disconnect grace timeout (Issue #849)
     onArchiveSession: sessionId => {
+      // #7405 R6: skip a protected seat; the force-kill watchdog decides later
+      // from the liveness probe.
+      const graceSeat = syncEngine?.getSession(sessionId);
+      if (seatIsGuarded(graceSeat)) {
+        logProtectedSeat(errorLogger, graceSeat!, "disconnect-grace", "warn");
+        return;
+      }
       // #1603: CLI-disconnect-grace archive is a TERMINAL archive (no respawn
       // follows) — reap the launcher's hapimatic-remote window B. #6264: catch
       // a rejection — Bun exits the process on an unhandled one.
@@ -1439,6 +1457,18 @@ async function main() {
     // out-of-band page uses the shared #1883 Notifier (setNotifier, above).
     engine.setCeilingGuardConfig(await loadCeilingGuardConfig(settingsFile));
     engine.setCeilingGuardDeps({ pushService });
+    setProtectedSeatNoticePush(pushService); // #7405 R14: the C3 push notice
+    // #7405 Task 17: every protected-seat notice goes through one sender that
+    // pushes here and posts to every online peer with the notice tag, with the
+    // NodeRegistry's own federation token (read once above, never logged).
+    setProtectedSeatNoticeSender(
+      createProtectedSeatNoticeSender({
+        ownerNodeId: () => federationConfig?.nodeId ?? "standalone",
+        getPeers: () => nodeRegistry?.getNodeStates() ?? [],
+        federationToken: federationApiToken,
+        errorLogger,
+      })
+    );
     // Issue #6550: the harness-signal thresholds and kill switches, read once
     // from the server's env (no forward into tmux workers).
     engine.setHarnessSignalConfig(readHarnessSignalConfig(process.env));

@@ -45,6 +45,12 @@ function endpointHost(endpoint: string): string {
   }
 }
 
+/**
+ * At most this many push sends in flight per namespace (#4857): sending to every
+ * subscription at once tripped Apple connection errors and WNS 429s in prod.
+ */
+export const PUSH_SEND_CONCURRENCY = 8;
+
 export class PushService {
   private unreadCountProvider: UnreadCountProvider | null = null;
 
@@ -84,10 +90,23 @@ export class PushService {
     namespace: string,
     payload: PushPayload
   ): Promise<void> {
+    await this.sendToNamespaceCounted(namespace, payload);
+  }
+
+  /**
+   * #7405 Task 17: {@link sendToNamespace}, answering how many of the
+   * namespace's subscriptions the push service took (`sent`) or refused
+   * (`failed`, a pruned gone one included), so a protected-seat notice that
+   * reached no device writes a line saying so.
+   */
+  async sendToNamespaceCounted(
+    namespace: string,
+    payload: PushPayload
+  ): Promise<{ subscriptions: number; sent: number; failed: number }> {
     const subscriptions =
       this.store.push.getPushSubscriptionsByNamespace(namespace);
     if (subscriptions.length === 0) {
-      return;
+      return { subscriptions: 0, sent: 0, failed: 0 };
     }
 
     // One count per namespace, computed outside the per-subscription loop
@@ -97,11 +116,23 @@ export class PushService {
     const body = JSON.stringify(
       unreadCount === undefined ? rest : { ...rest, unreadCount }
     );
-    await Promise.all(
-      subscriptions.map(subscription => {
-        return this.sendToSubscription(namespace, subscription, body);
-      })
-    );
+    let next = 0;
+    let sent = 0;
+    const worker = async (): Promise<void> => {
+      while (next < subscriptions.length) {
+        const subscription = subscriptions[next++];
+        if (await this.sendToSubscription(namespace, subscription, body)) {
+          sent += 1;
+        }
+      }
+    };
+    const workers = Math.min(PUSH_SEND_CONCURRENCY, subscriptions.length);
+    await Promise.all(Array.from({ length: workers }, () => worker()));
+    return {
+      subscriptions: subscriptions.length,
+      sent,
+      failed: subscriptions.length - sent,
+    };
   }
 
   /**
@@ -131,11 +162,12 @@ export class PushService {
     return count;
   }
 
+  /** True when the push service took it (#7405 Task 17 counts it). */
   private async sendToSubscription(
     namespace: string,
     subscription: StoredSubscription,
     body: string
-  ): Promise<void> {
+  ): Promise<boolean> {
     const pushSubscription: PushSubscription = {
       endpoint: subscription.endpoint,
       keys: {
@@ -146,6 +178,7 @@ export class PushService {
 
     try {
       await webPush.sendNotification(pushSubscription, body);
+      return true;
     } catch (error) {
       const statusCode =
         typeof (error as { statusCode?: unknown }).statusCode === "number"
@@ -168,7 +201,7 @@ export class PushService {
             statusCode,
           },
         });
-        return;
+        return false;
       }
 
       // #4836: name the endpoint by host only — the full URL is a capability
@@ -185,6 +218,7 @@ export class PushService {
       } else {
         console.error("[PushService] Failed to send notification:", error);
       }
+      return false;
     }
   }
 }

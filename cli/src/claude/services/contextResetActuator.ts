@@ -37,7 +37,11 @@ import { WATCHED_CRON_TOOLS } from "@/claude/utils/cronUsageDetector";
 import { HAPI_MCP_SERVER_NAME } from "@/claude/utils/scrubHapiOnSpawn";
 import { parseSpecialCommand } from "@/parsers/specialCommands";
 import { logger } from "@/ui/logger";
-import type { QueueControl, QueuedMessage } from "@/utils/MessageQueue2";
+import type {
+  MessageIdentity,
+  QueueControl,
+  QueuedMessage,
+} from "@/utils/MessageQueue2";
 import { z } from "zod";
 
 /**
@@ -142,6 +146,11 @@ export function decideLocalReset(f: LocalResetFacts): LocalResetDecision {
 export interface IncomingFrame {
   live: boolean;
   createdAt?: number;
+  /**
+   * Issue #4194 (Task 1): the stored message's id and seq, present only when
+   * the frame carried both (R-a); the queue item keeps it to the push.
+   */
+  identity?: MessageIdentity;
 }
 
 /** What the actuator needs from the session, as closures (runClaude wires them). */
@@ -155,7 +164,7 @@ export interface ContextResetHost {
   queueSize(): number;
   backgroundAgents(): SessionBusySignal["backgroundAgents"];
   /** Pushes the ONE reset item (Task 2): the text with `control: "reset"`. */
-  pushReset(text: string, mode: unknown): void;
+  pushReset(text: string, mode: unknown, identity?: MessageIdentity): void;
   /** Sends `context-reset:result` over the wrapper's own socket. */
   emitResult(result: ContextResetResult): void;
   now(): number;
@@ -460,7 +469,7 @@ export class ContextResetActuator {
       preResetId: this.host.conversationId(),
       taken: false,
     });
-    this.host.pushReset(text, mode);
+    this.host.pushReset(text, mode, frame.identity);
     return true;
   }
 

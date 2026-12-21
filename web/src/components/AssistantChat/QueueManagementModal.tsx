@@ -14,13 +14,21 @@ import { useComposerSubmitBehavior } from "@/hooks/useComposerSubmitBehavior";
 import { Button } from "@/components/ui/button";
 import { BareButton } from "@/components/ui/BareButton";
 import { CopyButton } from "@/components/ui/CopyButton";
+import { apiErrorServerMessage } from "@/lib/apiErrorMessage";
+import {
+  readProtectedSeatQueueHold,
+  type ProtectedSeatQueueHold,
+} from "@hapi/protocol";
+import type { QueuedMessage } from "@hapi/protocol/types";
 
 interface QueueManagementModalProps {
   isOpen: boolean;
   onOpenChange: (open: boolean) => void;
-  messages: string[];
+  /** #7405 fix round 4: a queued message's row carries its hold, if any. */
+  messages: ReadonlyArray<string | QueuedMessage>;
   onAddMessage: (message: string) => void;
-  onUpdateMessage: (index: number, message: string) => void;
+  /** A rejection (a refused edit) keeps the row's editor open with its words. */
+  onUpdateMessage: (index: number, message: string) => void | Promise<void>;
   onDeleteMessage: (index: number) => void;
   onClearAll: () => void;
   onSendQueue: () => void;
@@ -229,21 +237,45 @@ export function QueueItemFullscreenEditor({
   );
 }
 
+/**
+ * A row's id, text and hold (#7405 fix rounds 4 and 5); a plain string has
+ * neither id nor hold.
+ */
+function queueRow(message: string | QueuedMessage): {
+  id: string | null;
+  body: string;
+  hold: ProtectedSeatQueueHold | null;
+} {
+  if (typeof message === "string") {
+    return { id: null, body: message, hold: null };
+  }
+  return {
+    id: message.id,
+    body: message.body,
+    hold: readProtectedSeatQueueHold((message as { held?: unknown }).held),
+  };
+}
+
 function QueueMessageItem({
   index,
   message,
+  hold,
   onUpdate,
   onDelete,
   disabled,
 }: {
   index: number;
   message: string;
-  onUpdate: (message: string) => void;
+  hold: ProtectedSeatQueueHold | null;
+  onUpdate: (message: string) => void | Promise<void>;
   onDelete: () => void;
   disabled: boolean;
 }) {
   const [isEditing, setIsEditing] = useState(false);
   const [editValue, setEditValue] = useState(message);
+  const [editError, setEditError] = useState<string | null>(null);
+  // Fix round 4: the hold's reason shows two lines; a tap shows the rest.
+  const [reasonOpen, setReasonOpen] = useState(false);
   const [showFullscreen, setShowFullscreen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const submitBehavior = useComposerSubmitBehavior();
@@ -255,21 +287,42 @@ function QueueMessageItem({
     ta.style.height = Math.min(ta.scrollHeight, TEXTAREA_MAX_HEIGHT) + "px";
   }, []);
 
+  // #7405 fix round 4: a refused edit (on a protected seat, an edit that would
+  // make the message a command) reopens the editor with the server's words;
+  // the queued message is unchanged.
+  const submitEdit = useCallback(
+    async (text: string) => {
+      setEditError(null);
+      try {
+        await onUpdate(text);
+      } catch (err) {
+        setEditValue(text);
+        setEditError(
+          apiErrorServerMessage(err) ?? "The queued message was not changed."
+        );
+        setIsEditing(true);
+      }
+    },
+    [onUpdate]
+  );
+
   const handleStartEdit = useCallback(() => {
     setEditValue(message);
+    setEditError(null);
     setIsEditing(true);
   }, [message]);
 
   const handleSaveEdit = useCallback(() => {
     const trimmed = editValue.trim();
     if (trimmed && trimmed !== message) {
-      onUpdate(trimmed);
+      void submitEdit(trimmed);
     }
     setIsEditing(false);
-  }, [editValue, message, onUpdate]);
+  }, [editValue, message, submitEdit]);
 
   const handleCancelEdit = useCallback(() => {
     setEditValue(message);
+    setEditError(null);
     setIsEditing(false);
   }, [message]);
 
@@ -290,11 +343,11 @@ function QueueMessageItem({
   const handleFullscreenSave = useCallback(
     (newText: string) => {
       setEditValue(newText);
-      onUpdate(newText);
+      void submitEdit(newText);
       setShowFullscreen(false);
       setIsEditing(false);
     },
-    [onUpdate]
+    [submitEdit]
   );
 
   // Auto-resize textarea when editing starts or content changes
@@ -369,11 +422,37 @@ function QueueMessageItem({
                 rows={1}
                 style={{ minHeight: "2.5rem" }}
               />
+              {editError && (
+                <p role="alert" className="mt-1 text-xs text-red-500">
+                  {editError}
+                </p>
+              )}
             </>
           ) : (
-            <p className="text-sm text-[var(--app-fg)] whitespace-pre-wrap break-words">
-              {message}
-            </p>
+            <>
+              <p className="text-sm text-[var(--app-fg)] whitespace-pre-wrap break-words">
+                {hold ? (
+                  <>
+                    <span className="mr-1.5 rounded bg-amber-500/20 px-1 py-px align-middle text-xs font-medium text-amber-500">
+                      Held
+                    </span>
+                    <span>{message}</span>
+                  </>
+                ) : (
+                  message
+                )}
+              </p>
+              {hold && (
+                <BareButton
+                  type="button"
+                  aria-expanded={reasonOpen}
+                  onClick={() => setReasonOpen(open => !open)}
+                  className={`mt-0.5 block w-full whitespace-normal break-words text-left text-xs leading-snug text-[var(--app-hint)]${reasonOpen ? "" : " line-clamp-2"}`}
+                >
+                  {hold.reason}
+                </BareButton>
+              )}
+            </>
           )}
         </div>
 
@@ -547,16 +626,23 @@ export function QueueManagementModal({
               </p>
             </div>
           ) : (
-            messages.map((message, index) => (
-              <QueueMessageItem
-                key={index}
-                index={index}
-                message={message}
-                onUpdate={newMessage => onUpdateMessage(index, newMessage)}
-                onDelete={() => onDeleteMessage(index)}
-                disabled={isProcessingQueue}
-              />
-            ))
+            // #7405 fix round 5: keyed by its id, a row's editor stays with
+            // its row when the drain delivers a row ahead of it, and goes with
+            // it when it is delivered, so the editor's words are saved only
+            // onto the row they were typed for, or nowhere.
+            messages
+              .map(queueRow)
+              .map(({ id, body, hold }, index) => (
+                <QueueMessageItem
+                  key={id ?? index}
+                  index={index}
+                  message={body}
+                  hold={hold}
+                  onUpdate={newMessage => onUpdateMessage(index, newMessage)}
+                  onDelete={() => onDeleteMessage(index)}
+                  disabled={isProcessingQueue}
+                />
+              ))
           )}
         </div>
 

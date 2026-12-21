@@ -43,6 +43,16 @@ import {
   resolveCallerSession,
 } from "./agentEscalation";
 import {
+  handleProtectedSeatRequest,
+  PROTECTED_SEAT_JWT_CATALOG_ENTRY,
+  protectedSeatProxyHeaders,
+  protectedSeatRefusalResponse,
+  protectedSeatResultRefusal,
+  refusalSeatName,
+  runMaybeConfirmed,
+} from "./protectedSeatGuard";
+import { isProtectedSeatRefusal } from "../../sync/protectedSeat";
+import {
   archiveResponseBody,
   peerArchiveOpenPinCount,
   peerArchiveStopFields,
@@ -313,6 +323,8 @@ export function createSessionsRoutes(
   const app = new Hono<WebAppEnv>();
   const errorLogger = options?.errorLogger ?? null;
   const billableSwitchMode = options?.billableSwitchMode ?? "off";
+  // #7405: what a confirmed change on a protected seat reads (hold, notice).
+  const seatDeps = (engine: SyncEngine) => ({ engine, errorLogger });
   const getLocalNode =
     options?.getLocalNode ?? (() => resolveLocalNodeIdentity(null));
 
@@ -661,8 +673,17 @@ export function createSessionsRoutes(
         requireActive: true,
       });
       if (!(sessionResult instanceof Response)) {
-        await engine.abortSession(sessionResult.sessionId);
-        return c.json({ ok: true });
+        return runMaybeConfirmed(
+          c,
+          seatDeps(engine),
+          sessionResult.session,
+          "abort",
+          "POST /api/sessions/:id/abort",
+          async () => {
+            await engine.abortSession(sessionResult.sessionId);
+            return c.json({ ok: true });
+          }
+        );
       }
 
       // Federation fallback: proxy abort to the remote node
@@ -682,6 +703,8 @@ export function createSessionsRoutes(
           // #5375: a transport failure answers 502 (normalized to node_unreachable
           // by the remote-session availability guard) instead of throwing into
           // app.onError as a 500.
+          // #7405: the confirm rides to the owner, which decides.
+          Object.assign(headers, protectedSeatProxyHeaders(c, sessionId));
           let resp: Response;
           try {
             resp = await fetch(
@@ -759,19 +782,28 @@ export function createSessionsRoutes(
         // orphan reconciliation reaper preserves it for reconnect. Window B is
         // still reaped by reapRemoteWindow; only window A (the reconnect target)
         // is tagged and preserved.
-        const outcome = await engine.archiveSession(sessionResult.sessionId, {
-          reapRemoteWindow: true,
-          preserveForReconnect: true,
-        });
-        // #6454: the open pins the session asked, answerable after the archive.
-        // #5655: plus what an archive of a folder-gone session did.
-        return c.json(
-          archiveResponseBody(
-            engine.pins,
-            sessionResult.sessionId,
-            resolvePinsEnabled(),
-            outcome
-          )
+        return runMaybeConfirmed(
+          c,
+          seatDeps(engine),
+          sessionResult.session,
+          "archive",
+          "POST /api/sessions/:id/archive",
+          async () => {
+            const outcome = await engine.archiveSession(
+              sessionResult.sessionId,
+              { reapRemoteWindow: true, preserveForReconnect: true }
+            );
+            // #6454: the open pins the session asked, answerable after the archive.
+            // #5655: plus what an archive of a folder-gone session did.
+            return c.json(
+              archiveResponseBody(
+                engine.pins,
+                sessionResult.sessionId,
+                resolvePinsEnabled(),
+                outcome
+              )
+            );
+          }
         );
       }
 
@@ -791,6 +823,8 @@ export function createSessionsRoutes(
           }
           // #5375/#5404: a transport failure is logged and answers 502; any
           // other error is rethrown so app.onError logs it as a 500.
+          // #7405: the confirm rides to the owner, which decides.
+          Object.assign(headers, protectedSeatProxyHeaders(c, sessionId));
           let resp: Response;
           try {
             resp = await fetch(
@@ -1113,8 +1147,17 @@ export function createSessionsRoutes(
         return sessionResult;
       }
 
-      await engine.switchSession(sessionResult.sessionId, "remote");
-      return c.json({ ok: true });
+      return runMaybeConfirmed(
+        c,
+        seatDeps(engine),
+        sessionResult.session,
+        "switch-mode",
+        "POST /api/sessions/:id/switch",
+        async () => {
+          await engine.switchSession(sessionResult.sessionId, "remote");
+          return c.json({ ok: true });
+        }
+      );
     }
   );
 
@@ -1631,62 +1674,93 @@ export function createSessionsRoutes(
         }
         rebindWarnings.push(...headroomWarnings(verdict));
       }
-      const result = await service.switchPaymentMethod(
-        sessionId,
-        target,
-        namespace,
-        // Issue #2299 (Task 4): forward the request abort signal so a client
-        // disconnect cancels switchAccount's bounded pre-kill capacity wait.
-        c.req.raw.signal,
-        { forceAccount: parsed.data.forceAccount === true }
-      );
-      if (result.type === "success") {
-        // issue #3633: a DISCONNECTED session was STAGED (no relaunch) — answer
-        // { restartRequired: false, staged: true }. The `staged` key appears ONLY
-        // on the staged branch, so the ACTIVE-session envelope stays byte-identical
-        // { ok:true, restartRequired:true } (regression lock in sessions.test.ts).
-        return c.json({
-          ok: true,
-          restartRequired: !result.staged,
-          ...(result.staged ? { staged: true } : {}),
-          // Issue #5879: present only when a headroom note applies — this
-          // node's (a local session) or the owning node's (a peer-owned one).
-          ...(() => {
-            const warnings = [
-              ...rebindWarnings,
-              ...("warnings" in result ? (result.warnings ?? []) : []),
-            ];
-            return warnings.length > 0 ? { warnings } : {};
-          })(),
-        });
-      }
-      if (result.type === "not-found") {
-        return c.json(
-          { ok: false, error: "Session not found", code: "session_not_found" },
-          404
-        );
-      }
-      // Issue #4461 (R6): an account_unrefreshable refusal carries the refusing
-      // node and the target account (the service sets them for that code only,
-      // so every other code's body is byte-identical to before).
-      return c.json(
-        {
-          ok: false,
-          error: result.message,
-          code: result.code,
-          ...(result.nodeId
-            ? {
-                nodeId: result.nodeId,
-                nodeLabel: result.nodeLabel,
-                accountUuid: result.accountUuid,
-              }
-            : {}),
-          // Issue #5879: a peer-owned session's owner refused the rebind.
-          ...("exhaustion" in result && result.exhaustion
-            ? { exhaustion: result.exhaustion }
-            : {}),
-        },
-        result.status as 400 | 404 | 409 | 500 | 502 | 503
+      // #7405: a confirmed change opens the context the payment facade reads.
+      return runMaybeConfirmed(
+        c,
+        seatDeps(engine),
+        { id: localSession?.id ?? sessionId },
+        localSession && !localSession.active
+          ? "payment-stage"
+          : "payment-switch",
+        "POST /api/sessions/:id/account",
+        async () => {
+          const result = await service.switchPaymentMethod(
+            sessionId,
+            target,
+            namespace,
+            // Issue #2299 (Task 4): forward the request abort signal so a client
+            // disconnect cancels switchAccount's bounded pre-kill capacity wait.
+            c.req.raw.signal,
+            { forceAccount: parsed.data.forceAccount === true }
+          );
+          if (result.type === "success") {
+            // issue #3633: a DISCONNECTED session was STAGED (no relaunch) — answer
+            // { restartRequired: false, staged: true }. The `staged` key appears ONLY
+            // on the staged branch, so the ACTIVE-session envelope stays byte-identical
+            // { ok:true, restartRequired:true } (regression lock in sessions.test.ts).
+            return c.json({
+              ok: true,
+              restartRequired: !result.staged,
+              ...(result.staged ? { staged: true } : {}),
+              // Issue #5879: present only when a headroom note applies — this
+              // node's (a local session) or the owning node's (a peer-owned one).
+              ...(() => {
+                const warnings = [
+                  ...rebindWarnings,
+                  ...("warnings" in result ? (result.warnings ?? []) : []),
+                ];
+                return warnings.length > 0 ? { warnings } : {};
+              })(),
+            });
+          }
+          if (result.type === "not-found") {
+            return c.json(
+              {
+                ok: false,
+                error: "Session not found",
+                code: "session_not_found",
+              },
+              404
+            );
+          }
+          // #7405 (R8, R13): a peer's protected-seat refusal names the session.
+          // A3: the owner refuses a disconnected seat's change as payment-stage
+          // (staged, no restart); its proxied answer carries no action, so the
+          // seat's state comes from the hub's cached summary.
+          const registry = options?.getNodeRegistry?.() ?? null;
+          const seatActive =
+            localSession?.active ??
+            registry?.getAllRemoteSessions().find(s => s.id === sessionId)
+              ?.active;
+          const seatRefusal = protectedSeatResultRefusal(c, result, {
+            sessionId,
+            sessionName: refusalSeatName(engine, registry, sessionId),
+            action: seatActive === false ? "payment-stage" : "payment-switch",
+          });
+          if (seatRefusal) return seatRefusal;
+          // Issue #4461 (R6): an account_unrefreshable refusal carries the refusing
+          // node and the target account (the service sets them for that code only,
+          // so every other code's body is byte-identical to before).
+          return c.json(
+            {
+              ok: false,
+              error: result.message,
+              code: result.code,
+              ...(result.nodeId
+                ? {
+                    nodeId: result.nodeId,
+                    nodeLabel: result.nodeLabel,
+                    accountUuid: result.accountUuid,
+                  }
+                : {}),
+              // Issue #5879: a peer-owned session's owner refused the rebind.
+              ...("exhaustion" in result && result.exhaustion
+                ? { exhaustion: result.exhaustion }
+                : {}),
+            },
+            result.status as 400 | 404 | 409 | 500 | 502 | 503
+          );
+        }
       );
     }
   );
@@ -2022,29 +2096,49 @@ export function createSessionsRoutes(
       if (!service) {
         return c.json({ error: "Session service not available" }, 503);
       }
-      const result = await service.applySessionConfig(
-        sessionId,
-        { modelMode: parsed.data.model },
-        namespace
-      );
-      if (result.type === "success") {
-        // Issue #3769 (AC2): surface whether the pick reached the live SDK query
-        // ("sdk") or only the durable pin ("config") — additive; old clients ignore it.
-        return c.json({ ok: true, method: result.method });
-      }
-      if (result.type === "not-found") {
-        return c.json({ error: "Session not found" }, 404);
-      }
-      if (localSession) {
-        return logAndJson(c, new Error(result.message), 409, {
-          errorLogger,
-          category: "sessions-model-mode",
-          fallbackMessage: "Failed to apply model mode",
-        });
-      }
-      return c.json(
-        { error: result.message },
-        result.status as 400 | 404 | 409 | 500 | 502 | 503
+      // #7405: a restarting change on a protected seat passes only confirmed.
+      return runMaybeConfirmed(
+        c,
+        seatDeps(engine),
+        { id: localSession?.id ?? sessionId },
+        "config-restart",
+        "POST /api/sessions/:id/model",
+        async () => {
+          const result = await service.applySessionConfig(
+            sessionId,
+            { modelMode: parsed.data.model },
+            namespace
+          );
+          const seatRefusal = protectedSeatResultRefusal(c, result, {
+            sessionId,
+            sessionName: refusalSeatName(
+              engine,
+              options?.getNodeRegistry?.() ?? null,
+              sessionId
+            ),
+            action: "config-restart",
+          });
+          if (seatRefusal) return seatRefusal;
+          if (result.type === "success") {
+            // Issue #3769 (AC2): surface whether the pick reached the live SDK query
+            // ("sdk") or only the durable pin ("config") — additive; old clients ignore it.
+            return c.json({ ok: true, method: result.method });
+          }
+          if (result.type === "not-found") {
+            return c.json({ error: "Session not found" }, 404);
+          }
+          if (localSession) {
+            return logAndJson(c, new Error(result.message), 409, {
+              errorLogger,
+              category: "sessions-model-mode",
+              fallbackMessage: "Failed to apply model mode",
+            });
+          }
+          return c.json(
+            { error: result.message },
+            result.status as 400 | 404 | 409 | 500 | 502 | 503
+          );
+        }
       );
     }
   );
@@ -2119,29 +2213,49 @@ export function createSessionsRoutes(
       if (!service) {
         return c.json({ error: "Session service not available" }, 503);
       }
-      const result = await service.applySessionConfig(
-        sessionId,
-        { effort: parsed.data.effort },
-        namespace
-      );
-      if (result.type === "success") {
-        // Issue #3769 (AC2): additive method (an effort-only Apply never fires the
-        // live model switch → "config").
-        return c.json({ ok: true, method: result.method });
-      }
-      if (result.type === "not-found") {
-        return c.json({ error: "Session not found" }, 404);
-      }
-      if (localSession) {
-        return logAndJson(c, new Error(result.message), 409, {
-          errorLogger,
-          category: "sessions-effort",
-          fallbackMessage: "Failed to apply reasoning effort",
-        });
-      }
-      return c.json(
-        { error: result.message },
-        result.status as 400 | 404 | 409 | 500 | 502 | 503
+      // #7405: a restarting change on a protected seat passes only confirmed.
+      return runMaybeConfirmed(
+        c,
+        seatDeps(engine),
+        { id: localSession?.id ?? sessionId },
+        "config-restart",
+        "POST /api/sessions/:id/effort",
+        async () => {
+          const result = await service.applySessionConfig(
+            sessionId,
+            { effort: parsed.data.effort },
+            namespace
+          );
+          const seatRefusal = protectedSeatResultRefusal(c, result, {
+            sessionId,
+            sessionName: refusalSeatName(
+              engine,
+              options?.getNodeRegistry?.() ?? null,
+              sessionId
+            ),
+            action: "config-restart",
+          });
+          if (seatRefusal) return seatRefusal;
+          if (result.type === "success") {
+            // Issue #3769 (AC2): additive method (an effort-only Apply never fires the
+            // live model switch → "config").
+            return c.json({ ok: true, method: result.method });
+          }
+          if (result.type === "not-found") {
+            return c.json({ error: "Session not found" }, 404);
+          }
+          if (localSession) {
+            return logAndJson(c, new Error(result.message), 409, {
+              errorLogger,
+              category: "sessions-effort",
+              fallbackMessage: "Failed to apply reasoning effort",
+            });
+          }
+          return c.json(
+            { error: result.message },
+            result.status as 400 | 404 | 409 | 500 | 502 | 503
+          );
+        }
       );
     }
   );
@@ -2217,29 +2331,49 @@ export function createSessionsRoutes(
       if (!service) {
         return c.json({ error: "Session service not available" }, 503);
       }
-      const result = await service.applySessionConfig(
-        sessionId,
-        { rawModel: parsed.data.rawModel },
-        namespace
-      );
-      if (result.type === "success") {
-        // Issue #3769 (AC2): additive method — a "More models" raw-model pick on
-        // an SDK session reports "sdk" when the live switch fires.
-        return c.json({ ok: true, method: result.method });
-      }
-      if (result.type === "not-found") {
-        return c.json({ error: "Session not found" }, 404);
-      }
-      if (localSession) {
-        return logAndJson(c, new Error(result.message), 409, {
-          errorLogger,
-          category: "sessions-raw-model",
-          fallbackMessage: "Failed to apply model selection",
-        });
-      }
-      return c.json(
-        { error: result.message },
-        result.status as 400 | 404 | 409 | 500 | 502 | 503
+      // #7405: a restarting change on a protected seat passes only confirmed.
+      return runMaybeConfirmed(
+        c,
+        seatDeps(engine),
+        { id: localSession?.id ?? sessionId },
+        "config-restart",
+        "POST /api/sessions/:id/raw-model",
+        async () => {
+          const result = await service.applySessionConfig(
+            sessionId,
+            { rawModel: parsed.data.rawModel },
+            namespace
+          );
+          const seatRefusal = protectedSeatResultRefusal(c, result, {
+            sessionId,
+            sessionName: refusalSeatName(
+              engine,
+              options?.getNodeRegistry?.() ?? null,
+              sessionId
+            ),
+            action: "config-restart",
+          });
+          if (seatRefusal) return seatRefusal;
+          if (result.type === "success") {
+            // Issue #3769 (AC2): additive method — a "More models" raw-model pick on
+            // an SDK session reports "sdk" when the live switch fires.
+            return c.json({ ok: true, method: result.method });
+          }
+          if (result.type === "not-found") {
+            return c.json({ error: "Session not found" }, 404);
+          }
+          if (localSession) {
+            return logAndJson(c, new Error(result.message), 409, {
+              errorLogger,
+              category: "sessions-raw-model",
+              fallbackMessage: "Failed to apply model selection",
+            });
+          }
+          return c.json(
+            { error: result.message },
+            result.status as 400 | 404 | 409 | 500 | 502 | 503
+          );
+        }
       );
     }
   );
@@ -2312,24 +2446,49 @@ export function createSessionsRoutes(
         );
       }
 
-      const result = await service.relaunch(sessionId, parsed.data, namespace);
-      if (result.type === "success") {
-        return c.json({ ok: true });
-      }
-      if (result.type === "not-found") {
-        return c.json(
-          { error: "Session not found", code: "session_not_found" },
-          404
-        );
-      }
-      return c.json(
-        {
-          error: result.message,
-          code: result.code,
-          // Issue #6171: the servers a project-disabled refusal names.
-          ...(result.servers ? { servers: result.servers } : {}),
-        },
-        result.status as 400 | 404 | 409 | 500 | 502 | 503
+      // #7405: a live relaunch of a protected seat passes only confirmed.
+      return runMaybeConfirmed(
+        c,
+        seatDeps(engine),
+        { id: localSession?.id ?? sessionId },
+        "relaunch",
+        "POST /api/sessions/:id/relaunch",
+        async () => {
+          const result = await service.relaunch(
+            sessionId,
+            parsed.data,
+            namespace
+          );
+          if (result.type === "success") {
+            return c.json({ ok: true });
+          }
+          if (result.type === "not-found") {
+            return c.json(
+              { error: "Session not found", code: "session_not_found" },
+              404
+            );
+          }
+          // #7405 (R8, R13): a peer's protected-seat refusal names the session.
+          const seatRefusal = protectedSeatResultRefusal(c, result, {
+            sessionId,
+            sessionName: refusalSeatName(
+              engine,
+              options?.getNodeRegistry?.() ?? null,
+              sessionId
+            ),
+            action: "relaunch",
+          });
+          if (seatRefusal) return seatRefusal;
+          return c.json(
+            {
+              error: result.message,
+              code: result.code,
+              // Issue #6171: the servers a project-disabled refusal names.
+              ...(result.servers ? { servers: result.servers } : {}),
+            },
+            result.status as 400 | 404 | 409 | 500 | 502 | 503
+          );
+        }
       );
     }
   );
@@ -2722,19 +2881,34 @@ export function createSessionsRoutes(
           );
         }
 
-        try {
-          await engine.deleteSession(sessionResult.sessionId);
-          return c.json({ ok: true });
-        } catch (error) {
-          const message =
-            error instanceof Error ? error.message : "Failed to delete session";
-          const status = message.includes("active") ? 409 : 500;
-          return logAndJson(c, error, status, {
-            errorLogger,
-            category: "sessions-delete",
-            fallbackMessage: "Failed to delete session",
-          });
-        }
+        return runMaybeConfirmed(
+          c,
+          seatDeps(engine),
+          sessionResult.session,
+          "delete",
+          "DELETE /api/sessions/:id",
+          async () => {
+            try {
+              await engine.deleteSession(sessionResult.sessionId);
+              return c.json({ ok: true });
+            } catch (error) {
+              // #7405 (R13): a protected-seat refusal answers itself, never 409/500 by message.
+              if (isProtectedSeatRefusal(error)) {
+                return protectedSeatRefusalResponse(c, error);
+              }
+              const message =
+                error instanceof Error
+                  ? error.message
+                  : "Failed to delete session";
+              const status = message.includes("active") ? 409 : 500;
+              return logAndJson(c, error, status, {
+                errorLogger,
+                category: "sessions-delete",
+                fallbackMessage: "Failed to delete session",
+              });
+            }
+          }
+        );
       }
 
       // Federation fallback: proxy delete to the remote node
@@ -2752,6 +2926,8 @@ export function createSessionsRoutes(
           }
           // #5375/#5404: a transport failure is logged and answers 502; any
           // other error is rethrown so app.onError logs it as a 500.
+          // #7405: the confirm rides to the owner, which decides.
+          Object.assign(headers, protectedSeatProxyHeaders(c, sessionId));
           let resp: Response;
           try {
             resp = await fetch(
@@ -3164,6 +3340,20 @@ export function createSessionsRoutes(
         "PUT /api/sessions/:id/operator-facing",
         true
       )
+  );
+
+  // Issue #7405 (R2): set or clear the protected-seat flag, only with the web
+  // app's confirm; a remote session is forwarded to its owner with it.
+  app.put(
+    "/sessions/:id/protected-seat",
+    cataloged(PROTECTED_SEAT_JWT_CATALOG_ENTRY),
+    c =>
+      handleProtectedSeatRequest(c, {
+        getSyncEngine,
+        getSessionService: () => options?.getSessionService?.() ?? null,
+        getNodeRegistry: () => options?.getNodeRegistry?.() ?? null,
+        errorLogger,
+      })
   );
 
   // Issue #2862 (Fix 1): the retroactive, federation-aware managed-peer parent
@@ -4043,6 +4233,8 @@ export function createSessionsRoutes(
           remaining: result.remaining,
           // #6911: a drain held by a pending context reset says so.
           ...(result.held === true ? { held: true } : {}),
+          // #7405 fix round 4: only held messages are left, and why.
+          ...(result.queueHold ? { queueHold: result.queueHold } : {}),
         });
       }
       if (result.type === "not-found") {

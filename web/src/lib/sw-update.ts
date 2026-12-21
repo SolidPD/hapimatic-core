@@ -591,7 +591,10 @@ export function reportClientVersionMismatch(
     message: `Client bundle v${client} differs from server v${server}`,
     category: "client-version-mismatch",
     severity: "warn",
-    context: `client=${client} server=${server} waitingWorker=${swUpdatePending}`,
+    // #6184 S4: no waitingWorker field. This runs at the first signed-in
+    // render, usually before the worker installs, so it read false for pairs
+    // that then auto-activated.
+    context: `client=${client} server=${server}`,
   });
 }
 

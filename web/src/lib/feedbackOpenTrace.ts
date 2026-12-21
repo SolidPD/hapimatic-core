@@ -29,7 +29,11 @@ const TRACE_KEY = "hapi:feedback-open-trace:v1";
 /** How often the heartbeat stamps `lastBeatAt` while the form is open. */
 export const FEEDBACK_TRACE_HEARTBEAT_MS = 500;
 
-/** Phase marks kept per trace; later marks are dropped so the size stays bounded. */
+/**
+ * Phase marks kept per trace, so the size stays bounded. Past it the last slot
+ * holds the latest mark, so a report still names the phase the page reached
+ * (#6196 S1), and `dropped` counts the marks that were overwritten.
+ */
 export const FEEDBACK_TRACE_MAX_PHASES = 24;
 
 /**
@@ -69,6 +73,8 @@ export interface FeedbackOpenTrace {
   lastBeatAt: number;
   /** Phase marks: name and ms offset from `startedAt`. */
   phases: Array<[FeedbackTracePhase, number]>;
+  /** Marks overwritten once the list was full (#6196 S1); absent when none. */
+  dropped?: number;
   appVersion?: string;
   viewport?: string;
   inSession: boolean;
@@ -163,6 +169,12 @@ export function isFeedbackOpenTraceActive(): boolean {
 export function startFeedbackOpenTrace(info: FeedbackOpenTraceInfo): void {
   claimEarlierTrace();
   if (active) return;
+  // #6196 S8: an earlier page's trace still held here (the form opened within
+  // FeedbackModal's report delay of launch) lives only in memory once the write
+  // below replaces the stored copy, so a second freeze would lose it. Persist
+  // its report first: the error reporter is initialized before the form can
+  // open, since the form renders only once signed in.
+  if (earlier) reportIncompleteFeedbackOpenTrace();
   const now = Date.now();
   active = { v: 1, startedAt: now, lastBeatAt: now, phases: [], ...info };
   writeTrace(active);
@@ -190,8 +202,14 @@ export function startFeedbackOpenTrace(info: FeedbackOpenTraceInfo): void {
 export function markFeedbackOpenPhase(phase: FeedbackTracePhase): void {
   if (!active) return;
   const now = Date.now();
+  const mark: [FeedbackTracePhase, number] = [phase, now - active.startedAt];
   if (active.phases.length < FEEDBACK_TRACE_MAX_PHASES) {
-    active.phases.push([phase, now - active.startedAt]);
+    active.phases.push(mark);
+  } else {
+    // #6196 S1: about 8 app switches (hidden + visible each) fill the list, and
+    // dropping every later mark made the report name an early phase as the last.
+    active.phases[FEEDBACK_TRACE_MAX_PHASES - 1] = mark;
+    active.dropped = (active.dropped ?? 0) + 1;
   }
   active.lastBeatAt = now;
   writeTrace(active);
@@ -224,7 +242,10 @@ export function describeIncompleteTrace(trace: FeedbackOpenTrace): string {
     ? `last phase "${last[0]}" at +${last[1]} ms`
     : "no phase after the open";
   const beat = Math.max(0, trace.lastBeatAt - trace.startedAt);
-  return `Feedback form never closed: ${lastText}; heartbeat stopped at +${beat} ms`;
+  const dropped = trace.dropped
+    ? `; ${trace.dropped} earlier marks dropped`
+    : "";
+  return `Feedback form never closed: ${lastText}; heartbeat stopped at +${beat} ms${dropped}`;
 }
 
 /**
