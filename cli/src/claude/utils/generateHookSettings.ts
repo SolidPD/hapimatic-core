@@ -20,6 +20,7 @@ import { parseApiKeyRef } from "@hapi/protocol/apiKeyRef";
 import { configuration } from "@/configuration";
 import { logger } from "@/ui/logger";
 import { getHappyCliCommand } from "@/utils/spawnHappyCLI";
+import { readClaudeSettings } from "./claudeSettings";
 import type { SessionMcpPolicy } from "./mcpSessionPolicy";
 
 function shellQuote(value: string): string {
@@ -202,9 +203,9 @@ export function buildNodeDocsReadRules(
  *
  * Issue #6321: when this node has its docs folder, the file also carries
  * `permissions.allow` with the read-only rule for it (`buildNodeDocsReadRules`).
- * Without one, the file is exactly as before #6321. Every launcher
- * receives this one file, so the rule reaches sdk, pty, tmux and local
- * sessions, and ACP editor sessions, which build their file here too.
+ * Without one, that key is omitted. Every launcher receives this one file, so
+ * the rule reaches sdk, pty, tmux and local sessions, and ACP editor sessions,
+ * which build their file here too.
  *
  * Issue #2155: `claudeMdExcludes` carries the resolved role profile's
  * `@`-include exclusions (ruling D3). This settings file is the SINGLE
@@ -217,6 +218,12 @@ export function buildNodeDocsReadRules(
  * memory files and MERGES with the user-level array (issue #2155 Task 1 spike).
  */
 export interface HookSettingsOptions {
+  /**
+   * Issue #7473: the folder whose `settings.json` is the user's own for this
+   * session. Left out or `null` (it cannot be told): no file is read, and
+   * `disableAllHooks` stands as `false`.
+   */
+  userConfigDir?: string | null;
   /** Issue #2155: the role profile's `@`-include exclusions. */
   claudeMdExcludes?: string[];
   /** Issue #2626: the per-session output style. */
@@ -232,7 +239,7 @@ export interface HookSettingsOptions {
    * `~/.claude/settings.json` and the launch environment. Used today for the
    * compact-at keys (`resolveSessionCompactionEnv`); kept a generic record
    * because this file is the channel for any per-session env value. Omitted
-   * when unset or empty, so the file is exactly as before #6570.
+   * when unset or empty.
    */
   env?: Record<string, string>;
 }
@@ -243,6 +250,7 @@ export function generateHookSettingsFile(
   options: HookSettingsOptions = {}
 ): string {
   const {
+    userConfigDir,
     claudeMdExcludes = [],
     outputStyle,
     apiKeyBinding,
@@ -292,6 +300,7 @@ export function generateHookSettingsFile(
   // hook server surface a "waiting on terminal prompt" banner in the web chat.
   const settings: {
     hooks: Record<string, typeof hookEntry>;
+    skipDangerousModePermissionPrompt: true;
     claudeMdExcludes?: string[];
     outputStyle?: string;
     apiKeyHelper?: string;
@@ -299,6 +308,7 @@ export function generateHookSettingsFile(
     permissions?: { allow: string[] };
     deniedMcpServers?: Array<{ serverName: string }>;
     disableClaudeAiConnectors?: boolean;
+    disableAllHooks?: false;
     env?: Record<string, string>;
   } = {
     hooks: {
@@ -307,7 +317,31 @@ export function generateHookSettingsFile(
       Stop: hookEntry,
       Notification: hookEntry,
     },
+    // Issue #4821: interactive Claude Code shows a one-time warning before a
+    // bypass-mode session, with "No, exit" pre-selected. It comes before
+    // SessionStart, where nobody sees it: a pty session holds its first message
+    // for good (#1703), and a tmux session's start is killed as failed (#1741).
+    // This key only records the warning as accepted. It selects no permission
+    // mode: the spawn's own mode does that. In Claude Code 2.1.321 a `--settings`
+    // copy counts for this warning and does not approve a project's `.mcp.json`
+    // servers, which takes the key in the user's or managed settings. Safe mode
+    // drops this whole file (#1633), so a safe-mode bypass session still meets
+    // the warning in its terminal.
+    skipDangerousModePermissionPrompt: true,
   };
+
+  // Issue #7473: Hapimatic relies on hooks (the four above), so the file states
+  // this key of Claude Code. The one exception is the user's own `true`: then the
+  // key is left out, and one line in the log file says so. The line is never
+  // printed: `hapi acp` speaks its protocol on the standard output.
+  const userSettings = userConfigDir ? readClaudeSettings(userConfigDir) : null;
+  if (userConfigDir && userSettings?.disableAllHooks === true) {
+    logger.debug(
+      `[WARN] [generateHookSettings] ${join(userConfigDir, "settings.json")} sets disableAllHooks to true: all hooks are off in this session, Hapimatic's own included`
+    );
+  } else {
+    settings.disableAllHooks = false;
+  }
 
   // Issue #2155: merge the role profile's `@`-include exclusions (ruling D3).
   // Only add the key when non-empty — an empty exclude list omits the key, so
@@ -330,7 +364,7 @@ export function generateHookSettingsFile(
   // Claude Code 2.1.312, it matches the exact `claude mcp list` name for stdio,
   // plugin and connector servers. `disableClaudeAiConnectors` also covers a
   // connector added since the server's last poll. Both keys are omitted with no
-  // set or a `mode: "all"` set, so such a file is exactly as before #6171.
+  // set or a `mode: "all"` set.
   if (mcpPolicy && mcpPolicy.deny.length > 0) {
     settings.deniedMcpServers = mcpPolicy.deny.map(serverName => ({
       serverName,
@@ -364,9 +398,9 @@ export function generateHookSettingsFile(
     settings.permissions = { allow: docsReadRules };
   }
 
-  // Issue #6570: per-session env values (the compact-at keys). Written LAST, so
-  // every key order before #6570 is unchanged, and omitted when there is nothing
-  // to write, so such a file is byte-identical to the pre-#6570 one (R7).
+  // Issue #6570: per-session env values (the compact-at keys). Written LAST, and
+  // omitted when there is nothing to write, so such a file is byte-identical to
+  // one made without the option (R7).
   if (env && Object.keys(env).length > 0) {
     settings.env = { ...env };
   }

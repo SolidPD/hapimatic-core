@@ -99,13 +99,13 @@ import {
 import { checkSharedApiKeys } from "./securitySharedKeys";
 import {
   defaultGetUid,
-  defaultIsPidAlive,
   defaultListInterfaceAddresses,
   defaultReadDaemonEnv,
   defaultRunGit,
   defaultRunGitleaks,
 } from "./securitySeams";
 import type { CommandDefinition } from "./types";
+import { probeDaemonIdentity } from "@/utils/processIdentity";
 
 export { parseEnvBlock } from "./securitySeams";
 
@@ -214,8 +214,8 @@ export interface AuditDeps {
   runGitleaks?: (bin: string, args: string[]) => SpawnResult;
   /** Run `git -C <repo> <args>`. */
   runGit?: (repo: string, args: string[]) => SpawnResult;
-  /** True when a process with this pid exists. */
-  isPidAlive?: (pid: number) => boolean;
+  /** #4161: the daemon record's identity verdict (alive / dead / unknown). */
+  probeDaemon?: typeof probeDaemonIdentity;
   /** The daemon process's environment, or `null` when it cannot be read. */
   readDaemonEnv?: (pid: number) => Record<string, string> | null;
   /** Non-loopback interface addresses of this host (for the `--deep` exposure probe). */
@@ -243,7 +243,7 @@ function resolveDeps(deps: AuditDeps): Required<AuditDeps> {
     resolveGitleaks: deps.resolveGitleaks ?? resolveGitleaksBinary,
     runGitleaks: deps.runGitleaks ?? defaultRunGitleaks,
     runGit: deps.runGit ?? defaultRunGit,
-    isPidAlive: deps.isPidAlive ?? defaultIsPidAlive,
+    probeDaemon: deps.probeDaemon ?? probeDaemonIdentity,
     readDaemonEnv: deps.readDaemonEnv ?? defaultReadDaemonEnv,
     listInterfaceAddresses:
       deps.listInterfaceAddresses ?? defaultListInterfaceAddresses,
@@ -570,28 +570,28 @@ function checkSettings(paths: AuditPaths, read: JsonRead): Finding[] {
 }
 
 function checkSandbox(
-  pid: number | null,
+  daemon: { pid: number } | null, // the record's identity (#4161)
   deps: Required<AuditDeps>
 ): Finding[] {
-  if (pid === null || !deps.isPidAlive(pid)) {
+  const probe = daemon === null ? null : deps.probeDaemon(daemon);
+  if (daemon === null || probe?.verdict !== "alive") {
     return [
       {
         id: "sandbox-unknown",
         severity: "info",
-        message:
-          "the daemon is not running, so the OmniBox sandbox state is unknown",
+        message: `the daemon is not running or not verified (${probe?.reason ?? "no daemon record"}), so the OmniBox sandbox state is unknown`,
         fixHint: "start the daemon and re-run the audit",
         fixable: null,
       },
     ];
   }
-  const env = deps.readDaemonEnv(pid);
+  const env = deps.readDaemonEnv(daemon.pid);
   if (env === null) {
     return [
       {
         id: "sandbox-unknown",
         severity: "info",
-        message: `the daemon's environment (pid ${pid}) could not be read, so the OmniBox sandbox state is unknown`,
+        message: `the daemon's environment (pid ${daemon.pid}) could not be read, so the OmniBox sandbox state is unknown`,
         fixHint: "run the audit as the user that owns the daemon",
         fixable: null,
       },
@@ -1170,7 +1170,7 @@ export async function runSecurityAudit(
     },
     paths.settingsFile
   );
-  const sandbox = checkSandbox(inputs.daemonPid, deps).map(f =>
+  const sandbox = checkSandbox(inputs.daemonIdentity, deps).map(f =>
     f.id === "sandbox-disabled" && sharedKeys.anyShared
       ? { ...f, severity: "medium" as const }
       : f

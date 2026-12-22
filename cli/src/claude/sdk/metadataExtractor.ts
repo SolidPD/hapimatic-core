@@ -7,6 +7,7 @@
 import { query } from "./query";
 import type { SDKSystemMessage } from "./types";
 import { logger } from "@/ui/logger";
+import { nodeAccountFoldersOffLimits } from "@/utils/testInstanceProcess";
 import {
   accountConfigDirFor,
   hasIsolatedConfigDir,
@@ -49,6 +50,43 @@ export interface ProbeConfigDirDeps {
 export const PROBE_MIN_ACCESS_TOKEN_LIFETIME_MS = 10 * 60_000;
 
 /**
+ * Issue #4821 (R3): the endpoint the probe's `claude` gets for model requests,
+ * an address where nothing listens. Claude Code starts its first model request
+ * as it emits `system/init`, so without this each probe cost a request on the
+ * session's own account. `https`, so the account's token is never sent in clear
+ * text to anything that did listen there; port 1, which only root can open on
+ * Linux by default. For the probe's child alone: a session given this address
+ * could not work. What that child starts (MCP servers, the user's own hooks)
+ * inherits it.
+ */
+export const PROBE_CLOSED_ENDPOINT = "https://127.0.0.1:1";
+
+/**
+ * Issue #4821 (R3): the probe's inline `--settings` JSON with the closed
+ * endpoint merged into its `env` and every other key kept. The child's
+ * environment alone is not enough: Claude Code lays the user's settings `env`
+ * over it, so an endpoint named there would win, and `--settings` outranks the
+ * user's settings. Most sessions have no settings of their own to pass (no MCP
+ * set), so the endpoint is merged then too.
+ *
+ * On Windows the settings are returned unchanged: `query()` spawns through a
+ * shell there, which does not quote inline JSON. Only the environment carries the
+ * endpoint then, so one named in the user's own settings still gets the request.
+ * Throws on a text that is not JSON.
+ */
+export function probeSettingsWithClosedEndpoint(
+  settings: string | undefined,
+  platform: NodeJS.Platform = process.platform
+): string | undefined {
+  if (platform === "win32") return settings;
+  const own = JSON.parse(settings ?? "{}") as { env?: Record<string, string> };
+  return JSON.stringify({
+    ...own,
+    env: { ...own.env, ANTHROPIC_BASE_URL: PROBE_CLOSED_ENDPOINT },
+  });
+}
+
+/**
  * Issue #6800 (R5, ruling P1): the folder the probe's `claude` runs in, or null
  * when it must not run. It runs only in the session's own account folder, and
  * only when the session is bound, the folder holds a login, that login is not
@@ -59,13 +97,15 @@ export const PROBE_MIN_ACCESS_TOKEN_LIFETIME_MS = 10 * 60_000;
  * MCP servers), so the tool and slash-command list is the session's own. With
  * no such folder (an unbound session, a folder not seeded yet, a shared chain,
  * a token due for renewal) the probe does not run, because without a
- * CLAUDE_CONFIG_DIR Claude Code falls back to `~/.claude`. Never throws.
+ * CLAUDE_CONFIG_DIR Claude Code falls back to `~/.claude`. Nor does it run on a
+ * test instance (#7030, R1): the folder is the node's own login there, and the
+ * session itself does not run in it. Never throws.
  */
 export async function resolveProbeConfigDir(
   accountUuid: string | undefined,
   deps: ProbeConfigDirDeps = {}
 ): Promise<string | null> {
-  if (!accountUuid) return null;
+  if (!accountUuid || nodeAccountFoldersOffLimits()) return null;
   const hasFolder = deps.hasFolder ?? hasIsolatedConfigDir;
   const folderLogin =
     deps.folderLogin ??
@@ -122,19 +162,27 @@ export async function extractSDKMetadata(
     );
 
     // Run SDK with minimal tools allowed. `query()` strips every ambient binding
-    // var (#3731), and the explicit set below is CLAUDE_CONFIG_DIR alone, never a
-    // token: Claude Code emits `system/init` (tools + slash commands) before any
-    // auth check, and we abort at init. Without a CLAUDE_CONFIG_DIR the child fell
-    // back to ~/.claude and ~/.claude.json (#6800 R5, ruling P1).
+    // var (#3731), and the explicit set below names the session's folder, never a
+    // token. Without a CLAUDE_CONFIG_DIR the child fell back to ~/.claude and
+    // ~/.claude.json (#6800 R5, ruling P1).
+    //
+    // The probe wants `system/init` (tools + slash commands) and no model answer.
+    // Claude Code starts the model request, with the folder's login, as it emits
+    // init, so the abort at init cannot be relied on to come first. The closed
+    // endpoint, in the settings and in the environment, is what stops it (#4821).
+    const settings = probeSettingsWithClosedEndpoint(probe.settings);
     const sdkQuery = runQuery({
       prompt: "hello",
       options: {
         allowedTools: ["Bash(echo)"],
         maxTurns: 1,
         abort: abortController.signal,
-        bindingEnvVars: { CLAUDE_CONFIG_DIR: configDir },
+        bindingEnvVars: {
+          CLAUDE_CONFIG_DIR: configDir,
+          ANTHROPIC_BASE_URL: PROBE_CLOSED_ENDPOINT,
+        },
         // Claude Code reads `--settings` as a file path or a JSON string.
-        ...(probe.settings ? { settingsPath: probe.settings } : {}),
+        ...(settings ? { settingsPath: settings } : {}),
       },
     });
 

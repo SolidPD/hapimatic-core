@@ -577,7 +577,11 @@ export class ThroughputGithubStore {
     ).map(runFromRow);
   }
 
-  /** The last run of one repo created before `beforeMs` on `branch` (trunk state at window start). */
+  /**
+   * The last push run of one repo created before `beforeMs` on `branch` that passed or failed: the
+   * trunk's state at the window's start. Any other conclusion is passed over, as in `trunkRedMs`
+   * (#7466: GitHub cancels a waiting push run when a newer push comes).
+   */
   lastRunBefore(
     repo: string,
     branch: string,
@@ -587,7 +591,7 @@ export class ThroughputGithubStore {
       .prepare(
         `SELECT * FROM throughput_ci_runs
           WHERE repo = ? AND head_branch = ? AND event = 'push'
-            AND created_at_ms < ? AND conclusion IS NOT NULL
+            AND created_at_ms < ? AND conclusion IN ('success', 'failure')
           ORDER BY created_at_ms DESC LIMIT 1`
       )
       .get(repo, branch, beforeMs) as Record<string, unknown> | undefined;

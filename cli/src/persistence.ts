@@ -27,11 +27,26 @@ import {
   lstatSync,
   linkSync,
   readdirSync,
+  openSync,
+  writeSync,
+  fsyncSync,
+  closeSync,
+  fstatSync,
 } from "node:fs";
 import { randomBytes, randomUUID } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { configuration } from "@/configuration";
 import { isProcessAlive } from "@/utils/process";
+import {
+  askLockHolder,
+  carriesIdentity,
+  holdLockFile,
+  probeDaemonIdentity,
+  readSelfIdentity,
+  removeFreeLockFile,
+  withLockHolder,
+  type RecordedIdentity,
+} from "@/utils/processIdentity";
 import type { AmbientOnboardingTokenState } from "@hapi/protocol/accounts";
 import type { ClaudeRemoteLauncherKind } from "@hapi/protocol/launcherResolver";
 import type { StoredApiKey } from "@hapi/protocol/schemas";
@@ -182,6 +197,14 @@ export interface DaemonLocallyPersistedState {
    *  forwards into every tmux worker it spawns (`"1"` when its own env has none),
    *  so `hapi daemon status` reads back which value is live for new sessions. */
   permissionNarrowingHolds?: string;
+  /** Issue #4161 (R1): this daemon's identity beside its pid, written at boot
+   *  (all three or none) and carried by every heartbeat (#4153's spread): the
+   *  boot id, the `pid:[<inode>]` namespace and the `/proc/<pid>/stat` start
+   *  time (clock ticks since boot; NOT the locale `startTime`). A record
+   *  without them is a legacy record (`utils/processIdentity.ts`). */
+  bootId?: string;
+  pidNs?: string;
+  pidStartTime?: string;
 }
 
 /**
@@ -210,6 +233,10 @@ export const DAEMON_STATE_DISPLAY = {
   lastHeartbeatAt: "public",
   // #6617: a switch value ("1", "0", "off", …) — no secret.
   permissionNarrowingHolds: "public",
+  // #4161: a boot id, a namespace inode and a tick count: no secret.
+  bootId: "public",
+  pidNs: "public",
+  pidStartTime: "public",
 } as const satisfies Record<
   keyof DaemonLocallyPersistedState,
   "public" | "secret"
@@ -598,13 +625,237 @@ export function writeDaemonState(state: DaemonLocallyPersistedState): void {
 }
 
 /**
- * Issue #4155 (R8): true when `pid` is a live process other than this one. Such
- * a process may own daemon.state.json or its lock, so no caller may delete them.
- * `isProcessAlive` is false on EPERM too — a pid this user cannot signal cannot
- * be a daemon on this user-owned HAPI_HOME.
+ * Issue #4161 (D17 A(2), required): the lock's identity sidecar
+ * `daemon.state.json.lock.id` ({pid, bootId, pidNs, pidStartTime}, the lock file
+ * it was written beside (lockIno, lockMtimeMs), and lockHeld; 0600, no secret).
+ * It gives a lock with no state record (every failed boot leaves one) an identity
+ * and its pid namespace, and only that lock (`boundSidecar`). The lock body itself
+ * stays a bare pid (E7: mixed versions).
  */
-function namesOtherLiveProcess(pid: unknown): boolean {
-  return typeof pid === "number" && pid !== process.pid && isProcessAlive(pid);
+function daemonLockIdPath(): string {
+  return `${configuration.daemonLockFile}.id`;
+}
+
+/** The sidecar as recorded: an identity and the lock file it was written beside. */
+type DaemonLockSidecar = RecordedIdentity & {
+  lockIno?: unknown;
+  lockMtimeMs?: unknown;
+  /** True only when its daemon took the kernel's lock on the lock file. */
+  lockHeld?: unknown;
+};
+
+/** The sidecar as recorded, or null when absent or not a JSON object. */
+function readDaemonLockSidecar(): DaemonLockSidecar | null {
+  try {
+    const parsed: unknown = JSON.parse(
+      readFileSync(daemonLockIdPath(), "utf-8")
+    );
+    return parsed !== null &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed)
+      ? (parsed as DaemonLockSidecar)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Sync a directory so a rename in it survives a power cut; best effort. */
+function syncDirectory(dir: string): void {
+  try {
+    const fd = openSync(dir, "r");
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    // Some filesystems refuse a directory fsync; the rename itself stands.
+  }
+}
+
+/**
+ * Write the sidecar by temp file, fsync, rename and a sync of the folder (Lead
+ * PM 2026-12-17: without it a power cut soon after a start can leave a lock with
+ * neither sidecar nor record), bound to `lock`, the file it describes. Off Linux
+ * there is no identity and nothing is written. Returns the error code of a
+ * failed write, for the caller's report.
+ */
+function writeDaemonLockSidecar(
+  lock: FileIdentity,
+  lockHeld: boolean
+): string | undefined {
+  const identity = readSelfIdentity();
+  if (identity === null) return undefined;
+  const target = daemonLockIdPath();
+  const tmp = `${target}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+  try {
+    const fd = openSync(tmp, "wx", 0o600);
+    try {
+      writeSync(
+        fd,
+        JSON.stringify({
+          pid: process.pid,
+          ...identity,
+          lockIno: lock.ino,
+          lockMtimeMs: lock.mtimeMs,
+          ...(lockHeld ? { lockHeld } : {}),
+        })
+      );
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, target);
+    syncDirectory(dirname(target));
+    return undefined;
+  } catch (error) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Never created, or already renamed.
+    }
+    return describeErrorKind(error);
+  }
+}
+
+/**
+ * Remove the sidecar before its lock is removed (#4161): only one naming the
+ * lock's pid, so a sidecar a successor just wrote for its own lock is kept.
+ */
+function removeDaemonLockSidecar(lockPid: number | undefined): void {
+  const sidecar = readDaemonLockSidecar();
+  if (sidecar === null) return;
+  if (lockPid !== undefined && sidecar.pid !== lockPid) return;
+  try {
+    unlinkSync(daemonLockIdPath());
+  } catch {
+    // Gone already, or not removable: a later owner replaces it by rename.
+  }
+}
+
+/**
+ * #4161 (rule 5): the sidecar, when it names the lock's pid AND was written beside
+ * this same lock file. A reboot keeps a file's inode and modification time, not
+ * always its device number; a new lock can get the old inode, not the old time.
+ */
+function boundSidecar(
+  lockPid: number,
+  lockNow: FileIdentity
+): DaemonLockSidecar | null {
+  const sidecar = readDaemonLockSidecar();
+  return sidecar !== null &&
+    sidecar.pid === lockPid &&
+    sidecar.lockIno === lockNow.ino &&
+    sidecar.lockMtimeMs === lockNow.mtimeMs
+    ? sidecar
+    : null;
+}
+
+/**
+ * #4161 (R7, D17 A(1)): the identity a lock body borrows. The state record lends
+ * its identity when it names the lock's pid AND the lock is still the file it
+ * was when the record was read; else the lock's own sidecar (`boundSidecar`);
+ * else none (the legacy rule, EPERM reads unknown).
+ */
+function lockRecordedIdentity(
+  lockPid: number,
+  lockNow: FileIdentity,
+  record?: unknown,
+  lockAtRecordRead?: FileIdentity
+): RecordedIdentity {
+  const fields =
+    record !== null && typeof record === "object" && !Array.isArray(record)
+      ? (record as RecordedIdentity)
+      : undefined;
+  const sameLock =
+    lockAtRecordRead !== undefined &&
+    lockAtRecordRead.dev === lockNow.dev &&
+    lockAtRecordRead.ino === lockNow.ino &&
+    lockAtRecordRead.mtimeMs === lockNow.mtimeMs;
+  const lender =
+    fields !== undefined &&
+    sameLock &&
+    fields.pid === lockPid &&
+    carriesIdentity(fields)
+      ? fields
+      : boundSidecar(lockPid, lockNow);
+  if (lender === null) return { pid: lockPid };
+  return {
+    pid: lockPid,
+    bootId: lender.bootId,
+    pidNs: lender.pidNs,
+    pidStartTime: lender.pidStartTime,
+  };
+}
+
+/**
+ * #4161 (rules 3, 4): is the daemon behind this lock alive? The identity the lock
+ * borrows answers first; anything but alive is put to the kernel.
+ */
+function probeDaemonLock(
+  lockPid: number,
+  lockNow: FileIdentity,
+  record?: unknown,
+  lockAtRecordRead?: FileIdentity
+): ReturnType<typeof probeDaemonIdentity> {
+  const probed = probeDaemonIdentity(
+    lockRecordedIdentity(lockPid, lockNow, record, lockAtRecordRead)
+  );
+  // This process's own held lock is no OTHER daemon's: its shutdown removes it.
+  if (probed.verdict === "alive" || daemonLockIsMine()) return probed;
+  return withLockHolder(
+    probed,
+    askLockHolder(configuration.daemonLockFile, lockNow),
+    boundSidecar(lockPid, lockNow)?.lockHeld === true
+  );
+}
+
+/**
+ * The lock handle this process holds (#4161 R9), set by `acquireDaemonLock`. A
+ * handle nobody references is closed, and the kernel's lock goes with it.
+ */
+let heldDaemonLock: FileHandle | null = null;
+
+/**
+ * Issue #4161 (R9, D18): is the lock file provably the one this process holds?
+ * The lock path's dev/ino must equal the held handle's (never a bare pid, which
+ * a reused pid can match). Only when `fstat` of the handle fails: the lock body
+ * is this pid AND the sidecar names this process's boot id, pid namespace and
+ * start time. No held lock, an lstat error or any mismatch reads not-mine.
+ */
+export function daemonLockIsMine(): boolean {
+  const held = heldDaemonLock;
+  if (held === null) return false;
+  const lockPath = configuration.daemonLockFile;
+  let onPath: { dev: number; ino: number };
+  try {
+    onPath = lstatSync(lockPath);
+  } catch {
+    return false;
+  }
+  try {
+    const own = fstatSync(held.fd);
+    return own.dev === onPath.dev && own.ino === onPath.ino;
+  } catch {
+    try {
+      if (readFileSync(lockPath, "utf-8").trim() !== String(process.pid)) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+    const sidecar = readDaemonLockSidecar();
+    const self = readSelfIdentity();
+    return (
+      sidecar !== null &&
+      self !== null &&
+      sidecar.pid === process.pid &&
+      sidecar.bootId === self.bootId &&
+      sidecar.pidNs === self.pidNs &&
+      sidecar.pidStartTime === self.pidStartTime
+    );
+  }
 }
 
 /** Issue #4155 (R8): an empty/garbage lock is only stale after this long. */
@@ -615,7 +866,8 @@ export type DaemonFileKeptReason =
   | "live-owner"
   | "unreadable"
   | "fresh-empty-lock"
-  | "re-created";
+  | "re-created"
+  | "unverifiable";
 
 /** Issue #4196 (R2): what `clearDaemonState` actually did. */
 export interface ClearDaemonStateResult {
@@ -789,6 +1041,25 @@ export async function unlinkIfStillStale(
 }
 
 /**
+ * #4161 (rule 6): remove a lock judged dead, its sidecar first, never another
+ * starter's. This daemon's own lock, or no answer: `unlinkIfStillStale`.
+ */
+async function removeStaleLock(
+  judged: FileIdentity,
+  pid?: number
+): ReturnType<typeof unlinkIfStillStale> {
+  const lockPath = configuration.daemonLockFile;
+  const dropSidecar = (): void => removeDaemonLockSidecar(pid);
+  if (!daemonLockIsMine()) {
+    const outcome = removeFreeLockFile(lockPath, judged, dropSidecar);
+    if (outcome !== "unasked") return outcome;
+  }
+  dropSidecar();
+  const { dev, ino } = judged;
+  return unlinkIfStillStale(lockPath, { dev, ino, pid });
+}
+
+/**
  * Issue #4196 (R6): remove `<file>.stale-<pid>-<hex>` files that a process
  * died holding (between `unlinkIfStillStale`'s rename and unlink). A state
  * file's renamed copy holds the controlToken, so it must not stay behind. Only
@@ -835,6 +1106,7 @@ type LockVerdict =
       reason: DaemonFileKeptReason;
       pid?: number;
       errorKind?: string;
+      detail?: string;
     };
 
 /**
@@ -845,7 +1117,10 @@ type LockVerdict =
  * pid afterwards — a fresh empty lock is a daemon mid-acquisition. A lock that
  * cannot be read or stat'ed for any reason but ENOENT is kept.
  */
-function judgeLock(): LockVerdict {
+function judgeLock(
+  record?: unknown,
+  lockAtRecordRead?: FileIdentity
+): LockVerdict {
   const path = configuration.daemonLockFile;
   const id = readIdentity(path);
   if (id.kind === "missing") return { kind: "absent" };
@@ -862,9 +1137,20 @@ function judgeLock(): LockVerdict {
   }
   const pid = Number(content);
   if (content.length > 0 && Number.isInteger(pid) && pid > 0) {
-    return namesOtherLiveProcess(pid)
-      ? { kind: "keep", reason: "live-owner", pid }
-      : { kind: "delete", identity: id.identity, pid };
+    // #4161 (R3, R7): judged by identity; only `dead` lets it go.
+    const probed = probeDaemonLock(pid, id.identity, record, lockAtRecordRead);
+    if (probed.verdict === "alive") {
+      return { kind: "keep", reason: "live-owner", pid };
+    }
+    if (probed.verdict === "unknown") {
+      return {
+        kind: "keep",
+        reason: "unverifiable",
+        pid,
+        detail: probed.reason,
+      };
+    }
+    return { kind: "delete", identity: id.identity, pid };
   }
   return Date.now() - id.identity.mtimeMs >= EMPTY_LOCK_STALE_MS
     ? { kind: "delete", identity: id.identity }
@@ -875,7 +1161,12 @@ function judgeLock(): LockVerdict {
 function keptNote(
   label: string,
   path: string,
-  verdict: { reason: DaemonFileKeptReason; pid?: number; errorKind?: string }
+  verdict: {
+    reason: DaemonFileKeptReason;
+    pid?: number;
+    errorKind?: string;
+    detail?: string;
+  }
 ): string {
   switch (verdict.reason) {
     case "live-owner":
@@ -886,6 +1177,8 @@ function keptNote(
       return `${label} kept (left in place): ${path} is empty and under ${EMPTY_LOCK_STALE_MS / 1000} s old (a daemon mid-acquisition)`;
     case "re-created":
       return `${label} kept (left in place): ${path} was re-created by another process`;
+    case "unverifiable":
+      return `${label} kept (left in place): ${path} names pid ${verdict.pid}, which cannot be verified (${verdict.detail})`;
   }
 }
 
@@ -933,11 +1226,10 @@ export async function clearDaemonState(): Promise<ClearDaemonStateResult> {
     setRemoved: (removed: boolean) => void
   ): Promise<void> => {
     try {
-      const outcome = await unlinkIfStillStale(path, {
-        dev: identity.dev,
-        ino: identity.ino,
-        pid,
-      });
+      const { dev, ino } = identity;
+      const outcome = await (path === lockPath
+        ? removeStaleLock(identity, pid)
+        : unlinkIfStillStale(path, { dev, ino, pid }));
       if (outcome === "unlinked") setRemoved(true);
       if (outcome === "restored") {
         const verdict = { reason: "re-created" as const };
@@ -960,11 +1252,25 @@ export async function clearDaemonState(): Promise<ClearDaemonStateResult> {
       : stateId.kind === "io-error"
         ? { kind: "io-error", errorKind: stateId.errorKind }
         : readDaemonStateResultSync();
+  // #4161 (D17 A(1)): the lock's file identity in the same step as the record,
+  // so the record lends the lock its identity only while the lock is unchanged.
+  const lockAtRecordRead = readIdentity(lockPath);
   const statePid =
     stateRead.kind === "ok" &&
     stateRead.record !== null &&
     typeof stateRead.record === "object"
       ? (stateRead.record as { pid?: unknown }).pid
+      : undefined;
+  // #4161 (R3): a record naming a daemon that is alive OR cannot be verified
+  // is kept; only `dead` is removed. Its own pid in its own namespace is dead
+  // (R8), so a daemon's own shutdown still removes its record.
+  const stateProbe =
+    statePid !== undefined
+      ? probeDaemonIdentity(
+          stateRead.kind === "ok"
+            ? (stateRead.record as RecordedIdentity)
+            : { pid: statePid }
+        )
       : undefined;
 
   if (stateRead.kind === "io-error") {
@@ -973,8 +1279,15 @@ export async function clearDaemonState(): Promise<ClearDaemonStateResult> {
       errorKind: stateRead.errorKind,
     };
     keep(verdict, keptNote("Daemon state file", statePath, verdict));
-  } else if (stateRead.kind === "ok" && namesOtherLiveProcess(statePid)) {
-    const verdict = { reason: "live-owner" as const, pid: statePid as number };
+  } else if (stateProbe !== undefined && stateProbe.verdict !== "dead") {
+    const verdict =
+      stateProbe.verdict === "alive"
+        ? { reason: "live-owner" as const, pid: statePid as number }
+        : {
+            reason: "unverifiable" as const,
+            pid: statePid as number,
+            detail: stateProbe.reason,
+          };
     keep(verdict, keptNote("Daemon state file", statePath, verdict));
   } else if (stateRead.kind !== "missing" && stateId.kind === "ok") {
     await removeStale(
@@ -988,7 +1301,10 @@ export async function clearDaemonState(): Promise<ClearDaemonStateResult> {
     );
   }
 
-  const lock = judgeLock();
+  const lock = judgeLock(
+    stateRead.kind === "ok" ? stateRead.record : undefined,
+    lockAtRecordRead.kind === "ok" ? lockAtRecordRead.identity : undefined
+  );
   if (lock.kind === "keep") {
     keep(lock, keptNote("Daemon lock file", lockPath, lock));
   } else if (lock.kind === "delete") {
@@ -1014,13 +1330,15 @@ export async function clearDaemonState(): Promise<ClearDaemonStateResult> {
  * The lock file proves the daemon is running and prevents multiple instances.
  * Returns the file handle to hold for the daemon's lifetime, or null if locked.
  *
- * Issue #4196 (R6): a stale lock (dead pid) is removed with
- * `unlinkIfStillStale`, so a starter never deletes the fresh lock a concurrent
- * starter just created. `reporter` (the daemon passes its logger; this module
+ * Issue #4196 (R6): a stale lock (dead pid) is removed with `removeStaleLock`,
+ * so a starter never deletes the fresh lock a concurrent starter just created. `reporter` (the daemon passes its logger; this module
  * cannot import it) hears what this function cannot fix: a third starter took
  * the path (two daemons may each hold a lock now), and a lock or stranded
  * stale file it cannot read or remove. Path and code only; without a reporter
  * these lines go to the console.
+ *
+ * #4161: the daemon holds the kernel's lock on this file while it lives, from
+ * before the pid is written, so a lock that names one is held.
  */
 export async function acquireDaemonLock(
   maxAttempts: number = 5,
@@ -1029,11 +1347,33 @@ export async function acquireDaemonLock(
 ): Promise<FileHandle | null> {
   const lockPath = configuration.daemonLockFile;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let fileHandle: FileHandle | undefined;
     try {
       // 'wx' ensures we only create if it doesn't exist (atomic lock acquisition)
-      const fileHandle = await open(lockPath, "wx");
-      // Write PID to lock file for debugging
+      fileHandle = await open(lockPath, "wx");
+      const notHeld = holdLockFile(fileHandle.fd);
+      if (notHeld !== undefined && process.platform === "linux") {
+        warnLockProblem(
+          reporter,
+          `Daemon lock not held by the kernel: ${lockPath} (${notHeld}); a start in another pid namespace cannot tell whether this daemon lives`
+        );
+      }
+      // The pid, fsynced, then the #4161 identity sidecar (temp, fsync,
+      // rename): a power cut must not leave a lock with neither (Lead PM).
       await fileHandle.writeFile(String(process.pid));
+      await fileHandle.sync();
+      // The sidecar is bound to this lock file (F1): its fstat, after the body.
+      const sidecarError = await fileHandle.stat().then(
+        st => writeDaemonLockSidecar(st, notHeld === undefined),
+        (error: unknown) => describeErrorKind(error)
+      );
+      if (sidecarError !== undefined) {
+        warnLockProblem(
+          reporter,
+          `Daemon lock identity sidecar not written: ${daemonLockIdPath()} (${sidecarError})`
+        );
+      }
+      heldDaemonLock = fileHandle;
       for (const problem of sweepStrandedStaleFiles()) {
         warnLockProblem(
           reporter,
@@ -1048,16 +1388,31 @@ export async function acquireDaemonLock(
         try {
           const lockPid = readFileSync(lockPath, "utf-8").trim();
           if (id.kind === "ok" && lockPid && !isNaN(Number(lockPid))) {
-            if (!isProcessAlive(Number(lockPid))) {
-              // Process doesn't exist: remove the stale lock, unless a
-              // concurrent starter replaced it since it was judged.
-              const outcome = await unlinkIfStillStale(lockPath, {
-                dev: id.identity.dev,
-                ino: id.identity.ino,
-                pid: Number(lockPid),
-              });
+            // #4161 (R7, NEW-4161-1): judged by identity, the state record
+            // lending its identity while the lock is unchanged, else the
+            // sidecar. This process's own pid in its own namespace is stale.
+            const record = readDaemonStateResultSync();
+            const lockNow = readIdentity(lockPath);
+            const probed = probeDaemonLock(
+              Number(lockPid),
+              lockNow.kind === "ok" ? lockNow.identity : id.identity,
+              record.kind === "ok" ? record.record : undefined,
+              lockNow.kind === "ok" ? id.identity : undefined
+            );
+            if (probed.verdict === "unknown" && attempt === maxAttempts) {
+              warnLockProblem(
+                reporter,
+                `Daemon lock file kept: ${lockPath} names pid ${lockPid}, which cannot be verified (${probed.reason})`
+              );
+            }
+            if (probed.verdict === "dead") {
+              // Not running: try again, at once unless another starter has it.
+              const outcome = await removeStaleLock(
+                id.identity,
+                Number(lockPid)
+              );
               if (outcome === "left") reportLockRace(reporter, lockPath);
-              continue; // Retry acquisition
+              if (outcome !== "restored") continue;
             }
           }
         } catch (readError) {
@@ -1071,6 +1426,15 @@ export async function acquireDaemonLock(
             );
           }
         }
+      } else {
+        // #4161 (E2): a disk fault, not another daemon: leave no half-made lock.
+        if (fileHandle !== undefined) await dropHalfMadeLock(fileHandle);
+        if (attempt === maxAttempts) {
+          warnLockProblem(
+            reporter,
+            `Daemon lock not acquired: ${lockPath} (${describeErrorKind(error)})`
+          );
+        }
       }
 
       if (attempt === maxAttempts) {
@@ -1083,21 +1447,26 @@ export async function acquireDaemonLock(
   return null;
 }
 
+/** Remove the lock file this handle just created, if it is still there; close. */
+async function dropHalfMadeLock(fileHandle: FileHandle): Promise<void> {
+  // Best effort at each step: the caller reports the fault that matters.
+  const own = await fileHandle.stat().catch(() => undefined);
+  const path = configuration.daemonLockFile;
+  if (own) await unlinkIfStillStale(path, own).catch(() => undefined);
+  await fileHandle.close().catch(() => undefined);
+}
+
 /**
- * Release daemon lock by closing handle and deleting lock file, and report
- * what was done (#4196 R2). The lock it judges names this daemon, so no other
- * starter can re-create it before the unlink (the file must be gone first
- * under `O_EXCL`): a plain unlink is enough here.
+ * Release daemon lock by deleting the lock file and closing its handle, and
+ * report what was done (#4196 R2). The lock it judges names this daemon, so no
+ * other starter can re-create it before the unlink (the file must be gone first
+ * under `O_EXCL`): a plain unlink is enough here. The handle, with the kernel's
+ * lock, goes last (#4161), so no start finds this file there and free.
  */
 export async function releaseDaemonLock(
   lockHandle: FileHandle
 ): Promise<ReleaseDaemonLockResult> {
   const result: ReleaseDaemonLockResult = { lockRemoved: false, notes: [] };
-  try {
-    await lockHandle.close();
-  } catch {
-    // The handle may already be closed; the file decision below is what counts.
-  }
 
   // Issue #4155 (R8): the handle's inode may already have been unlinked and the
   // path re-created by a successor daemon — never delete a lock naming it.
@@ -1107,6 +1476,7 @@ export async function releaseDaemonLock(
     if (lock.pid !== undefined) result.keptForPid = lock.pid;
     result.notes.push(keptNote("Daemon lock file", lockPath, lock));
   } else if (lock.kind === "delete") {
+    removeDaemonLockSidecar(lock.pid);
     try {
       await unlink(lockPath);
       result.lockRemoved = true;
@@ -1118,6 +1488,12 @@ export async function releaseDaemonLock(
         );
       }
     }
+  }
+  if (heldDaemonLock === lockHandle) heldDaemonLock = null;
+  try {
+    await lockHandle.close();
+  } catch {
+    // The handle may already be closed; the file decision above is what counts.
   }
   return result;
 }

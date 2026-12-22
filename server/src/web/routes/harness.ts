@@ -10,6 +10,10 @@ import { logAndJson } from "./routeErrorHelper";
 import type { ErrorLogger } from "../../logging/errorLogger";
 import type { HarnessPollService } from "../../harness/harnessPollService";
 import {
+  GateOffError,
+  type HarnessModelSupportService,
+} from "../../harness/modelSupportService";
+import {
   MIN_HARNESS_POLL_INTERVAL_MS,
   MAX_HARNESS_POLL_INTERVAL_MS,
 } from "../../config/harnessPollConfig";
@@ -27,6 +31,11 @@ import {
  *   POST /api/harness/check — rate-limited "check now": re-runs detection on
  *        demand (reusing the poll's `detectNow` core) and returns the refreshed
  *        status. Works even when the daily poll is disabled (R7).
+ *   GET  /api/harness/model-support (#6546): which catalog models the Claude
+ *        Code installed here recognizes. A read probes what is missing or stale
+ *        and waits at most 12 s for it, then answers from the cache.
+ *   POST /api/harness/model-support/refresh (#6546): rate-limited; forgets every
+ *        verdict and probes again. 409 while the model gate is off.
  *
  * Mounted under `/api` AFTER the global JWT middleware in `server.ts` (R6/R7):
  * an unauthenticated request is rejected by that middleware before reaching
@@ -35,13 +44,16 @@ import {
  * `getStatus()` (server-side, next to the registry), so this route cannot
  * construct an unredacted payload.
  */
-/** The 503 both handlers return when the poll service getter yields null (should
- *  not happen — the service is always constructed at boot). */
-const serviceUnavailable = (c: Context<WebAppEnv>) =>
+/** The 503 a handler returns when its service getter yields null (should not
+ *  happen: both services are always constructed at boot). */
+const serviceUnavailable = (
+  c: Context<WebAppEnv>,
+  service = "harness poll service"
+) =>
   c.json(
     {
       ok: false,
-      error: "harness poll service unavailable",
+      error: `${service} unavailable`,
       code: "service_unavailable",
     },
     503
@@ -69,11 +81,21 @@ const harnessPollConfigPatchSchema = z
 
 export function createHarnessRoutes(
   getHarnessPollService: () => HarnessPollService | null,
-  opts: { errorLogger?: ErrorLogger | null } = {}
+  opts: {
+    errorLogger?: ErrorLogger | null;
+    /** #6546: this node's model verdicts. Absent or null: both routes answer 503. */
+    getModelSupportService?: () => HarnessModelSupportService | null;
+  } = {}
 ): Hono<WebAppEnv> {
   const app = new Hono<WebAppEnv>();
   const errorLogger = opts.errorLogger ?? null;
   const checkLimiter = createRateLimiter({ name: "harness-check" });
+  const modelSupport = () => opts.getModelSupportService?.() ?? null;
+  // One refresh runs a probe per catalog model, so it is pinned well below the default.
+  const modelRefreshLimiter = createRateLimiter({
+    name: "harness-model-support-refresh",
+    limit: 6,
+  });
 
   app.get(
     "/harness/status",
@@ -164,6 +186,96 @@ export function createHarnessRoutes(
           errorLogger,
           category: "harness",
           fallbackMessage: "Failed to run harness check",
+        });
+      }
+    }
+  );
+
+  // #6546: the shape of GET /harness/status, on the model-support service.
+  app.get(
+    "/harness/model-support",
+    cataloged(
+      defineCapability({
+        id: "harness-admin.model-support",
+        domain: "harness-admin",
+        surface: "rest",
+        description:
+          "Return, for every model in the live catalog, whether the Claude Code installed on this node recognizes it, with its version and the check time.",
+        whenToUse:
+          "Before starting or switching a session onto an explicit model id on this node.",
+        invocation: {
+          kind: "rest",
+          method: "GET",
+          path: "/api/harness/model-support",
+        },
+        auth: "jwt",
+        riskTier: "readonly",
+        availability: { scope: "user" },
+      })
+    ),
+    async c => {
+      const svc = modelSupport();
+      if (!svc) return serviceUnavailable(c, "model support service");
+      try {
+        // Fallback Preservation: should the read throw (it is built not to), log
+        // it and answer from the cache with 200.
+        try {
+          return c.json(await svc.snapshot());
+        } catch (readError) {
+          const message =
+            readError instanceof Error ? readError.message : String(readError);
+          const line = `[harness] model support read failed, answering from the cache: ${message}`;
+          if (errorLogger) errorLogger.error(line, { category: "harness" });
+          else console.error(line);
+          return c.json(svc.cachedSnapshot());
+        }
+      } catch (error) {
+        return logAndJson(c, error, 500, {
+          errorLogger,
+          category: "harness",
+          fallbackMessage: "Failed to read model support",
+        });
+      }
+    }
+  );
+
+  // A failed refresh answers 500, never the old verdicts with 200: that would say
+  // a re-probe ran.
+  app.post(
+    "/harness/model-support/refresh",
+    cataloged(
+      defineCapability({
+        id: "harness-admin.model-support-refresh",
+        domain: "harness-admin",
+        surface: "rest",
+        description:
+          "Forget this node's model verdicts and ask its Claude Code about every catalog model again.",
+        whenToUse:
+          "After Claude Code was updated or repaired on this node and its verdicts look old.",
+        invocation: {
+          kind: "rest",
+          method: "POST",
+          path: "/api/harness/model-support/refresh",
+        },
+        auth: "jwt",
+        riskTier: "mutating",
+        availability: { scope: "operator" },
+      })
+    ),
+    modelRefreshLimiter,
+    async c => {
+      const svc = modelSupport();
+      if (!svc) return serviceUnavailable(c, "model support service");
+      try {
+        return c.json(await svc.refresh());
+      } catch (error) {
+        if (error instanceof GateOffError) {
+          return c.json({ error: error.message, code: "gate_off" }, 409);
+        }
+        return logAndJson(c, error, 500, {
+          errorLogger,
+          category: "harness",
+          fallbackMessage: "Failed to refresh model support",
         });
       }
     }

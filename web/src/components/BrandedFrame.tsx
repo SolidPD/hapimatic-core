@@ -102,7 +102,9 @@ interface BrandedFrameProps {
  * BrandedFrame wraps the app content with Hapimatic branding:
  * - Near-midnight (#1e0a3e) header bar with the HapimaticWordmark (#4776): the
  *   W11 outline wordmark that plays the transmission "bridge" once per page
- *   load and on each tap, then holds the T2 frame (T2 at once with reduced motion)
+ *   load and on each tap, then settles on the still mark: the letters and two
+ *   mint i-dots, with no route or pulse left behind (the still mark at once
+ *   with reduced motion)
  * - Spring-green (--brand-accent #4ade80) border on left, right, and bottom edges
  * - Handles iOS safe-area-inset-top for the header
  * - Shows red "DEV" badge on dev instance (port 3009)

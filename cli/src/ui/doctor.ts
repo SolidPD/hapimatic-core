@@ -21,7 +21,7 @@ import {
   SETTINGS_DISPLAY,
   type AmbientOnboardingTokenState,
 } from "@/persistence";
-import { isProcessAlive } from "@/utils/process";
+import { probeDaemonIdentity } from "@/utils/processIdentity";
 import { parseAmbientOnboardingTokenState } from "@/daemon/envSeedTokenDisposition";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -746,10 +746,13 @@ export async function runDoctorCommand(
     // could delete a live daemon's lock). A dead-pid record is now reported as
     // stale below, never deleted — daemon start still cleans stale state.
     const state = await readDaemonState();
-    const isRunning =
-      state !== null &&
-      typeof state.pid === "number" &&
-      isProcessAlive(state.pid);
+    // Issue #4161 (R3): the one identity rule; `unknown` is reported with its
+    // reason and never cleaned.
+    const probe =
+      state !== null && typeof state.pid === "number"
+        ? probeDaemonIdentity(state)
+        : null;
+    const isRunning = probe?.verdict === "alive";
 
     if (isRunning && state) {
       console.log(chalk.green("✓ Daemon is running"));
@@ -816,6 +819,10 @@ export async function runDoctorCommand(
           `  Heartbeat: ${icon[heartbeat.level]} ${heartbeat.message}`
         );
       }
+    } else if (probe?.verdict === "unknown") {
+      console.log(
+        chalk.yellow(`⚠️  Daemon state unverifiable (${probe.reason})`)
+      );
     } else if (state && !isRunning) {
       console.log(
         chalk.yellow("⚠️  Daemon state exists but process not running (stale)")

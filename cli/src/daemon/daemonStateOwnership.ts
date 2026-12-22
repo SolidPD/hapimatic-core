@@ -13,19 +13,35 @@
  * killing the live daemon. A record that cannot be READ (EIO, EMFILE, EACCES,
  * ...) is neither: it may be a live successor's, so it is left alone and this
  * daemon neither writes nor shuts down until it can read it again (#4196).
- * Pure: all I/O is injected. Reasons never carry a token value or file content.
+ * Since #4161 "live" means an identity the probe verified (boot id, pid
+ * namespace, start time), never a bare pid: a record the probe cannot verify is
+ * `unverifiable` (no write, no shutdown) unless the lock this daemon holds is
+ * provably its own (R9). Reasons never carry a token value or file content.
  */
-import type {
-  DaemonLocallyPersistedState,
-  DaemonStateReadResult,
+import {
+  daemonLockIsMine,
+  type DaemonLocallyPersistedState,
+  type DaemonStateReadResult,
 } from "@/persistence";
+import {
+  probeDaemonIdentity,
+  type IdentityProbeResult,
+  type RecordedIdentity,
+} from "@/utils/processIdentity";
 
 /** This daemon's identity, compared against the on-disk record. */
 export interface DaemonSelf {
   pid: number;
   httpPort: number;
   controlToken: string;
+  /** #4161 (R1): this daemon's recorded identity (all three or none). */
+  bootId?: string;
+  pidNs?: string;
+  pidStartTime?: string;
 }
+
+/** #4161: the tri-state identity probe (`probeDaemonIdentity`), injectable. */
+export type IdentityProbe = (recorded: RecordedIdentity) => IdentityProbeResult;
 
 export type DaemonStateOwnership =
   | { kind: "own" }
@@ -33,7 +49,8 @@ export type DaemonStateOwnership =
   | { kind: "unowned"; reason: string }
   | { kind: "unreadable"; reason: string; errorKind: string }
   | { kind: "stale-foreign"; pid: number; reason: string }
-  | { kind: "live-foreign"; pid: number };
+  | { kind: "live-foreign"; pid: number }
+  | { kind: "unverifiable"; pid: number; reason: string };
 
 /**
  * Classify the on-disk record against this daemon. `record` is untrusted JSON
@@ -42,7 +59,7 @@ export type DaemonStateOwnership =
 export function classifyDaemonStateOwnership(
   record: unknown,
   self: DaemonSelf,
-  isAlive: (pid: number) => boolean
+  probe: IdentityProbe
 ): DaemonStateOwnership {
   if (record === null || typeof record !== "object" || Array.isArray(record)) {
     return {
@@ -62,16 +79,25 @@ export function classifyDaemonStateOwnership(
     if (fields.controlToken !== self.controlToken)
       differing.push("controlToken");
     if (differing.length === 0) return { kind: "own" };
+    // #4161 (AC-2b): this pid NUMBER in another pid namespace is not this daemon.
+    const same = probe({ ...fields, pid });
+    if (same.verdict === "unknown") {
+      return { kind: "unverifiable", pid, reason: same.reason };
+    }
     return {
       kind: "own-divergent",
       reason: `it names this daemon's pid but a different ${differing.join(" and ")} — another writer shares this pid number`,
     };
   }
-  if (isAlive(pid)) return { kind: "live-foreign", pid };
+  const probed = probe({ ...fields, pid });
+  if (probed.verdict === "alive") return { kind: "live-foreign", pid };
+  if (probed.verdict === "unknown") {
+    return { kind: "unverifiable", pid, reason: probed.reason };
+  }
   return {
     kind: "stale-foreign",
     pid,
-    reason: `it names pid ${pid}, which is not running`,
+    reason: `it names pid ${pid}, which is not running (${probed.reason})`,
   };
 }
 
@@ -83,7 +109,7 @@ export function classifyDaemonStateOwnership(
 export function classifyDaemonStateRead(
   read: DaemonStateReadResult,
   self: DaemonSelf,
-  isAlive: (pid: number) => boolean
+  probe: IdentityProbe
 ): DaemonStateOwnership {
   switch (read.kind) {
     case "missing":
@@ -100,14 +126,21 @@ export function classifyDaemonStateRead(
         errorKind: read.errorKind,
       };
     case "ok":
-      return classifyDaemonStateOwnership(read.record, self, isAlive);
+      return classifyDaemonStateOwnership(read.record, self, probe);
   }
 }
 
 /** Injected collaborators for {@link createOwnStateWriter}. */
 export interface OwnStateWriterDeps {
   self: DaemonSelf;
-  isAlive: (pid: number) => boolean;
+  /** #4161: the identity probe; defaults to `probeDaemonIdentity`. */
+  probe?: IdentityProbe;
+  /**
+   * #4161 (R9, D18): true only when the lock file is provably the one this
+   * daemon holds (its dev/ino equal the held handle's; never a bare pid).
+   * Defaults to `daemonLockIsMine`. Only ever consulted after acquisition.
+   */
+  lockIsMine?: () => boolean;
   /** Synchronous read of the record (`readDaemonStateResultSync`). */
   readState: () => DaemonStateReadResult;
   /** The raw file write (`writeDaemonState`). */
@@ -121,9 +154,11 @@ export interface OwnStateWriterDeps {
 export interface OwnStateWriter {
   /**
    * `"replaced"` (after requesting shutdown) when another LIVE daemon owns the
-   * record; `"unknown"` when the record cannot be read (#4196: no shutdown, and
-   * the caller skips its ownership-gated work); `"owner"` otherwise. Never
-   * writes; warns on replacement and once per unreadable streak.
+   * record; `"unknown"` when the record cannot be read (#4196) or its daemon
+   * cannot be verified (#4161): no shutdown, and the caller skips its
+   * ownership-gated work; `"owner"` otherwise, or when the lock this daemon
+   * holds is provably its own (#4161 R9). Never writes; warns on replacement
+   * and once per unknown streak.
    */
   stillOwner(): "owner" | "replaced" | "unknown";
   /**
@@ -136,8 +171,10 @@ export interface OwnStateWriter {
    */
   persist(state: DaemonLocallyPersistedState): boolean;
   /**
-   * The error code of the current unreadable streak, or `undefined` when the
-   * last read was readable. For the caller's escalation (path + code only).
+   * The cause of the current unknown streak: the read's error code (#4196), or
+   * `unverifiable: <the probe's reason>` (#4161); `undefined` when the last
+   * record was readable and verifiable. For the caller's escalation (path,
+   * pid, field and code only).
    */
   unreadableErrorKind(): string | undefined;
 }
@@ -147,6 +184,8 @@ export const REPLACED_DAEMON_MESSAGE =
   "A different daemon was started without killing us. We should kill ourselves.";
 
 export function createOwnStateWriter(deps: OwnStateWriterDeps): OwnStateWriter {
+  const probe: IdentityProbe = deps.probe ?? (r => probeDaemonIdentity(r));
+  const lockIsMine = deps.lockIsMine ?? daemonLockIsMine;
   const yieldTo = (pid: number): false => {
     deps.warn(
       `daemon.state.json names another live daemon (pid ${pid}) — this daemon was replaced; shutting down without writing the state file (#4155)`
@@ -154,25 +193,41 @@ export function createOwnStateWriter(deps: OwnStateWriterDeps): OwnStateWriter {
     deps.requestShutdown("exception", REPLACED_DAEMON_MESSAGE);
     return false;
   };
-  // #4196: the error code while the record stays unreadable; one warning per
-  // streak, reset by the first readable record.
+  // #4196/#4161: the cause while the record stays unreadable or unverifiable;
+  // one warning per streak, reset by the first readable, verifiable record.
   let unreadable: string | undefined;
-  const classify = (): DaemonStateOwnership => {
+  type Classified = DaemonStateOwnership | { kind: "lock-proven"; pid: number };
+  const classify = (): Classified => {
     const ownership = classifyDaemonStateRead(
       deps.readState(),
       deps.self,
-      deps.isAlive
+      probe
     );
-    if (ownership.kind !== "unreadable") {
+    // #4161 (R9): a lock proven to be this daemon's own outranks a record that
+    // names another (unverifiable or live) pid: reclaim, never yield or stall.
+    if (
+      (ownership.kind === "unverifiable" ||
+        ownership.kind === "live-foreign") &&
+      lockIsMine()
+    ) {
+      unreadable = undefined;
+      return { kind: "lock-proven", pid: ownership.pid };
+    }
+    if (ownership.kind !== "unreadable" && ownership.kind !== "unverifiable") {
       unreadable = undefined;
       return ownership;
     }
     if (unreadable === undefined) {
       deps.warn(
-        `Leaving daemon.state.json untouched: ${ownership.reason}; this daemon neither writes it nor shuts down until it can read it again (#4196)`
+        ownership.kind === "unreadable"
+          ? `Leaving daemon.state.json untouched: ${ownership.reason}; this daemon neither writes it nor shuts down until it can read it again (#4196)`
+          : `Leaving daemon.state.json untouched: it names pid ${ownership.pid}, which cannot be verified (${ownership.reason}); this daemon neither writes it nor shuts down until it can (#4161)`
       );
     }
-    unreadable = ownership.errorKind;
+    unreadable =
+      ownership.kind === "unreadable"
+        ? ownership.errorKind
+        : `unverifiable: ${ownership.reason}`;
     return ownership;
   };
 
@@ -183,14 +238,22 @@ export function createOwnStateWriter(deps: OwnStateWriterDeps): OwnStateWriter {
         yieldTo(ownership.pid);
         return "replaced";
       }
-      return ownership.kind === "unreadable" ? "unknown" : "owner";
+      return ownership.kind === "unreadable" ||
+        ownership.kind === "unverifiable"
+        ? "unknown"
+        : "owner";
     },
     persist(state: DaemonLocallyPersistedState): boolean {
       if (deps.isShutdownRequested()) return false;
       const ownership = classify();
       if (ownership.kind === "live-foreign") return yieldTo(ownership.pid);
-      if (ownership.kind === "unreadable") return false;
-      if (ownership.kind !== "own") {
+      if (ownership.kind === "unreadable" || ownership.kind === "unverifiable")
+        return false;
+      if (ownership.kind === "lock-proven") {
+        deps.warn(
+          `Reclaiming daemon.state.json: it names pid ${ownership.pid}, but the lock this daemon holds is provably its own (#4161 R9)`
+        );
+      } else if (ownership.kind !== "own") {
         deps.warn(`Reclaiming daemon.state.json: ${ownership.reason} (#4155)`);
       }
       deps.writeState(state);

@@ -21,6 +21,7 @@ import type {
   CreateScheduledTask,
   ExecutionStatus,
   ExecutionWithTask,
+  IdleReapCandidate,
   ReapReason,
   ScheduledTask,
   StaleExecution,
@@ -646,6 +647,9 @@ function holdsSessionSql(alias?: string): string {
   return `(${p}status IN ('running', 'delivered', 'completed') AND ${p}reaped_at IS NULL)`;
 }
 
+/** How far back the live-session queries look for an execution's start. */
+const ACTIVE_LOOKBACK_MS = 24 * 60 * 60 * 1000; // 24h
+
 /**
  * Get executions for a task that may still have live sessions.
  * Includes 'running', 'delivered', and unreaped 'completed' — callers must check
@@ -654,9 +658,10 @@ function holdsSessionSql(alias?: string): string {
  */
 export function getRunningExecutions(
   db: Database,
-  taskId: string
+  taskId: string,
+  nowMs: number = Date.now()
 ): TaskExecution[] {
-  const cutoff = Date.now() - 24 * 60 * 60 * 1000; // 24h lookback
+  const cutoff = nowMs - ACTIVE_LOOKBACK_MS;
   const rows = db
     .prepare(
       `SELECT * FROM ${SCHEDULER_EXECS_TABLE}
@@ -694,33 +699,57 @@ export function getStuckExecutions(
  * Used by the concurrency check — callers must verify session liveness
  * in-memory and deduplicate by session_id (heartbeat tasks reuse sessions).
  *
- * `excludeHeartbeat` drops heartbeat-task rows via the shared reap-query
- * clause — the L2 idle pass (#2702) must never see the reused heartbeat
- * session. The concurrency check keeps the default (heartbeats count).
+ * `excludeHeartbeat` drops heartbeat-task rows (the rows
+ * {@link getIdleReapCandidates} selects). The concurrency check keeps the
+ * default (heartbeats count).
  */
 export function getActiveExecutions(
   db: Database,
-  opts: { excludeHeartbeat?: boolean } = {}
+  opts: { excludeHeartbeat?: boolean } = {},
+  nowMs: number = Date.now()
 ): TaskExecution[] {
-  const cutoff = Date.now() - 24 * 60 * 60 * 1000; // 24h lookback
-  const rows = (
-    opts.excludeHeartbeat
-      ? db.prepare(
-          `SELECT te.* FROM ${SCHEDULER_EXECS_TABLE} te
-             JOIN ${SCHEDULER_TASKS_TABLE} st ON te.task_id = st.id
-            WHERE ${holdsSessionSql("te")}
-              AND te.session_id IS NOT NULL
-              AND te.started_at > ?
-              AND ${NON_HEARTBEAT_TASK_SQL}`
-        )
-      : db.prepare(
-          `SELECT * FROM ${SCHEDULER_EXECS_TABLE}
-           WHERE ${holdsSessionSql()}
-             AND session_id IS NOT NULL
-             AND started_at > ?`
-        )
-  ).all(cutoff) as DbTaskExecutionRow[];
+  if (opts.excludeHeartbeat) {
+    return getIdleReapCandidates(db, nowMs).map(c => c.execution);
+  }
+  const rows = db
+    .prepare(
+      `SELECT * FROM ${SCHEDULER_EXECS_TABLE}
+       WHERE ${holdsSessionSql()}
+         AND session_id IS NOT NULL
+         AND started_at > ?`
+    )
+    .all(nowMs - ACTIVE_LOOKBACK_MS) as DbTaskExecutionRow[];
   return rows.map(toTaskExecution);
+}
+
+/**
+ * The L2 idle pass's candidates (#2702): {@link getActiveExecutions} without
+ * heartbeat tasks, via the shared reap-query clause, because the pass must
+ * never see the reused heartbeat session. Each carries its task's explicit
+ * `maxRuntimeMs`, so the pass can leave a declared long-runner alone (#4202).
+ * The window follows the pass's `nowMs`, never the real clock.
+ */
+export function getIdleReapCandidates(
+  db: Database,
+  nowMs: number
+): IdleReapCandidate[] {
+  const rows = db
+    .prepare(
+      `SELECT te.*, st.max_runtime_ms AS task_max_runtime_ms
+         FROM ${SCHEDULER_EXECS_TABLE} te
+         JOIN ${SCHEDULER_TASKS_TABLE} st ON te.task_id = st.id
+        WHERE ${holdsSessionSql("te")}
+          AND te.session_id IS NOT NULL
+          AND te.started_at > ?
+          AND ${NON_HEARTBEAT_TASK_SQL}`
+    )
+    .all(nowMs - ACTIVE_LOOKBACK_MS) as Array<
+    DbTaskExecutionRow & { task_max_runtime_ms: number | null }
+  >;
+  return rows.map(row => ({
+    execution: toTaskExecution(row),
+    taskMaxRuntimeMs: row.task_max_runtime_ms,
+  }));
 }
 
 type DbStaleExecutionRow = {

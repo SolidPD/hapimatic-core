@@ -2,6 +2,7 @@
 /* eslint-disable max-lines -- Grandfathered god-file (Epic 0, #2077); decomposition verdict tracked in claudedocs/architecture-hotspot-review.md. Crossed 1500 adding the #3784 chain-independence seam (the feature logic itself lives in the sibling remoteChainIndependence.ts). */
 import { delay, exponentialBackoffDelay } from "@/utils/time";
 import { logger } from "@/ui/logger";
+import { nodeAccountFoldersOffLimits } from "@/utils/testInstanceProcess";
 import type { JobHealthStatus, JobRegistry } from "@hapi/protocol";
 import {
   DEGRADED_HOLD_AXES,
@@ -1307,6 +1308,14 @@ export class TokenRefreshService {
     // into the store so the harness's store-delta assertions pass + the UI badge
     // stays fresh.
     if (await this.isIsolatedAccount(accountUuid).catch(() => false)) {
+      // Issue #7030 (R1, R2): on a test instance that folder is the node's own login.
+      // Rotating it would also copy the new pair into this store, so it is refused
+      // here; `transient` flags nothing. This daemon's own reading of the kind decides.
+      if (nodeAccountFoldersOffLimits(this.testInstance)) {
+        const detail = `account ${accountUuid} is one the node also holds, and a test instance never renews the node's login; run force-refresh on the node's own instance (#7030)`;
+        logger.warn(`[TOKEN_REFRESH] forceRefresh refused: ${detail}`);
+        return { kind: "transient", detail };
+      }
       return await this.forceRefreshIsolated(accountUuid, opts.expected);
     }
     // Issue #6997 (R9): a proven rotation was proven against the folder's

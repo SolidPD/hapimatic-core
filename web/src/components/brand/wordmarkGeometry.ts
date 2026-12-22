@@ -2,8 +2,9 @@
 /**
  * Geometry and timing for the W11 title-bar wordmark (#4776): flat white Inter 800
  * outlines, the mint i-dot "nodes", the violet route between them, and the
- * one-shot "bridge" that runs from the at-rest mark to the held T2
- * ("transmission") frame.
+ * one-shot "bridge" that runs from the at-rest mark through the T2
+ * ("transmission") frame and then settles on the brand wordmark: the letters
+ * and the two mint i-dots, with the route, the ripples and the pulse faded out.
  *
  * GENERATED, not hand-typed: every path string below is copied verbatim from the
  * header cut `docs/public-site/motion-mockups/wordmark-bridge-header.svg` at
@@ -83,8 +84,10 @@ export const RIPPLES = [
 
 /**
  * The pulse, three layers (tail, body, head). In the bridge each is a dash
- * travelling along ROUTE_D (path length normalised to 100); in the held T2 frame
- * each is the explicit segment `stillD`, ending just short of the receiver.
+ * travelling along ROUTE_D (path length normalised to 100). `stillD` is the same
+ * layer as an explicit segment of the T2 frame, ending just short of the
+ * receiver: the app no longer holds that frame, and the talk header build
+ * (`scripts/talks/build-wordmark-header-v1.ts`) still draws it.
  */
 export const PULSE_LAYERS = [
   {
@@ -120,7 +123,10 @@ export const BRIDGE_TIMING = {
   receiverDot: { begin: 0.65, dur: 0.1 },
   ripple: { dur: 0.7, keySplines: "0.2 0.7 0.3 1" },
   pulse: { begin: 0.8, dur: 0.9, keySplines: "0.4 0 0.6 1" },
+  // The settle: once the pulse has arrived (1.7 s) the mark holds for a beat,
+  // then the route, the ripples and the pulse fade out together.
+  settle: { begin: 1.85, dur: 0.45 },
 } as const;
 
-/** The bridge's last animation (the pulse) ends at 0.8 s + 0.9 s. */
-export const BRIDGE_DURATION_MS = 1700;
+/** The bridge's last animation (the settle) ends at 1.85 s + 0.45 s. */
+export const BRIDGE_DURATION_MS = 2300;

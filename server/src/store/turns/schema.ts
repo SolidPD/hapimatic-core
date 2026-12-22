@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { Database } from "bun:sqlite";
 
+import { applyWorkflowLabelEvents } from "./workflowLabelEvents";
+
 /**
  * Per-turn telemetry schema + views (issue #1663, epic #1662).
  *
@@ -217,6 +219,11 @@ export function applyTurnsMigrations(db: Database): void {
   } catch (error) {
     console.error(`[Store] Migration failed: CREATE TABLE turn_events:`, error);
   }
+
+  // Issue #7485: the small copy of the label events that the workflow badge
+  // reads, kept right by two triggers on `turn_events`. Fail-open like every
+  // block here: without it the badge comes from the old query.
+  applyWorkflowLabelEvents(db);
 
   // ───────────────────────── timelog_adjustments ─────────────────────────
   // Append-only manual time-ledger adjustments. node_id (R5) for federation merge;

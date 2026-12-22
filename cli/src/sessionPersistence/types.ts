@@ -61,8 +61,8 @@ export interface PersistedSession {
    * stale id fails SAFE (tmux exits 1) rather than resolving to another
    * session's same-named window. Optional/nullable: absent for legacy records
    * persisted before this field AND for terminal-started sessions that never
-   * ran `createWindow`; those fall back to the `@hapi_identity` query, then the
-   * name. No CURRENT_SCHEMA_VERSION bump (the `tmuxWindowIndex?` / #2245
+   * ran `createWindow`; those fall back to the `@hapi_identity` query, then to
+   * the window whose process carries the session's tag (#4453). No CURRENT_SCHEMA_VERSION bump (the `tmuxWindowIndex?` / #2245
    * `archived?` precedent).
    */
   tmuxWindowId?: string | null;

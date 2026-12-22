@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { logger } from "@/ui/logger";
 import { isolatedConfigPath } from "@/accounts/accountConfigDir";
+import { nodeAccountFoldersOffLimits } from "@/utils/testInstanceProcess";
 import { findCanonicalGitRoot } from "./canonicalGitRoot";
 import { applyDisabledServerToggle } from "./projectMcpConfig";
 
@@ -54,6 +55,9 @@ export const HAPI_MCP_SERVER_NAME = "hapi";
  * untouched; the two calls hold per-config-file locks so they never contend.
  * A removal from the isolated config is logged at **WARN** (it is the exact
  * silent failure this fixes); a missing isolated config is benign and quiet.
+ * On a test instance there is no second toggle (#7030, R5): that file is the
+ * node's, the session does not run in its folder, and the first toggle already
+ * reaches the instance's own config.
  *
  * @param workingDirectory The session's working directory (typically
  *   `process.cwd()`). Resolved to its canonical git root before the
@@ -94,10 +98,11 @@ export async function scrubHapiFromDisabledMcps(
   // Account-bound isolated-config scrub (issue #2364). ADDITIVE — the home-file
   // scrub above is unchanged; this is a second, independent toggle against the
   // file an account-bound Claude child actually reads (see the JSDoc's
-  // "Account-bound isolated config" note). Gated purely on HAPI_ACCOUNT_UUID so
-  // unbound sessions are byte-identical to before.
+  // "Account-bound isolated config" note). Gated on HAPI_ACCOUNT_UUID, so
+  // unbound sessions are byte-identical to before, and off where the file is the
+  // node's own (#7030).
   const accountUuid = process.env.HAPI_ACCOUNT_UUID;
-  if (accountUuid) {
+  if (accountUuid && !nodeAccountFoldersOffLimits()) {
     try {
       const isoPath = isolatedConfigPath(accountUuid);
       const wroteIso = await applyDisabledServerToggle(

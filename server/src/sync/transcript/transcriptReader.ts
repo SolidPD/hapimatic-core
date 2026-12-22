@@ -230,7 +230,8 @@ function acceptTranscriptRecord(
 
 /** Files at or below this size keep today's full read (about ms2's p90). */
 export const TRANSCRIPT_FULL_READ_MAX_BYTES = 4 * 1024 * 1024;
-/** Max bytes read backward from EOF by a bounded reader. */
+/** Max bytes before EOF a bounded reader reads: backward by `scanLinesBackward`,
+ *  forward by `pmReconcileStep`'s `findNeedlesInFile` (#7448). */
 export const TRANSCRIPT_TAIL_SCAN_MAX_BYTES = 64 * 1024 * 1024;
 /** Max bytes JSON-parsed by a bounded reader (covers all but 2 of 506 turns on ms2). */
 export const TRANSCRIPT_TAIL_PARSE_MAX_BYTES = 16 * 1024 * 1024;
@@ -501,17 +502,24 @@ export function admitScannedLine(line: Buffer): TranscriptEntry | null {
 }
 
 /**
- * Which of `needles` occur anywhere in the file at `path`, found by a forward
- * scan in `chunkBytes` chunks (#6264). Each chunk is searched together with the
- * last `longest needle - 1` bytes of the one before, so a match that spans a
- * chunk boundary is still found, and no more than about one chunk is held at a
- * time. Stops once every needle has been found. Returns the indexes of the
- * needles found. Throws on an I/O error; callers own the fail-open.
+ * Which of `needles` occur in the file at `path`, found by a forward scan in
+ * `chunkBytes` chunks (#6264). Each chunk is searched together with the last
+ * `longest needle - 1` bytes of the one before, so a match that spans a chunk
+ * boundary is still found, and no more than about one chunk is held at a time.
+ * Stops once every needle has been found. Returns the indexes of the needles
+ * found. Throws on an I/O error; callers own the fail-open.
+ *
+ * With `tail` (#7448) only the last `tail.maxBytes` are read. Whole needles are
+ * compared, so one that starts before that window is not found, never half
+ * read. When the window left bytes unread and a needle was not found,
+ * `tail.onCapHit` is told once. Without `tail` the whole file is read, which on
+ * a transcript of 2 GB took up to 40 s: not for the server's event loop.
  */
 export function findNeedlesInFile(
   path: string,
   needles: Buffer[],
-  chunkBytes: number = TRANSCRIPT_TAIL_CHUNK_BYTES
+  chunkBytes: number = TRANSCRIPT_TAIL_CHUNK_BYTES,
+  tail?: { maxBytes: number; onCapHit?: (hit: TranscriptCapHit) => void }
 ): Set<number> {
   const found = new Set<number>();
   if (needles.length === 0) return found;
@@ -520,8 +528,9 @@ export function findNeedlesInFile(
   const fd = openSync(path, "r");
   try {
     const size = fstatSync(fd).size;
+    const start = tail === undefined ? 0 : Math.max(0, size - tail.maxBytes);
     let carry = Buffer.alloc(0);
-    let pos = 0;
+    let pos = start;
     while (pos < size && found.size < needles.length) {
       const chunk = Buffer.allocUnsafe(Math.min(step, size - pos));
       readExactly(fd, chunk, pos);
@@ -531,6 +540,14 @@ export function findNeedlesInFile(
         if (!found.has(i) && window.indexOf(needle) !== -1) found.add(i);
       });
       carry = window.subarray(Math.max(0, window.length - overlap));
+    }
+    if (start > 0 && found.size < needles.length) {
+      tail?.onCapHit?.({
+        path,
+        sizeBytes: size,
+        bytesScanned: size - start,
+        reason: "scan-cap",
+      });
     }
     return found;
   } finally {

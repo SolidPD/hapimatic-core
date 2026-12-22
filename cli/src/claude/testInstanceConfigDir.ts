@@ -12,8 +12,10 @@
  *   transcript;
  * - a session with no credential Hapimatic can see is refused before launch: it would only
  *   print "Not logged in", and a `/login` typed there would lock the folder;
- * - the two env builders refuse any Claude child whose config folder is neither the
- *   instance's nor an account's ({@link assertTestInstanceChildEnv});
+ * - the two env builders refuse any Claude child whose config folder is not the
+ *   instance's ({@link assertTestInstanceChildEnv}). The machine-wide account folders
+ *   are the node's logins, so one of them is refused too (#7030); an account folder
+ *   passes only under the per-instance layout, or on a tenant VM;
  * - the wrapper's own reads and writes follow the same folder.
  *
  * Kinds `real` and `dev` run exactly the code they ran before: every export here is then
@@ -40,14 +42,21 @@ import {
   INSTANCE_KIND_FILE,
   describeInstanceKind,
 } from "@hapi/protocol/instanceKind";
-import { UUID_REGEX } from "@/accounts/accountStore";
+import { isEnvTokenAccount } from "@hapi/protocol/accounts";
+import { isIsolatedAccountAnywhere } from "@/accounts/accountConfigDir";
+import { UUID_REGEX, accountStore } from "@/accounts/accountStore";
+import { isTenantVm } from "@/accounts/tenantMode";
 import { configuration } from "@/configuration";
 import { logger } from "@/ui/logger";
 import {
   isTestInstanceProcess,
+  nodeAccountFoldersOffLimits,
   processInstanceKind,
 } from "@/utils/testInstanceProcess";
-import { claudeCheckSession } from "./utils/claudeCheckSession";
+import {
+  claudeCheckSession,
+  TranscriptUnreadableError,
+} from "./utils/claudeCheckSession";
 import { getProjectPath } from "./utils/path";
 import { resumeSessionIdFromArgs, stripOneTimeFlags } from "./utils/resumeArgs";
 
@@ -88,6 +97,14 @@ function kindText(): string {
 /** How a real install that reads as a test instance is put right. */
 function realInstallText(): string {
   return `If this is a real install, write "real" on the first line of ${join(configuration.happyHomeDir, INSTANCE_KIND_FILE)} and restart it from outside its own sessions, which carry HAPI_INSTANCE_KIND=test (that lifts only the port and home-shape signals).`;
+}
+
+/**
+ * What puts a session right whose own sign-in cannot be used (#7030): a test instance
+ * neither uses nor renews the node's login, so the account is signed in to again here.
+ */
+export function signInAgainHereText(): string {
+  return `Sign in to the account again on this test instance, in Provider Accounts, then start the session again. ${realInstallText()}`;
 }
 
 /** Best-effort: a message that cannot be posted never changes a launch. */
@@ -265,6 +282,82 @@ function noCredentialError(): TestInstanceClaudeConfigError {
   );
 }
 
+/**
+ * R6 (#7030), for the sdk and local launchers, whose token call is outside the `try` that
+ * posts a failed launch: on a test instance a refusal is posted, then thrown as before.
+ * The pty and tmux launchers' own catch posts theirs. Kinds `real` and `dev`, and a tenant
+ * VM whatever it reads as, are unchanged.
+ */
+export async function postTokenRefusal(
+  session: SessionMessageSink,
+  token: Promise<string | null>
+): Promise<string | null> {
+  try {
+    return await token;
+  } catch (error) {
+    if (isTestInstanceProcess() && !isTenantVm() && error instanceof Error) {
+      post(session, `Session cannot start: ${error.message}`);
+    }
+    throw error;
+  }
+}
+
+/** How often the end notice looks at the clock: a sleep or a clock step stops no timer. */
+const SIGN_IN_END_CHECK_MS = 60_000;
+
+const SIGN_IN_ENDED_MESSAGE =
+  "The sign-in this session runs on has ended, and a test instance does not renew it (#7030). Sign in to the account again on this instance, in Provider Accounts, then restart this session. Do not type /login here: it would leave a login in the folder every session of this instance shares, and each later start would be refused.";
+
+let signInEndLaunch = 0;
+let signInEndTimer: ReturnType<typeof setTimeout> | undefined;
+
+/**
+ * R6 (#7030): say when the sign-in a running session uses has ended. Its child keeps the
+ * access token it started with, and for an account the node also holds nothing renews that
+ * here, so without this the user would see only Claude Code's own 401. One timer per
+ * wrapper process, replaced at each launch. Whether the node holds the account is asked at
+ * the end, because the node can sign in to it while the session runs. For one it does not
+ * hold nothing is said: this instance's daemon renews it. Never throws, and no launch
+ * waits for it.
+ */
+export async function armSignInEndNotice(
+  session: SessionMessageSink
+): Promise<void> {
+  const launch = ++signInEndLaunch;
+  clearTimeout(signInEndTimer);
+  const accountUuid = process.env.HAPI_ACCOUNT_UUID;
+  if (!accountUuid || process.env.HAPI_API_KEY_ID) return;
+  if (!nodeAccountFoldersOffLimits()) return;
+  try {
+    const record = await accountStore.get(accountUuid);
+    if (!record?.ok || isEnvTokenAccount(record.account)) return;
+    const endsAt = record.account.expiresAt;
+    if (!Number.isFinite(endsAt)) return;
+    const waitForEnd = async (): Promise<void> => {
+      // A later launch, while this one was reading.
+      if (launch !== signInEndLaunch) return;
+      const left = endsAt - Date.now();
+      if (left > 0) {
+        signInEndTimer = setTimeout(
+          () => void waitForEnd(),
+          Math.min(left, SIGN_IN_END_CHECK_MS)
+        );
+        signInEndTimer.unref();
+        return;
+      }
+      const nodeHolds = await isIsolatedAccountAnywhere(accountUuid).catch(
+        () => false
+      );
+      if (nodeHolds && launch === signInEndLaunch) {
+        post(session, SIGN_IN_ENDED_MESSAGE);
+      }
+    };
+    await waitForEnd();
+  } catch (error) {
+    logger.debug("[INSTANCE] sign-in end notice not armed (#7030)", error);
+  }
+}
+
 /** One log line per refusal, then the throw. */
 function refuse(error: unknown): never {
   logger.warn(
@@ -306,7 +399,8 @@ export function withAccountConfigDir(
  * be used.
  *
  * `postRefusal` posts the refusal to the session, for the sdk launcher, where nothing
- * catches it. The pty, tmux and local launchers' own catch posts it.
+ * catches it. The pty, tmux and local launchers' own catch posts it. All four call this
+ * once per launch, so it also arms {@link armSignInEndNotice}.
  */
 export function resolveSessionChildEnv(input: {
   session: SessionMessageSink;
@@ -327,6 +421,7 @@ export function resolveSessionChildEnv(input: {
       `[INSTANCE] this session runs Claude on its own config folder (#6980): ${dir}, ${kindText()}`
     );
     postIsolationNoticeOnce(session);
+    void armSignInEndNotice(session);
     return withAccountConfigDir(base, dir);
   } catch (error) {
     if (input.postRefusal && error instanceof Error) {
@@ -338,8 +433,9 @@ export function resolveSessionChildEnv(input: {
 
 /**
  * R4, the guard in the two env builders: on kind `test` a Claude child's
- * `CLAUDE_CONFIG_DIR` is the instance's folder or exactly `<accountConfigsDir>/<uuid>`
- * (the rule of `machineRotator.ts` `uuidFromConfigDir`). Anything else, or none, throws.
+ * `CLAUDE_CONFIG_DIR` is the instance's folder, or exactly `<accountConfigsDir>/<uuid>`
+ * (the rule of `machineRotator.ts` `uuidFromConfigDir`) where the account folders are not
+ * the node's own (#7030). Anything else, or none, throws.
  */
 export function assertTestInstanceChildEnv(env: Record<string, unknown>): void {
   const own = testInstanceConfigDir();
@@ -350,13 +446,14 @@ export function assertTestInstanceChildEnv(env: Record<string, unknown>): void {
     if (dir === own) return;
     if (
       dirname(dir) === resolve(configuration.accountConfigsDir) &&
-      UUID_REGEX.test(basename(dir))
+      UUID_REGEX.test(basename(dir)) &&
+      !nodeAccountFoldersOffLimits()
     ) {
       return;
     }
   }
   throw new TestInstanceClaudeConfigError(
-    `on a test instance Claude starts only with CLAUDE_CONFIG_DIR set to the instance's own folder or an account's folder, not ${typeof value === "string" && value !== "" ? value : "unset"} (#6980).`
+    `on a test instance Claude starts only with CLAUDE_CONFIG_DIR set to the instance's own folder, because the node's ~/.claude and its account folders hold the node's own logins; here it is ${typeof value === "string" && value !== "" ? value : "unset"} (#6980, #7030). ${realInstallText()}`
   );
 }
 
@@ -409,6 +506,19 @@ export function wrapperClaudeJson(): string {
 }
 
 /**
+ * Whether the config folder `dir` holds no usable transcript of `id`. A look that fails
+ * says nothing about it, so the id stays and the launch goes on with it (#7443).
+ */
+function hasNoTranscript(id: string, cwd: string, dir: string): boolean {
+  try {
+    return !claudeCheckSession(id, cwd, dir);
+  } catch (error) {
+    if (error instanceof TranscriptUnreadableError) return false;
+    throw error;
+  }
+}
+
+/**
  * R6: `args` without the one-time flags when the `--resume` id has no usable transcript
  * for `cwd` in the config folder `dir`, and the id that was dropped. `--fork-session`
  * goes with it: there is nothing left to fork.
@@ -419,7 +529,7 @@ export function dropUnresumableResume(
   dir: string
 ): { args: string[] | undefined; dropped: string | null } {
   const id = resumeSessionIdFromArgs(args);
-  if (id === null || claudeCheckSession(id, cwd, dir)) {
+  if (id === null || !hasNoTranscript(id, cwd, dir)) {
     return { args, dropped: null };
   }
   return { args: stripOneTimeFlags(args), dropped: id };
@@ -469,7 +579,7 @@ export function dropForeignResume(
   } else if (
     sessionId &&
     resumeSessionIdFromArgs(session.claudeArgs) === null &&
-    !claudeCheckSession(sessionId, path, dir)
+    hasNoTranscript(sessionId, path, dir)
   ) {
     lost = sessionId;
   }

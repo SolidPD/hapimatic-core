@@ -303,7 +303,7 @@ export function createHealthScheduler(
             // whose message can quote the file (it holds the controlToken).
             logger.reportCaught(
               new Error(
-                `daemon.state.json has been unreadable for ${unreadableTicks} consecutive maintenance ticks; this daemon is doing no maintenance: ${configuration.daemonStateFile} (${ownStateWriter.unreadableErrorKind() ?? "unknown"})`
+                `daemon.state.json has been unreadable or unverifiable for ${unreadableTicks} consecutive maintenance ticks; this daemon is doing no maintenance: ${configuration.daemonStateFile} (${ownStateWriter.unreadableErrorKind() ?? "unknown"})`
               ),
               { category: "daemon-state-unreadable", severity: "error" }
             );

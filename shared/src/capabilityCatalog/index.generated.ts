@@ -5134,6 +5134,46 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
   {
     "auth": "jwt",
     "availability": {
+      "scope": "user"
+    },
+    "description": "Return, for every model in the live catalog, whether the Claude Code installed on this node recognizes it, with its version and the check time.",
+    "domain": "harness-admin",
+    "id": "harness-admin.model-support",
+    "invocation": {
+      "kind": "rest",
+      "method": "GET",
+      "path": "/api/harness/model-support"
+    },
+    "probe": "safe",
+    "riskTier": "readonly",
+    "surface": "rest",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "Before starting or switching a session onto an explicit model id on this node."
+  },
+  {
+    "auth": "jwt",
+    "availability": {
+      "scope": "operator"
+    },
+    "description": "Forget this node's model verdicts and ask its Claude Code about every catalog model again.",
+    "domain": "harness-admin",
+    "id": "harness-admin.model-support-refresh",
+    "invocation": {
+      "kind": "rest",
+      "method": "POST",
+      "path": "/api/harness/model-support/refresh"
+    },
+    "probe": "safe",
+    "riskTier": "mutating",
+    "surface": "rest",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "After Claude Code was updated or repaired on this node and its verdicts look old."
+  },
+  {
+    "auth": "jwt",
+    "availability": {
       "scope": "operator"
     },
     "description": "Set the admin preferences for one extension by id.",

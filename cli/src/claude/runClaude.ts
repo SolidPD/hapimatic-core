@@ -54,6 +54,7 @@ import {
   readBoundAccountUuid,
   readBoundApiKeyBinding,
   resolveEntitledModelForBoundAccount,
+  sessionSettingsDir,
 } from "@/claude/accountTokenInjection";
 import { resolveSpawnModelState } from "@/claude/spawnModelState";
 import { prepareTestInstanceConfigDir } from "@/claude/testInstanceConfigDir";
@@ -460,6 +461,7 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     hookServer.port,
     hookServer.token,
     {
+      userConfigDir: sessionSettingsDir(),
       claudeMdExcludes: profileExcludes,
       outputStyle: options.outputStyle,
       apiKeyBinding: readBoundApiKeyBinding() ?? undefined,

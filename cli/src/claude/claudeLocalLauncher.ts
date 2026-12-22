@@ -28,6 +28,7 @@ import {
 } from "./accountTokenInjection";
 import {
   dropForeignResume,
+  postTokenRefusal,
   resolveSessionChildEnv,
   transcriptConfigDir,
 } from "./testInstanceConfigDir";
@@ -301,7 +302,10 @@ export async function claudeLocalLauncher(
       // The config dir was resolved up front (above createSessionScanner, #6088).
       const accountToken = accountConfigDir
         ? null
-        : await resolveAccountTokenForSession(session);
+        : await postTokenRefusal(
+            session,
+            resolveAccountTokenForSession(session)
+          );
       // Issue #5348 F2: set by claudeLocal just before it spawns Claude.
       let started = false;
       try {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { spawn } from "node:child_process";
 import { configuration } from "../configuration";
 import { constantTimeEquals } from "../utils/crypto";
 import type { SyncEngine } from "../sync/syncEngine";
@@ -13,6 +14,7 @@ import type { WebhookGapDetector } from "../workflow/webhookGapDetector";
 import type { OutputStyleSyncService } from "../services/outputStyleSyncService";
 import type { SettingsSyncService } from "../services/settingsSyncService";
 import type { HarnessPollService } from "../harness/harnessPollService";
+import { runModelProbe, runVersionRead } from "../harness/modelSupportProbe";
 import type { NodeRegistry } from "../federation/nodeRegistry";
 import type { NotificationService } from "../notifications/notificationService";
 import type { FileClaimSync } from "../federation/fileClaimSync";
@@ -189,6 +191,10 @@ export async function startWebServer(options: {
     getRpcRegistry: options.getRpcRegistry,
     // Issue #6070: the production server warms the model catalog at boot.
     warmModelCatalog: true,
+    // Issue #6546: the only place the real spawn reaches the model probe.
+    modelSupportProbe: args => runModelProbe({ ...args, spawnImpl: spawn }),
+    modelSupportVersionRead: args =>
+      runVersionRead({ ...args, spawnImpl: spawn }),
   });
 
   const socketHandler = options.socketEngine.handler();

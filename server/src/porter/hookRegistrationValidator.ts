@@ -110,7 +110,13 @@ export function resolveClaudeConfigDir(): string {
 }
 
 /** Hook-script file extensions considered "a hook" for orphan-file detection. */
-const HOOK_SCRIPT_EXTENSIONS = new Set([".py", ".sh", ".js", ".ts", ".mjs"]);
+export const HOOK_SCRIPT_EXTENSIONS = new Set([
+  ".py",
+  ".sh",
+  ".js",
+  ".ts",
+  ".mjs",
+]);
 /** Subdirectories under `hooks/` that hold shared utilities, not registered hooks. */
 const NON_HOOK_DIRS = new Set([
   "lib",

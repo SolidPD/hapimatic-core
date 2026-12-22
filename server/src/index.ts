@@ -36,6 +36,7 @@ import { ScorecardStore } from "./store/scorecardStore";
 import { TurnWriteService } from "./store/turns/turnWriteService";
 import { TurnIdBySeqReader } from "./store/turns/turnIdBySeq";
 import { TurnErrorMirrorService } from "./store/turns/turnErrorMirror";
+import { startWorkflowLabelFill } from "./store/turns/workflowLabelEvents";
 import {
   TurnLifecycle,
   type OrphanWatermarkUnresolved,
@@ -114,6 +115,11 @@ import { parseAccessToken } from "./utils/accessToken";
 import { NotifyPmNotifier } from "./notifications/notifier";
 import { loadSessionFatalConfig } from "./config/sessionFatalConfig";
 import { startWebServer } from "./web/server";
+import {
+  killLiveProbes,
+  modelProbeParent,
+  sweepDeadProbeFolders,
+} from "./harness/modelSupportProbe";
 import { readAutoSelectOptimalAccountPreference } from "./web/routes/preferences";
 import { readDefaultSpawnPermissionModePreference } from "./web/routes/spawnPermissionPreference";
 import { getOrCreateJwtSecret } from "./config/jwtSecret";
@@ -390,6 +396,7 @@ let pinDeadlineLoop: SupervisedLoop | null = null; // #6452
 let workingFolderSweepLoop: SupervisedLoop | null = null; // #7083
 let pinFollowLoop: SupervisedLoop | null = null; // #6456
 let apiKeyOrganizationPass: SupervisedLoop | null = null; // #6790
+let workflowLabelFill: { stop(): void } | null = null; // #7485
 let notificationPurgeLoop: SupervisedLoop | null = null; // #4913
 let signInDeadlineAlertLoop: SupervisedLoop | null = null; // #6161
 let signInDeathAlertLoop: SupervisedLoop | null = null; // #6162
@@ -2027,6 +2034,9 @@ async function main() {
     });
   }
 
+  // Issue #6546: what a server that died in the middle of a model probe left.
+  void sweepDeadProbeFolders(modelProbeParent(config.dataDir));
+
   // Start HTTP server for Telegram Mini App
   webServer = await startWebServer({
     // #1294: filesystem runtime-web-extension serving (mirrors the server-side
@@ -2329,6 +2339,14 @@ async function main() {
   });
   apiKeyOrganizationPass.start();
   transcriptIndexer.start({ config, jobNodeId, jobRegistry, syncEngine });
+  // #7485: a large database finishes its one-time copy of the older label events
+  // here, in slices of 25 ms beside the running hub, and a start that met a locked
+  // database is done again. No SupervisedLoop: it ends by itself.
+  if (store.turns.workflowLabels.state() !== "ready") {
+    workflowLabelFill = startWorkflowLabelFill(store.turns.workflowLabels, {
+      log: console,
+    });
+  }
   // Issue #6164 (A1): throughput telemetry loops + the routes' summary service.
   throughput.start({
     config,
@@ -2489,10 +2507,12 @@ async function main() {
     pinFollowLoop?.stop();
     apiKeyOrganizationPass?.stop();
     transcriptIndexer.stop();
+    workflowLabelFill?.stop(); // #7485: the next start begins the copy again
     throughput.stop(); // issue #6164
     recordKeeper.stop(); // issue #5975
     telemetryExecutor.stop(); // issue #6516: never waits for the worker's close
     cacheKeepalive.stop(); // issue #6169
+    killLiveProbes({ refuseNew: true }); // issue #6546
     turnMirrorWiring.stopTurnMirrorPull(); // issue #4614
     // #1271: the Telegram bot's stop() moved into the extension's
     // `host.lifecycle.onShutdown` hook, drained further down this handler.

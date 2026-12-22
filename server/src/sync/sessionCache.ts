@@ -2859,17 +2859,19 @@ export class SessionCache {
     }
   }
 
-  getChildBranchCount(parentSessionId: string): number {
-    return this.store.sessions.getChildBranchCount(parentSessionId);
-  }
-
-  getChildBranchCounts(namespace: string): Map<string, number> {
+  /**
+   * Child branches per parent session, of one namespace or of the whole node, in
+   * one pass over the sessions in memory. The federation session list asks for the
+   * whole node at every poll; asking the store once per session read the whole
+   * `sessions` table each time (3.9 s for 1,201 sessions, #7485).
+   */
+  getChildBranchCounts(namespace?: string): Map<string, number> {
     const counts = new Map<string, number>();
     for (const session of this.sessions.values()) {
       // #2479: exclude spawn peers from the BRANCH count — a managed peer is not
       // a branch. Managed-peer counts are computed separately (client-side).
       if (
-        session.namespace === namespace &&
+        (namespace === undefined || session.namespace === namespace) &&
         session.parentSessionId &&
         session.parentRelationship !== "spawn"
       ) {

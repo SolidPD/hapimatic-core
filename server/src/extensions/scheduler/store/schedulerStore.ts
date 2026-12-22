@@ -16,6 +16,7 @@ import type {
   CreateScheduledTask,
   ExecutionStatus,
   ExecutionWithTask,
+  IdleReapCandidate,
   ReapReason,
   ScheduledTask,
   StaleExecution,
@@ -36,6 +37,7 @@ import {
   getConsumedOneShotTasks,
   getCreationRunState,
   getExecutionWithTask,
+  getIdleReapCandidates,
   getRunningExecutions,
   getStaleScheduledExecutions,
   getStuckExecutions,
@@ -151,8 +153,8 @@ export class SchedulerStore {
     return getCreationRunState(this.db, taskId);
   }
 
-  getRunningExecutions(taskId: string): TaskExecution[] {
-    return getRunningExecutions(this.db, taskId);
+  getRunningExecutions(taskId: string, nowMs?: number): TaskExecution[] {
+    return getRunningExecutions(this.db, taskId, nowMs);
   }
 
   getStuckExecutions(timeoutMs: number): TaskExecution[] {
@@ -160,9 +162,14 @@ export class SchedulerStore {
   }
 
   getActiveExecutions(
-    opts: { excludeHeartbeat?: boolean } = {}
+    opts: { excludeHeartbeat?: boolean } = {},
+    nowMs?: number
   ): TaskExecution[] {
-    return getActiveExecutions(this.db, opts);
+    return getActiveExecutions(this.db, opts, nowMs);
+  }
+
+  getIdleReapCandidates(nowMs: number): IdleReapCandidate[] {
+    return getIdleReapCandidates(this.db, nowMs);
   }
 
   getStaleScheduledExecutions(nowMs: number): StaleExecution[] {

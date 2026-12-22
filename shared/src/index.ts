@@ -76,6 +76,7 @@ export * from "./launcherResolver";
 export * from "./pricing";
 export * from "./systemJobs";
 export * from "./harness";
+export * from "./harnessModelSupport";
 export * from "./harnessChangelog";
 export * from "./hapimaticReleaseNotes";
 export * from "./selfUpdateImpact";

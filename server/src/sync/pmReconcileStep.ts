@@ -56,10 +56,16 @@
  *
  * **Cost (R-perf).** The transcript is read ONLY when ≥1 non-`complete` row
  * exists on this node that the finalizing session may complete, so a non-PM
- * finalize pays a single indexed SELECT (`idx_pm_roster_status`) and nothing
- * else. The read is a chunked forward scan, never a whole-file string (#6264):
- * finalize runs on the server's only event loop, and a weeks-old PM transcript
- * runs to hundreds of MB.
+ * finalize pays one SELECT and nothing else (a scan of a small table:
+ * `status != 'complete'` cannot use `idx_pm_roster_status`). The read is a
+ * chunked forward scan, never a whole-file string (#6264): finalize runs on the
+ * server's only event loop. Since #7448 it covers the transcript's last 64 MiB
+ * (`TRANSCRIPT_TAIL_SCAN_MAX_BYTES`), because a weeks-old session's transcript
+ * runs to 2 GB, and a whole scan of a file that size took up to 40 s, at each
+ * turn end while a row was open. #6264's rule "results unchanged" therefore holds
+ * except for a word further back than 64 MiB (Lead PM, 2026-12-22). A closer
+ * writes its word in the last lines of a turn, and this step runs at the end of
+ * that same turn, so the word is in the file's last bytes then.
  */
 
 import type { PmSpawnRosterRecord } from "@hapi/protocol";
@@ -69,6 +75,8 @@ import type { PmRosterStore } from "../store/turns/pmRosterStore";
 import {
   findNeedlesInFile,
   isMissingFileError,
+  TRANSCRIPT_TAIL_SCAN_MAX_BYTES,
+  type TranscriptCapHit,
 } from "./transcript/transcriptReader";
 import type { FinalizeStep, FinalizeStepContext } from "./turnLifecycle";
 
@@ -89,6 +97,9 @@ import type { FinalizeStep, FinalizeStepContext } from "./turnLifecycle";
  */
 export const PM_COMPLETION_TOKEN_PREFIX = "PM-COMPLETION-TOKEN: ";
 
+/** #7448: a search this slow or slower writes a line; it blocks the whole hub. */
+export const SLOW_SEARCH_WARN_MS = 1000;
+
 /**
  * Build the issue #2010 `pmReconcileStep` for the finalize seam. Closes over the
  * `PmRosterStore` (and an optional logger), mirroring the `createParseStep` /
@@ -99,6 +110,9 @@ export function createPmReconcileStep(
   pmRoster: PmRosterStore,
   errorLogger?: ErrorLogger | null
 ): FinalizeStep {
+  // #7448: the transcripts whose limit line is written. The hub builds one step
+  // per process, so a transcript gets one line per process.
+  const limitLogged = new Set<string>();
   return (ctx: FinalizeStepContext) => {
     try {
       // A token hit is necessary but NOT sufficient (#2074): keep only the rows
@@ -110,15 +124,47 @@ export function createPmReconcileStep(
       // Common case for non-PM sessions: nothing to reconcile — skip the read.
       if (rows.length === 0) return {};
 
-      const emitted = findEmittedTokens(ctx, rows);
-      if (emitted === null) return {}; // no readable transcript — fail-open no-op
+      const startedAt = performance.now();
+      const search = findEmittedTokens(ctx, rows);
+      const searchMs = Math.round(performance.now() - startedAt);
+      if (search === null) return {}; // no readable transcript: fail-open no-op
 
       for (const row of rows) {
-        if (!emitted.has(row.completionToken)) continue;
+        if (!search.emitted.has(row.completionToken)) continue;
         pmRoster.setStatus({
           completionToken: row.completionToken,
           status: "complete",
         });
+      }
+
+      // #7448: the lines come AFTER the rows, because a log that throws lands in
+      // this `try`'s catch and would leave a found row open. No completion word
+      // in either.
+      if (searchMs >= SLOW_SEARCH_WARN_MS) {
+        errorLogger?.warn(
+          `#7448 searching the transcript for completion words took ${searchMs} ms for session ${ctx.hapiSessionId}`,
+          {
+            category: "spawn-roster",
+            sessionId: ctx.hapiSessionId,
+            context: { searchMs, rowsSearched: rows.length },
+          }
+        );
+      }
+      const { capHit } = search;
+      if (capHit !== undefined && !limitLogged.has(capHit.path)) {
+        const openRows = rows.length - search.emitted.size;
+        const recorded = errorLogger?.log(
+          "warn",
+          `#7448 the completion words of ${openRows} open roster row(s) were not found in the last ${TRANSCRIPT_TAIL_SCAN_MAX_BYTES / (1024 * 1024)} MiB of a larger transcript, session ${ctx.hapiSessionId}`,
+          {
+            category: "spawn-roster",
+            sessionId: ctx.hapiSessionId,
+            context: { ...capHit, openRows },
+          }
+        );
+        // `false` = the logger's rate limit dropped the line (#5739): leave the
+        // transcript unrecorded, so the next turn end tries again.
+        if (recorded !== false) limitLogged.add(capHit.path);
       }
     } catch (error) {
       // Fail-open (defense-in-depth; runFinalizeSteps also guards each step).
@@ -168,9 +214,18 @@ function finalizingSessionMayComplete(
 }
 
 /**
- * The completion tokens of `rows` that the just-finalized session's transcript
- * holds in their wrapped emission form (mirrors V1's `grep -F` over the whole
- * file — the closer's token may be emitted in any turn).
+ * The completion tokens of `rows` that the last 64 MiB of the just-finalized
+ * session's transcript hold in their wrapped emission form, and `capHit` when
+ * that limit left bytes unread and a token was not found. The closer's token
+ * may be emitted in any turn, and this runs at the end of each one. #6264 kept
+ * the search over the whole file; since #7448 (Lead PM, 2026-12-22) a word
+ * further back than 64 MiB, or cut by that edge, is not found. That takes a
+ * word its own turn's end did not turn into `complete` (a hub restart skips this
+ * step, and so does an account switch or a relaunch whose interrupt does not get
+ * through in 1.5 s; the read or the write failed) or a row registered or
+ * reopened later, and then more than 64 MiB written after the word: such a row
+ * stays open. Its manager's own check still reads the whole transcript, but only
+ * of a session on the manager's own node.
  *
  * Echo-proof match (#2173): the needle is `PM_COMPLETION_TOKEN_PREFIX + token`,
  * NOT the bare token — a bare mention (a PM echoing a peer's token into its own
@@ -186,15 +241,24 @@ function finalizingSessionMayComplete(
 function findEmittedTokens(
   ctx: FinalizeStepContext,
   rows: PmSpawnRosterRecord[]
-): Set<string> | null {
+): { emitted: Set<string>; capHit?: TranscriptCapHit } | null {
   const main = ctx.event.transcriptPath;
   if (!main) return null;
   const needles = rows.map(row =>
     Buffer.from(PM_COMPLETION_TOKEN_PREFIX + row.completionToken)
   );
   try {
-    const found = findNeedlesInFile(main, needles);
-    return new Set([...found].map(i => rows[i].completionToken));
+    let capHit: TranscriptCapHit | undefined;
+    const found = findNeedlesInFile(main, needles, undefined, {
+      maxBytes: TRANSCRIPT_TAIL_SCAN_MAX_BYTES,
+      onCapHit: hit => {
+        capHit = hit;
+      },
+    });
+    return {
+      emitted: new Set([...found].map(i => rows[i].completionToken)),
+      capHit,
+    };
   } catch (error) {
     if (isMissingFileError(error)) return null;
     throw error;

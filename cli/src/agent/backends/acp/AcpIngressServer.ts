@@ -40,7 +40,10 @@ import {
   type HookSettingsOptions,
 } from "@/claude/utils/generateHookSettings";
 import { resolveSessionCompactionEnv } from "@/claude/utils/sessionCompaction";
-import { refuseWithoutCredential } from "@/claude/testInstanceConfigDir";
+import {
+  refuseWithoutCredential,
+  wrapperClaudeDir,
+} from "@/claude/testInstanceConfigDir";
 import { HAPI_MCP_SERVER_NAME } from "@/claude/utils/scrubHapiOnSpawn";
 import { PushableAsyncIterable } from "@/utils/PushableAsyncIterable";
 import { asString, isObject } from "@/agent/utils";
@@ -243,7 +246,9 @@ export class AcpIngressServer {
     const hookSettingsPath = generateHookSettingsFile(
       hookServer.port,
       hookServer.token,
-      acpHookSettingsOptions()
+      // Issue #7473: the child gets no account folder (see runDriver), so the
+      // user's own settings are those of ~/.claude.
+      { ...acpHookSettingsOptions(), userConfigDir: wrapperClaudeDir() }
     );
     const mcpServers: Record<string, unknown> = {
       [HAPI_MCP_SERVER_NAME]: { type: "http", url: happyServer.url },

@@ -102,11 +102,13 @@ export function createSessionDataRoutes(
       // #6447: one grouped query, because this route runs on every federation poll.
       const pinCounts =
         deps.pinsEnabled === true ? readOpenPinCounts(engine) : null;
+      // #7485: one pass over memory for the whole list, never a query per session.
+      const branchCounts = engine.getChildBranchCounts();
       const sessions = allSessions.map(s =>
         toSessionSummary(
           s,
           engine.getMessageCountForSession(s.id),
-          engine.getChildBranchCountForSession(s.id),
+          branchCounts.get(s.id) ?? 0,
           // #1804 (A2): the owning node resolves its own sessions' workflow badges
           // so they propagate through the existing federation all-sessions poll.
           engine.getSessionWorkflowBadge(s.id),

@@ -70,6 +70,11 @@ export const daemonCommand: CommandDefinition = {
         }
         process.exit(0);
       }
+      // #4161 (R3): a record this CLI cannot verify is left alone; start-sync's
+      // daemon lock decides whether a second daemon may start.
+      if (existing.verdict === "unknown") {
+        console.log(`daemon state unverifiable (${existing.reason})`);
+      }
 
       const child = spawnHappyCLI(["daemon", "start-sync"], {
         detached: true,
@@ -78,6 +83,7 @@ export const daemonCommand: CommandDefinition = {
       });
       child.unref();
 
+      // An `unknown` record counts as not yet started (#4161).
       let started = false;
       for (let i = 0; i < 50; i++) {
         if (await checkIfDaemonRunningAndCleanupStaleState()) {
@@ -90,7 +96,12 @@ export const daemonCommand: CommandDefinition = {
       if (started) {
         console.log("Daemon started successfully");
       } else {
-        console.error("Failed to start daemon");
+        const after = await readDaemonBuildSkew();
+        console.error(
+          after.verdict === "unknown"
+            ? `Failed to start daemon: daemon state unverifiable (${after.reason})`
+            : "Failed to start daemon"
+        );
         process.exit(1);
       }
       process.exit(0);
@@ -103,7 +114,10 @@ export const daemonCommand: CommandDefinition = {
     }
 
     if (daemonSubcommand === "stop") {
-      await stopDaemon();
+      // #4161 (R4): the result names what happened; only a verified daemon is
+      // signalled.
+      const result = await stopDaemon();
+      console.log(result.message);
       process.exit(0);
     }
 

@@ -11,10 +11,12 @@ import { RecoveryService, createRecoveryService } from "@/recovery";
 import { createSessionStore } from "@/sessionPersistence";
 import type { PersistedSession } from "@/sessionPersistence";
 import { TmuxManager } from "@/tmux";
+import { describeTmuxFailure } from "@/tmux/TmuxManager";
 import {
   describeOwnershipFailure,
   resolveOwnedWindow,
 } from "@/tmux/windowOwnership";
+import { readOwnWindowState } from "@/tmux/ownWindowState";
 import type { OwnershipResult } from "@/tmux/windowOwnership";
 import { logger } from "@/ui/logger";
 import { existsSync, readFileSync } from "node:fs";
@@ -381,12 +383,15 @@ export async function classifyArchivedZombies(
 /**
  * Auto-reconnect sessions whose tmux windows have zombie shells (e.g. from
  * tmux-resurrect) instead of real HAPI processes. For each such session:
- *   1. Kill the zombie tmux window
- *   2. Call the local server's reconnect API to spawn a real `hapi claude --resume`
+ *   1. Prove its window once more, and that nothing runs in it (#4453); if not,
+ *      leave window and session alone and keep the record offline
+ *   2. Kill the zombie tmux window
+ *   3. Call the local server's reconnect API to spawn a real `hapi claude --resume`
  *
- * Rate-limited to 3 concurrent reconnects with 2-second spacing.
+ * Rate-limited to 3 concurrent reconnects with 2-second spacing. Exported for
+ * `recoveryRoads.test.ts`.
  */
-async function autoReconnectZombieSessions(
+export async function autoReconnectZombieSessions(
   sessions: PersistedSession[],
   sessionsMap: Map<string, ServerSession>
 ): Promise<void> {
@@ -450,20 +455,38 @@ async function autoReconnectZombieSessions(
       // (The #2245 archive-tagged partition above already spared
       // deliberately-archived windows from ever reaching this loop.)
       const zombie = await resolveZombieWindow(tmux, session);
+      let why: string | null = null;
       if (zombie?.kind === "owned") {
-        await tmux.killWindow(zombie.target);
-        logger.info(
-          `[RecoveryIntegration] Killed zombie tmux window "${session.tmuxWindow}" (${zombie.target}) for ${session.hapiSessionId}`
-        );
+        // #4453: the recovery judged this window a while ago, and the restarts
+        // before this one took their time, so read it again right here.
+        try {
+          const state = await readOwnWindowState(
+            tmux,
+            String(zombie.target),
+            session.hapiSessionId
+          );
+          if (state !== "idle") why = `its window now reads as ${state}`;
+        } catch (error) {
+          why = describeTmuxFailure(error);
+        }
       } else {
-        const why =
+        why =
           zombie === null
             ? "no window id or identity row"
             : describeOwnershipFailure(zombie);
-        logger.warn(
-          `[RecoveryIntegration] #4218: not killing a window for zombie ${session.hapiSessionId} (${why}) — reconnecting without it`
-        );
       }
+      if (zombie?.kind !== "owned" || why !== null) {
+        logger.warn(
+          `[RecoveryIntegration] #4453: window ${session.tmuxWindowId ?? `"${session.tmuxWindow}"`} of ${session.hapiSessionId} is not ended and the session not reconnected, it stays offline: ${why}`
+        );
+        await store.updateStatus(session.hapiSessionId, "offline");
+        failed++;
+        continue;
+      }
+      await tmux.killWindow(zombie.target);
+      logger.info(
+        `[RecoveryIntegration] Killed zombie tmux window "${session.tmuxWindow}" (${zombie.target}) for ${session.hapiSessionId}`
+      );
 
       // Find the server-side session to get the UUID (not the tag)
       const serverSession = sessionsMap.get(session.hapiSessionId);

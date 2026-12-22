@@ -159,17 +159,33 @@ export function resetPendingCountWarnForTests(): void {
   pendingCountWarned = false;
 }
 
+/** #7448: a count this slow or slower writes a line; it blocks the whole hub. */
+export const SLOW_COUNT_WARN_MS = 1000;
+
+/** The message is stored by now: a line that cannot be written must not turn
+ *  the send's answer into an error (#7448). */
+function warnLine(...parts: string[]): void {
+  try {
+    console.warn(...parts);
+  } catch {
+    // Nowhere left to say it.
+  }
+}
+
 /**
  * Task 5: the `pendingDelivery` field of a send answer: the user messages
  * stored for the session and not yet consumed, the message just sent included
  * (a snapshot, L4). Empty (the key omitted, never 0) when the running process
- * has not declared the ack, or on any read failure.
+ * has not declared the ack, or on any read failure. #7448: a count of
+ * `SLOW_COUNT_WARN_MS` or more, failed or not, names itself in one line per
+ * call: the session id and the milliseconds, never message text.
  */
 export function pendingDeliveryField(
   store: Store | null | undefined,
   sessionId: string
 ): { pendingDelivery?: number } {
   if (!store) return {};
+  const startedAt = performance.now();
   try {
     const floor = consumedFloorSeq(store, sessionId);
     if (floor === null) return {};
@@ -186,12 +202,19 @@ export function pendingDeliveryField(
     // content and no session id.
     if (!pendingCountWarned) {
       pendingCountWarned = true;
-      console.warn(
+      warnLine(
         "[cli] #4194 could not count the pending backlog; the send answer omits pendingDelivery:",
         error instanceof Error ? error.message : String(error)
       );
     }
     return {};
+  } finally {
+    const ms = Math.round(performance.now() - startedAt);
+    if (ms >= SLOW_COUNT_WARN_MS) {
+      warnLine(
+        `[cli] #7448 counting the waiting messages took ${ms} ms for session ${sessionId}`
+      );
+    }
   }
 }
 

@@ -480,8 +480,8 @@ function finishedAt(run: CiRunRecord): number | null {
  *
  * Push runs on the trunk, in order of completion: a failed run turns the trunk
  * red at its completion, a successful one turns it green; other conclusions
- * (cancelled, skipped) change nothing. `before` is the last completed trunk run
- * created before the window (its state at the window's start).
+ * (cancelled, skipped) change nothing. `before` is the last trunk run created before
+ * the window that passed or failed (its state at the window's start).
  */
 export function trunkRedMs(
   runs: readonly CiRunRecord[],

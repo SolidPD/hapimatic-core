@@ -6,7 +6,7 @@
  * like includeCoAuthoredBy setting for commit message generation.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { logger } from "@/ui/logger";
 import { wrapperClaudeDir } from "../testInstanceConfigDir";
@@ -17,45 +17,61 @@ export interface ClaudeSettings {
 }
 
 /**
- * Get the path to Claude's settings.json file
+ * Get the path to Claude's settings.json file, in `claudeDir` when one is named
  */
-function getClaudeSettingsPath(): string {
-  const claudeConfigDir = process.env.CLAUDE_CONFIG_DIR || wrapperClaudeDir();
+function getClaudeSettingsPath(claudeDir?: string): string {
+  const claudeConfigDir =
+    claudeDir ?? (process.env.CLAUDE_CONFIG_DIR || wrapperClaudeDir());
   return join(claudeConfigDir, "settings.json");
 }
 
 /**
- * Read Claude's settings.json file from the default location
+ * Read Claude's settings.json file from the default location, or from `claudeDir`
+ *
+ * A named folder wins over `CLAUDE_CONFIG_DIR` (#7473): a session Hapimatic starts
+ * does not inherit that variable (`BINDING_ENV_VARS`, launcherShared.ts).
  *
  * @returns Claude settings object or null if file doesn't exist or can't be read
  */
-export function readClaudeSettings(): ClaudeSettings | null {
+export function readClaudeSettings(claudeDir?: string): ClaudeSettings | null {
+  const settingsPath = getClaudeSettingsPath(claudeDir);
   try {
-    const settingsPath = getClaudeSettingsPath();
-
-    if (!existsSync(settingsPath)) {
+    // A name that is no regular file counts as no file: a read of a pipe or of a
+    // link to an endless device does not come back (#7473).
+    if (!existsSync(settingsPath) || !statSync(settingsPath).isFile()) {
       logger.debug(
         `[ClaudeSettings] No Claude settings file found at ${settingsPath}`
       );
       return null;
     }
 
-    const settingsContent = readFileSync(settingsPath, "utf-8");
-    const settings = JSON.parse(settingsContent) as ClaudeSettings;
+    // As Claude Code reads it: UTF-16LE behind its byte order mark, else UTF-8, and
+    // without the mark, which JSON.parse refuses. `toString` leaves a single byte at
+    // the end of a UTF-16LE file out, as Claude Code does (#7473).
+    const bytes = readFileSync(settingsPath);
+    const utf16 = bytes[0] === 0xff && bytes[1] === 0xfe;
+    const text = bytes.toString(utf16 ? "utf16le" : "utf8");
+    const settings = JSON.parse(text.replace(/^\uFEFF/, "")) as ClaudeSettings;
 
     logger.debug(
       `[ClaudeSettings] Successfully read Claude settings from ${settingsPath}`
     );
     logger.debug(
-      `[ClaudeSettings] includeCoAuthoredBy: ${settings.includeCoAuthoredBy}`
+      `[ClaudeSettings] includeCoAuthoredBy: ${settings.includeCoAuthoredBy === undefined ? "not set" : "set"}`
     );
 
     return settings;
   } catch (error) {
-    logger.debug(`[ClaudeSettings] Error reading Claude settings: ${error}`);
-    // ENOENT is filtered by existsSync above — anything here is a real
-    // read/parse failure worth surfacing to error_logs.
-    logger.reportCaught(error, {
+    // A missing file is filtered above: anything here is a real read or parse
+    // failure worth surfacing to error_logs. Path and kind only, never the
+    // parser's own message, which can quote the file (#5676).
+    const kind =
+      (error as NodeJS.ErrnoException | null)?.code ??
+      (error instanceof Error ? error.name : "unknown error");
+    const message = `[ClaudeSettings] Could not read ${settingsPath} (${kind})`;
+    logger.debug(message);
+    logger.reportError({
+      message,
       category: "claude-settings-read",
       severity: "warn",
     });

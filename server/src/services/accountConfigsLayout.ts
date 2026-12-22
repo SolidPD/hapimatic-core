@@ -13,9 +13,15 @@
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { accountConfigsSharedFromEnvValue } from "@hapi/protocol/accountConfigLayout";
+import {
+  accountConfigsSharedFromEnvValue,
+  accountFoldersOffLimits,
+} from "@hapi/protocol/accountConfigLayout";
+import type { InstanceKind } from "@hapi/protocol/instanceKind";
+import { isTenantVm } from "@hapi/protocol/tenantMode";
 import type { DaemonLayoutReport, DaemonLayoutUnknown } from "./accountHealth";
 import type { IsolatedCredentialsSyncOptions } from "./isolatedCredentialsSync";
+import { getServerInstanceKind } from "./serverInstanceKind";
 
 /** Why the env, not the daemon, decided the layout. */
 export type AccountConfigsLayoutFallback =
@@ -97,25 +103,44 @@ export function resolveAccountConfigsLayout(
   return { shared: fromEnv, source: "env", reason };
 }
 
+/** {@link signInLayoutOptions}'s input: the layout's, and which machine this is. */
+export interface SignInLayoutInput extends AccountConfigsLayoutInput {
+  /** This server's kind; defaults to the boot's reading (#7030). */
+  instanceKind?: InstanceKind;
+  /** Whether this is a tenant VM; defaults to the machine's markers (#7030). */
+  tenantVm?: () => boolean;
+}
+
 /**
  * Issue #7251 (R9): a sign-in's isolated-credentials options with its resolved
- * layout, or null when the layout cannot be resolved at all. Then the sign-in
- * writes no account folder (the store keeps the token), because a guessed
- * layout could put the token in a sibling instance's folder. Never throws.
+ * layout, or null when the sign-in writes no account folder (the store keeps the
+ * token). That is so when the layout cannot be resolved at all, because a guessed
+ * layout could put the token in a sibling instance's folder, and on a test
+ * instance with the machine-wide layout (#7030, D1), because that folder is the
+ * node's own login. Never throws.
  */
 export function signInLayoutOptions(
   base: IsolatedCredentialsSyncOptions,
-  input: AccountConfigsLayoutInput,
+  input: SignInLayoutInput,
   accountUuid: string
 ): IsolatedCredentialsSyncOptions | null {
+  const log = input.log ?? console.log;
+  const signIn = `[accounts] sign-in ${accountUuid.slice(0, 8)}`;
   try {
-    return {
-      ...base,
-      accountConfigsShared: resolveAccountConfigsLayout(input).shared,
-    };
+    const { shared } = resolveAccountConfigsLayout(input);
+    const kind = input.instanceKind ?? getServerInstanceKind();
+    if (
+      accountFoldersOffLimits(kind, shared, (input.tenantVm ?? isTenantVm)())
+    ) {
+      log(
+        `${signIn}: a sign-in on a test instance stays on it (#7030); the node's account folder and its marker are not written`
+      );
+      return null;
+    }
+    return { ...base, accountConfigsShared: shared };
   } catch (err) {
-    (input.log ?? console.log)(
-      `[accounts] sign-in ${accountUuid.slice(0, 8)}: the account-configs layout could not be resolved (${err instanceof Error ? err.message : String(err)}); no account folder is written`
+    log(
+      `${signIn}: the account-configs layout could not be resolved (${err instanceof Error ? err.message : String(err)}); no account folder is written`
     );
     return null;
   }

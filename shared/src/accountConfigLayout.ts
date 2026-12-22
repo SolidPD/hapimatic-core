@@ -13,7 +13,11 @@
  *
  * Pure, no `node:` imports, so it lives in the `@hapi/protocol` root like
  * `accountConfigDims.ts` (#3246).
+ *
+ * It also holds the ONE rule for when this machine's account folders are off
+ * limits to an instance ({@link accountFoldersOffLimits}, #7030).
  */
+import type { InstanceKind } from "./instanceKind";
 
 /**
  * `true` (the machine-wide layout under `${XDG_CONFIG_HOME:-~/.config}/hapimatic`)
@@ -27,4 +31,21 @@ export function accountConfigsSharedFromEnvValue(
 ): boolean {
   const flag = (value ?? "").toLowerCase();
   return !(flag === "0" || flag === "false" || flag === "no" || flag === "off");
+}
+
+/**
+ * Issue #7030: whether the machine-wide account folders are off limits to this
+ * instance. They hold the logins the node's real sessions run on, so a TEST
+ * instance never runs in, renews, copies or writes one.
+ *
+ * Only with the machine-wide layout: under the per-instance layout the folders are
+ * inside the instance's own data. Never on a tenant VM: a tenant session binds only
+ * through its account folder (#4349), whatever kind that machine reads as.
+ */
+export function accountFoldersOffLimits(
+  kind: InstanceKind,
+  shared: boolean,
+  tenant: boolean
+): boolean {
+  return kind === "test" && shared && !tenant;
 }

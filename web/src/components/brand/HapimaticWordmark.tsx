@@ -28,16 +28,16 @@ import {
  *
  * Module scope on purpose (#4776): App.tsx swaps its pre-auth <BrandedFrame>
  * for the logged-in shell's, and thread full-screen (#3638) empties the
- * header, so the wordmark remounts — usually while the 1.7 s bridge is still
+ * header, so the wordmark remounts — usually while the 2.3 s bridge is still
  * running. Component state would restart the bridge on every remount; this
- * latch lets a remount continue the bridge, or hold the T2 frame once it ended.
+ * latch lets a remount continue the bridge, or show the still mark once it ended.
  */
 let lastBridgeStartedAt: number | null = null;
 
 /**
  * Decide what a freshly mounted wordmark shows. The first mount of the page
  * lifetime plays from the start; a mount while a bridge is still running
- * continues it from the elapsed offset; any later mount holds the T2 frame.
+ * continues it from the elapsed offset; any later mount shows the still mark.
  *
  * Before the window `load` event a mount always plays from the start: Chromium
  * holds the SMIL clock of an <svg> inserted before `load` at 0 until `load`, so
@@ -99,41 +99,15 @@ function Letters() {
   );
 }
 
-/** The held T2 ("transmission") frame — also the reduced-motion rendering. */
-function TransmissionFrame() {
+/**
+ * The still mark: the letters and two mint i-dots, nothing else. It is what
+ * the bridge settles on, and the reduced-motion rendering. The site's static
+ * wordmark (gateway/public/site/assets/wordmark-still.svg) draws the same
+ * outlines and fills in a looser frame.
+ */
+function StillMark() {
   return (
     <>
-      <path
-        d={ROUTE_D}
-        fill="none"
-        stroke={WORDMARK_VIOLET}
-        strokeWidth={ROUTE_WIDTH}
-        strokeLinecap="round"
-        opacity={ROUTE_OPACITY}
-      />
-      {RIPPLES.map(ripple => (
-        <circle
-          key={ripple.r}
-          cx={RIPPLE_CENTER.cx}
-          cy={RIPPLE_CENTER.cy}
-          r={ripple.r}
-          fill="none"
-          stroke={WORDMARK_MINT}
-          strokeWidth={RIPPLE_STROKE_WIDTH}
-          opacity={ripple.opacity}
-        />
-      ))}
-      {PULSE_LAYERS.map(layer => (
-        <path
-          key={layer.dash}
-          d={layer.stillD}
-          fill="none"
-          stroke={WORDMARK_MINT}
-          strokeWidth={layer.width}
-          strokeLinecap="round"
-          opacity={layer.opacity}
-        />
-      ))}
       <IDot x={SENDER_DOT_X} fill={WORDMARK_MINT} />
       <IDot x={RECEIVER_DOT_X} fill={WORDMARK_MINT} />
     </>
@@ -141,9 +115,31 @@ function TransmissionFrame() {
 }
 
 /**
- * The bridge: from the at-rest mark (both dots white, nothing else drawn) to
- * the T2 frame, once. Every animation freezes on its last value, so after
- * BRIDGE_DURATION_MS the drawing equals TransmissionFrame and nothing moves.
+ * Fades one trail layer (the route, a ripple, a pulse layer) out at the end of
+ * the bridge. It begins after every other animation on the layer, so SMIL gives
+ * it priority over the earlier opacity value it starts from.
+ */
+function SettleFade(props: { from: number }) {
+  const { settle } = BRIDGE_TIMING;
+  return (
+    <animate
+      attributeName="opacity"
+      from={props.from}
+      to={0}
+      begin={seconds(settle.begin)}
+      dur={seconds(settle.dur)}
+      fill="freeze"
+      data-settle=""
+    />
+  );
+}
+
+/**
+ * The bridge, once: from the at-rest mark (both dots white, nothing else
+ * drawn) through the T2 frame (route drawn, ripples out, pulse arrived), then
+ * the settle, which fades the route, the ripples and the pulse out. Every
+ * animation freezes on its last value, so after BRIDGE_DURATION_MS the drawing
+ * equals StillMark (the trail layers are at opacity 0) and nothing moves.
  */
 function Bridge() {
   const { route, ripple, pulse, senderDot, receiverDot } = BRIDGE_TIMING;
@@ -177,6 +173,7 @@ function Bridge() {
           keyTimes="0;1"
           keySplines={route.keySplines}
         />
+        <SettleFade from={ROUTE_OPACITY} />
       </path>
       {RIPPLES.map(ring => (
         <circle
@@ -208,6 +205,7 @@ function Bridge() {
             dur={seconds(ripple.dur)}
             fill="freeze"
           />
+          <SettleFade from={ring.opacity} />
         </circle>
       ))}
       {PULSE_LAYERS.map(layer => (
@@ -240,6 +238,7 @@ function Bridge() {
             keyTimes="0;1"
             keySplines={pulse.keySplines}
           />
+          <SettleFade from={layer.opacity} />
         </path>
       ))}
       <IDot x={SENDER_DOT_X} fill={WORDMARK_WHITE}>
@@ -268,8 +267,9 @@ function Bridge() {
 
 /**
  * The Hapimatic title-bar wordmark (#4776): the W11 outlines that play the
- * transmission "bridge" once per page load and on each tap, then hold the T2
- * frame. With reduced motion it renders the T2 frame and no SMIL at all.
+ * transmission "bridge" once per page load and on each tap, then settle on the
+ * still mark (the letters and two mint i-dots; the route, ripples and pulse
+ * fade out). With reduced motion it renders the still mark and no SMIL at all.
  *
  * This is the default mark behind the per-instance wordmark slot (#2119); it
  * owns no navigation — the caller wraps it in its home link.
@@ -297,7 +297,7 @@ export function HapimaticWordmark({
   const svgRef = useRef<SVGSVGElement>(null);
 
   // A tap (new replayToken) replays from the first frame — unless motion is
-  // reduced, where the T2 frame simply stays. Adjusting state during render is
+  // reduced, where the still mark simply stays. Adjusting state during render is
   // React's documented pattern for responding to a prop change.
   if (replayToken !== seenToken) {
     setSeenToken(replayToken);
@@ -305,7 +305,7 @@ export function HapimaticWordmark({
       setPlayback(p => ({ play: true, key: p.key + 1, seekMs: 0 }));
     }
   }
-  // Reduced motion switched on mid-bridge: drop to the T2 frame for good, so
+  // Reduced motion switched on mid-bridge: drop to the still mark for good, so
   // switching it off again does not restart the bridge (only a tap does).
   if (reducedMotion && playback.play) {
     setPlayback(p => ({ ...p, play: false }));
@@ -368,7 +368,7 @@ export function HapimaticWordmark({
   ) : (
     <svg key="still" {...shared} data-wordmark="still">
       <Letters />
-      <TransmissionFrame />
+      <StillMark />
     </svg>
   );
 }

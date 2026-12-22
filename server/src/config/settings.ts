@@ -190,6 +190,16 @@ export interface Settings {
       maxPages?: number;
     }>;
   };
+  /**
+   * The harness model gate (issue #6546); see
+   * `server/src/harness/modelGateConfig.ts`. Read again within 5 seconds, no
+   * restart. `enabled: false` stops every refusal and every probe;
+   * `refuseUnverified: false` lets a model start that this node could not verify.
+   */
+  harnessModelGate?: {
+    enabled?: boolean;
+    refuseUnverified?: boolean;
+  };
 }
 
 export function getSettingsFile(dataDir: string): string {

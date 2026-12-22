@@ -14,6 +14,7 @@
  * barrel: all public methods and type re-exports are preserved.
  */
 
+import type { HarnessModelGate } from "../harness/modelSupportService";
 import type {
   DecryptedMessage,
   BackgroundAgentsSnapshot,
@@ -866,6 +867,13 @@ export class SyncEngine {
    * `spawnSession` stamps nothing and the daemon uses its static-catalog lookup.
    */
   private resolveModelEffortLevels: ModelEffortLevelsResolver | null = null;
+
+  /**
+   * Issue #6546: whether the Claude Code on this node recognizes a model id.
+   * Injected from `buildWebApp.ts` via `setHarnessModelGate`. Null: nothing is
+   * known. Nothing here refuses a start or a switch yet (pull request 2 of #6546).
+   */
+  private harnessModelGate: HarnessModelGate | null = null;
 
   /**
    * Issue #1883 (Phase 2, R9) — per-session auto-abort dedupe. Marked BEFORE the
@@ -1791,12 +1799,9 @@ export class SyncEngine {
     return this.sessionCache.getMessageCountsByNamespace(namespace);
   }
 
-  getChildBranchCounts(namespace: string): Map<string, number> {
+  /** Without a namespace: all sessions of this node (the federation session list). */
+  getChildBranchCounts(namespace?: string): Map<string, number> {
     return this.sessionCache.getChildBranchCounts(namespace);
-  }
-
-  getChildBranchCountForSession(parentSessionId: string): number {
-    return this.sessionCache.getChildBranchCount(parentSessionId);
   }
 
   /** #6447: one grouped query, because the federation poll reads this per node. */
@@ -6035,6 +6040,19 @@ export class SyncEngine {
    */
   setModelEffortLevelsResolver(resolver: ModelEffortLevelsResolver): void {
     this.resolveModelEffortLevels = resolver;
+  }
+
+  /** Issue #6546: inject the model gate (wired from `buildWebApp.ts`). */
+  setHarnessModelGate(gate: HarnessModelGate): void {
+    this.harnessModelGate = gate;
+  }
+
+  /**
+   * Issue #6546: the model gate, for `peekVerdict` (its contract is in
+   * `docs/internal/architecture/harness-model-support.md`).
+   */
+  getHarnessModelGate(): HarnessModelGate | null {
+    return this.harnessModelGate;
   }
 
   /**

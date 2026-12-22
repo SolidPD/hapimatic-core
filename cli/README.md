@@ -110,6 +110,8 @@ For an all-in-one binary that also embeds the web app:
 bun run build:single-exe
 ```
 
+The built program's runtime reads no settings file of the folder it starts in. Commands of `bun` that a session runs in a project read that project's own settings file as always; that is the project's business and stays.
+
 ## Source structure
 
 - `src/api/` - Bot communication (Socket.IO + REST).

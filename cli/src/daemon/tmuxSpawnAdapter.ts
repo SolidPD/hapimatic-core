@@ -2059,7 +2059,7 @@ export async function reapRemoteLauncherWindows(
  * Best-effort: `TmuxManager.killWindow` is already idempotent (returns `false`
  * on a missing window) and self-catching, but the try/catch here is
  * defense-in-depth so a future `killWindow` exception-contract change can never
- * abort the daemon's 60s heartbeat loop (mirrors the #1349 pattern above).
+ * abort the daemon's 60s heartbeat loop.
  *
  * Scope boundary (R4): this only reaps the per-instance daemon tmux window
  * inventory — it does NOT change the record-based count surfaces
@@ -2588,8 +2588,8 @@ export async function stopTmuxSession(
   // Refuse-path contract (#4218 R1): a refusal skips ONLY the kill. The
   // identity reap below, the codexHome cleanup and the store removal still
   // run, and the call still returns true — a record left behind with a
-  // recycled `@N` would hand the rename detector another wrong kill. No early
-  // return here.
+  // recycled `@N` used to hand the rename detector another wrong kill (that kill
+  // is gone since #7373). No early return here.
   const resolved = await resolveOwnedWindowForDelete(
     tmux,
     session,
@@ -2655,9 +2655,9 @@ export async function stopTmuxSession(
 // can address ANOTHER session's live window. The rename detector used to read
 // that window's title and push it onto the old session (the cross-write), the
 // rename sync renamed the other session's window (the reverse cross-write), and
-// the detector stale-kill could kill it. Every one of these sites now checks
-// ownership with `resolveOwnedWindow` (K1); the read, rename and rehabilitate
-// paths route through the pure decisions below.
+// the detector's stale-kill could end it (that kill is gone since #7373). The
+// remaining sites check ownership with `resolveOwnedWindow` (K1); the read,
+// rename and rehabilitate paths route through the pure decisions below.
 //
 // A not-owned id is KEPT, never cleared (operator ruling on the #4218 close):
 // a cleared id makes the record look id-less, so the next daemon start
@@ -2733,8 +2733,7 @@ export function decideDetectorAction(input: {
  * presence alone is not enough, because an old record can be on the server
  * while its window is long gone and its `@N` now names another session's
  * window. `rows` is the sweep's shared `listWindowsWithIdentity()` snapshot
- * (re-fetched after a stale-kill; null when it faulted → keep `error`; the next
- * sweep retries).
+ * (null when it faulted → keep `error`; the next sweep retries).
  *
  *  - an `@hapi_identity === tag` row → rehabilitate (adopting its `@N`);
  *  - otherwise an identity-less candidate window (legacy, pre-identity) →
@@ -3091,6 +3090,13 @@ export async function detectTmuxNameChanges(
     newName: string;
   }> = [];
 
+  // #7373: an empty list names no session at all, so it skips the whole sweep:
+  // it would mark every record on this node, and a rename found now would be
+  // saved here while the caller finds no hub session to send it to.
+  if (serverSessionTags?.size === 0) {
+    return changes;
+  }
+
   // Check if tmux session exists
   if (!(await tmux.sessionExists())) {
     return changes;
@@ -3103,7 +3109,6 @@ export async function detectTmuxNameChanges(
   // #4038: ONE identity listing per sweep (not one per session), fetched only
   // when a session needs it. null = the listing faulted → every decision that
   // depends on it takes its safe branch (no rehabilitation, no adoption).
-  // Invalidated after a stale-kill so a later read never sees a killed window.
   let identityRows: IdentityRows | null | undefined;
   const getIdentityRows = async (): Promise<IdentityRows | null> => {
     if (identityRows === undefined) {
@@ -3139,62 +3144,13 @@ export async function detectTmuxNameChanges(
         }
 
         if (!tagOnServer) {
+          // #7373: mark the record only. A missing tag is not proof that the
+          // session was deleted, so its window is never ended here.
           logger.info(
-            `[TmuxSpawnAdapter] Marking stale session as error (not on server): ${session.hapiSessionId}`
+            `[TmuxSpawnAdapter] Session ${session.hapiSessionId} is not on the hub's list: marked error, its tmux window (if any) left alone (#7373)`
           );
           session.status = "error";
           updatedSessions.push(session);
-
-          // #1349: Kill the now-orphan tmux window. Best-effort — killWindow
-          // internally catches its own errors and returns boolean, so a tmux
-          // failure here cannot abort the broader reconciliation sweep. The
-          // try/catch is defense-in-depth in case a future killWindow refactor
-          // changes the exception contract. cleanupGhostWindows (R5) is the
-          // safety net for any window this miss.
-          try {
-            // #3734: kill the SPECIFIC stale window by its @N when known — a
-            // name first-match could kill a live same-titled sibling.
-            // #4038: and only a window this session OWNS. A recycled @N can
-            // name another session's live window, and the name fallback can
-            // name a same-titled one; resolveOwnedWindow refuses both.
-            const staleTarget = session.tmuxWindowId ?? session.tmuxWindow;
-            const owned = await resolveOwnedWindow(
-              tmux,
-              staleTarget,
-              session.hapiSessionId
-            );
-            if (owned.kind !== "owned") {
-              if (
-                owned.kind === "not-owned" &&
-                owned.reason === "window-gone"
-              ) {
-                logger.debug(
-                  `[TmuxSpawnAdapter] No orphan tmux window to kill for stale session ${session.hapiSessionId} (${staleTarget} is gone)`
-                );
-              } else {
-                logger.warn(
-                  `[TmuxSpawnAdapter] Not killing tmux window "${session.tmuxWindow}" (${staleTarget}) for stale session ${session.hapiSessionId}: not owned (${describeOwnershipFailure(owned)})`
-                );
-              }
-              continue;
-            }
-            const killed = await tmux.killWindow(owned.target);
-            identityRows = undefined;
-            if (killed) {
-              logger.info(
-                `[TmuxSpawnAdapter] Killed orphan tmux window "${session.tmuxWindow}" (${staleTarget}) for stale session ${session.hapiSessionId}`
-              );
-            } else {
-              logger.warn(
-                `[TmuxSpawnAdapter] Failed to kill orphan tmux window "${session.tmuxWindow}" (${staleTarget}) for stale session ${session.hapiSessionId} (window may not exist or tmux command failed)`
-              );
-            }
-          } catch (error) {
-            logger.warn(
-              `[TmuxSpawnAdapter] Unexpected throw from killWindow for ${session.hapiSessionId}:`,
-              error
-            );
-          }
         }
       } else if (session.status === "error" && tagOnServer) {
         // Issue #1351: rehabilitate error sessions whose tags are on the server.

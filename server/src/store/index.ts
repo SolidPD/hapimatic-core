@@ -397,10 +397,20 @@ export class Store {
     // 0x10002 = run ANALYZE on tables that might benefit (0x00002) + check all
     // table sizes for growth (0x10000); bounded by the default analysis_limit.
     // Runs after initSchema() so it also covers "optimize after CREATE INDEX".
-    this.db.exec("PRAGMA optimize=0x10002");
-    console.log(
-      "[Store] SQLite planner stats seeded at boot (optimize=0x10002)"
-    );
+    // Guarded like the weekly run and the one at shutdown: it also reads tables
+    // that have no statistics yet, `workflow_label_events` (#7485) after its first
+    // copy among them, and a damaged page there must not keep the hub from starting.
+    try {
+      this.db.exec("PRAGMA optimize=0x10002");
+      console.log(
+        "[Store] SQLite planner stats seeded at boot (optimize=0x10002)"
+      );
+    } catch (error) {
+      console.error(
+        "[Store] SQLite planner stats could not be made at boot; the hub starts without new ones:",
+        error
+      );
+    }
 
     if (dbPath !== ":memory:" && !dbPath.startsWith("file::memory:")) {
       for (const path of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
@@ -444,6 +454,17 @@ export class Store {
     this.signInDeadlineAlerts = new SignInDeadlineAlertStore(this.db);
     this.signInDeathAlerts = new SignInDeathAlertStore(this.db);
     this.turns = new TurnStore(this.db);
+    // #7485: a new or small database finishes its one-time copy of the label
+    // events here, before anybody asks. A large one goes on after the hub listens
+    // (`startWorkflowLabelFill` in index.ts) and tries again there after a failure.
+    try {
+      this.turns.workflowLabels.runFor(250);
+    } catch (error) {
+      console.error(
+        "[Store] The copy of older label events could not begin at the start:",
+        error
+      );
+    }
     this.billableIntervals = new IntervalStore(this.db);
     this.turnMirror = new TurnMirrorStore(this.db);
     this.intervalMirror = new IntervalMirrorStore(this.db);

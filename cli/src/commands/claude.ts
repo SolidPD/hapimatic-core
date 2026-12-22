@@ -3,16 +3,68 @@ import chalk from "chalk";
 import { execFileSync } from "node:child_process";
 import { configuration } from "@/configuration";
 import { readDaemonBuildSkew } from "@/daemon/controlClient";
+import { readDaemonState } from "@/persistence";
 import { authAndSetupMachineIfNeeded } from "@/ui/auth";
 import { logger } from "@/ui/logger";
 import { initializeToken } from "@/ui/tokenInit";
 import { spawnHappyCLI } from "@/utils/spawnHappyCLI";
 import { maybeAutoStartServer } from "@/utils/autoStartServer";
 import { withBunRuntimeEnv } from "@/utils/bunRuntime";
-import { formatDaemonBuildSkew } from "@/version";
+import { describeDaemonBuildSkew, formatDaemonBuildSkew } from "@/version";
 import { parseClaudeCommandArgs } from "./claudeCommandArgs";
 import { buildRootHelpText } from "./helpText";
 import type { CommandDefinition } from "./types";
+
+/**
+ * Make sure a daemon serves this session, and report a build skew.
+ *
+ * Issue #4594 (D-4594-1 A): start a daemon only when none is live. A live
+ * daemon of another build is left alone. #5103: its build skew is reported, as
+ * `daemon start` reports it.
+ *
+ * Issue #4161 (R5): a session the daemon spawned (`--started-by daemon`) makes
+ * no liveness check and spawns no daemon: its daemon is alive by definition,
+ * and inside the OmniBox jail (another pid namespace) the check used to delete
+ * the live daemon's files and start a second daemon. Its skew line comes from a
+ * read-only record read. The pid-namespace rule in `probeDaemonIdentity` is the
+ * structural guard; this removes the trigger (defense in depth, not a
+ * substitute for #4018 or #5619).
+ */
+export async function ensureDaemonForSession(
+  startedBy: "daemon" | "terminal" | undefined
+): Promise<{ livenessChecked: boolean; spawned: boolean }> {
+  if (startedBy === "daemon") {
+    const state = await readDaemonState();
+    const skewLine = formatDaemonBuildSkew({
+      running: true,
+      skew: describeDaemonBuildSkew(state?.startedWithCliVersion),
+    });
+    if (skewLine) {
+      // A daemon-spawned session's console is a tmux pane nobody reads.
+      logger.debug(`[CLAUDE] ${skewLine}`);
+    }
+    return { livenessChecked: false, spawned: false };
+  }
+
+  const daemon = await readDaemonBuildSkew();
+  const skewLine = formatDaemonBuildSkew(daemon);
+  if (skewLine) {
+    logger.debug(`[CLAUDE] ${skewLine}`);
+    console.log(chalk.yellow(skewLine));
+  }
+  if (daemon.running) {
+    return { livenessChecked: true, spawned: false };
+  }
+  logger.debug("Starting hapi background service...");
+  const daemonProcess = spawnHappyCLI(["daemon", "start-sync"], {
+    detached: true,
+    stdio: "ignore",
+    env: process.env,
+  });
+  daemonProcess.unref();
+  await new Promise(resolve => setTimeout(resolve, 200));
+  return { livenessChecked: true, spawned: true };
+}
 
 function extractErrorInfo(error: unknown): {
   message: string;
@@ -95,31 +147,7 @@ export const claudeCommand: CommandDefinition = {
 
     logger.debug("Ensuring hapi background service is running...");
 
-    // Issue #4594 (D-4594-1 A): start a daemon only when none is live. A live
-    // daemon of another build is left alone — that includes the daemon that
-    // spawned this very session (`--started-by daemon`) after a binary swap.
-    // #5103: its build skew is reported, as `daemon start` reports it.
-    const daemon = await readDaemonBuildSkew();
-    const skewLine = formatDaemonBuildSkew(daemon);
-    if (skewLine) {
-      logger.debug(`[CLAUDE] ${skewLine}`);
-      // A daemon-spawned session's console is a tmux pane nobody reads.
-      if (options.startedBy !== "daemon") {
-        console.log(chalk.yellow(skewLine));
-      }
-    }
-    if (!daemon.running) {
-      logger.debug("Starting hapi background service...");
-
-      const daemonProcess = spawnHappyCLI(["daemon", "start-sync"], {
-        detached: true,
-        stdio: "ignore",
-        env: process.env,
-      });
-      daemonProcess.unref();
-
-      await new Promise(resolve => setTimeout(resolve, 200));
-    }
+    await ensureDaemonForSession(options.startedBy);
 
     try {
       const { runClaude } = await import("@/claude/runClaude");

@@ -28,6 +28,11 @@ import { createSessionStore } from "@/sessionPersistence/sessionStore";
 import { TMUX_REMOTE_WINDOW_PREFIX } from "@/tmux/types";
 import type { OrphanedSession, TmuxWindow } from "@/tmux/types";
 import { shellEscape } from "@/utils/shellEscape";
+import {
+  isPossiblePid,
+  probeDaemonIdentity,
+  type RecordedIdentity,
+} from "@/utils/processIdentity";
 import { assertTestInstanceChildEnv } from "./testInstanceConfigDir";
 
 /**
@@ -702,26 +707,22 @@ async function readDaemonPidFromState(
 
 /**
  * Probe whether the daemon recorded in {@link configuration.daemonStateFile}
- * is alive (PID exists per process.kill(pid, 0)). Conservative by design:
- * returns true ("alive") on any uncertainty (missing file, corrupt JSON,
- * missing pid field, EPERM probe result). False is returned ONLY when the
- * PID probe explicitly raises ESRCH (PID does not exist).
+ * is alive. Conservative by design: returns true ("alive") on any uncertainty
+ * (missing file, corrupt JSON, no valid pid). Issue #4161 (R3, R10): the
+ * pid is judged by the one identity rule (`probeDaemonIdentity`): `alive` and
+ * `unknown` (EPERM with no recorded identity, another pid namespace) read
+ * alive; false is returned ONLY for `dead`.
  */
-async function isDaemonAliveFromState(stateFile: string): Promise<boolean> {
+export async function isDaemonAliveFromState(
+  stateFile: string
+): Promise<boolean> {
   try {
     if (!existsSync(stateFile)) return true; // unknown → conservative: assume alive
-    const state = JSON.parse(await readFile(stateFile, "utf-8")) as {
-      pid?: number;
-    };
-    if (typeof state.pid !== "number") return true;
-    try {
-      process.kill(state.pid, 0);
-      return true;
-    } catch (e: unknown) {
-      const err = e as NodeJS.ErrnoException;
-      if (err.code === "ESRCH") return false;
-      return true; // EPERM or unknown → conservative
-    }
+    const state = JSON.parse(
+      await readFile(stateFile, "utf-8")
+    ) as Partial<RecordedIdentity>;
+    if (!isPossiblePid(state.pid)) return true;
+    return probeDaemonIdentity({ ...state, pid: state.pid }).verdict !== "dead";
   } catch {
     return true;
   }

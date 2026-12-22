@@ -21,6 +21,10 @@ import type { CommandDefinition } from "./types";
  * build runs it on every binary it can execute, so a binary that cannot unpack and
  * run its bundled tools never ships.
  *
+ * `hapi selftest acp-output` (issue #7483): see `selftestAcpOutput.ts`. The build runs
+ * it on every binary it can execute, so a binary whose `hapi acp` lets anything but
+ * JSON-RPC reach standard output never ships.
+ *
  * The scratch database is a zero-byte file (SQLite reads it as an empty
  * database), so this command needs no SQLite module of its own.
  */
@@ -114,8 +118,14 @@ export const selftestCommand: CommandDefinition = {
       const { runToolServerSelftest } = await import("./selftestToolServer");
       process.exit(await runToolServerSelftest());
     }
+    if (target === "acp-output") {
+      // Issue #7483 (R7): every way to print, in a real `hapi acp` of this binary.
+      // Loaded on demand, like the argv target.
+      const { runAcpOutputSelftest } = await import("./selftestAcpOutput");
+      process.exit(await runAcpOutputSelftest());
+    }
     console.error(
-      "Usage: hapi selftest telemetry-worker|argv|tool-extraction|tool-server"
+      "Usage: hapi selftest telemetry-worker|argv|tool-extraction|tool-server|acp-output"
     );
     process.exit(2);
   },

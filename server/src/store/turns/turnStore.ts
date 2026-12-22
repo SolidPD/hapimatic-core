@@ -22,6 +22,13 @@ import { CEILING_RATE_WINDOW_MS } from "../../sync/ceilingGuardEvaluator";
 import { newUuidV7 } from "./ids";
 import { BINDING_COLUMNS, tableHasColumns } from "./schema";
 import { createApiKeySpendReader, sumApiKeyCostIn } from "./apiKeySpend";
+import {
+  WORKFLOW_BADGE_SCAN_SQL,
+  WORKFLOW_BADGE_SQL,
+  WORKFLOW_BREAKDOWN_SCAN_SQL,
+  WORKFLOW_BREAKDOWN_SQL,
+  WorkflowLabelFill,
+} from "./workflowLabelEvents";
 import type {
   AppendEventsInput,
   FinalizeTurnInput,
@@ -36,50 +43,6 @@ import type {
  * stops once its rows' JSON passes 2 MiB (always ≥ 1 row).
  */
 export const FEED_PAGE_BYTE_BUDGET = 2 * 1024 * 1024;
-
-/**
- * The exact SQL prepared by {@link TurnStore.getWorkflowBadge}, hoisted to a
- * module-level constant so the perf-regression plan-shape guard
- * (`turnStore.readers.test.ts`, #2448) can `EXPLAIN QUERY PLAN` the REAL
- * shipping query rather than a re-declared copy that could silently drift.
- * Byte-identical to the former inline literal — see `getWorkflowBadge` for the
- * semantics and the load-bearing join-order pin (which forces the
- * `turns(hapi_session_id)` -> `idx_turn_events_turn` nesting the guard asserts).
- */
-export const WORKFLOW_BADGE_SQL = `SELECT
-           ?2                      AS issue_number,
-           json_group_array(label) AS active_labels_json,
-           MAX(ts_ms)              AS last_event_ts_ms
-         FROM (
-           SELECT label, ts_ms, kind,
-                  ROW_NUMBER() OVER (
-                    PARTITION BY label
-                    ORDER BY ts_ms DESC, id DESC
-                  ) AS rn
-           FROM (
-             SELECT
-               json_extract(te.payload, '$.label') AS label,
-               te.ts_ms AS ts_ms,
-               te.kind  AS kind,
-               te.id    AS id
-             -- CROSS JOIN = SQLite's documented join-order directive: force
-             -- turns(hapi_session_id) -> turn_events(turn_id) index nesting.
-             -- Without it the planner (no ANALYZE stats) drives from
-             -- idx_turn_events_kind and re-scans every label event per call
-             -- (~50ms at prod scale vs ~0.6ms with the forced order).
-             FROM turns t
-             CROSS JOIN turn_events te ON te.turn_id = t.id
-             WHERE t.hapi_session_id = ?1
-               AND te.kind IN ('label_added', 'label_removed')
-               AND json_extract(te.payload, '$.issue_number') = ?2
-             UNION ALL
-             SELECT wr.label, wr.ts_ms, wr.kind, wr.id
-             FROM workflow_reconcile wr
-             WHERE wr.hapi_session_id = ?1 AND wr.issue_number = ?2
-           )
-         )
-         WHERE rn = 1 AND kind = 'label_added'
-         GROUP BY 1`;
 
 /**
  * The exact DELETE {@link TurnStore.replaceReconcileLabels} runs, hoisted (like
@@ -156,7 +119,12 @@ function isSqliteBusy(error: unknown): boolean {
  * under `bun:sqlite` `{ strict: true }`.
  */
 export class TurnStore {
-  constructor(private readonly db: Database) {}
+  /** #7485: the small table of label events and its one-time copy. */
+  readonly workflowLabels: WorkflowLabelFill;
+
+  constructor(private readonly db: Database) {
+    this.workflowLabels = new WorkflowLabelFill(db);
+  }
 
   /** Issue #4824: latched once the billing-attribution columns are seen. */
   private bindingColumnsPresent = false;
@@ -699,20 +667,18 @@ export class TurnStore {
    * variable-form events) are SKIPPED — the reconcile job (R6) recovers those.
    * Only turns with >= 1 resolved label event are returned. Read-only; never on
    * the prompt/reply path. Feeds the per-turn workflow chip (R1/R5).
+   *
+   * #7485: read from the small table; empty while its one-time copy runs, and
+   * from the whole session only when the table cannot be used.
    */
   getTurnWorkflowBreakdown(hapiSessionId: string): TurnWorkflowBreakdown[] {
-    const rows = this.db
-      .prepare(
-        `SELECT t.seq AS seq, t.started_at_ms AS started_at_ms,
-                t.ended_at_ms AS ended_at_ms, te.kind AS kind,
-                te.payload AS payload, te.ts_ms AS ts_ms
-           FROM turns t
-           JOIN turn_events te ON te.turn_id = t.id
-          WHERE t.hapi_session_id = ?
-            AND te.kind IN ('label_added', 'label_removed')
-          ORDER BY t.seq ASC, te.ts_ms ASC`
-      )
-      .all(hapiSessionId) as Array<Record<string, unknown>>;
+    const rows = this.workflowLabels.answer(
+      small =>
+        this.db
+          .prepare(small ? WORKFLOW_BREAKDOWN_SQL : WORKFLOW_BREAKDOWN_SCAN_SQL)
+          .all(hapiSessionId) as Array<Record<string, unknown>>,
+      []
+    );
 
     // Group by seq; collect only resolved label events (R5). A turn with solely
     // unresolved events contributes no chip.
@@ -750,17 +716,26 @@ export class TurnStore {
    * a per-session call in the `/api/sessions` + federation list projections,
    * where the synchronous recompute serialized the event loop (~1.5s per list
    * request — the 2026-07-29 prod sluggishness incident). Filtering BEFORE the
-   * window (indexed: `turns` UNIQUE(hapi_session_id, seq) prefix +
-   * `idx_turn_events_turn`) makes the cost O(one pair's events). Equivalence
-   * with the view is pinned by turnStore.readers.test.ts.
+   * window makes the cost O(one pair's events). Equivalence with the view is
+   * pinned by turnStore.readers.test.ts.
+   *
+   * #7485: that filter still walked every event of the session (11 to 18 s for
+   * 11,502 events that were not in memory), so the pair's label events now come
+   * from `workflow_label_events`, a few pages whatever the session's length.
+   * While the one-time copy of the older label events runs the answer is null,
+   * never a partial badge; the walk answers only when the table cannot be used.
    */
   getWorkflowBadge(
     hapiSessionId: string,
     issueNumber: number
   ): SessionWorkflowBadge | null {
-    const row = this.db
-      .prepare(WORKFLOW_BADGE_SQL)
-      .get(hapiSessionId, issueNumber) as Record<string, unknown> | undefined;
+    const row = this.workflowLabels.answer(
+      small =>
+        this.db
+          .prepare(small ? WORKFLOW_BADGE_SQL : WORKFLOW_BADGE_SCAN_SQL)
+          .get(hapiSessionId, issueNumber) as Record<string, unknown> | null,
+      null
+    );
     if (!row) return null;
     let activeLabels: string[] = [];
     try {

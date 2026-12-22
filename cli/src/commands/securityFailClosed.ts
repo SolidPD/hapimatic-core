@@ -159,6 +159,13 @@ export function objectInput(
 export interface AuditInputs {
   settings: JsonRead;
   daemonPid: number | null;
+  /** #4161: the record's pid and identity fields; null exactly when daemonPid is. */
+  daemonIdentity: {
+    pid: number;
+    bootId?: unknown;
+    pidNs?: unknown;
+    pidStartTime?: unknown;
+  } | null;
   bases: CredentialBase[];
   /** Read problems found while building the snapshot (an unreadable daemon state file). */
   problems: Finding[];
@@ -185,6 +192,15 @@ export function readInputs(paths: AuditPaths): AuditInputs {
     settings: readJsonFile(paths.settingsFile),
     daemonPid:
       typeof daemon?.pid === "number" && daemon.pid > 0 ? daemon.pid : null,
+    daemonIdentity:
+      typeof daemon?.pid === "number" && daemon.pid > 0
+        ? {
+            pid: daemon.pid,
+            bootId: daemon.bootId,
+            pidNs: daemon.pidNs,
+            pidStartTime: daemon.pidStartTime,
+          }
+        : null,
     bases: accountConfigBases({ ...paths, daemonRecordedDir: recordedDir }),
     problems,
   };

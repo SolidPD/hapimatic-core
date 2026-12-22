@@ -5,7 +5,7 @@
 
 import { io, type Socket } from "socket.io-client";
 import { readdir, stat, mkdir } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { join, basename, isAbsolute, resolve, sep } from "node:path";
 import os from "node:os";
 import { logger } from "@/ui/logger";
@@ -228,12 +228,23 @@ interface CleanupWorktreeParams {
  * Whether a transcript of `claudeSessionId` is there to resume at `cwd`: the host's, and
  * on a test instance first the instance's own folder (#6980; the host's then serves a
  * session bound to an account folder, whose `projects` links there). A `stat` each.
+ * A `stat` that fails for any reason but a missing path throws (#7443): the hub reads the
+ * RPC error as "uncertain" and keeps the conversation, where `false` starts an empty one.
  */
 function hasClaudeConversation(cwd: string, claudeSessionId: string): boolean {
   const own = testInstanceConfigDir();
-  return (own === null ? [undefined] : [own, undefined]).some(configDir =>
-    existsSync(join(getProjectPath(cwd, configDir), `${claudeSessionId}.jsonl`))
-  );
+  return (own === null ? [undefined] : [own, undefined]).some(configDir => {
+    try {
+      statSync(
+        join(getProjectPath(cwd, configDir), `${claudeSessionId}.jsonl`)
+      );
+      return true;
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (code === "ENOENT" || code === "ENOTDIR") return false;
+      throw error;
+    }
+  });
 }
 
 /**

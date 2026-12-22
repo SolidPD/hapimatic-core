@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { hostname } from "node:os";
+import { lstatSync, type Stats } from "node:fs";
+import { homedir, hostname } from "node:os";
+import { join } from "node:path";
 import type { Session } from "@/claude/session";
 import type { SessionModelMode } from "@/api/types";
 import type { ClaudeAccountInfo } from "@hapi/protocol/schemas";
@@ -19,6 +21,7 @@ import { TokenRefreshService } from "@/accounts/tokenRefreshService";
 import {
   accountConfigDirFor,
   hasIsolatedConfigDir,
+  isIsolatedAccountAnywhere,
   isolatedConfigPath,
   provisionUserScopeConfigDir,
   type ProvisionResult,
@@ -47,7 +50,14 @@ import {
 } from "@/accounts/legacyConfigDirMigration";
 import { logger } from "@/ui/logger";
 import { isTenantVm, tenantSignInRequiredMessage } from "@/accounts/tenantMode";
-import { isTestInstanceProcess } from "@/utils/testInstanceProcess";
+import {
+  isTestInstanceProcess,
+  nodeAccountFoldersOffLimits,
+} from "@/utils/testInstanceProcess";
+import {
+  signInAgainHereText,
+  wrapperClaudeDir,
+} from "@/claude/testInstanceConfigDir";
 import { sharesHostChain as defaultSharesHostChain } from "@/accounts/hostChainQuarantine";
 import {
   permissionNarrowingHolds,
@@ -318,7 +328,8 @@ export async function verifyApiKeyForSession(
  *    freshly-rotated one, KD-2) OR it is refreshable and seeds cleanly from the
  *    store (`overwrite:false` bootstrap).
  *
- * Returns `null` (→ token fallback) when no account is bound, the record is
+ * Returns `null` (→ token fallback) when no account is bound, on a test instance
+ * with the machine-wide layout (#7030: those folders are the node's), the record is
  * unknown/malformed, the account is `unrefreshable` with no isolated dir (the
  * token path then throws the re-login error — R4), the folder or the store token
  * holds the `~/.claude` chain (#6800), or a transient seed failure occurs (the
@@ -387,14 +398,20 @@ export async function resolveAccountConfigDirForSession(
     // which injects the stored `CLAUDE_CODE_OAUTH_TOKEN` directly.
     if (isEnvTokenAccount(account)) return null;
 
-    // Issue #6756 (R6, M4): a test instance never creates or migrates a machine-global
-    // account folder. With no folder file for this account, take the token path with the
-    // store's own token BEFORE the user-scope provisioning (which would mkdir the folder),
-    // the legacy migration and the bootstrap seed. An existing folder is used as today.
+    // Issue #6756 (R6) and #7030 (R1, R2; D1): on a test instance the machine-global
+    // account folders hold the NODE's logins, so none is ever used, created, migrated,
+    // validated or seeded, whether or not one exists for this account. Take the token
+    // path with the store's own token BEFORE all of that. Under the per-instance layout
+    // (HAPI_ACCOUNT_CONFIG_SHARED=0) the folder is inside the instance's own data: an
+    // existing one is used, and none is created.
     const testInstance = (deps.testInstance ?? isTestInstanceProcess)();
-    if (testInstance && !(await hasIsolatedConfigDir(accountUuid))) {
+    if (
+      testInstance &&
+      (nodeAccountFoldersOffLimits(testInstance) ||
+        !(await hasIsolatedConfigDir(accountUuid)))
+    ) {
       logger.info(
-        "[ACCOUNT_CONFIG_DIR] test instance (#6756): the bound account has no shared folder; using the store token on the instance's own config folder (#6980), creating no account folder"
+        "[ACCOUNT_CONFIG_DIR] test instance: this session leaves the node's account folders alone (#7030); it uses the store token on the instance's own config folder (#6980) and creates no account folder"
       );
       return null;
     }
@@ -497,9 +514,10 @@ export async function resolveAccountConfigDirForSession(
             // and is NOT heartbeated by the daemon — it lapses at the hub TTL.
             acquireRotationLease: uuid => rotationLeaseManager.acquire(uuid),
             // Issue #6980 (D3-19): a test instance's re-seed builds from the folder's
-            // OWN `.claude.json`, never the host's. The folder is shared with the
-            // node's real sessions, so never a minimal one over a good file: without
-            // its MCP servers and project trust they crash (#1551).
+            // OWN `.claude.json`, never the host's, and never a minimal one over a good
+            // file: without its MCP servers and project trust its next session crashes
+            // (#1551). Reached only under the per-instance layout, where the folder is
+            // the instance's own (#7030).
             ...(testInstance
               ? {
                   seedFn: (seeded, opts) =>
@@ -650,6 +668,44 @@ function tenantSpawn(deps: ResolveAccountTokenDeps): boolean {
   return (deps.tenantVm ?? isTenantVm)();
 }
 
+/**
+ * Issue #7473: the folder whose `settings.json` is the user's own for this session, told
+ * before a launcher picks the folder. It only looks at file entries: it links nothing, asks
+ * no network and opens no login, so {@link resolveAccountConfigDirForSession} stays the one
+ * place that prepares an account's folder. `null` when it cannot be told.
+ */
+export function sessionSettingsDir(): string | null {
+  const accountUuid = readBoundAccountUuid();
+  const tenant = isTenantVm();
+  // No account folder, or a test instance, which runs on its own (#6980, #7030).
+  if (
+    !accountUuid ||
+    readBoundApiKeyId() ||
+    (isTestInstanceProcess() && !tenant)
+  ) {
+    return wrapperClaudeDir();
+  }
+  // As in the link step (`provisionUserScopeConfigDir`), an entry that cannot be looked at
+  // counts as absent, and a link to nothing counts as present.
+  const entry = (dir: string): Stats | null => {
+    try {
+      return lstatSync(join(dir, "settings.json"));
+    } catch {
+      return null;
+    }
+  };
+  try {
+    const host = join(homedir(), ".claude");
+    const own = accountConfigDirFor(accountUuid);
+    if (!entry(host)) return own;
+    // A customer's machine keeps the account's folder also when it holds a file of its
+    // own ({@link resolveTenantConfigDir}); elsewhere such a session runs on ~/.claude.
+    return tenant && entry(own)?.isSymbolicLink() === false ? own : host;
+  } catch {
+    return null; // an account id that names no folder
+  }
+}
+
 /** What {@link resolveAccountConfigDirForSession} reports about one provisioning run (#4681). */
 export interface ProvisionReport {
   kind: "degraded" | "repaired";
@@ -781,9 +837,14 @@ export async function resolveAccountTokenForSession(
       `Account-bound session references unknown accountUuid ${accountUuid}`
     ); // R3
   }
+  // #7030 (R6): on a test instance only, a refusal that a new sign-in cures says so.
+  const testInstance = (deps.testInstance ?? isTestInstanceProcess)();
+  const remedy = testInstance ? `. ${signInAgainHereText()}` : "";
   if (!res.ok) {
+    // #7030 (R9): a test instance shows this text in the session, and a JSON parser's
+    // message can quote the record, so it is left out there.
     throw new Error(
-      `Account record for ${accountUuid} is malformed: ${res.error}`
+      `Account record for ${accountUuid} is malformed${testInstance ? "" : `: ${res.error}`}`
     ); // R3
   }
   let account = res.account;
@@ -797,7 +858,7 @@ export async function resolveAccountTokenForSession(
       `[TOKEN_REFRESH] account ${accountUuid} shares the ~/.claude login on ${node} — re-login required (spawn refused)`
     );
     throw new Error(
-      `Account ${accountUuid} (${account.emailAddress}) shares the ~/.claude login on ${node} — re-login required`
+      `Account ${accountUuid} (${account.emailAddress}) shares the ~/.claude login on ${node} — re-login required${remedy}`
     );
   }
   // #4423: each spawn-failure throw below is preceded by a [TOKEN_REFRESH]-tagged
@@ -808,7 +869,7 @@ export async function resolveAccountTokenForSession(
       `[TOKEN_REFRESH] account ${accountUuid} is unrefreshable — user must re-login (spawn refused)`
     );
     throw new Error(
-      `Account ${accountUuid} (${account.emailAddress}) is unrefreshable — user must re-login`
+      `Account ${accountUuid} (${account.emailAddress}) is unrefreshable — user must re-login${remedy}`
     ); // R3
   }
 
@@ -821,6 +882,31 @@ export async function resolveAccountTokenForSession(
   // are never Hapimatic-refreshed, so short-circuit here with the stored token.
   if (isEnvTokenAccount(account)) return account.accessToken;
 
+  // Issue #7030 (R2, R3): on a test instance the folder below is the NODE's login. It is
+  // never used and never copied into this store, and `.rotate.lock` is not taken, because
+  // taking it writes into that folder. A record that holds the same login (an older
+  // program's copy, or a sign-in that one also wrote to the folder) is refused: a session
+  // on it would run on the node's login.
+  const offLimits = nodeAccountFoldersOffLimits(testInstance);
+  const refuseNodeLogin = async (record: StoredAccount): Promise<void> => {
+    if (!offLimits) return;
+    const nodeLogin = await readIsolatedCredentials(accountUuid);
+    if (
+      nodeLogin &&
+      record.refreshToken &&
+      refreshTokenFingerprint(nodeLogin.refreshToken) ===
+        refreshTokenFingerprint(record.refreshToken)
+    ) {
+      logger.warn(
+        `[TOKEN_REFRESH] account ${accountUuid}: this test instance's record holds the node's own login (#7030) — a sign-in on this instance is needed (spawn refused)`
+      );
+      throw new Error(
+        `The sign-in this test instance has for account ${accountUuid} (${record.emailAddress}) is the node's own login, and a test instance never uses it (#7030)${remedy}`
+      );
+    }
+  };
+  await refuseNodeLogin(account);
+
   // Issue #1635 (R7/F4): when this instance holds an isolated dir for the
   // account, the dir is the LIVE source of truth — the store copy froze at
   // seed time and diverges on native's first rotation (and under the #1635
@@ -829,7 +915,7 @@ export async function resolveAccountTokenForSession(
   // into the store best-effort so the UI badge stays fresh. This path is
   // reached on the isolation kill-switch, provisioning-conflict fallback, and
   // snapshot-recovery fallback. All R3 throws above/below stay byte-identical.
-  if (await hasIsolatedConfigDir(accountUuid)) {
+  if (!offLimits && (await hasIsolatedConfigDir(accountUuid))) {
     // Ruling R4M (the R4M table's row for this read): the folder pair and the
     // pending file are read, and the copy decided and made, under
     // `.rotate.lock`, so a rotation that is consuming the folder token and
@@ -940,17 +1026,25 @@ export async function resolveAccountTokenForSession(
           `[TOKEN_REFRESH] account ${accountUuid} became unrefreshable during refresh — user must re-login (spawn refused)`
         );
         throw new Error(
-          `Account ${accountUuid} became unrefreshable during refresh — user must re-login`
+          `Account ${accountUuid} became unrefreshable during refresh — user must re-login${remedy}`
         ); // R3
       }
       account = reread.account;
+      // #7030: the record may have changed meanwhile, by a program that still copies.
+      await refuseNodeLogin(account);
     }
     if (account.expiresAt <= now()) {
       logger.warn(
         `[TOKEN_REFRESH] account ${accountUuid} token expired and on-demand refresh failed (spawn refused)`
       );
+      // #7030 (R6): the refresher never renews an account the node holds, so there only
+      // a new sign-in helps. Elsewhere a renewal was tried and failed, perhaps for the
+      // network, and the text stays as it is.
+      const nothingRenewsIt =
+        offLimits &&
+        (await isIsolatedAccountAnywhere(accountUuid).catch(() => false));
       throw new Error(
-        `Account ${accountUuid} token expired and on-demand refresh failed`
+        `Account ${accountUuid} token expired and on-demand refresh failed${nothingRenewsIt ? remedy : ""}`
       ); // R3
     }
   }

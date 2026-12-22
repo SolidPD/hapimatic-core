@@ -36,6 +36,7 @@ import {
 } from "../utils/projectMcpConfig";
 import { findCanonicalGitRoot } from "../utils/canonicalGitRoot";
 import { isolatedConfigPath } from "@/accounts/accountConfigDir";
+import { nodeAccountFoldersOffLimits } from "@/utils/testInstanceProcess";
 import { SdkRequestError, type Query } from "../sdk";
 import { logger } from "@/ui/logger";
 
@@ -78,7 +79,9 @@ function configWriteErrorToCode(err: Error): McpToggleErrorCode {
  * Mirrors {@link scrubHapiFromDisabledMcps}. The home write's error is RETURNED
  * (callers map it to an {@link McpToggleErrorCode}); the isolated write is
  * best-effort — a missing isolated config is benign (an unseeded folder), any
- * other failure is reported at WARN (it is the file CC reads).
+ * other failure is reported at WARN (it is the file CC reads). On a test
+ * instance there is no isolated write (#7030, R5): that file is the node's, and
+ * the home write already goes to the config the session runs on.
  */
 async function applyDurableDisabledToggle(
   sessionPath: string,
@@ -98,7 +101,11 @@ async function applyDurableDisabledToggle(
   // Account-bound isolated write (#2364) — the file CC actually reads. Skip when
   // the home write already failed the shared path validation (same path).
   const accountUuid = process.env.HAPI_ACCOUNT_UUID;
-  if (accountUuid && !(homeError instanceof UnsafePathError)) {
+  if (
+    accountUuid &&
+    !nodeAccountFoldersOffLimits() &&
+    !(homeError instanceof UnsafePathError)
+  ) {
     try {
       await applyDisabledServerToggle(
         canonicalRoot,

@@ -1,11 +1,36 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import chalk from "chalk";
-import { Writable } from "node:stream";
+import type { Writable } from "node:stream";
 import { authAndSetupMachineIfNeeded } from "@/ui/auth";
 import { initializeToken } from "@/ui/tokenInit";
 import { maybeAutoStartServer } from "@/utils/autoStartServer";
 import { logger } from "@/ui/logger";
+import { acpOutput } from "./acpOutput";
 import type { CommandDefinition } from "./types";
+
+/** An editor that has stopped reading must not keep the process longer than this. */
+const LAST_WRITE_TIMEOUT_MS = 2_000;
+
+/**
+ * Ends the editor's channel and waits for the last write there and on standard error. A
+ * write is done some time after it was handed over, so an exit at once would lose the
+ * last answers of an editor that sent its requests and closed its end, and the last
+ * diverted texts (#7483). `end`, because the callback of a write comes too early: Bun
+ * calls it while the text still waits for its reader.
+ */
+async function finishWrites(output: Writable): Promise<void> {
+  const written = [
+    new Promise<void>(resolve => output.end(() => resolve())),
+    new Promise<void>(resolve => process.stderr.end(() => resolve())),
+  ];
+  // An answer that is ready only now is too late, and a write after `end` would throw
+  // away the answers that still wait for a slow reader.
+  output.write = () => false;
+  await Promise.race([
+    Promise.all(written),
+    new Promise<void>(resolve => setTimeout(resolve, LAST_WRITE_TIMEOUT_MS)),
+  ]);
+}
 
 /**
  * Issue #1906 — `hapi acp` command. Exposes Hapimatic AS an ACP agent over
@@ -15,11 +40,16 @@ import type { CommandDefinition } from "./types";
  *
  * Modeled on `commands/opencode.ts` (the post-extension-migration static-command
  * pattern; `commands/codex.ts`/`gemini.ts` no longer exist). The critical
- * difference: ACP speaks JSON-RPC over stdout, so this command installs a
- * process-wide stdout guard BEFORE the bootstrap helpers run — otherwise
- * `maybeAutoStartServer()`'s console.log lines (and any stray
- * logger.info/warn/error) would corrupt the protocol stream, which fail-shuts on
- * the first unparseable line (R-RISK-3).
+ * difference: ACP speaks JSON-RPC over standard output, and the ACP
+ * specification allows nothing else there. This command installs no guard for
+ * that: `acpOutput.ts`, the first import of the program, has moved the editor's
+ * channel away before any module here ran, so `maybeAutoStartServer()`'s
+ * console.log lines, the logger, a library or a child process print to standard
+ * error (#7483). On Windows the channel cannot move: there the console and
+ * process.stdout still print to standard error, but a child process that inherits
+ * standard output reaches the editor. A line that is not JSON-RPC ends the
+ * connection of Hapimatic's own transport; the editors whose code was read answer
+ * it with an error, or skip it, and go on.
  */
 export const acpCommand: CommandDefinition = {
   name: "acp",
@@ -32,48 +62,11 @@ export const acpCommand: CommandDefinition = {
       }
     }
 
-    // Capture the REAL stdout write for the ACP transport's dedicated channel,
-    // then redirect every OTHER process.stdout write to stderr. Stray output is
-    // still visible (in the editor's server log) but never on the JSON-RPC
-    // channel. logger.debug is already file-based, so this only diverts
-    // console.log / logger.{info,warn,error} and the maybeAutoStartServer prints.
-    const originalStdoutWrite = process.stdout.write.bind(process.stdout);
-    const acpOutput = new Writable({
-      write(chunk, encoding, callback) {
-        return originalStdoutWrite(
-          chunk as string | Uint8Array,
-          encoding as BufferEncoding,
-          callback
-        );
-      },
-    });
-    // R3 (issue #3260): a real EPIPE on stdout (dead editor) emits `'error'` on
-    // BOTH the `acpOutput` wrapper above AND the underlying `process.stdout`
-    // Socket — the wrapper forwards the chunk and write callback straight to
-    // the Socket, so one failed write produces two independent `'error'`
-    // emissions on two different EventEmitters, and a listener on either one
-    // ALONE still crashes the process (reproduced with a real broken pipe on
-    // Node 22). This listener's only job is to keep the process alive; the
-    // transport-level `AcpStdioTransport`'s own `this.output.on("error")`
-    // listener is what actively rejects pending requests.
-    process.stdout.on("error", err =>
-      logger.debug("[ACP] stdout error (peer closed the JSON-RPC channel)", err)
-    );
-    const guardedWrite = ((chunk: unknown, ...args: unknown[]) =>
-      (process.stderr.write as (...a: unknown[]) => boolean)(
-        chunk,
-        ...args
-      )) as typeof process.stdout.write;
-    process.stdout.write = guardedWrite;
-
-    let stdoutRestored = false;
-    const restoreStdout = (): void => {
-      if (stdoutRestored) return;
-      stdoutRestored = true;
-      process.stdout.write = originalStdoutWrite as typeof process.stdout.write;
-    };
-
     try {
+      if (acpOutput === null) {
+        throw new Error("`acp` must be the first argument of hapi");
+      }
+
       // initializeToken throws cleanly on a non-TTY pipe with no token
       // ("CLI_API_TOKEN is required ... run `hapi auth login`") — a clean
       // editor-side failure, never an interactive hang.
@@ -95,10 +88,9 @@ export const acpCommand: CommandDefinition = {
       // time this resolves, so exit cleanly — a disconnected stdio client means
       // the command is done.
       await server.whenClosed;
-      restoreStdout();
+      await finishWrites(acpOutput);
       process.exit(0);
     } catch (error) {
-      restoreStdout();
       logger.reportCaught(error, {
         category: "acp-ingress",
         severity: "error",
@@ -112,8 +104,6 @@ export const acpCommand: CommandDefinition = {
         process.stderr.write(`${String(error)}\n`);
       }
       process.exit(1);
-    } finally {
-      restoreStdout();
     }
   },
 };

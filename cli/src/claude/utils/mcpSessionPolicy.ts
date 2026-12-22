@@ -7,6 +7,7 @@ import {
   type McpSetLaunchPayload,
 } from "@hapi/protocol";
 import { isolatedConfigPath } from "@/accounts/accountConfigDir";
+import { nodeAccountFoldersOffLimits } from "@/utils/testInstanceProcess";
 import { logger } from "@/ui/logger";
 import { wrapperClaudeJson } from "../testInstanceConfigDir";
 import { findCanonicalGitRoot } from "./canonicalGitRoot";
@@ -47,13 +48,16 @@ function readJson(path: string): Record<string, unknown> | null {
   }
 }
 
-/** The Claude configs this session may read: home, and an account's own. */
+/**
+ * The Claude configs this session may read, and `enableForProject` may write: home,
+ * and an account's own unless that is the node's (a test instance, #7030 R5).
+ */
 export function sessionClaudeConfigPaths(
   env: NodeJS.ProcessEnv = process.env
 ): string[] {
   const paths = [wrapperClaudeJson()];
   const accountUuid = env.HAPI_ACCOUNT_UUID;
-  if (accountUuid) {
+  if (accountUuid && !nodeAccountFoldersOffLimits()) {
     try {
       paths.push(isolatedConfigPath(accountUuid));
     } catch {
@@ -205,9 +209,10 @@ export async function applyMcpEnableForProject(
 }
 
 /**
- * The metadata probe's inline `--settings` JSON: only the two MCP keys, so the
- * probe starts the same servers the session does and gains no hooks. Undefined
- * when the policy writes neither key.
+ * The session's part of the metadata probe's inline `--settings` JSON: only the
+ * two MCP keys, so the probe starts the same servers the session does and gains
+ * no hooks. Undefined when the policy writes neither key. The probe adds its
+ * closed endpoint to it (#4821, `probeSettingsWithClosedEndpoint`).
  */
 export function buildMcpProbeSettings(
   policy: SessionMcpPolicy | null

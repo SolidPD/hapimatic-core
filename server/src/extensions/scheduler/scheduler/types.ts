@@ -232,11 +232,24 @@ export const COMPLETED_REAP_GRACE_MS = 30 * 60 * 1000; // 30 minutes
 export const DEFAULT_SCHEDULER_IDLE_REAP_THRESHOLD_MS = 15 * 60 * 1000;
 
 /**
- * Parse an idle-threshold override. Anything that is not a positive finite
- * number (unset, empty, zero, negative, non-numeric) falls back to the
- * default, so a bad value can never make every idle session reapable at once.
+ * True for the explicit `off` value of an idle-reap knob (any case, spaces
+ * ignored). Nothing else switches a layer off: `0`, empty and mistyped values
+ * keep meaning "use the default" (#4202).
  */
-export function resolveIdleReapThresholdMs(raw: string | undefined): number {
+function isOff(raw: string | undefined): boolean {
+  return raw?.trim().toLowerCase() === "off";
+}
+
+/**
+ * Parse an idle-threshold override. `off` returns null: the L2 idle pass is
+ * switched off (#4202). Anything else that is not a positive finite number
+ * (unset, empty, zero, negative, non-numeric) falls back to the default, so a
+ * bad value can never make every idle session reapable at once.
+ */
+export function resolveIdleReapThresholdMs(
+  raw: string | undefined
+): number | null {
+  if (isOff(raw)) return null;
   const value = Number(raw);
   return Number.isFinite(value) && value > 0
     ? value
@@ -251,6 +264,12 @@ export function resolveIdleReapThresholdMs(raw: string | undefined): number {
  * session paused between phases is not cut off; maxRuntimeMs (L3) remains the
  * absolute ceiling. Override: `HAPI_SCHEDULER_IDLE_REAP_THRESHOLD_MS` (ms),
  * read once at startup. The single constant later layers (#2703) reuse.
+ *
+ * `HAPI_SCHEDULER_IDLE_REAP_THRESHOLD_MS=off` switches L2 off (null here):
+ * neither the steady nor the pressure threshold reaps anything; only L1
+ * completion and the L3 ceiling still free a slot. To spare one long-running
+ * task, give it a `maxRuntimeMs` above `L2_EXEMPT_MIN_MAX_RUNTIME_MS` instead
+ * (#4202).
  */
 export const SCHEDULER_IDLE_REAP_THRESHOLD_MS = resolveIdleReapThresholdMs(
   process.env.HAPI_SCHEDULER_IDLE_REAP_THRESHOLD_MS
@@ -258,6 +277,17 @@ export const SCHEDULER_IDLE_REAP_THRESHOLD_MS = resolveIdleReapThresholdMs(
 
 /** Default L3 runtime ceiling for a task with no explicit maxRuntimeMs (#2699). */
 export const DEFAULT_SCHEDULED_SESSION_MAX_RUNTIME_MS = 4 * 60 * 60 * 1000;
+
+/**
+ * A task whose explicit `maxRuntimeMs` is ABOVE this declares itself a
+ * long-runner (it may wait at an operator gate for days), so the L2 idle pass
+ * leaves its session alone, steady and under pressure; L3 still bounds it
+ * (#4202, ruling D27). A shorter ceiling is a safety cap and keeps the idle
+ * backstop. Bound to the fixed default, never to the env-resolved ceiling or
+ * the idle threshold, so an override cannot silently move the exemption.
+ */
+export const L2_EXEMPT_MIN_MAX_RUNTIME_MS =
+  DEFAULT_SCHEDULED_SESSION_MAX_RUNTIME_MS;
 
 /**
  * Parse a default-ceiling override — the same safe-fallback shape as
@@ -324,13 +354,14 @@ export const SCHEDULER_CAP_PRESSURE_HEADROOM = resolveCapPressureHeadroom(
 export const DEFAULT_SCHEDULER_IDLE_REAP_THRESHOLD_PRESSURE_MS = 3 * 60 * 1000;
 
 /**
- * Parse a pressure idle-threshold override — the same safe-fallback shape as
- * `resolveIdleReapThresholdMs`: anything that is not a positive finite number
- * falls back to the default.
+ * Parse a pressure idle-threshold override, in the same shape as
+ * `resolveIdleReapThresholdMs`: `off` returns null, and anything else that is
+ * not a positive finite number falls back to the default.
  */
 export function resolvePressureIdleReapThresholdMs(
   raw: string | undefined
-): number {
+): number | null {
+  if (isOff(raw)) return null;
   const value = Number(raw);
   return Number.isFinite(value) && value > 0
     ? value
@@ -343,7 +374,9 @@ export function resolvePressureIdleReapThresholdMs(
  * `min(pressure, steady)`, so pressure can never make reaping slower: a value
  * at or above `SCHEDULER_IDLE_REAP_THRESHOLD_MS` disables accelerated reaping
  * (SessionReaper warns once). Override:
- * `HAPI_SCHEDULER_IDLE_REAP_THRESHOLD_PRESSURE_MS` (ms), read once at startup.
+ * `HAPI_SCHEDULER_IDLE_REAP_THRESHOLD_PRESSURE_MS` (ms), read once at startup;
+ * `off` (null here) switches off only the acceleration, and the steady
+ * threshold keeps reaping (#4202).
  */
 export const SCHEDULER_IDLE_REAP_THRESHOLD_PRESSURE_MS =
   resolvePressureIdleReapThresholdMs(
@@ -364,6 +397,13 @@ export type ConsumedOneShot = {
   taskId: string;
   namespace: string;
   name: string;
+};
+
+/** A live, unreaped, non-heartbeat execution the L2 idle pass may act on */
+export type IdleReapCandidate = {
+  execution: TaskExecution;
+  /** The task's explicit ceiling; null when it declares none (#4202). */
+  taskMaxRuntimeMs: number | null;
 };
 
 /** An execution resolved together with the task fields its callers need */

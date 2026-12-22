@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { accountFoldersOffLimits } from "@hapi/protocol/accountConfigLayout";
 import { serverPortFromUrl } from "@hapi/protocol/instanceKind";
 import {
   readInstanceKind,
   type InstanceKindReading,
 } from "@hapi/protocol/instanceKindReader";
+import { isTenantVm } from "@/accounts/tenantMode";
 import { configuration } from "@/configuration";
 
 let reading: InstanceKindReading | undefined;
@@ -26,4 +28,20 @@ export function processInstanceKind(): InstanceKindReading {
 /** Whether this process runs on a test instance (issue #6756, TC1). */
 export function isTestInstanceProcess(): boolean {
   return processInstanceKind().kind === "test";
+}
+
+/**
+ * Whether the node's account folders are off limits here (issue #7030): the shared rule
+ * ({@link accountFoldersOffLimits}) over this process's layout and tenant reading. Every
+ * path in the cli that could open one asks this. `testInstance` lets a caller pass its own
+ * reading: a test seam, or the daemon's fuller one.
+ */
+export function nodeAccountFoldersOffLimits(
+  testInstance: boolean = isTestInstanceProcess()
+): boolean {
+  return accountFoldersOffLimits(
+    testInstance ? "test" : "real",
+    configuration.accountConfigsShared,
+    isTenantVm()
+  );
 }

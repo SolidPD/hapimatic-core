@@ -25,6 +25,11 @@ import {
   SECRET_ENV_VARS,
 } from "@/sandbox/secretEnvVars";
 import { shellEscape } from "@/utils/shellEscape";
+import {
+  isPossiblePid,
+  probeDaemonIdentity,
+  type RecordedIdentity,
+} from "@/utils/processIdentity";
 import type { OwnedWindowTarget } from "./windowOwnership";
 import {
   ensureTmuxServerContained,
@@ -296,6 +301,52 @@ export function parseWindowIdentityOutput(
     .filter(row => !isNaN(row.index));
 }
 
+/** Issue #4453: what {@link TmuxManager.probePaneState} read about one window. */
+export interface PaneState {
+  /** False only when tmux answered that the window is not there. */
+  exists: boolean;
+  /** `#{pane_dead}`: the pane's process ended and `remain-on-exit` kept the window. */
+  paneDead: boolean;
+  /**
+   * `#{pane_pid}`. Never null for a live pane. A dead pane still reports the pid
+   * of the process that ended, which another process may hold by now.
+   */
+  panePid: number | null;
+}
+
+/**
+ * Issue #4453: parse the `display-message -p '<token> #{pane_dead} #{pane_pid}'`
+ * echo read, where `<token>` is `#{window_id}` for an `@N` target and
+ * `#{window_index}` for an index. The echoed token decides whether the window
+ * exists, never an empty line: tmux 3.3a answers an absent `@N` with an empty
+ * line and 3.4 with blank fields (rc 0 on both), and it answers an absent INDEX
+ * for the session's CURRENT window. So a blank answer, or another window's
+ * token, reads as absent, and a dead flag of 1 as dead even with no pid; any
+ * other answer THROWS. A caller that ends or restarts on "absent" must read
+ * more than this one line (`ownWindowState.ts`). Pure + exported for CI.
+ */
+export function parsePaneStateProbe(
+  output: string,
+  expected: string
+): PaneState {
+  const line = output.replace(/\r?\n$/, "");
+  const [token = "", dead, pidText = ""] = line.split(" ");
+  const unreadable = (): Error =>
+    new Error(
+      `tmux gave an unreadable pane state for ${expected}: ${JSON.stringify(line.slice(0, 80))}`
+    );
+  if (token !== expected) {
+    if (token !== "" && !/^@?\d+$/.test(token)) throw unreadable();
+    return { exists: false, paneDead: false, panePid: null };
+  }
+  const pid = /^\d+$/.test(pidText) ? parseInt(pidText, 10) : 0;
+  if (dead === "1") {
+    return { exists: true, paneDead: true, panePid: pid > 0 ? pid : null };
+  }
+  if (dead !== "0" || pid <= 0) throw unreadable();
+  return { exists: true, paneDead: false, panePid: pid };
+}
+
 /**
  * Issue #4218: parse `list-windows -F '#{window_id} #{@hapi_identity}
  * #{window_name}'` output. NAME is LAST because a name may contain spaces; it is
@@ -550,6 +601,29 @@ export function isVanishedProcessError(error: unknown): boolean {
 export const GLOBAL_ENV_READ_TIMEOUT_MS = 3000;
 
 /**
+ * Issue #4453: the bound a caller sets as `readTimeoutMs` on its manager, so a
+ * tmux that does not answer becomes a fault instead of an endless wait. The
+ * slowest call sequence recorded here took 2.4 s on a loaded Pi (cli/CLAUDE.md,
+ * `testTimeout`). Opt-in per manager: `getWindowPid` answers a timeout with
+ * null, which some callers read as "no session" or "no pane".
+ */
+export const TMUX_READ_TIMEOUT_MS = 10_000;
+
+/**
+ * Issue #4453: a /proc/PID/cmdline that is a shell at its prompt: a name from
+ * this list, and then nothing but these flags. A shell that is not listed is
+ * left alone, and so is one that runs a script (`bash x.sh`) or a `-c` command.
+ */
+const SHELL_AT_PROMPT =
+  /^-?(?:[^\0]*\/)?(?:ash|bash|csh|dash|fish|ksh|mksh|sh|tcsh|zsh)(?:\0(?:-i|-l|--login))*\0?$/;
+
+/** Issue #4453: whether a failed tmux call was ended by its own `timeoutMs`. */
+export function isTmuxTimeoutError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /^tmux timed out after \d+ms/.test(message);
+}
+
+/**
  * Issue #4153 (A4): one read of a socket's tmux GLOBAL environment table, with
  * the reason when it failed. `noServer` marks the {@link isNoTmuxServerError}
  * class, which each caller interprets for its own socket. `error` is value-free:
@@ -581,6 +655,7 @@ export class TmuxManager {
   private readonly socketPath: string | undefined;
   private readonly defaultCwd: string;
   private readonly env: Record<string, string>;
+  private readonly readTimeoutMs: number | undefined;
 
   constructor(options: TmuxManagerOptions) {
     this.sessionName = options.sessionName;
@@ -588,6 +663,7 @@ export class TmuxManager {
     this.socketPath = options.socketPath;
     this.defaultCwd = options.defaultCwd ?? process.cwd();
     this.env = options.env ?? {};
+    this.readTimeoutMs = options.readTimeoutMs;
   }
 
   /**
@@ -816,13 +892,18 @@ export class TmuxManager {
   }
 
   /**
-   * Check if our session exists
+   * Check if our session exists. Best-effort by default: every failure reads as
+   * false. With `strict` (#4453), only an absent tmux session or server is false
+   * ({@link isAbsentTmuxSessionError}); any other fault THROWS, and the read is
+   * bounded by `readTimeoutMs`.
    */
-  async sessionExists(): Promise<boolean> {
+  async sessionExists(strict = false): Promise<boolean> {
+    const args = ["has-session", "-t", this.sessionName];
     try {
-      await this.runTmux(["has-session", "-t", this.sessionName]);
+      await (strict ? this.runBoundedRead(args) : this.runTmux(args));
       return true;
-    } catch {
+    } catch (error) {
+      if (strict && !isAbsentTmuxSessionError(error)) throw error;
       return false;
     }
   }
@@ -1493,14 +1574,16 @@ export class TmuxManager {
    * "no such window". Only a definitively ABSENT server or session (see
    * {@link isAbsentTmuxSessionError}) returns [] — it has no windows. There is
    * deliberately no `sessionExists()` pre-check: that helper reads every
-   * `has-session` failure, faults included, as "no session".
+   * `has-session` failure, faults included, as "no session". A tmux session
+   * always has a window, so exit code 0 with no row is a fault too (#4453):
+   * nothing printed, or nothing that parses.
    */
   async listWindowsWithIdentity(): Promise<
     Array<{ id: string; identity: string | null; name: string }>
   > {
     let output: string;
     try {
-      output = await this.runTmux([
+      output = await this.runBoundedRead([
         "list-windows",
         "-t",
         this.sessionName,
@@ -1511,7 +1594,13 @@ export class TmuxManager {
       if (isAbsentTmuxSessionError(error)) return [];
       throw error;
     }
-    return parseWindowsWithIdentityOutput(output);
+    const rows = parseWindowsWithIdentityOutput(output);
+    if (rows.length === 0) {
+      throw new Error(
+        `[TmuxManager] list-windows listed no window: ${JSON.stringify(output.trim().slice(0, 80))}`
+      );
+    }
+    return rows;
   }
 
   /**
@@ -1683,10 +1772,73 @@ export class TmuxManager {
   }
 
   /**
-   * Check if a process is running in a window by checking if the pane is
-   * responsive. Accepts a name or index target (#1609 — see resolveDualTarget).
+   * Issue #4453: one read of a window's pane state, by `@N`, index or name,
+   * parsed by {@link parsePaneStateProbe}. `exists: false` means tmux answered
+   * that the window is not there. Every fault THROWS: a failed or timed-out
+   * tmux call, an absent server, half an answer, and a NAME that cannot be
+   * resolved, because the name scan reads a tmux fault as "no windows". Prefer
+   * an `@N`: an index can be reused between two reads. Bounded by
+   * `readTimeoutMs`, except the name scan.
    */
-  async isWindowAlive(windowTarget: string | number): Promise<boolean> {
+  async probePaneState(target: string | number): Promise<PaneState> {
+    const resolved = await this.resolveDualTarget(target);
+    if (!resolved) {
+      throw new Error(`tmux window "${target}" could not be resolved`);
+    }
+    const isId = /^@\d+$/.test(resolved);
+    const out = await this.runBoundedRead([
+      "display-message",
+      "-t",
+      resolved,
+      "-p",
+      `#{${isId ? "window_id" : "window_index"}} #{pane_dead} #{pane_pid}`,
+    ]);
+    // A name or an index resolves to `<session>:<index>`.
+    const expected = isId
+      ? resolved
+      : resolved.slice(resolved.lastIndexOf(":") + 1);
+    return parsePaneStateProbe(out, expected);
+  }
+
+  /**
+   * {@link isWindowAlive} in strict mode (#4453). False only for an absent
+   * window, a dead pane or a pid that is gone (ESRCH). EPERM is true: the
+   * process is there, we may only not signal it. Anything else THROWS.
+   */
+  private async isWindowAliveStrict(
+    windowTarget: string | number
+  ): Promise<boolean> {
+    const pane = await this.probePaneState(windowTarget);
+    if (!pane.exists || pane.paneDead) return false;
+    if (pane.panePid === null) {
+      throw new Error(
+        `tmux window "${windowTarget}" has a live pane but no pid`
+      );
+    }
+    try {
+      process.kill(pane.panePid, 0);
+      return true;
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code === "ESRCH") return false;
+      if (code === "EPERM") return true;
+      throw error;
+    }
+  }
+
+  /**
+   * Check if a process is running in a window by checking if the pane is
+   * responsive. Accepts a name or index target (#1609, see resolveDualTarget).
+   * Best-effort by default: a tmux fault, a dead pid and EPERM all read as
+   * false, which the launcher's exit detection relies on. Recovery passes
+   * `strict` (#4453): there a fault THROWS and EPERM is alive. False still says
+   * "absent" as well as "dead", so it alone never ends a window there.
+   */
+  async isWindowAlive(
+    windowTarget: string | number,
+    strict = false
+  ): Promise<boolean> {
+    if (strict) return this.isWindowAliveStrict(windowTarget);
     const target = await this.resolveDualTarget(windowTarget);
     if (!target) return false;
 
@@ -1891,7 +2043,7 @@ export class TmuxManager {
     if (!target) return null;
 
     try {
-      const output = await this.runTmux([
+      const output = await this.runBoundedRead([
         "display-message",
         "-t",
         target,
@@ -2018,7 +2170,7 @@ export class TmuxManager {
     const isId = /^@\d+$/.test(target);
     const resolved = isId ? target : await this.resolveDualTarget(target);
     if (!resolved) return { exists: false, identity: null };
-    const out = await this.runTmux([
+    const out = await this.runBoundedRead([
       "display-message",
       "-t",
       resolved,
@@ -2081,8 +2233,9 @@ export class TmuxManager {
    * read THROWS instead of reading as "no pid". `getWindowPid` swallows every
    * error into null, which an ownership caller would misread as "this pane
    * carries no session" (`unverifiable`) rather than a fault. Null means the
-   * window is absent, the pane has no pid, or no process in its tree carries
-   * the variable. `@N` targets only, echo-verified like
+   * window is absent, or no process in the pane's tree carries the variable. An
+   * answer that names the window but no pid THROWS (#4453): read as null, it
+   * would make recovery replace a running session. `@N` targets only, echo-verified like
    * {@link probeWindowIdentity}: a NAME or index target can resolve to a
    * different window (an absent index answers for the active window). The
    * /proc walk is strict: only a vanished process (ENOENT/ESRCH) reads as
@@ -2094,32 +2247,73 @@ export class TmuxManager {
         `probeWindowHapiSessionId: an @N target is required, got "${target}"`
       );
     }
-    const out = await this.runTmux([
+    const out = await this.runBoundedRead([
       "display-message",
       "-t",
       target,
       "-p",
       "#{window_id} #{pane_pid}",
     ]);
-    const [id, pidTok] = out.trim().split(" ");
-    if (id !== target) return null;
+    const [id = "", pidTok] = out.trim().split(" ");
     const pid = parseInt(pidTok ?? "", 10);
-    if (isNaN(pid)) return null;
+    // Blank or another window's id: the window is absent. Anything else that is
+    // not this window with a pid is no answer.
+    if (id !== target && (id === "" || /^@\d+$/.test(id))) return null;
+    if (id !== target || isNaN(pid)) {
+      throw new Error(`tmux gave an unreadable pane pid for ${target}`);
+    }
     return this.findHapiSessionIdInTree(pid, true);
+  }
+
+  /**
+   * Issue #4453: whether a window holds a known shell at its prompt and nothing
+   * else: the command line of the pane's own process names a shell and no script
+   * or command, and its list of children was read and is empty. Both are read,
+   * never inferred: a tmux or /proc fault THROWS, a missing /proc file, an
+   * absent window and a dead pane included. The command line comes last, because
+   * `exec` can put a session in the shell's place.
+   */
+  async windowIsIdleShell(target: string): Promise<boolean> {
+    const pane = await this.probePaneState(target);
+    if (!pane.exists || pane.paneDead || pane.panePid === null) {
+      throw new Error(`tmux shows no living pane in window ${target}`);
+    }
+    const pid = pane.panePid;
+    const children = await this.readProc(`${pid}/task/${pid}/children`);
+    const commandLine = await this.readProc(`${pid}/cmdline`);
+    return children.trim() === "" && SHELL_AT_PROMPT.test(commandLine);
+  }
+
+  /** Reads one file below /proc. A method, so that a test can stand in for it. */
+  private readProc(path: string): Promise<string> {
+    return readFile(`/proc/${path}`, "utf-8");
   }
 
   /**
    * Get the HAPI_SESSION_ID from a window's process tree.
    * Walks the process tree downward from the pane PID, checking
    * /proc/PID/environ for each descendant until HAPI_SESSION_ID is found.
-   * Accepts a name or index target (#1609 — see resolveDualTarget).
+   * Accepts a name or index target (#1609, see resolveDualTarget). Best-effort
+   * by default: a tmux fault, a time-out included, reads as null. With `strict`
+   * (#4453) a tmux or /proc fault THROWS, and so does an absent window, so null
+   * means that no process in the window carries the variable.
    */
   async getWindowHapiSessionId(
-    windowTarget: string | number
+    windowTarget: string | number,
+    strict = false
   ): Promise<string | null> {
-    const pid = await this.getWindowPid(windowTarget);
+    let pid: number | null;
+    if (strict) {
+      const pane = await this.probePaneState(windowTarget);
+      if (!pane.exists) {
+        throw new Error(`tmux says that window "${windowTarget}" is not there`);
+      }
+      pid = pane.panePid;
+    } else {
+      pid = await this.getWindowPid(windowTarget);
+    }
     if (!pid) return null;
-    return this.findHapiSessionIdInTree(pid);
+    return this.findHapiSessionIdInTree(pid, strict);
   }
 
   /**
@@ -2262,32 +2456,25 @@ export class TmuxManager {
         return { orphans: [], foreignSkipped: 0, deadSkipped: 0 };
       }
       const raw = await readFile(daemonStateFile, "utf-8");
-      const state = JSON.parse(raw) as { pid?: number };
-      if (typeof state.pid !== "number") {
+      const state = JSON.parse(raw) as Partial<RecordedIdentity>;
+      if (!isPossiblePid(state.pid)) {
         logger.debug(
-          `[TmuxManager] findOrphanedSessions: state file has no pid field — assuming daemon alive, no orphans`
+          `[TmuxManager] findOrphanedSessions: state file has no valid pid; assuming daemon alive, no orphans`
         );
         return { orphans: [], foreignSkipped: 0, deadSkipped: 0 };
       }
-      try {
-        process.kill(state.pid, 0);
-        // No throw → daemon alive → no orphans.
+      // Issue #4161 (R3, R10): the one identity rule. `alive` and `unknown`
+      // (EPERM with no recorded identity, another pid namespace) both mean "no
+      // reap" (the conservative arm); only `dead` proceeds. The reason names a
+      // pid, path, field or error code only, never file content (#4155 R10).
+      const probe = probeDaemonIdentity({ ...state, pid: state.pid });
+      if (probe.verdict !== "dead") {
+        logger.debug(
+          `[TmuxManager] findOrphanedSessions: daemon ${probe.verdict} (${probe.reason}); assuming daemon alive, no orphans`
+        );
         return { orphans: [], foreignSkipped: 0, deadSkipped: 0 };
-      } catch (e: unknown) {
-        const err = e as NodeJS.ErrnoException;
-        if (err.code === "ESRCH") {
-          // PID does not exist → daemon dead → proceed to enumerate.
-          deadDaemonPid = state.pid;
-        } else if (err.code === "EPERM") {
-          // PID exists but we lack permission to signal → ASSUME ALIVE (conservative).
-          logger.debug(
-            `[TmuxManager] findOrphanedSessions: EPERM probing pid ${state.pid} — assuming daemon alive`
-          );
-          return { orphans: [], foreignSkipped: 0, deadSkipped: 0 };
-        } else {
-          throw err;
-        }
       }
+      deadDaemonPid = state.pid;
     } catch (err) {
       // Issue #4155 (R10): the code/class only — a JSON.parse message can quote
       // daemon.state.json, which holds the controlToken.
@@ -2553,6 +2740,17 @@ export class TmuxManager {
         `[TmuxManager] global env scrub could not remove ${failed.sort().join(", ")} from the tmux global table (${firstReason}); a pane that does not unset them itself inherits them (#5919)`
       );
     }
+  }
+
+  /**
+   * Issue #4453: `runTmux` for the reads a caller may bound. Bounded only when
+   * this manager was built with `readTimeoutMs`; otherwise the call is the plain
+   * one and waits as before.
+   */
+  private runBoundedRead(args: string[]): Promise<string> {
+    return this.readTimeoutMs === undefined
+      ? this.runTmux(args)
+      : this.runTmux(args, { timeoutMs: this.readTimeoutMs });
   }
 
   private runTmux(

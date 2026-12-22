@@ -11,7 +11,9 @@
  *                               also feeds the L2 idle tracker (#2702)
  *   - `reapIdle`              — L2 backstop: archive a scheduler session that
  *                               stayed continuously idle past the threshold
- *                               without ever signaling completion (#2702);
+ *                               without ever signaling completion (#2702),
+ *                               unless its task declares a runtime above the
+ *                               4 h default ceiling (#4202);
  *                               under sustained cap pressure it uses a
  *                               shorter threshold for local-machine sessions
  *                               and records `reap_reason = 'pressure'` (#2703)
@@ -32,9 +34,17 @@ import type { ScheduleChangeKind } from "../../../sync/syncEngine";
 import type { SchedulerStore } from "../store/schedulerStore";
 import { isPressureOnMachine, type PressureReading } from "./capPressure";
 import { isSafeToReap, isSchedulerScopedSession } from "./reaperPredicates";
-import type { CompletedExecution, ReapReason, TaskExecution } from "./types";
+import type {
+  CompletedExecution,
+  IdleReapCandidate,
+  ReapReason,
+  TaskExecution,
+} from "./types";
 import {
   COMPLETED_REAP_GRACE_MS,
+  DEFAULT_SCHEDULER_IDLE_REAP_THRESHOLD_MS,
+  DEFAULT_SCHEDULER_IDLE_REAP_THRESHOLD_PRESSURE_MS,
+  L2_EXEMPT_MIN_MAX_RUNTIME_MS,
   SCHEDULER_IDLE_REAP_THRESHOLD_MS,
   SCHEDULER_IDLE_REAP_THRESHOLD_PRESSURE_MS,
 } from "./types";
@@ -66,14 +76,17 @@ export type SessionReaperDeps = {
   ) => void;
   errorLogger?: ErrorLogger | null;
   now?: () => number;
-  /** L2 continuous-idle threshold; defaults to SCHEDULER_IDLE_REAP_THRESHOLD_MS. */
-  idleThresholdMs?: number;
+  /**
+   * L2 continuous-idle threshold; defaults to SCHEDULER_IDLE_REAP_THRESHOLD_MS.
+   * null = off: the idle pass reaps nothing, pressure included (#4202).
+   */
+  idleThresholdMs?: number | null;
   /**
    * L4 (#2703) threshold used under sustained cap pressure; defaults to
    * SCHEDULER_IDLE_REAP_THRESHOLD_PRESSURE_MS. Not below idleThresholdMs ⇒
-   * accelerated reaping is disabled.
+   * accelerated reaping is disabled. null = off: no acceleration (#4202).
    */
-  pressureIdleThresholdMs?: number;
+  pressureIdleThresholdMs?: number | null;
 };
 
 export type CompleteExecutionResult =
@@ -90,9 +103,14 @@ export class SessionReaper {
   private readonly emitScheduleChanged: SessionReaperDeps["emitScheduleChanged"];
   private readonly errorLogger: ErrorLogger | null;
   private readonly now: () => number;
+  /** False when the L2 threshold is `off` (#4202): `reapIdle` does nothing. */
+  private readonly idleReapEnabled: boolean;
   private readonly idleThresholdMs: number;
   private readonly pressureIdleThresholdMs: number;
-  /** False when the pressure threshold is not below the steady one (#2703). */
+  /**
+   * False when the pressure threshold is not below the steady one (#2703), or
+   * either of them is `off` (#4202).
+   */
   private readonly accelerationEnabled: boolean;
 
   /** Sessions with a `completed`, unreaped execution — the fast-path filter. */
@@ -111,6 +129,8 @@ export class SessionReaper {
   private readonly idleSince = new Map<string, number>();
   /** Out-of-scope sessions already warned about, so the warning is not per-pass. */
   private readonly warnedOutOfScope = new Set<string>();
+  /** Exempt long-runners already logged (#4202), so the line is not per-pass. */
+  private readonly warnedExempt = new Set<string>();
 
   constructor(deps: SessionReaperDeps) {
     this.store = deps.store;
@@ -119,13 +139,36 @@ export class SessionReaper {
     this.emitScheduleChanged = deps.emitScheduleChanged;
     this.errorLogger = deps.errorLogger ?? null;
     this.now = deps.now ?? Date.now;
-    this.idleThresholdMs =
-      deps.idleThresholdMs ?? SCHEDULER_IDLE_REAP_THRESHOLD_MS;
+    // Default only an ABSENT threshold: null means `off`, and `??` would turn
+    // it back into the default (#4202).
+    const steady =
+      deps.idleThresholdMs === undefined
+        ? SCHEDULER_IDLE_REAP_THRESHOLD_MS
+        : deps.idleThresholdMs;
+    const pressure =
+      deps.pressureIdleThresholdMs === undefined
+        ? SCHEDULER_IDLE_REAP_THRESHOLD_PRESSURE_MS
+        : deps.pressureIdleThresholdMs;
+    this.idleReapEnabled = steady !== null;
+    // Numbers either way; the flags keep the pass from reading an `off` one.
+    this.idleThresholdMs = steady ?? DEFAULT_SCHEDULER_IDLE_REAP_THRESHOLD_MS;
     this.pressureIdleThresholdMs =
-      deps.pressureIdleThresholdMs ?? SCHEDULER_IDLE_REAP_THRESHOLD_PRESSURE_MS;
+      pressure ?? DEFAULT_SCHEDULER_IDLE_REAP_THRESHOLD_PRESSURE_MS;
     this.accelerationEnabled =
+      this.idleReapEnabled &&
+      pressure !== null &&
       this.pressureIdleThresholdMs < this.idleThresholdMs;
-    if (!this.accelerationEnabled) {
+    if (!this.idleReapEnabled) {
+      this.errorLogger?.info(
+        "[Reaper] L2 idle reap disabled (HAPI_SCHEDULER_IDLE_REAP_THRESHOLD_MS=off): idle and pressure reaping off; L1 completion and the L3 ceiling still apply",
+        { category: "scheduler" }
+      );
+    } else if (pressure === null) {
+      this.errorLogger?.info(
+        "[Reaper] Accelerated reap under cap pressure disabled (HAPI_SCHEDULER_IDLE_REAP_THRESHOLD_PRESSURE_MS=off)",
+        { category: "scheduler" }
+      );
+    } else if (!this.accelerationEnabled) {
       this.errorLogger?.warn(
         `[Reaper] Pressure idle threshold (${Math.round(this.pressureIdleThresholdMs / 60_000)}min) is not below the steady threshold (${Math.round(this.idleThresholdMs / 60_000)}min) — accelerated reap under cap pressure is disabled`,
         { category: "scheduler" }
@@ -382,14 +425,20 @@ export class SessionReaper {
    * adds no candidate source and no new pass — the scope guard, idle tracker,
    * and conditional write are unchanged, so only an idle scheduler session can
    * ever be reached.
+   *
+   * #4202: does nothing when the threshold is `off`, and leaves a session alone
+   * when its task declares a `maxRuntimeMs` above L2_EXEMPT_MIN_MAX_RUNTIME_MS.
    */
   async reapIdle(nowMs: number, opts: ReapIdleOptions = {}): Promise<void> {
-    const candidates = new Map<string, TaskExecution>();
-    for (const exec of this.store.getActiveExecutions({
-      excludeHeartbeat: true,
-    })) {
-      if (!exec.sessionId || exec.status === "completed") continue;
-      candidates.set(exec.sessionId, exec);
+    if (!this.idleReapEnabled) {
+      this.idleSince.clear();
+      return;
+    }
+    const candidates = new Map<string, IdleReapCandidate>();
+    for (const candidate of this.store.getIdleReapCandidates(nowMs)) {
+      const { sessionId, status } = candidate.execution;
+      if (!sessionId || status === "completed") continue;
+      candidates.set(sessionId, candidate);
     }
 
     // Drop tracker state for sessions that no longer hold a live execution.
@@ -399,18 +448,22 @@ export class SessionReaper {
     for (const sessionId of this.warnedOutOfScope) {
       if (!candidates.has(sessionId)) this.warnedOutOfScope.delete(sessionId);
     }
+    for (const sessionId of this.warnedExempt) {
+      if (!candidates.has(sessionId)) this.warnedExempt.delete(sessionId);
+    }
 
-    for (const [sessionId, exec] of candidates) {
-      await this.reapIdleOne(sessionId, exec.id, nowMs, opts);
+    for (const [sessionId, candidate] of candidates) {
+      await this.reapIdleOne(sessionId, candidate, nowMs, opts);
     }
   }
 
   private async reapIdleOne(
     sessionId: string,
-    executionId: string,
+    candidate: IdleReapCandidate,
     nowMs: number,
     opts: ReapIdleOptions
   ): Promise<void> {
+    const executionId = candidate.execution.id;
     if (this.inFlight.has(sessionId) || this.pendingCompletion.has(sessionId)) {
       return; // being reaped, or signaled done: #2701's path owns it
     }
@@ -425,6 +478,25 @@ export class SessionReaper {
         this.warnedOutOfScope.add(sessionId);
         this.errorLogger?.warn(
           `[Reaper] Idle pass skipped session ${sessionId} (execution ${executionId}): not scheduler-scoped (source: ${session.metadata?.source ?? "none"})`,
+          { category: "scheduler" }
+        );
+      }
+      return;
+    }
+
+    // A declared long-runner (#4202): idle is how it waits at an operator
+    // gate. Checked before any threshold, so pressure cannot reap it either;
+    // the L3 ceiling still bounds it.
+    const { taskMaxRuntimeMs } = candidate;
+    if (
+      taskMaxRuntimeMs !== null &&
+      taskMaxRuntimeMs > L2_EXEMPT_MIN_MAX_RUNTIME_MS
+    ) {
+      this.idleSince.delete(sessionId);
+      if (session?.active && !this.warnedExempt.has(sessionId)) {
+        this.warnedExempt.add(sessionId);
+        this.errorLogger?.info(
+          `[Reaper] Idle pass leaves session ${sessionId} (execution ${executionId}) to the L3 ceiling: its task declares maxRuntimeMs ${Math.round(taskMaxRuntimeMs / 60_000)}min, above the ${Math.round(L2_EXEMPT_MIN_MAX_RUNTIME_MS / 60_000)}min exemption bound`,
           { category: "scheduler" }
         );
       }

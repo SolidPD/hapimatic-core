@@ -81,6 +81,7 @@ import {
 } from "./accountTokenInjection";
 import {
   dropForeignResume,
+  postTokenRefusal,
   resolveSessionChildEnv,
   transcriptConfigDir,
 } from "./testInstanceConfigDir";
@@ -96,6 +97,7 @@ import { CLI_VERSION } from "@/version";
 import { configuration } from "@/configuration";
 import { homedir } from "node:os";
 import { reportWorkingFolderMissing } from "@/utils/workingFolder";
+import { checkResume, holdForTranscript, unpark } from "./utils/transcriptHold";
 
 interface PermissionsField {
   date: number;
@@ -780,7 +782,8 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
     }
 
     let pending: QueuedMessage<EnhancedMode> | null = null;
-    session.contextReset?.setParkedProbe(() => pending !== null);
+    const parked = (): boolean => pending !== null;
+    session.contextReset?.setParkedProbe(parked);
     try {
       // Spawn-time --yolo sets session.permissionMode to "bypassPermissions",
       // but the web client's first message arrives with "default" because it
@@ -862,13 +865,9 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
         let mode: EnhancedMode | null = null;
         let launchInitial: QueuedMessage<EnhancedMode> | null = null;
         const launchStartTime = Date.now();
-        // Multi-account (epic #1446, Sub-Issue D): resolve the bound account's
-        // token at each (re)launch (R7). Throws on unknown/unrefreshable (R3) —
-        // surfaced via launch-error handling, never a silent host-credential fallback.
-        // Issue #1551: prefer per-account CLAUDE_CONFIG_DIR isolation for a bound
-        // non-host account (native owns refresh). null falls through to the
-        // env-token path, which AUGMENTS — never replaces — isolation (Fallback
-        // Preservation Rule) and carries the unknown/unrefreshable throws (R3/R4).
+        // Multi-account (#1446): the bound account's credential, at each (re)launch
+        // (R7). #1551: its own CLAUDE_CONFIG_DIR first; null falls through to the token
+        // path (Fallback Preservation Rule), which throws on an unusable account (R3/R4).
         // Issue #4568 (R4): an API-key session checks its vault binding BY ID at
         // every (re)launch; its ONLY credential is the settings-file
         // `apiKeyHelper` — no isolated config dir, no OAuth token, and no key in
@@ -903,7 +902,10 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
         const accountToken =
           apiKeyBound || accountConfigDir
             ? null
-            : await resolveAccountTokenForSession(session);
+            : await postTokenRefusal(
+                session,
+                resolveAccountTokenForSession(session)
+              );
         // Issue #6980: here, not in the try below, which would retry a refusal.
         const childEnv = resolveSessionChildEnv({
           session,
@@ -917,6 +919,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
         // on the session when the query is created (onQueryCreated, below).
         let startedPermissionMode: ClaudePermissionMode | null = null;
         try {
+          checkResume(session, transcriptConfigDir(accountConfigDir)); // #7443
           await claudeRemote({
             sessionId: session.sessionId,
             path: session.path,
@@ -1037,14 +1040,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
             // to the front of the queue; one parked in `pending` for a new mode
             // arrived after every handed-back message, so it goes behind them.
             requeueMessage: (message, messageMode, identity) => {
-              if (pending) {
-                session.queue.unshift(pending.message, pending.mode, {
-                  isolate: pending.isolate,
-                  control: pending.control,
-                  identity: pending.identity,
-                });
-                pending = null;
-              }
+              pending = unpark(session.queue, pending);
               session.queue.unshift(message, messageMode, { identity });
             },
             ...session.consumedAck(), // #4194 (Task 2, OD1-A): SDK only
@@ -1209,6 +1205,8 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
           }
         } catch (e) {
           if (reportWorkingFolderMissing(e, session)) continue; // #7083 (R4)
+          if (await holdForTranscript(e, session, controller.signal, parked))
+            continue; // #7443: no crash, so not counted; no message is lost
           const isSignalExit = e instanceof SignalExitError;
           const errorDetail = isSignalExit
             ? e.message
@@ -1431,6 +1429,8 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
         }
       }
     } finally {
+      if (this.exitReason === "switch")
+        unpark(session.queue, pending, { exceptReset: true }); // #7443
       session.contextReset?.onLauncherExit(pending);
       // Issue #3235: the SDK launcher wires onCleared (falling-edge clear) but has
       // no per-turn onThinkingChange(false) teardown, so clear the chip here on

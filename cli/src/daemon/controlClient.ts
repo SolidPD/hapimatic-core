@@ -10,13 +10,21 @@ import {
   clearDaemonState,
   describeErrorKind,
   readDaemonState,
+  type DaemonLocallyPersistedState,
 } from "@/persistence";
 import { Metadata } from "@/api/types";
 import { CLI_VERSION, describeDaemonBuildSkew } from "@/version";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { isBunCompiled, projectPath } from "@/projectPath";
-import { isProcessAlive, killProcess } from "@/utils/process";
+import { killProcess } from "@/utils/process";
+import {
+  carriesIdentity,
+  probeDaemonIdentity,
+  readReaderIdentity,
+  type IdentityProbeResult,
+  type IdentityVerdict,
+} from "@/utils/processIdentity";
 
 export function getInstalledCliMtimeMs(): number | undefined {
   if (isBunCompiled()) {
@@ -52,7 +60,9 @@ async function daemonPost(
     };
   }
 
-  if (!isProcessAlive(state.pid)) {
+  // #4161 (R3): only a dead daemon refuses the call. `alive` and `unknown`
+  // both try HTTP: the bearer token makes a wrong target harmless.
+  if (probeDaemonIdentity(state).verdict === "dead") {
     const errorMessage = "Daemon is not running, file is stale";
     logger.debug(`[CONTROL CLIENT] ${errorMessage}`);
     return {
@@ -157,29 +167,48 @@ export async function getDaemonEffectiveCount(): Promise<
 }
 
 /**
- * Whether a daemon process for this HAPI_HOME is alive. A state file whose pid is
- * dead is deleted on the way; the daemon-start paths rely on that cleanup, and
- * `hapi doctor` deliberately does not call this (#4155 R12: a read-only probe).
+ * Issue #4161: is this HAPI_HOME's recorded daemon alive, dead or unknown to
+ * this caller (`probeDaemonIdentity`, the one identity rule)? Only `dead`
+ * deletes the state file on the way, as the daemon-start paths rely on; an
+ * `unknown` record (another pid namespace, EPERM with no recorded identity, an
+ * unreadable /proc) is left in place, because it may be a live daemon this
+ * caller cannot see (the OmniBox jail, R5). `hapi doctor` deliberately does not
+ * call this (#4155 R12: a read-only probe).
  *
  * Upgrades never go through here. Since #4594 (D-4594-1 A) a running daemon of
  * any build is left in place, and the deploy flows restart the daemon's unit.
  */
+export async function probeDaemonAndCleanupStaleState(): Promise<IdentityProbeResult> {
+  return (await probeRecordedDaemon()).probe;
+}
+
+/** `probeDaemonAndCleanupStaleState`, as a boolean: true only for `alive`. */
 export async function checkIfDaemonRunningAndCleanupStaleState(): Promise<boolean> {
+  return (await probeDaemonAndCleanupStaleState()).verdict === "alive";
+}
+
+async function probeRecordedDaemon(): Promise<{
+  probe: IdentityProbeResult;
+  state: DaemonLocallyPersistedState | null;
+}> {
   const state = await readDaemonState();
   if (!state) {
-    return false;
+    return { probe: { verdict: "dead", reason: "no daemon record" }, state };
   }
-
-  // Check if the daemon is running
-  if (isProcessAlive(state.pid)) {
-    return true;
+  const probe = probeDaemonIdentity(state);
+  if (probe.verdict === "unknown") {
+    logger.debug(
+      `[DAEMON STATE] Daemon state unverifiable (${probe.reason}); left in place`
+    );
+  } else if (probe.verdict === "dead") {
+    // #4196 (R2): caller-neutral prefix: the CLI (`daemon start`, `hapi claude`)
+    // and the daemon's start-sync both reach this.
+    logger.debug(
+      `[DAEMON STATE] Daemon not running (${probe.reason}), cleaning up state`
+    );
+    await cleanupDaemonState("stale-state cleanup");
   }
-
-  // #4196 (R2): caller-neutral prefix: the CLI (`daemon start`, `hapi claude`)
-  // and the daemon's start-sync both reach this.
-  logger.debug("[DAEMON STATE] Daemon PID not running, cleaning up state");
-  await cleanupDaemonState("stale-state cleanup");
-  return false;
+  return { probe, state };
 }
 
 /**
@@ -187,8 +216,14 @@ export async function checkIfDaemonRunningAndCleanupStaleState(): Promise<boolea
  * HAPI_HOME's daemon.
  */
 export interface DaemonBuildSkew {
-  /** A daemon process for this HAPI_HOME is alive. */
+  /** A daemon process for this HAPI_HOME is alive (`verdict === "alive"`). */
   running: boolean;
+  /**
+   * #4161: the identity verdict, and its reason (no file content). Always set
+   * by readDaemonBuildSkew; optional only so a hand-built value stays valid.
+   */
+  verdict?: IdentityVerdict;
+  reason?: string;
   /** The live daemon's pid. */
   pid?: number;
   /** The build the live daemon recorded at boot (`startedWithCliVersion`). */
@@ -207,17 +242,17 @@ export interface DaemonBuildSkew {
  */
 export async function readDaemonBuildSkew(): Promise<DaemonBuildSkew> {
   const cliVersion = CLI_VERSION;
-  if (!(await checkIfDaemonRunningAndCleanupStaleState())) {
-    return { running: false, cliVersion, skew: null };
-  }
-  const state = await readDaemonState();
-  if (!state) {
-    // The daemon removed its record between the two reads (it is shutting down).
-    // A start path then contends for the daemon lock, which still decides.
-    return { running: false, cliVersion, skew: null };
+  const { probe, state } = await probeRecordedDaemon();
+  const { verdict, reason } = probe;
+  // #4161: `unknown` is not running here. A start path then contends for the
+  // daemon lock, which decides (judged with the record's identity, R7).
+  if (verdict !== "alive" || !state) {
+    return { running: false, verdict, reason, cliVersion, skew: null };
   }
   return {
     running: true,
+    verdict,
+    reason,
     pid: state.pid,
     daemonVersion: state.startedWithCliVersion,
     cliVersion,
@@ -265,51 +300,111 @@ export async function cleanupDaemonState(caller: string): Promise<void> {
   }
 }
 
-export async function stopDaemon() {
+/** What `hapi daemon stop` did (#4161 R4), and the line it prints. */
+export interface StopDaemonResult {
+  outcome:
+    | "no-record"
+    | "stopped"
+    | "force-killed"
+    | "stale"
+    | "unverifiable"
+    | "not-stopped";
+  message: string;
+}
+
+/**
+ * Issue #4161 (R4): signal only a daemon verified by identity. No record ->
+ * the line says so and never that no daemon runs. A record is probed first: `dead` -> "daemon not running (stale record)" and `unknown` ->
+ * "daemon state unverifiable", each with no HTTP call and no signal. `alive` ->
+ * the HTTP stop, then a wait that ends when the probe reads `dead`. The force
+ * kill runs only when a probe made right before it still reads `alive` from a
+ * record that carries an identity: a record with one that probes `alive` has
+ * matched its bootId, pidNs and pidStartTime. A legacy record (no identity, or
+ * any record off Linux) gets the HTTP stop and the wait only.
+ */
+export async function stopDaemon(): Promise<StopDaemonResult> {
   try {
     const state = await readDaemonState();
     if (!state) {
       logger.debug("No daemon state found");
-      return;
+      // No record is no proof that none runs: a starting daemon holds its lock
+      // before it writes its record, and an unreadable record reads as none.
+      return {
+        outcome: "no-record",
+        message:
+          "no daemon record found, so nothing was stopped; a daemon that is still starting, or whose record cannot be read, may be running",
+      };
+    }
+
+    const reader = readReaderIdentity();
+    const first = probeDaemonIdentity(state, reader);
+    if (first.verdict === "dead") {
+      logger.debug(`Not stopping daemon: ${first.reason}`);
+      return { outcome: "stale", message: "daemon not running (stale record)" };
+    }
+    if (first.verdict === "unknown") {
+      logger.debug(`Not stopping daemon: ${first.reason}`);
+      return {
+        outcome: "unverifiable",
+        message: `daemon state unverifiable (${first.reason}); no signal was sent`,
+      };
     }
 
     logger.debug(`Stopping daemon with PID ${state.pid}`);
-
-    // Try HTTP graceful stop
-    try {
-      await stopDaemonHttp();
-
-      // Wait for daemon to die
-      await waitForProcessDeath(state.pid, 2000);
+    await stopDaemonHttp();
+    if (await waitForDaemonDeath(state, 2000)) {
       logger.debug("Daemon stopped gracefully via HTTP");
-      return;
-    } catch (error) {
-      logger.debug("HTTP stop failed, will force kill", error);
+      return { outcome: "stopped", message: "Daemon stopped" };
     }
 
-    // Force kill
-    const killed = await killProcess(state.pid, true);
-    if (killed) {
-      logger.debug("Force killed daemon");
-    } else {
-      logger.debug("Daemon already dead or could not be killed");
+    const last = probeDaemonIdentity(state, readReaderIdentity());
+    if (last.verdict === "dead") {
+      return { outcome: "stopped", message: "Daemon stopped" };
     }
+    if (last.verdict !== "alive" || !carriesIdentity(state)) {
+      const why =
+        last.verdict === "alive"
+          ? "its record carries no identity"
+          : `its state is unverifiable (${last.reason})`;
+      logger.debug(`Daemon did not stop; no signal sent: ${why}`);
+      return {
+        outcome: "not-stopped",
+        message: `daemon did not stop; ${why}, so no signal was sent`,
+      };
+    }
+
+    const killed = await killProcess(state.pid, true);
+    logger.debug(
+      killed
+        ? "Force killed daemon"
+        : "Daemon already dead or could not be killed"
+    );
+    return killed
+      ? { outcome: "force-killed", message: "Daemon force-killed" }
+      : {
+          outcome: "not-stopped",
+          message: "daemon did not stop and could not be killed",
+        };
   } catch (error) {
     logger.debug("Error stopping daemon", error);
+    return {
+      outcome: "not-stopped",
+      message: `Error stopping daemon (${describeErrorKind(error)})`,
+    };
   }
 }
 
-async function waitForProcessDeath(
-  pid: number,
+/** Polls the identity probe until it reads `dead`; true when it did in time. */
+async function waitForDaemonDeath(
+  state: DaemonLocallyPersistedState,
   timeout: number
-): Promise<void> {
+): Promise<boolean> {
   const start = Date.now();
   while (Date.now() - start < timeout) {
-    if (isProcessAlive(pid)) {
-      await new Promise(resolve => setTimeout(resolve, 100));
-      continue;
+    if (probeDaemonIdentity(state, readReaderIdentity()).verdict === "dead") {
+      return true;
     }
-    return; // Process is dead
+    await new Promise(resolve => setTimeout(resolve, 100));
   }
-  throw new Error("Process did not die within timeout");
+  return false;
 }

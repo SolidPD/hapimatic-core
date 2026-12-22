@@ -276,13 +276,26 @@ export function seqOfMessage(
 
 /**
  * #4194 (Task 4): the backlog count's query. It reads through the role
- * expression index (`idx_messages_session_role`, store/index.ts), so it visits
- * only the session's user rows (small prompts) and never parses the agent rows
- * of a busy turn, which can be large tool output; the same index refuses a row
- * that is not JSON on insert, so no row here needs a json_valid guard.
+ * expression index (`idx_messages_session_role`, store/index.ts), so it never
+ * parses the agent rows of a busy turn, which can be large tool output; the
+ * same index refuses a row that is not JSON on insert, so no row here needs a
+ * json_valid guard.
+ *
+ * #7448: that index holds no seq, so on its own it hands over every user row
+ * the session ever had. The rowid bound makes it start at the lowest rowid
+ * stored above `seq`, which the (session_id, seq) index gives without reading a
+ * message. So the count visits only the user rows stored since then: its cost
+ * follows the backlog (plus one index entry per row above `seq`), not the
+ * session's age. The number is the same for every `seq`: a row that counts is
+ * itself above `seq`, so its rowid is at or above that minimum, whatever order
+ * the rows were stored in (#952); with no row above `seq` the minimum is NULL
+ * and the count is 0. The inner hint keeps the minimum on that index whatever
+ * the planner's statistics say.
  */
 export const PENDING_USER_COUNT_SQL = `SELECT COUNT(*) AS n FROM messages INDEXED BY idx_messages_session_role
-  WHERE session_id = ? AND json_extract(content, '$.role') = 'user' AND seq > ?
+  WHERE session_id = ?1 AND json_extract(content, '$.role') = 'user' AND seq > ?2
+    AND rowid >= (SELECT MIN(rowid) FROM messages INDEXED BY idx_messages_session
+                   WHERE session_id = ?1 AND seq > ?2)
     AND COALESCE(json_extract(content, '$.meta.sentFrom'), '') != 'cli'`;
 
 /**

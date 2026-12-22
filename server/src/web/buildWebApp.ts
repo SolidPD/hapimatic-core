@@ -204,6 +204,15 @@ import {
 } from "../services/outputStyleSyncService";
 import type { SettingsSyncService } from "../services/settingsSyncService";
 import type { HarnessPollService } from "../harness/harnessPollService";
+import { resolveAgentBinary } from "@hapi/protocol/agentBinary";
+import { readBinaryIdentity } from "../harness/binaryIdentity";
+import { createGateConfigReader } from "../harness/modelGateConfig";
+import {
+  modelProbeRoot,
+  type ModelProbeFn,
+  type VersionReadFn,
+} from "../harness/modelSupportProbe";
+import { HarnessModelSupportService } from "../harness/modelSupportService";
 import { harnessRegistry } from "../harness/registry";
 import { ClaudeModelCatalogService } from "../services/claudeModelCatalog";
 import { createApiKeysRoutes } from "./routes/apiKeys";
@@ -433,6 +442,14 @@ export function buildWebApp(options: {
    * live Anthropic call.
    */
   warmModelCatalog?: boolean;
+  /**
+   * Issue #6546: what starts this node's Claude Code to ask it about a model, and
+   * to read its version. Passed by the production server only (`web/server.ts`).
+   * Without them every model reads as unverified and no process is started, so a
+   * test that builds the app can never run an installed Claude Code.
+   */
+  modelSupportProbe?: ModelProbeFn;
+  modelSupportVersionRead?: VersionReadFn;
 }): Hono<WebAppEnv> {
   const app = new Hono<WebAppEnv>();
 
@@ -821,7 +838,43 @@ export function buildWebApp(options: {
   // Issue #6070: nothing else fetches the catalog until a New Session page loads,
   // so without this the first spawn after a boot (a peer's, a scheduler's) fits
   // its effort from the static fallback. getModels() never throws.
-  if (options.warmModelCatalog) void claudeModelCatalog.getModels();
+  const catalogWarm = options.warmModelCatalog
+    ? claudeModelCatalog.getModels()
+    : null;
+
+  // Issue #6546: which catalog models the Claude Code on this node recognizes.
+  // The binary is the launcher's own choice (`resolveAgentBinary("claude")`), not
+  // the Harness page's, which tries the federation claudePath first.
+  const modelSupportService = new HarnessModelSupportService({
+    resolveDefaultBinary: () => resolveAgentBinary("claude")?.path ?? null,
+    configuredClaudePath: options.federationConfig?.claudePath ?? null,
+    readIdentity: readBinaryIdentity,
+    // Remote only on positive evidence: a machine record that names another host.
+    // An unknown machine, or one with no host, is judged as this one.
+    isRemoteMachine: machineId => {
+      try {
+        const machine = options.store.machines.getMachine(machineId);
+        const host = (machine?.metadata as { host?: unknown } | null)?.host;
+        return typeof host === "string" && host !== "" && host !== hostname();
+      } catch {
+        return false;
+      }
+    },
+    probeRoot: modelProbeRoot(configuration.dataDir, Date.now()),
+    probe:
+      options.modelSupportProbe ??
+      (async () => ({ ok: false, failure: "probe_failed" })),
+    readVersion: options.modelSupportVersionRead ?? (async () => null),
+    getCatalog: () => claudeModelCatalog.peekModels(),
+    readGateConfig: createGateConfigReader({
+      settingsFile: configuration.settingsFile,
+    }),
+    errorLogger: options.errorLogger ?? null,
+    now: Date.now,
+  });
+  // After the catalog, so the boot check asks about the live ids. `warm` never
+  // throws and returns at once while the gate is off.
+  if (catalogWarm) void catalogWarm.then(() => modelSupportService.warm());
 
   // Per-account nickname store (epic #1855 follow-up). Backs the nickname PATCH
   // route below. File-backed (read fresh per get), so it stays coherent with the
@@ -937,6 +990,8 @@ export function buildWebApp(options: {
   options
     .getSyncEngine()
     ?.setModelEffortLevelsResolver(claudeModelCatalog.effortLevelsResolver());
+  // Issue #6546: optional on the engine side, so an engine fake needs no new method.
+  options.getSyncEngine()?.setHarnessModelGate?.(modelSupportService);
 
   // Issue #3806 (epic #3345): the LOCAL-node provider auth-state reader, shared by
   // the local /api/accounts/provider-auth-state route and the federation
@@ -1267,6 +1322,7 @@ export function buildWebApp(options: {
     "/api",
     createHarnessRoutes(options.getHarnessPollService, {
       errorLogger: options.errorLogger,
+      getModelSupportService: () => modelSupportService,
     })
   );
 

@@ -5496,8 +5496,20 @@ export class ApiClient {
     );
   }
 
+  /**
+   * The installed configuration's lists (#2343). The view answers only the full
+   * token's own namespace (#7510): a 403 for any other one is a DESIGNED answer,
+   * so it is never reported (#2362).
+   */
   async getPorterInstalled(): Promise<InstalledConfigResponse> {
-    return await this.request<InstalledConfigResponse>("/api/porter/installed");
+    return await this.request<InstalledConfigResponse>(
+      "/api/porter/installed",
+      undefined,
+      0,
+      undefined,
+      undefined,
+      { expectedStatuses: [403] }
+    );
   }
 
   /**

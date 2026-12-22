@@ -66,6 +66,7 @@ import {
   harnessEgressHosts,
 } from "@hapi/protocol";
 import { isProcessAlive, isWindows } from "@/utils/process";
+import { readSelfIdentity } from "@/utils/processIdentity";
 import {} from "@/utils/processTree";
 
 import {
@@ -85,8 +86,6 @@ import { runSystemdInvariantsCheck } from "./systemdInvariants";
 import { bootDaemonInstanceKind } from "./instanceKindBoot";
 import { createOwnStateWriter } from "./daemonStateOwnership";
 import {} from "./orphanCheckDecision";
-import {} from "./worktree";
-import {} from "./worktreeMeta";
 import { buildMachineMetadata } from "@/agent/sessionFactory";
 import {
   initializeRecovery,
@@ -115,6 +114,7 @@ import { createSessionSpawner } from "./sessionSpawner";
 import { createHealthScheduler } from "./healthScheduler";
 import { createWorktreeCollector } from "./worktreeCollector";
 import { startSlicePressureWatchdog } from "./slicePressureWatchdog";
+import { startBackupToolkitInstall } from "@/backupToolkit/installToolkit";
 import {
   machineRotatorRoleLine,
   resolveMachineRotatorRole,
@@ -552,10 +552,11 @@ export async function startDaemon(
     });
 
     const startedWithCliMtimeMs = getInstalledCliMtimeMs();
+    const selfIdentity = { pid: process.pid, ...readSelfIdentity() };
 
     // Write initial daemon state (no lock needed for state file)
     const fileState: DaemonLocallyPersistedState = {
-      pid: process.pid,
+      ...selfIdentity, // pid + #4161 (R1) bootId/pidNs/pidStartTime (all or none)
       httpPort: controlPort,
       // issue #1738: local-only daemon-control token (kept out of the API
       // DaemonState below — see initialDaemonState).
@@ -572,12 +573,10 @@ export async function startDaemon(
       // #3731 (F2) + #4153: the daemon's OWN socket, accounts dir and token state.
       ...boot.record,
     };
-    // #4155 (R3/R11): the only post-boot write path, compare-and-write within
-    // this process (check-then-write across processes, re-checked each tick;
-    // #4161), yielding to another LIVE daemon instead of overwriting its record.
+    // #4155 (R3/R11) + #4161: the only post-boot write path; yields only to a record
+    // verified as another live daemon (identity probe) unless the lock proves it mine.
     const ownStateWriter = createOwnStateWriter({
-      self: { pid: process.pid, httpPort: controlPort, controlToken },
-      isAlive: isProcessAlive,
+      self: { ...selfIdentity, httpPort: controlPort, controlToken },
       readState: readDaemonStateResultSync,
       writeState: writeDaemonState,
       isShutdownRequested: () => shutdownRequested,
@@ -1380,6 +1379,7 @@ export async function startDaemon(
     // + ctx.daemonJobRegistry are already assigned above, so the ordering is safe.
     const { collectorLoop } = createWorktreeCollector(ctx, testSeams);
     const sliceWatchdog = startSlicePressureWatchdog(ctx, testSeams); // #6156: lease holder acts
+    startBackupToolkitInstall(ctx); // #6246: fire-and-forget; a no-op off a cloud VM with backups
     // Setup signal handlers
     const cleanupAndShutdown = async (
       source: "hapi-app" | "hapi-cli" | "os-signal" | "exception",

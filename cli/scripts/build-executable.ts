@@ -271,6 +271,7 @@ async function buildTarget(
     "build",
     "--compile",
     "--no-compile-autoload-dotenv",
+    "--no-compile-autoload-bunfig",
     `--feature=${featureFlag}`,
     `--define=HAPI_RUNTIME_ASSETS_KEY=${JSON.stringify(runtimeAssetsKey)}`,
     `--target=${target}`,
@@ -302,6 +303,7 @@ async function buildTarget(
     await selftestTelemetryWorker(outfile, target);
     await selftestArgv(outfile, target);
     await selftestToolExtraction(outfile, target);
+    await selftestAcpOutput(outfile, target);
   } else {
     console.log(
       `[build:exe] ${target}: telemetry-worker selftest skipped (this host cannot run the binary; degraded mode covers it at runtime)`
@@ -311,6 +313,9 @@ async function buildTarget(
     );
     console.log(
       `[build:exe] ${target}: tool-extraction selftest skipped (this host cannot run the binary; a named limit of #7324 R5)`
+    );
+    console.log(
+      `[build:exe] ${target}: acp-output selftest skipped (this host cannot run the binary; a named limit of #7483 R7)`
     );
   }
 }
@@ -397,6 +402,39 @@ async function selftestToolExtraction(
         `${target}: tool-extraction selftest failed (exit ${code}); the binary does not unpack or run its bundled tools`
       );
     }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Issue #7483 (R7): run the built binary's `selftest acp-output` and fail the build when
+ * it fails, so a binary whose `hapi acp` lets anything but JSON-RPC reach standard output
+ * never ships. The verb starts `hapi acp` with a scratch home of its own; HOME and
+ * HAPI_HOME are scratch dirs here too.
+ */
+async function selftestAcpOutput(
+  outfile: string,
+  target: string
+): Promise<void> {
+  const home = mkdtempSync(join(tmpdir(), "hapi-build-acp-selftest-"));
+  const started = Date.now();
+  try {
+    const proc = Bun.spawn({
+      cmd: [outfile, "selftest", "acp-output"],
+      env: { ...process.env, HOME: home, USERPROFILE: home, HAPI_HOME: home },
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    const code = await proc.exited;
+    if (code !== 0) {
+      throw new Error(
+        `${target}: acp-output selftest failed (exit ${code}); in \`hapi acp\` something other than JSON-RPC reaches standard output`
+      );
+    }
+    console.log(
+      `[build:exe] ${target}: acp-output selftest took ${Date.now() - started} ms`
+    );
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

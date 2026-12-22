@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { Hono } from "hono";
 import { readFile, readdir, realpath, stat } from "node:fs/promises";
-import { join, sep } from "node:path";
+import { homedir } from "node:os";
+import { extname, join, relative, sep } from "node:path";
 import type { WebAppEnv } from "../middleware/auth";
 import {
+  HOOK_SCRIPT_EXTENSIONS,
   resolveClaudeConfigDir,
   validateHookRegistration,
   listSettingsHookRegistrations,
@@ -18,9 +20,18 @@ import {
   resolveHostConfigPath,
   type ImportResult,
 } from "../../porter/importArchive";
+import {
+  readDestination,
+  type DestinationRead,
+} from "../../porter/regularFile";
 import type { PorterLastImportBox } from "./porterImport";
-import { isSafeMachinePath } from "../../utils/pathSecurity";
+import { DEFAULT_NAMESPACE } from "../../utils/accessToken";
+import {
+  isSafeMachinePath,
+  machinePathPrefixDenial,
+} from "../../utils/pathSecurity";
 import { defineCapability } from "@hapi/protocol";
+import { credentialPathPart } from "@hapi/protocol/porter";
 import { cataloged } from "../../capabilities/cataloged";
 
 /**
@@ -39,6 +50,12 @@ import { cataloged } from "../../capabilities/cataloged";
  *
  * 🔴 The MOUNT POSITION is the auth mechanism (like `createPorterKeyRoutes`,
  * #2341): no inline auth; mount AFTER the global JWT gate.
+ *
+ * Both routes answer only the full token's own namespace (#7510). The server
+ * strips a namespace suffix from its token (`config/cliApiToken.ts`), so that
+ * namespace is always {@link DEFAULT_NAMESPACE}. This view shows the files of
+ * the instance's one owner, so any other namespace gets a bare 403. Behind the
+ * gate a namespace is always set; only a direct test has none.
  */
 
 /** Top-level entry names of a `~/.claude/<dimension>` directory (files + dirs). */
@@ -163,64 +180,56 @@ export interface InstalledConfigResponse {
  * Content-read surface (issue #3116). The Configuration page's preview pane
  * reads ONE installed file's text via `GET /porter/content?dimension&name`.
  *
- * 🔴 SECURITY — this is a file-read surface on the instance server. The endpoint
- * takes a `dimension` + a `name`, NEVER a raw client path: the server constructs
- * the candidate from a TRUSTED root (`resolveClaudeConfigDir()` + dimension) plus
- * the validated name, so the attack surface is a name, not a full path. The
- * allowlist is enforced in three composed layers:
- *   1. Lexical — {@link assertContained} rejects a `..` segment / absolute / NUL
- *      / empty name, resolves the candidate against the dimension root, asserts a
- *      `root + sep` prefix, and runs the {@link isSafeMachinePath} denylist.
- *   2. Symlink — `fs.realpath` on BOTH the dimension root and the candidate leaf,
- *      then a `realRoot + sep` prefix check on the REAL paths. This is what
- *      catches a symlink inside `skills/` that points OUTSIDE the root — the
- *      lexical layer alone cannot (its path is lexically contained). No realpath
- *      pattern exists elsewhere in `server/src`, so it is written fresh here.
+ * 🔴 SECURITY: this is a file-read surface on the instance server. The endpoint
+ * takes a `dimension` + a `name`, NEVER a raw client path: the server builds the
+ * candidate from a TRUSTED root (`resolveClaudeConfigDir()` + dimension) plus the
+ * validated name, so the attack surface is a name, not a full path.
+ * {@link assertContained} first rejects a `..` segment / absolute / NUL / empty
+ * name, asserts a `root + sep` prefix, and runs the {@link isSafeMachinePath}
+ * denylist on the path as written.
  *
- *      🔓 Denylist-only follow (issue #3145, Option A): an escaping symlink whose
- *      REAL target passes the {@link isSafeMachinePath} denylist AND is not a host
- *      OAuth store is FOLLOWED and read — 9 of 77 skills are operator-created
- *      symlinks into `~/projects/*` (surfaced during #3116), and refusing them all
- *      made the preview pane useless. The follow is DENYLIST-BOUNDED, not
- *      allowlisted: a denylisted target (any `.config`/`.ssh`/`/etc`/… segment or
- *      prefix) OR one of the two host OAuth stores (`~/.claude.json`,
- *      `<claudeDir>/.credentials.json`) is refused with a bare 403 — no `target`,
- *      no existence confirmation. That OAuth-store refusal is the D1(a) targeted
- *      carve-out: those two whole-file token stores PASS `isSafeMachinePath`
- *      (its segment denylist has no `.claude` entry, `pathSecurity.ts`), yet this
- *      endpoint's own MCP branch never serves them whole, so the follow path must
- *      not either.
+ * Then ONE rule ({@link resolveServedConfigFile}, #7510) judges the file the name
+ * REALLY leads to, for every read, whether or not a link is on the way and
+ * whether or not the tab folder is itself a link:
+ *   1. The asked name, before the disk. A credential name
+ *      ({@link credentialPathPart}) is refused, and so is a name its tab never
+ *      lists: a hook name that does not end like a hook script, an agent name with
+ *      a folder in it or a leading dot. Before the disk, so the answer is the same
+ *      whether the file exists or not.
+ *   2. The real place, when a link below the config folder led there. A
+ *      credential name anywhere in the real path is refused. Outside the tab
+ *      folder the whole {@link isSafeMachinePath} denylist applies; inside a
+ *      linked tab folder only its system prefixes do, because a tab folder kept
+ *      below `~/.config` is an ordinary layout.
+ *   3. The type. Every file, linked or not, must be by its real name of a type its
+ *      tab shows ({@link SHOWN_EXTENSIONS}): Markdown for skills and agents, script
+ *      files for hooks. This closed list is the heart of the rule, because no list
+ *      of credential places can ever be complete.
+ *   4. The same file. This instance's own login and settings files are refused by
+ *      device and inode, whatever name they have here. They are only `stat`ed.
  *
- *      Design rationale (denylist-only, chosen over an allowlist of followable
- *      roots or per-target operator confirmation): (i) single-tenant trust
- *      boundary — the server runs as the operator reading the operator's own
- *      files, so the threat is accidental self-exposure, not a foreign principal;
- *      (ii) every symlink under `skills/` is provably operator-created (the import
- *      path rejects link members, `archiveContainment.ts`), so none can be
- *      injected; (iii) the read is confined to a single named leaf
- *      (`<name>/SKILL.md`, or the one named hook/agent file), never a tree walk;
- *      (iv) the denylist + D1(a) refusal cover the credential/secret locations the
- *      exposure caveat names. RESIDUAL RISK (accepted, must stay documented): an
- *      operator symlink to a NON-denylisted-but-sensitive file (e.g. a
- *      `secrets.md` inside a `~/projects/*` repo, or any non-denylisted `$HOME`
- *      dotfile) is previewable — a self-inflicted read under the operator's own
- *      boundary, mitigated by (ii)–(iv). An optional `followableRoots` allowlist
- *      is the recorded future hardening. This residual is why the issue's risk
- *      stays `high` even at `medium` complexity.
+ * 🔓 Links stay followed (issue #3145, Option A): 9 of 77 skills are
+ * operator-created symlinks into `~/projects/*`, and refusing them all made the
+ * preview pane useless. Why that is acceptable: (i) single-tenant trust boundary:
+ * the server runs as the operator reading the operator's own files, so the threat
+ * is accidental self-exposure, not a foreign principal; (ii) an import cannot
+ * bring a symlink in (`archiveContainment.ts` rejects link members); (iii) the
+ * read is one named file, never a listing.
  *
- *      ⚠️ Scope honesty — the real-path denylist runs ONLY on this escape branch.
- *      A LEXICALLY-contained path is never denylist-checked post-realpath, and a
- *      hardlinked file never reaches this branch at all, so the denylist governs
- *      ESCAPED SYMLINK TARGETS ONLY, not every read.
- *   3. Content — a ~1 MB size cap and a NUL-byte binary guard, so the pane never
- *      streams a huge or binary blob as text.
+ * RESIDUAL RISK (accepted, must stay documented): a secret written inside an
+ * ordinary file of one of these types can still be shown, for example a
+ * `secrets.md` or a `settings.py` in a linked project. An optional
+ * `followableRoots` allowlist is the recorded future hardening.
+ *
+ * Last, the content guards: a ~1 MB size cap and a NUL-byte binary guard, so the
+ * pane never streams a huge or binary blob as text.
  *
  * ⚠️ Known limitation (documented, do NOT remove the check): `isSafeMachinePath`
  * denylists any path segment named `.config` (`pathSecurity.ts`), so a
- * `CLAUDE_CONFIG_DIR` under `~/.config/...` would 403 every read, and an escaping
- * symlink whose real target sits under a `.config` segment is refused (not
- * followed). That is a deliberate denylist, not a bug — the fix is the config-dir
- * location, never removing the guard.
+ * `CLAUDE_CONFIG_DIR` under `~/.config/...` would 403 every read, and a link whose
+ * real target sits under a `.config` segment outside its tab folder is refused.
+ * That is a deliberate denylist, not a bug: the fix is the config-dir location,
+ * never removing the guard.
  */
 const MAX_CONTENT_BYTES = 1024 * 1024;
 
@@ -234,61 +243,58 @@ const STATUS_ERROR: Record<400 | 403 | 404, string> = {
   404: "not-found",
 };
 
-/**
- * Realpath each candidate, dropping any that do not exist (ENOENT) or are
- * unreadable. Used to canonicalize the two host OAuth-store paths for the D1(a)
- * refusal comparison (issue #3145), so the check holds even where the temp root
- * itself is a symlink (macOS `/tmp` → `/private/tmp`) and a followed symlink's
- * realpath'd target must equal the store's realpath'd path.
- */
-async function resolveExistingRealPaths(
-  candidates: readonly string[]
-): Promise<string[]> {
-  const out: string[] = [];
-  for (const candidate of candidates) {
-    try {
-      out.push(await realpath(candidate));
-    } catch {
-      // Absent/unreadable — cannot be a followed target, so it never matches.
+/** The file types each tab shows (step 3 of the rule above). */
+const MARKDOWN_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".md",
+  ".markdown",
+  ".mdc",
+]);
+const SHOWN_EXTENSIONS: Record<FileDimension, ReadonlySet<string>> = {
+  skills: MARKDOWN_EXTENSIONS,
+  agents: MARKDOWN_EXTENSIONS,
+  hooks: HOOK_SCRIPT_EXTENSIONS,
+};
+
+/** `realpath`, or null when nothing is there (a link loop counts as nothing). */
+async function realpathOrNull(path: string): Promise<string | null> {
+  try {
+    return await realpath(path);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") {
+      return null;
     }
+    throw err;
   }
-  return out;
 }
 
 /**
- * Resolve `<root>/<relativeName>` to a REAL absolute path that is provably
- * readable, resolving symlinks on both ends. Returns a refusal status instead of
- * throwing so the caller maps it straight to an HTTP code.
- *
- * Result statuses:
- *  - `{ ok: true, realPath }` — a CONTAINED real path (the normal case), OR a
- *    symlink escape whose REAL target passes the `isSafeMachinePath` denylist and
- *    is not a host OAuth store: the denylist-bounded follow (issue #3145). The
- *    caller then applies the size/binary/dir guards and reads it.
- *  - 400 — a malformed/traversal name (`..`, absolute, NUL, empty), or the name
- *    resolves to the dimension root directory itself (a directory read).
- *  - 403 — a symlink escape whose REAL target is denylisted by `isSafeMachinePath`,
- *    OR is one of the two host OAuth stores (`~/.claude.json`,
- *    `<claudeDir>/.credentials.json`) passed in `oauthStoreCandidates` — the D1(a)
- *    targeted refusal. A bare 403 (no target, no existence confirmation), so a
- *    link to a sensitive location is never even confirmed.
- *  - 404 — the dimension root or the candidate leaf does not exist on disk.
+ * Decide whether a tab may show `name`, and return the REAL path to read. The
+ * rule and its reasons are in the note above {@link MAX_CONTENT_BYTES}, with the
+ * same step numbers. A refusal is a status, which the caller maps straight to an
+ * HTTP code; any other disk error (no permission, a name too long) is thrown:
+ *  - 400: a malformed name (`..`, absolute, NUL, empty), or the tab folder itself.
+ *  - 403: a held-back file. The answer never names a path.
+ *  - 404: nothing there, or a link loop.
  */
-async function resolveContainedRealPath(
-  root: string,
-  relativeName: string,
-  /**
-   * Candidate host OAuth-store paths (`~/.claude.json`,
-   * `<claudeDir>/.credentials.json`) that must be REFUSED even when they pass
-   * `isSafeMachinePath` — the D1(a) carve-out (issue #3145). Realpath'd lazily,
-   * ONLY on a symlink escape, so the common contained-read path pays no extra
-   * syscall.
-   */
-  oauthStoreCandidates: readonly string[] = []
-): Promise<
+async function resolveServedConfigFile(opts: {
+  claudeDir: string;
+  dimension: FileDimension;
+  name: string;
+  /** Login and settings files, refused under any name (step 4). Only `stat`ed. */
+  heldBackFiles: readonly string[];
+}): Promise<
   { ok: true; realPath: string } | { ok: false; status: 400 | 403 | 404 }
 > {
-  // Layer 1 — lexical containment (reuses archiveContainment's battle-tested
+  const { claudeDir, dimension } = opts;
+  const forbidden = { ok: false, status: 403 } as const;
+  const { root, relativeName } = fileDimensionTarget(
+    dimension,
+    claudeDir,
+    opts.name
+  );
+
+  // Lexical containment (reuses archiveContainment's battle-tested
   // reject-`..`/absolute/NUL → resolve → `root + sep` prefix → denylist chain).
   let lexical: string;
   try {
@@ -306,46 +312,57 @@ async function resolveContainedRealPath(
     return { ok: false, status: 400 };
   }
 
-  // Layer 2 — symlink resolution. realpath BOTH the root (once) and the leaf, so
-  // a symlink anywhere in the candidate is neutralised before the prefix check.
-  let realRoot: string;
-  try {
-    realRoot = await realpath(root);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      return { ok: false, status: 404 }; // dimension dir absent → nothing installed
-    }
-    throw err;
+  // Step 1: the asked name, before the disk.
+  const asked = relative(root, lexical);
+  if (credentialPathPart(asked) !== null) return forbidden;
+  if (
+    dimension === "agents" &&
+    (asked.includes(sep) || asked.startsWith("."))
+  ) {
+    return forbidden;
   }
-  let realPath: string;
-  try {
-    realPath = await realpath(lexical);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      return { ok: false, status: 404 }; // candidate leaf absent
-    }
-    throw err;
+  if (
+    dimension === "hooks" &&
+    asked !== "" &&
+    !SHOWN_EXTENSIONS.hooks.has(extname(asked).toLowerCase())
+  ) {
+    return forbidden;
   }
 
-  // Prefix form ONLY — equality means the candidate IS the root directory (a
-  // directory read, e.g. name="."), which is rejected as malformed.
-  if (realPath === realRoot) {
-    return { ok: false, status: 400 };
+  const realConfigDir = await realpathOrNull(claudeDir);
+  const realRoot = await realpathOrNull(root);
+  const realPath = await realpathOrNull(lexical);
+  if (realConfigDir === null || realRoot === null || realPath === null) {
+    return { ok: false, status: 404 };
   }
-  if (!realPath.startsWith(realRoot + sep)) {
-    // Symlink escape — the real target is outside the dimension root. Denylist-
-    // bounded follow (issue #3145): FOLLOW (read) the target when it passes the
-    // `isSafeMachinePath` denylist AND is not a host OAuth store; otherwise a
-    // denylisted target OR one of the two OAuth stores (D1(a)) is a bare 403 — no
-    // target, so a link to /etc/… or ~/.ssh/… or a whole-file token store is never
-    // even confirmed. 9 of 77 skills are legit operator symlinks into ~/projects/*.
-    if (isSafeMachinePath(realPath)) {
-      const oauthStores = await resolveExistingRealPaths(oauthStoreCandidates);
-      if (!oauthStores.includes(realPath)) {
-        return { ok: true, realPath }; // safe, non-OAuth target — follow + read
-      }
+  // The tab folder itself (e.g. name="./") is a directory read: malformed.
+  if (realPath === realRoot) return { ok: false, status: 400 };
+
+  // Step 2: the real place, when a link below the config folder led there.
+  const direct = realPath === join(realConfigDir, dimension, asked);
+  if (!direct) {
+    if (credentialPathPart(realPath) !== null) return forbidden;
+    const denied = realPath.startsWith(realRoot + sep)
+      ? machinePathPrefixDenial(realPath) !== null
+      : !isSafeMachinePath(realPath);
+    if (denied) return forbidden;
+  }
+
+  // Step 3: the type, for every file: only what the tab shows.
+  if (!SHOWN_EXTENSIONS[dimension].has(extname(realPath).toLowerCase())) {
+    return forbidden;
+  }
+
+  // `bigint`: above 2^53 two different inode numbers can compare equal.
+  const st = await stat(realPath, { bigint: true }).catch(() => null);
+  if (st === null) return { ok: false, status: 404 };
+
+  // Step 4: never a login or settings file, whatever name it has here.
+  for (const heldBack of opts.heldBackFiles) {
+    const held = await stat(heldBack, { bigint: true }).catch(() => null);
+    if (held !== null && held.dev === st.dev && held.ino === st.ino) {
+      return forbidden;
     }
-    return { ok: false, status: 403 };
   }
   return { ok: true, realPath };
 }
@@ -441,6 +458,10 @@ export function createPorterInstalledRoutes(opts?: {
       })
     ),
     async c => {
+      const ns = c.get("namespace");
+      if (ns !== undefined && ns !== DEFAULT_NAMESPACE) {
+        return c.json({ error: STATUS_ERROR[403] }, 403);
+      }
       const claudeDir = opts?.claudeDir ?? resolveClaudeConfigDir();
 
       const [skills, agents, files, registrations, validation, plugins] =
@@ -472,7 +493,7 @@ export function createPorterInstalledRoutes(opts?: {
 
   // GET /porter/content?dimension=<skills|hooks|agents|mcp>&name=<item> (#3116).
   // The Configuration page's preview pane reads ONE installed file's text. See the
-  // module doc above `MAX_CONTENT_BYTES` for the three-layer allowlist rationale.
+  // note above `MAX_CONTENT_BYTES` for what it may show and why.
   app.get(
     "/porter/content",
     cataloged(
@@ -495,6 +516,10 @@ export function createPorterInstalledRoutes(opts?: {
       })
     ),
     async c => {
+      const ns = c.get("namespace");
+      if (ns !== undefined && ns !== DEFAULT_NAMESPACE) {
+        return c.json({ error: STATUS_ERROR[403] }, 403);
+      }
       const dimension = c.req.query("dimension");
       const name = c.req.query("name");
 
@@ -551,27 +576,24 @@ export function createPorterInstalledRoutes(opts?: {
         return c.json({ error: "unknown-dimension" }, 400);
       }
 
-      const { root, relativeName } = fileDimensionTarget(
-        dimension,
+      const resolved = await resolveServedConfigFile({
         claudeDir,
-        name
-      );
-      // D1(a) (issue #3145): the two host OAuth stores pass `isSafeMachinePath` but
-      // must never be followed — pass them so the escape branch refuses them with a
-      // bare 403 (they are realpath'd lazily, only if a symlink actually escapes).
-      const oauthStoreCandidates = [
-        resolveHostConfigPath(opts?.hostConfigPath, opts?.claudeDir),
-        join(claudeDir, ".credentials.json"),
-      ];
-      const resolved = await resolveContainedRealPath(
-        root,
-        relativeName,
-        oauthStoreCandidates
-      );
+        dimension,
+        name,
+        heldBackFiles: [
+          resolveHostConfigPath(opts?.hostConfigPath, opts?.claudeDir),
+          join(homedir(), ".claude.json"),
+          // The default folder too: another one than `claudeDir` on a server with
+          // CLAUDE_CONFIG_DIR set.
+          ...[claudeDir, join(homedir(), ".claude")].flatMap(dir => [
+            join(dir, ".credentials.json"),
+            join(dir, "settings.json"),
+            join(dir, "settings.local.json"),
+          ]),
+        ],
+      });
       if (!resolved.ok) {
-        // Every refusal returns the bare status slug (no target). A safe, non-OAuth
-        // symlink escape now returns { ok: true } and falls through to the read
-        // block below — the denylist-bounded follow (issue #3145).
+        // Every refusal is the bare status slug: no path, no target.
         return c.json(
           { error: STATUS_ERROR[resolved.status] },
           resolved.status
@@ -599,7 +621,24 @@ export function createPorterInstalledRoutes(opts?: {
           size: st.size,
         });
       }
-      const buf = await readFile(resolved.realPath);
+      // The checked file may be swapped before this read: never wait on a pipe
+      // or device put in its place, and never follow a link put there.
+      let read: DestinationRead;
+      try {
+        read = await readDestination(resolved.realPath, { nofollow: true });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ELOOP") {
+          return c.json({ error: STATUS_ERROR[404] }, 404);
+        }
+        throw err;
+      }
+      if (read.kind === "absent") {
+        return c.json({ error: STATUS_ERROR[404] }, 404);
+      }
+      if (read.kind === "special") {
+        return c.json({ error: "not-a-file" }, 400);
+      }
+      const buf = read.content;
       if (buf.includes(0)) {
         return c.json({ path: resolved.realPath, content: "", binary: true });
       }
