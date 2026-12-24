@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { planLiveSwitch } from "./modelLaunch";
 import type { Query } from "./sdk/query";
 import { SdkRequestError } from "./sdk/types";
 
@@ -30,6 +31,14 @@ export interface ApplyModelInPlaceDeps {
    */
   modelBefore: string | undefined;
   /**
+   * Issue #7428: the pin as it is now. Two switches can overlap, because the plan
+   * of one takes time; a pick that is no longer the pin is not sent.
+   */
+  pinNow: () => string | undefined;
+  /** Issue #7428: the launch step's facts for the new model, as at a start. */
+  childEnv: Record<string, string> | undefined;
+  cwd: string;
+  /**
    * Structured warn for a SWALLOWED live-switch failure. The durable pin is
    * already applied by the caller's branches; only the out-of-band live switch
    * failed. Carries the {@link SdkRequestError} classification for diagnostics
@@ -60,20 +69,36 @@ export interface ApplyModelInPlaceDeps {
  * `SdkRequestError` code classification (`claude_exited` vs `transport_failed`,
  * matching the pre-#3769 inline `set-model` mapping) is preserved in the `warn`
  * for diagnostics rather than surfaced as an `{ok:false}` return.
+ *
+ * Issue #7428: what goes to the process is the id the launch step would start
+ * the model with (`planLiveSwitch`), or nothing when the running process would
+ * size it wrong. Then the next message starts a new process (method:"config").
  */
 export async function applyModelInPlace(
   deps: ApplyModelInPlaceDeps
 ): Promise<{ method: "sdk" | "config" }> {
   const { getLiveQuery, currentModel, modelBefore, warn } = deps;
-  const liveQuery = getLiveQuery();
+  const running = getLiveQuery();
   if (
-    liveQuery &&
+    running &&
     typeof currentModel === "string" &&
     currentModel.length > 0 &&
     currentModel !== modelBefore
   ) {
+    const target = await planLiveSwitch(running, {
+      model: currentModel,
+      childEnv: deps.childEnv,
+      cwd: deps.cwd,
+    });
+    // Read again: the plan can take seconds, and the query can end meanwhile or
+    // a later switch replace this pick.
+    const liveQuery = getLiveQuery();
+    if (!target || !liveQuery || deps.pinNow() !== currentModel) {
+      return { method: "config" };
+    }
     try {
-      await liveQuery.setModel(currentModel);
+      await liveQuery.setModel(target.model);
+      target.applied();
       return { method: "sdk" };
     } catch (err) {
       const code =
@@ -81,7 +106,7 @@ export async function applyModelInPlace(
           ? "claude_exited"
           : "transport_failed";
       warn(
-        `[applyModelInPlace] live model switch to ${currentModel} failed (${code}): ${
+        `[applyModelInPlace] live model switch to ${target.model} failed (${code}): ${
           err instanceof Error ? err.message : String(err)
         } (durable model pin was applied; live query switch failed)`
       );

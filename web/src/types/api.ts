@@ -108,6 +108,8 @@ export type AuthResponse = {
     username?: string;
     firstName?: string;
     lastName?: string;
+    /** Whether this is the hub's owner (#7566). An older hub does not say it. */
+    owner?: boolean;
   };
 };
 
@@ -826,6 +828,8 @@ export type ScheduledTask = {
   notifyOn: NotifyOn;
   overlapPolicy: OverlapPolicy;
   consecutiveErrors: number;
+  /** Why the schedule is broken, in plain words (#7487). An older hub sends none. */
+  brokenReason?: string | null;
   lastSessionId: string | null;
   namespace: string;
   createdAt: number;
@@ -866,6 +870,8 @@ export type TaskExecution = {
   status: ExecutionStatus;
   errorMessage: string | null;
   createdAt: number;
+  /** Whole text of a heartbeat answer that sent no push; set = the run was quiet (#7528). */
+  quietReport?: string | null;
 };
 
 export type CreateScheduledTaskRequest = {
@@ -950,6 +956,13 @@ export type HeartbeatStatus = {
   consecutiveFailures: number;
   currentInterval: number;
   activeHoursActive: boolean;
+};
+
+/** What a run asked for by hand answers; `skipReason` says why it did nothing. */
+export type HeartbeatRunResult = {
+  success: boolean;
+  skipReason?: string;
+  error?: string;
 };
 
 export type HeartbeatHistoryEntry = {

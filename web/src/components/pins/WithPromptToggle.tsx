@@ -7,7 +7,7 @@ import {
 
 /** What the box says on hover, and what a screen reader reads for it. */
 export const WITH_PROMPT_HINT =
-  "On: Submit adds your answers to the prompt field, so they go in one message with what you type there. Off: Submit sends them as a message of their own";
+  "On: Submit adds your answers to the prompt field, and one Send delivers them with what you type there. Off: Submit sends them by themselves";
 
 /**
  * The "With prompt" box beside a Submit button (`@/lib/pins/promptAttach`):

@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/Spinner";
 import { useAppContext } from "@/lib/app-context";
 import { ApiError } from "@/api/client";
+import { ThisMachineOnly } from "@/components/harnessUpdates/ThisMachineOnly";
 import {
   useUpdateHarness,
   useRollbackHarness,
@@ -26,7 +27,8 @@ import type {
  * #1769). Renders "Update" (when an update is available) and "Roll back" (when a
  * prior version was captured), EACH behind a confirmation dialog (R1/R5):
  *
- *   - Update dialog states the version delta (installed → latest) and the
+ *   - Update dialog begins with the machine it changes (`ThisMachineOnly`,
+ *     #7553), then states the version delta (installed → latest) and the
  *     eventual-consistency caveat (node-global install affects ALL sessions;
  *     in-flight sessions keep the old version), plus — when NO impact review
  *     exists for the range — a "no impact review run — proceed anyway?" nudge.
@@ -34,8 +36,8 @@ import type {
  *     caveat.
  *
  * The privileged command NEVER reaches this component: the mutations POST only
- * `{version}` / `{}` and the server resolves the command from the code-defined
- * registry (R11). Rendered by the page section BELOW the card (the card stays
+ * `{version}`, the one the pressed button names, and the server resolves the
+ * command from the code-defined registry (R11). Rendered by the page section BELOW the card (the card stays
  * presentational + untouched, minimizing #1775 Sub-F's follow-on rebase).
  */
 export function HarnessUpdateActions({
@@ -65,16 +67,27 @@ export function HarnessUpdateActions({
   const latest = state?.latest_version ?? null;
   const prior = state?.prior_version ?? null;
   const updateAvailable = state?.update_available === true && latest != null;
+  // The state is read again after every end of an update, also a failed one
+  // (#6553). An open window follows it while it offers something; when it offers
+  // nothing, the window keeps what it was opened with, so that its message can
+  // be read.
+  const [shown, setShown] = useState({ installed, latest, prior });
+  const open = (kind: "update" | "rollback") => {
+    setShown({ installed, latest, prior });
+    setDialog(kind);
+  };
+  const update = updateAvailable ? { installed, latest } : shown;
+  const rollback = prior ? { installed, prior } : shown;
   const busy = updating || rollingBack;
 
-  // Nothing to offer: no pending update and no captured rollback point.
-  if (!updateAvailable && !prior) return null;
+  // Nothing to offer: no pending update and no way back. An open window stays.
+  if (dialog === null && !updateAvailable && !prior) return null;
 
   const runUpdate = async () => {
-    if (!latest) return;
+    if (!update.latest) return;
     setError(null);
     try {
-      await updateHarness({ harnessId: descriptor.id, version: latest });
+      await updateHarness({ harnessId: descriptor.id, version: update.latest });
       setDialog(null);
     } catch (err) {
       setError(errorMessage(err));
@@ -82,10 +95,14 @@ export function HarnessUpdateActions({
   };
 
   const runRollback = async () => {
-    if (!prior) return;
+    if (!rollback.prior) return;
     setError(null);
     try {
-      await rollbackHarness({ harnessId: descriptor.id });
+      // The version the button names: the server goes there or nowhere (#6553).
+      await rollbackHarness({
+        harnessId: descriptor.id,
+        version: rollback.prior,
+      });
       setDialog(null);
     } catch (err) {
       setError(errorMessage(err));
@@ -103,7 +120,7 @@ export function HarnessUpdateActions({
             type="button"
             variant="default"
             size="sm"
-            onClick={() => setDialog("update")}
+            onClick={() => open("update")}
             disabled={busy}
             data-testid={`harness-update-${descriptor.id}`}
           >
@@ -116,7 +133,7 @@ export function HarnessUpdateActions({
             type="button"
             variant="secondary"
             size="sm"
-            onClick={() => setDialog("rollback")}
+            onClick={() => open("rollback")}
             disabled={busy}
             data-testid={`harness-rollback-${descriptor.id}`}
           >
@@ -135,13 +152,16 @@ export function HarnessUpdateActions({
           <DialogHeader>
             <DialogTitle>Update {descriptor.display_name}?</DialogTitle>
             <DialogDescription className="mt-2">
+              <ThisMachineOnly
+                api={api}
+                className="mb-2 block text-[var(--app-fg)]"
+              />{" "}
               This installs{" "}
               <strong className="text-[var(--app-fg)]">
-                {installed} → {latest}
-              </strong>{" "}
-              on this node. It is a node-global install: it affects ALL sessions
-              on this node, and any in-flight session keeps the old version
-              until it exits (eventual consistency).
+                {update.installed} → {update.latest}
+              </strong>
+              . It affects ALL sessions on this node, and any in-flight session
+              keeps the old version until it exits (eventual consistency).
             </DialogDescription>
           </DialogHeader>
 
@@ -175,7 +195,7 @@ export function HarnessUpdateActions({
                   Updating…
                 </span>
               ) : (
-                `Update to ${latest}`
+                `Update to ${update.latest}`
               )}
             </Button>
             <Button
@@ -201,7 +221,7 @@ export function HarnessUpdateActions({
             <DialogDescription className="mt-2">
               This restores{" "}
               <strong className="text-[var(--app-fg)]">
-                {installed} → {prior}
+                {rollback.installed} → {rollback.prior}
               </strong>{" "}
               (the captured prior version) on this node. Like an update, it is a
               node-global install and any in-flight session keeps its current
@@ -229,7 +249,7 @@ export function HarnessUpdateActions({
                   Rolling back…
                 </span>
               ) : (
-                `Roll back to ${prior}`
+                `Roll back to ${rollback.prior}`
               )}
             </Button>
             <Button

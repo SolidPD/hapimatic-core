@@ -16,10 +16,20 @@ import {
   isMaxClassSubscription,
 } from "@hapi/protocol/accounts";
 import { isQualifiedApiKeyRef } from "@hapi/protocol/apiKeyRef";
+import {
+  ASSUMED_SMALL_WINDOW_TOKENS,
+  ONE_MILLION_TOKENS,
+} from "@hapi/protocol";
 import { accountStore } from "@/accounts/accountStore";
 import { TokenRefreshService } from "@/accounts/tokenRefreshService";
+import { saveLockBlocked } from "@/accounts/deadLoginLock";
+import {
+  NATIVE_STORAGE_WRITE_LOCK_BUDGETS,
+  NATIVE_STORAGE_WRITE_LOCK_NAME,
+} from "@/accounts/nativeCredentialLock";
 import {
   accountConfigDirFor,
+  compareWithFolderLogin,
   hasIsolatedConfigDir,
   isIsolatedAccountAnywhere,
   isolatedConfigPath,
@@ -831,18 +841,26 @@ export async function resolveAccountTokenForSession(
   if (!accountUuid) return process.env.CLAUDE_CODE_OAUTH_TOKEN || null;
 
   const store = deps.accountStore ?? accountStore;
-  const res = await store.get(accountUuid);
-  if (res === null) {
-    throw new Error(
-      `Account-bound session references unknown accountUuid ${accountUuid}`
-    ); // R3
-  }
   // #7030 (R6): on a test instance only, a refusal that a new sign-in cures says so.
   const testInstance = (deps.testInstance ?? isTestInstanceProcess)();
   const remedy = testInstance ? `. ${signInAgainHereText()}` : "";
+  const res = await store.get(accountUuid);
+  if (res === null) {
+    throw new Error(
+      `Account-bound session references unknown accountUuid ${accountUuid}${remedy}`
+    ); // R3
+  }
   if (!res.ok) {
     // #7030 (R9): a test instance shows this text in the session, and a JSON parser's
-    // message can quote the record, so it is left out there.
+    // message can quote the record, so it is left out there. The log names its class.
+    if (testInstance) {
+      const reason = res.error.startsWith("Invalid JSON")
+        ? "it is not JSON"
+        : "it does not fit the record's schema";
+      logger.warn(
+        `[TOKEN_REFRESH] account ${accountUuid}: this test instance's record cannot be used, because ${reason} (spawn refused)`
+      );
+    }
     throw new Error(
       `Account record for ${accountUuid} is malformed${testInstance ? "" : `: ${res.error}`}`
     ); // R3
@@ -886,17 +904,21 @@ export async function resolveAccountTokenForSession(
   // never used and never copied into this store, and `.rotate.lock` is not taken, because
   // taking it writes into that folder. A record that holds the same login (an older
   // program's copy, or a sign-in that one also wrote to the folder) is refused: a session
-  // on it would run on the node's login.
+  // on it would run on the node's login. With no login there to compare with, the start
+  // goes on (limit N12), and one line per launch says so: at debug for an account the node
+  // does not hold, which is the normal case.
   const offLimits = nodeAccountFoldersOffLimits(testInstance);
+  let saidNotCompared = false;
   const refuseNodeLogin = async (record: StoredAccount): Promise<void> => {
     if (!offLimits) return;
-    const nodeLogin = await readIsolatedCredentials(accountUuid);
-    if (
-      nodeLogin &&
-      record.refreshToken &&
-      refreshTokenFingerprint(nodeLogin.refreshToken) ===
-        refreshTokenFingerprint(record.refreshToken)
-    ) {
+    const compared = await compareWithFolderLogin(record);
+    if (compared.kind === "not-made" && !saidNotCompared) {
+      saidNotCompared = true;
+      const line = `[TOKEN_REFRESH] account ${accountUuid}: this test instance's record was not compared with the node's own login (${compared.reason}); that does not stop this start (#7030)`;
+      if (compared.reason === "absent") logger.debug(line);
+      else logger.warn(line);
+    }
+    if (compared.kind === "same") {
       logger.warn(
         `[TOKEN_REFRESH] account ${accountUuid}: this test instance's record holds the node's own login (#7030) — a sign-in on this instance is needed (spawn refused)`
       );
@@ -1034,8 +1056,21 @@ export async function resolveAccountTokenForSession(
       await refuseNodeLogin(account);
     }
     if (account.expiresAt <= now()) {
+      // #7554 (LK13): no renewal is sent while a leftover save lock holds a file, so
+      // name that cause. A test instance opens no folder of the node.
+      const cause =
+        !offLimits &&
+        saveLockBlocked(
+          join(
+            accountConfigDirFor(accountUuid),
+            NATIVE_STORAGE_WRITE_LOCK_NAME
+          ),
+          NATIVE_STORAGE_WRITE_LOCK_BUDGETS.staleMs
+        )
+          ? "this account's login lock cannot be taken on this node"
+          : "on-demand refresh failed";
       logger.warn(
-        `[TOKEN_REFRESH] account ${accountUuid} token expired and on-demand refresh failed (spawn refused)`
+        `[TOKEN_REFRESH] account ${accountUuid} token expired and ${cause} (spawn refused)`
       );
       // #7030 (R6): the refresher never renews an account the node holds, so there only
       // a new sign-in helps. Elsewhere a renewal was tried and failed, perhaps for the
@@ -1044,7 +1079,7 @@ export async function resolveAccountTokenForSession(
         offLimits &&
         (await isIsolatedAccountAnywhere(accountUuid).catch(() => false));
       throw new Error(
-        `Account ${accountUuid} token expired and on-demand refresh failed${nothingRenewsIt ? remedy : ""}`
+        `Account ${accountUuid} token expired and ${cause}${nothingRenewsIt ? remedy : ""}`
       ); // R3
     }
   }
@@ -1076,6 +1111,34 @@ export async function resolveEntitledModelForBoundAccount(
     return resolveEntitledModel(res.account);
   } catch {
     return null; // never throw into the spawn path
+  }
+}
+
+/** Subscriptions whose 1M option is included, beside the Max class (#7428). */
+const ONE_MILLION_PLANS: ReadonlySet<string> = new Set(["team", "enterprise"]);
+
+/**
+ * Issue #7428: whether this process's account includes the 1M context option
+ * (`[1m]`): Max, Ultra, Team, Enterprise, or an API-key session. Pro, an
+ * unknown plan and no bound account answer `false`. Fail-safe
+ * like {@link resolveEntitledModelForBoundAccount}: it never throws.
+ */
+export async function boundAccountIncludesOneMillion(
+  deps: ResolveAccountTokenDeps = {}
+): Promise<boolean> {
+  if (readBoundApiKeyId()) return true;
+  const accountUuid = readBoundAccountUuid();
+  if (!accountUuid) return false;
+  try {
+    const res = await (deps.accountStore ?? accountStore).get(accountUuid);
+    if (!res?.ok) return false;
+    const plan = res.account.subscriptionType;
+    return (
+      isMaxClassSubscription(plan) ||
+      ONE_MILLION_PLANS.has(plan.trim().toLowerCase())
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -1148,20 +1211,33 @@ export function hasModelArg(args: readonly string[]): boolean {
   return args.some(a => a === "--model" || a.startsWith("--model="));
 }
 
+/** Where a claude argv names its model (#7428). */
+export interface ModelArg {
+  value: string | undefined;
+  /** Index of the token that holds the value. */
+  at: number;
+  /** Written as `--model=<m>`. */
+  joined: boolean;
+}
+
 /**
- * The model the claude child runs: the value of the LAST `--model <m>` or
- * `--model=<m>` token, or `undefined` (#6400). Claude Code keeps the last model
- * flag in either spelling (measured on 2.1.321), so the window follows it; an
- * argv with at most one model flag reads exactly as the old `indexOf` did.
+ * The LAST `--model <m>` or `--model=<m>` of a claude argv, or `undefined`
+ * (#6400). Claude Code keeps the last model flag in either spelling (measured on
+ * 2.1.321), so this is the model the child runs. Nothing after `--` is a flag.
  */
-function explicitModelArg(args: readonly string[]): string | undefined {
-  let model: string | undefined;
+export function findModelArg(args: readonly string[]): ModelArg | undefined {
+  let found: ModelArg | undefined;
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
-    if (a === "--model") model = args[++i];
-    else if (a.startsWith("--model=")) model = a.slice("--model=".length);
+    if (a === "--") break;
+    if (a === "--model") {
+      i += 1;
+      found = { value: args[i], at: i, joined: false };
+    } else if (a.startsWith("--model=")) {
+      found = { value: a.slice("--model=".length), at: i, joined: true };
+    }
   }
-  return model;
+  return found;
 }
 
 /**
@@ -1305,16 +1381,19 @@ export async function resolveSpawnClaudeArgs(
  * structurally unavailable on the non-SDK launchers (`--input-format stream-json` is a
  * `FORBIDDEN_CLAUDE_ARG`). Hapimatic does, however, know the model string it spawned.
  *
- * Rule: a `[1m]` suffix selects the 1M-context beta (1_000_000); any other concrete
- * model resolves to the standard 200k window; an absent/unknown model returns
- * `undefined` so the display degrades to model-name-only rather than asserting a wrong
- * denominator (the host-credential path with no pinned model).
+ * Rule: a `[1m]` suffix selects the 1M-context beta (1_000_000). Any other concrete
+ * model gets 200_000, which is an ASSUMPTION: `ContextUsageDetector` marks it as one,
+ * and the server shows the catalog's window instead (#7428). An absent model returns
+ * `undefined` so the display degrades to model-name-only (the host-credential path with
+ * no pinned model).
  */
 export function resolveContextWindowForModel(
   modelArg: string | undefined
 ): number | undefined {
   if (!modelArg) return undefined;
-  return modelArg.includes("[1m]") ? 1_000_000 : 200_000;
+  return modelArg.includes("[1m]")
+    ? ONE_MILLION_TOKENS
+    : ASSUMED_SMALL_WINDOW_TOKENS;
 }
 
 /**
@@ -1346,7 +1425,7 @@ export async function resolveSpawnContextWindow(
   accountConfigDir: string | null,
   deps: ResolveAccountTokenDeps = {}
 ): Promise<number | undefined> {
-  const explicitModel = explicitModelArg(spawnArgs);
+  const explicitModel = findModelArg(spawnArgs)?.value;
   if (explicitModel) return resolveContextWindowForModel(explicitModel);
   if (accountConfigDir) {
     const entitled = await resolveEntitledModelForBoundAccount(deps);

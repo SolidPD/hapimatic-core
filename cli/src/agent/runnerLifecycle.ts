@@ -7,6 +7,7 @@ import { reportScorecardRun } from "@/agent/scorecardRunReporter";
 import { logger } from "@/ui/logger";
 import { restoreTerminalState } from "@/ui/terminalState";
 import { killProcessTree } from "@/utils/processTree";
+import { runWrapperExitReports } from "@/utils/wrapperExitReport";
 
 type RunnerLifecycleOptions = {
   session: ApiSessionClient;
@@ -70,6 +71,11 @@ export function createRunnerLifecycle(
         await archiveAndClose();
         logger.debug(`${logPrefix} Cleanup complete`);
       } finally {
+        // Issue #7442 (R-3): now, not at the process's exit. The session is
+        // closed, and after a respawn the daemon may replace this wrapper's
+        // pane (a SIGHUP) while it still waits for its children.
+        runWrapperExitReports();
+
         try {
           await options.onAfterClose?.();
         } catch (error) {

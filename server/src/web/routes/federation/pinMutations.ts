@@ -24,10 +24,8 @@ import {
   isPromptPinLive,
   withRequestLive,
 } from "../../../sync/pinPromptMirror";
-import {
-  browserOrHostTimeZone,
-  submitPinAnswers,
-} from "../../../sync/pinSubmission";
+import { submitPinAnswersAndMessage } from "../../../sync/pinOwnMessage";
+import { browserOrHostTimeZone } from "../../../sync/pinSubmission";
 import { readPinsId } from "../../../sync/pinWordsHold";
 import type { Session, SyncEngine } from "../../../sync/syncEngine";
 import type { WebAppEnv } from "../../middleware/auth";
@@ -53,6 +51,7 @@ import {
   refuseReservedPinKey,
   withPinErrors,
 } from "../pinRouteHelpers";
+import { withRepeatedBy } from "../pinRepeatedBy";
 import {
   checkCallerNamespace,
   checkFederationToken,
@@ -257,7 +256,11 @@ export function createPinMutationRoutes(deps: FederationDeps): Hono<WebAppEnv> {
         if (reserved) return reserved;
         return pinWriteResponse(
           c,
-          local.engine.pins.withdraw(local.session, c.req.param("key"))
+          withRepeatedBy(
+            local.engine,
+            local.session,
+            local.engine.pins.withdraw(local.session, c.req.param("key"))
+          )
         );
       })
   );
@@ -706,14 +709,20 @@ export function createPinMutationRoutes(deps: FederationDeps): Hono<WebAppEnv> {
         }
         return pinSubmissionResponse(
           c,
-          await submitPinAnswers(local.engine, local.session, body.data, {
-            origin: forwardedOrigin(origin),
-            timeZone: await (deps.getPinAnswersTimeZone?.(body.data.timeZone) ??
-              browserOrHostTimeZone(body.data.timeZone)),
-            // #6994 (PR-C, R16): the submitter's ids, which the hub forwards.
-            pinsClient: readPinsId(c.req.header(PINS_CLIENT_HEADER)),
-            pinsTab: readPinsId(c.req.header(PINS_TAB_HEADER)),
-          })
+          await submitPinAnswersAndMessage(
+            local.engine,
+            local.session,
+            body.data,
+            {
+              origin: forwardedOrigin(origin),
+              timeZone: await (deps.getPinAnswersTimeZone?.(
+                body.data.timeZone
+              ) ?? browserOrHostTimeZone(body.data.timeZone)),
+              // #6994 (PR-C, R16): the submitter's ids, which the hub forwards.
+              pinsClient: readPinsId(c.req.header(PINS_CLIENT_HEADER)),
+              pinsTab: readPinsId(c.req.header(PINS_TAB_HEADER)),
+            }
+          )
         );
       })
   );

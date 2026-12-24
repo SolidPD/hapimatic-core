@@ -83,12 +83,19 @@ export class UpdateService {
     });
   }
 
-  /** Roll back to the captured prior version (never a client-supplied version). */
+  /** Go back to the version the audit rows name. `namedVersion`, what the
+   *  pressed button said, is only compared with it (#6553). */
   runRollback(
     nodeId: string,
     harnessId: string,
-    actor: string | null
+    actor: string | null,
+    namedVersion: string | null
   ): Promise<UpdateResult> {
-    return this.orchestrator.runRollback({ nodeId, harnessId, actor });
+    return this.orchestrator.runRollback({
+      nodeId,
+      harnessId,
+      namedVersion,
+      actor,
+    });
   }
 }

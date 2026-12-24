@@ -17,6 +17,7 @@ import {
   API_KEY_HELPER_OUTRANKING_ENV_VARS,
   BINDING_ENV_VARS,
   COMPACT_AT_INHERITED_ENV_VARS,
+  MODEL_WINDOW_ENV_VARS,
   SDK_SIGNAL_ENV_VARS,
   paneEnvUnsetNames,
 } from "@/claude/launcherShared";
@@ -166,6 +167,9 @@ export function buildTmuxSpawnEnv(
  * - both: ∪ {@link COMPACT_AT_INHERITED_ENV_VARS} (#6570) — a server first created
  *   from inside a session's tool Bash holds that session's `HAPI_COMPACT_AT_*`,
  *   which must reach no other session.
+ * - both: ∪ {@link MODEL_WINDOW_ENV_VARS} (#7428), for the same reason: the window
+ *   belongs to one session's model. An operator's own value reaches a session
+ *   through its env file (`buildModelWindowEnv`), not through this table.
  */
 export function buildServerGlobalScrubSet(sandboxOn: boolean): Set<string> {
   return new Set<string>([
@@ -174,6 +178,7 @@ export function buildServerGlobalScrubSet(sandboxOn: boolean): Set<string> {
     ...API_KEY_HELPER_OUTRANKING_ENV_VARS,
     ...AGENT_FORBIDDEN_ENV_VARS,
     ...COMPACT_AT_INHERITED_ENV_VARS,
+    ...MODEL_WINDOW_ENV_VARS,
   ]);
 }
 
@@ -474,22 +479,21 @@ export function resetDroppedRowWarnLimitForTest(): void {
 }
 
 /**
- * Issue #4218: parse the exact-name pane-pid probe
- * (`display-message -p '#{pane_pid} #{window_name}'`). The pid is space-free,
- * so it is the first token and the name is the rejoined remainder. Returns the
- * pid only when the echoed name EQUALS the requested one — tmux answers an
- * absent `=name` target with the ACTIVE window. Pure + exported for CI.
+ * Issue #4218: parse the exact-name pane-pid probe (`display-message -p
+ * '#{pane_dead} #{pane_pid} #{window_name}'`). The name comes last, because it
+ * may contain spaces. Returns the pid only when the echoed name EQUALS the
+ * requested one — tmux answers an absent `=name` target with the ACTIVE window —
+ * and the pane is alive (#4453): a dead pane still reports the pid of the
+ * process that ended, which another process may hold by now. Pure + exported for
+ * CI.
  */
 export function parseExactNamePidProbe(
   output: string,
   expectedName: string
 ): number | null {
   const line = output.replace(/\r?\n$/, "");
-  const space = line.indexOf(" ");
-  if (space <= 0) return null;
-  const pid = parseInt(line.slice(0, space), 10);
-  if (isNaN(pid) || line.slice(space + 1) !== expectedName) return null;
-  return pid;
+  const [, pid, name] = /^0 (\d+) (.*)$/.exec(line) ?? [];
+  return pid && name === expectedName ? parseInt(pid, 10) : null;
 }
 
 /**
@@ -614,8 +618,38 @@ export const TMUX_READ_TIMEOUT_MS = 10_000;
  * this list, and then nothing but these flags. A shell that is not listed is
  * left alone, and so is one that runs a script (`bash x.sh`) or a `-c` command.
  */
-const SHELL_AT_PROMPT =
+export const SHELL_AT_PROMPT =
   /^-?(?:[^\0]*\/)?(?:ash|bash|csh|dash|fish|ksh|mksh|sh|tcsh|zsh)(?:\0(?:-i|-l|--login))*\0?$/;
+
+/**
+ * Issue #4453: what must still hold when {@link TmuxManager.killWindowIf} ends a
+ * window. A closed set, so that no caller writes a tmux format.
+ *  - `{ panePid }`: the pane is still this process. A respawn into the window has
+ *    another pid, so it is kept.
+ *  - `{ panePid, onlyPane: true }`: the same, and the window has no other pane.
+ *  - `"pane-dead"`: the pane's process has ended, and the window has no other one.
+ *  - `"dead-unowned"`: the same, and the window carries no session's identity.
+ * tmux answers for the ACTIVE pane and ends them all, so in a window that somebody
+ * split only `{ panePid }`, the end of a session with its window, may take both.
+ */
+export type WindowEndRule =
+  | { readonly panePid: number; readonly onlyPane?: true }
+  | "pane-dead"
+  | "dead-unowned";
+
+function windowEndFormat(rule: WindowEndRule): string | null {
+  const onlyPane = (test: string): string =>
+    `#{&&:#{==:#{window_panes},1},${test}}`;
+  if (rule === "pane-dead") return onlyPane("#{pane_dead}");
+  if (rule === "dead-unowned") {
+    return onlyPane(
+      `#{&&:#{pane_dead},#{==:#{${TMUX_IDENTITY_USER_OPTION}},}}`
+    );
+  }
+  if (!Number.isInteger(rule.panePid) || rule.panePid <= 0) return null;
+  const samePid = `#{==:#{pane_pid},${rule.panePid}}`;
+  return rule.onlyPane ? onlyPane(samePid) : samePid;
+}
 
 /** Issue #4453: whether a failed tmux call was ended by its own `timeoutMs`. */
 export function isTmuxTimeoutError(error: unknown): boolean {
@@ -1175,6 +1209,62 @@ export class TmuxManager {
     } catch (error) {
       logger.warn(`[TmuxManager] Failed to kill window: ${error}`);
       return false;
+    }
+  }
+
+  /**
+   * Issue #4453: end a window only if `rule` still holds, tested and done by the
+   * tmux server in ONE command, so nothing can land between the test and the end.
+   * An `@N` only: an index or a name can be another window by then, so either is
+   * a `"fault"`, and nothing is sent. `"kept"`: the window is there and the rule
+   * does not hold. `"gone"`: tmux shows no such window, which an empty answer says
+   * too. `"fault"`: tmux did not say. Bounded by `readTimeoutMs`: a caller that
+   * asks again after a time-out gets the server's own test again.
+   * Window target: an `OwnedWindowTarget`, as for {@link killWindow}.
+   */
+  async killWindowIf(
+    windowTarget: OwnedWindowTarget,
+    rule: WindowEndRule
+  ): Promise<"killed" | "kept" | "gone" | "fault"> {
+    const target = String(windowTarget);
+    const format = windowEndFormat(rule);
+    if (!/^@\d+$/.test(target) || format === null) {
+      logger.warn(
+        `[TmuxManager] killWindowIf: not ending "${target}" (${JSON.stringify(rule)}): an @N and a valid rule are required`
+      );
+      return "fault";
+    }
+    try {
+      const out = await this.runBoundedRead([
+        "if-shell",
+        "-F",
+        "-t",
+        target,
+        format,
+        `kill-window -t ${target} ; display-message -p killed`,
+        `display-message -t ${target} -p '#{window_id}'`,
+      ]);
+      const answer = out.trim();
+      if (answer === "killed") {
+        logger.info(`[TmuxManager] Killed window "${target}"`);
+        return "killed";
+      }
+      if (answer === target) return "kept";
+      if (answer === "") return "gone";
+      throw new Error(
+        `unreadable answer ${JSON.stringify(answer.slice(0, 80))}`
+      );
+    } catch (error) {
+      if (
+        isAbsentTmuxSessionError(error) ||
+        /can't find window/i.test(describeTmuxFailure(error))
+      ) {
+        return "gone";
+      }
+      logger.warn(
+        `[TmuxManager] killWindowIf("${target}"): ${describeTmuxFailure(error)}`
+      );
+      return "fault";
     }
   }
 
@@ -1801,6 +1891,25 @@ export class TmuxManager {
   }
 
   /**
+   * Issue #7546: {@link probePaneState} of the active pane of every window, by
+   * `@N`, in ONE tmux call: on a slow machine, one call for each of 40 windows
+   * outlasts the read that asks. As strict: a fault or half an answer THROWS.
+   */
+  async probeAllPaneStates(): Promise<Map<string, PaneState>> {
+    const out = await this.runBoundedRead([
+      ...["list-panes", "-s", "-t", this.sessionName, "-F"],
+      "#{window_id} #{pane_dead} #{pane_pid} #{pane_active}",
+    ]);
+    const active = out.split("\n").filter(line => line.endsWith(" 1"));
+    return new Map(
+      active.map(line => {
+        const id = line.slice(0, line.indexOf(" "));
+        return [id, parsePaneStateProbe(line, id)];
+      })
+    );
+  }
+
+  /**
    * {@link isWindowAlive} in strict mode (#4453). False only for an absent
    * window, a dead pane or a pid that is gone (ESRCH). EPERM is true: the
    * process is there, we may only not signal it. Anything else THROWS.
@@ -2061,6 +2170,23 @@ export class TmuxManager {
   }
 
   /**
+   * Issue #4453: the pid of a window's LIVING pane, for a caller that ends its
+   * process tree. Null for an absent window, a dead pane (its pid may belong to
+   * another process by now) and a tmux fault.
+   */
+  async getLivePanePid(target: string | number): Promise<number | null> {
+    try {
+      const pane = await this.probePaneState(target);
+      return pane.paneDead ? null : pane.panePid;
+    } catch (error) {
+      logger.warn(
+        `[TmuxManager] getLivePanePid("${target}"): ${describeTmuxFailure(error)}`
+      );
+      return null;
+    }
+  }
+
+  /**
    * Get the PID of the process running in a window, addressed by index.
    *
    * Bypasses `list-windows -F` (it read as empty on tmux 3.4 even seconds after
@@ -2108,7 +2234,7 @@ export class TmuxManager {
    * target does fail. The reaper kills the returned pid's process tree, so an
    * unverified answer could kill another live session's launcher. The probe
    * therefore echoes `#{window_name}` and returns a pid only when it IS the
-   * requested name ({@link parseExactNamePidProbe}).
+   * requested name and the pane is alive ({@link parseExactNamePidProbe}).
    */
   async getWindowPidByExactName(windowName: string): Promise<number | null> {
     try {
@@ -2117,7 +2243,7 @@ export class TmuxManager {
         "-t",
         `${this.sessionName}:=${windowName}`,
         "-p",
-        "#{pane_pid} #{window_name}",
+        "#{pane_dead} #{pane_pid} #{window_name}",
       ]);
       return parseExactNamePidProbe(output, windowName);
     } catch (err) {
@@ -2204,7 +2330,8 @@ export class TmuxManager {
    * read only: a NAME target that cannot be resolved still reads as `false`
    * (the name scan is best-effort), and tmux answers an absent `@N` with an
    * empty line, which also reads as `false` — pass an `@N` already proven to
-   * exist (as `classifyArchivedZombies` does).
+   * exist (as `classifyArchivedZombies` does). Bounded by `readTimeoutMs` like
+   * the strict reads (#7546); a time-out is a fault.
    */
   async isArchiveTagged(
     windowTarget: string | number,
@@ -2213,7 +2340,7 @@ export class TmuxManager {
     const target = await this.resolveDualTarget(windowTarget);
     if (!target) return false;
     try {
-      const out = await this.runTmux([
+      const out = await this.runBoundedRead([
         "display-message",
         "-t",
         target,
@@ -2238,8 +2365,8 @@ export class TmuxManager {
    * would make recovery replace a running session. `@N` targets only, echo-verified like
    * {@link probeWindowIdentity}: a NAME or index target can resolve to a
    * different window (an absent index answers for the active window). The
-   * /proc walk is strict: only a vanished process (ENOENT/ESRCH) reads as
-   * absent; any other read error (EACCES, EMFILE, EIO) throws.
+   * /proc walk is strict: only a vanished process (ENOENT/ESRCH) or an ended one
+   * reads as absent; any other read error (EACCES, EMFILE, EIO) throws.
    */
   async probeWindowHapiSessionId(target: string): Promise<string | null> {
     if (!/^@\d+$/.test(target)) {
@@ -2296,15 +2423,17 @@ export class TmuxManager {
    * Accepts a name or index target (#1609, see resolveDualTarget). Best-effort
    * by default: a tmux fault, a time-out included, reads as null. With `strict`
    * (#4453) a tmux or /proc fault THROWS, and so does an absent window, so null
-   * means that no process in the window carries the variable.
+   * means that no process in the window carries the variable. `read`: its pane,
+   * when the caller has just read them all (#7546).
    */
   async getWindowHapiSessionId(
     windowTarget: string | number,
-    strict = false
+    strict = false,
+    read?: PaneState
   ): Promise<string | null> {
     let pid: number | null;
     if (strict) {
-      const pane = await this.probePaneState(windowTarget);
+      const pane = read ?? (await this.probePaneState(windowTarget));
       if (!pane.exists) {
         throw new Error(`tmux says that window "${windowTarget}" is not there`);
       }
@@ -2325,15 +2454,18 @@ export class TmuxManager {
     strict = false
   ): Promise<string | null> {
     try {
-      const environ = await readFile(`/proc/${pid}/environ`, "utf-8");
-      const entry = environ
-        .split("\0")
-        .find(e => e.startsWith("HAPI_SESSION_ID="));
-      if (entry) return entry.split("=", 2)[1];
+      const tag = await this.readSessionTag(pid);
+      if (tag !== undefined) return tag;
     } catch (error) {
       // Process may have exited or permission denied — continue to children.
       // #4218: in strict (ownership) mode only a vanished process is absent.
-      if (strict && !isVanishedProcessError(error)) throw error;
+      if (
+        strict &&
+        !isVanishedProcessError(error) &&
+        !(await this.isEndedProcess(pid, error))
+      ) {
+        throw error;
+      }
     }
 
     const children = await this.getChildPids(pid, strict);
@@ -2345,15 +2477,93 @@ export class TmuxManager {
     return null;
   }
 
+  /** The HAPI_SESSION_ID that process `pid` was started with. */
+  private async readSessionTag(pid: number): Promise<string | undefined> {
+    const environ = await this.readProc(`${pid}/environ`);
+    const entry = environ
+      .split("\0")
+      .find(e => e.startsWith("HAPI_SESSION_ID="));
+    return entry?.split("=", 2)[1];
+  }
+
+  /**
+   * Issue #4453: what runs in the window `id` that is not the session `own`:
+   * another session's tag, "" for a program that nothing names (an empty shell
+   * too), or null. The whole process tree is read, because two sessions can share
+   * a shell (one suspended, one begun after it) and one can begin another. A
+   * program without a tag is `own`'s when it runs below a process of `own`, or
+   * when `own` runs below it. Strict: a fault THROWS, and so does a process that
+   * may not be read, unless it runs below `own` (`sudo`, a browser's sandbox).
+   */
+  async othersInWindow(id: string, own: string): Promise<string | null> {
+    const { exists, panePid } = await this.probePaneState(id);
+    if (!exists || !panePid) {
+      throw new Error(`tmux names no process of window "${id}"`);
+    }
+    return this.othersInTree(panePid, own, false);
+  }
+
+  private async othersInTree(
+    pid: number,
+    own: string,
+    belowOwn: boolean
+  ): Promise<string | null> {
+    let tag: string | undefined;
+    try {
+      tag = await this.readSessionTag(pid);
+    } catch (error) {
+      // Gone, or ending (ESRCH since Linux 6.16, EACCES on 7.0): it is read on,
+      // because one that is ending still has its children for a moment.
+      const { code } = error as { code?: unknown };
+      const passed = belowOwn && (code === "EACCES" || code === "EPERM");
+      if (
+        !passed &&
+        !isVanishedProcessError(error) &&
+        !(await this.isEndedProcess(pid, error))
+      ) {
+        throw error;
+      }
+    }
+    if (tag && tag !== own) return tag;
+    const isOwn = belowOwn || tag === own;
+    const children = await this.getChildPids(pid, true);
+    let other = isOwn || children.length > 0 ? null : "";
+    for (const child of children) {
+      const found = await this.othersInTree(child, own, isOwn);
+      if (found) return found;
+      other ??= found;
+    }
+    return other;
+  }
+
+  /**
+   * Issue #4453: whether /proc refused `pid`'s environment only because that
+   * process has ended and is not collected yet: Linux 7.0 answers EACCES for it
+   * to its own user. The exit flag counts beside the state, because the refusal
+   * comes while the state still says R. What cannot be read is not "ended".
+   */
+  private async isEndedProcess(
+    pid: number,
+    refusal: unknown
+  ): Promise<boolean> {
+    if ((refusal as { code?: unknown } | null)?.code !== "EACCES") return false;
+    try {
+      const stat = await this.readProc(`${pid}/stat`);
+      // "PID (NAME) STATE … FLAGS …", and NAME can hold spaces and brackets.
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      const exitFlag = Number(fields[6]) & 4; // PF_EXITING
+      return fields[0] === "Z" || fields[0] === "X" || exitFlag !== 0;
+    } catch (error) {
+      return isVanishedProcessError(error);
+    }
+  }
+
   /**
    * Get direct child PIDs of a process via /proc filesystem.
    */
   private async getChildPids(pid: number, strict = false): Promise<number[]> {
     try {
-      const content = await readFile(
-        `/proc/${pid}/task/${pid}/children`,
-        "utf-8"
-      );
+      const content = await this.readProc(`${pid}/task/${pid}/children`);
       return content
         .trim()
         .split(/\s+/)

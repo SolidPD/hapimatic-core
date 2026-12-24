@@ -35,7 +35,7 @@ import type { UseCompactAtPreference } from "@/hooks/useCompactAtPreference";
  * page and passed in, so Session Handoff compares against the same value.
  */
 const INFO_TEXT =
-  "Hapimatic sets when every Claude session this machine starts compacts its context. A running session keeps the point it started with. Each machine has its own setting";
+  "Hapimatic sets when every Claude session this machine starts compacts its context. A running session keeps the point it started with. Each machine has its own setting. With Compact at switched off, Claude Code's own default applies: about 400,000 tokens from Claude Code 2.1.334 on";
 const SUMMARY = "Sessions started after a change · this machine only";
 const RANGE_MESSAGE = `Enter a whole number from ${COMPACT_AT_MIN_PERCENT} to ${COMPACT_AT_MAX_PERCENT}`;
 

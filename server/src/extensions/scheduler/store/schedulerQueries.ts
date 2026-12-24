@@ -75,6 +75,7 @@ type DbScheduledTaskRow = {
   dst_adjustment: string | null;
   session_type: string | null;
   worktree_branch_name: string | null;
+  broken_reason?: string | null;
 };
 
 type DbTaskExecutionRow = {
@@ -89,6 +90,7 @@ type DbTaskExecutionRow = {
   created_at: number;
   reaped_at: number | null;
   reap_reason: string | null;
+  quiet_report: string | null;
 };
 
 // ── Row mappers ────────────────────────────────────────────────────────
@@ -136,6 +138,8 @@ function toScheduledTask(row: DbScheduledTaskRow): ScheduledTask {
     dstAdjustment: row.dst_adjustment,
     sessionType: (row.session_type as "simple" | "worktree") ?? "simple",
     worktreeBranchName: row.worktree_branch_name,
+    // A failed extension migration is passed over, so the column can be missing.
+    brokenReason: row.broken_reason ?? null,
   };
 }
 
@@ -152,6 +156,7 @@ function toTaskExecution(row: DbTaskExecutionRow): TaskExecution {
     createdAt: row.created_at,
     reapedAt: row.reaped_at ?? null,
     reapReason: (row.reap_reason as ReapReason | null) ?? null,
+    quietReport: row.quiet_report ?? null,
   };
 }
 
@@ -510,6 +515,20 @@ export function getDueTasks(db: Database, nowMs: number): ScheduledTask[] {
   return rows.map(toScheduledTask);
 }
 
+/** Store a task's `brokenReason` (#7487). It stands until `clearBroken`. */
+export function markBroken(db: Database, id: string, reason: string): void {
+  db.prepare(
+    `UPDATE ${SCHEDULER_TASKS_TABLE} SET broken_reason = @reason, updated_at = @now WHERE id = @id`
+  ).run({ id, reason, now: Date.now() });
+}
+
+export function clearBroken(db: Database, id: string): void {
+  db.prepare(
+    `UPDATE ${SCHEDULER_TASKS_TABLE} SET broken_reason = NULL, updated_at = @now
+     WHERE id = @id AND broken_reason IS NOT NULL`
+  ).run({ id, now: Date.now() });
+}
+
 // ── Execution CRUD ─────────────────────────────────────────────────────
 
 export function createExecution(
@@ -559,6 +578,7 @@ export function updateExecution(
     completedAt?: number;
     status?: ExecutionStatus;
     errorMessage?: string | null;
+    quietReport?: string | null;
   }
 ): void {
   const setClauses: string[] = [];
@@ -583,6 +603,10 @@ export function updateExecution(
   if (updates.errorMessage !== undefined) {
     setClauses.push("error_message = @error_message");
     params.error_message = updates.errorMessage;
+  }
+  if (updates.quietReport !== undefined) {
+    setClauses.push("quiet_report = @quiet_report");
+    params.quiet_report = updates.quietReport;
   }
 
   if (setClauses.length === 0) return;
@@ -613,7 +637,8 @@ export function getExecutionHistory(
  * Execution-history facts used to decide whether a run_once_at_creation run is
  * still pending (#4033): when the task's FIRST execution was created, and how
  * many executions are not `skipped`. A pending creation run has only skipped
- * rows, the first of them written at creation time.
+ * rows, the first of them written at creation time. A row left `pending` is one
+ * whose second write failed: nothing ran, so it counts for nothing (#4067).
  */
 export function getCreationRunState(
   db: Database,
@@ -622,7 +647,7 @@ export function getCreationRunState(
   const row = db
     .prepare(
       `SELECT MIN(created_at) AS first_at,
-              COALESCE(SUM(CASE WHEN status != 'skipped' THEN 1 ELSE 0 END), 0) AS non_skipped
+              COALESCE(SUM(CASE WHEN status NOT IN ('skipped', 'pending') THEN 1 ELSE 0 END), 0) AS non_skipped
        FROM ${SCHEDULER_EXECS_TABLE}
        WHERE task_id = ?`
     )

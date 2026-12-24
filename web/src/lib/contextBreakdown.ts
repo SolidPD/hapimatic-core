@@ -46,9 +46,11 @@ export interface ContextSection {
   key: ContextSectionKey;
   label: string;
   tokens: number;
-  /** tokens / the context window, 0..1. */
-  shareOfWindow: number;
+  /** tokens / the context window, 0..1; null when nobody knows the window. */
+  shareOfWindow: number | null;
 }
+
+const FREE_SPACE = "Free space";
 
 const SECTION_KEY_BY_CATEGORY: Record<string, ContextSectionKey> = {
   "System prompt": "system-prompt",
@@ -61,7 +63,7 @@ const SECTION_KEY_BY_CATEGORY: Record<string, ContextSectionKey> = {
   Messages: "messages",
   "Autocompact buffer": "buffer",
   "Compact buffer": "buffer",
-  "Free space": "free",
+  [FREE_SPACE]: "free",
 };
 
 /** The label for a merged section; other sections keep Claude Code's name. */
@@ -73,8 +75,39 @@ export function isDeferredCategory(category: ContextUsageCategory): boolean {
   return category.isDeferred === true || category.kind === "deferred";
 }
 
-function share(tokens: number, windowTokens: number): number {
-  return windowTokens > 0 ? tokens / windowTokens : 0;
+function share(tokens: number, windowTokens: number): number | null {
+  return windowTokens > 0 ? Math.min(1, tokens / windowTokens) : null;
+}
+
+/**
+ * The reply counted on the session's window (issue #7428): Claude Code works with
+ * an assumed one for a model it does not know, and works out its percentage and
+ * its free space from that. `undefined`: nobody knows the window, so the reply
+ * keeps its sizes and no share of anything (`maxTokens` 0).
+ */
+export function withSessionWindow(
+  detail: ContextUsageDetail,
+  windowTokens: number | undefined
+): ContextUsageDetail {
+  if (windowTokens === detail.maxTokens) return detail;
+  const maxTokens = windowTokens ?? 0;
+  const isFree = (category: ContextUsageCategory): boolean =>
+    category.name === FREE_SPACE;
+  const held = (detail.categories ?? [])
+    .filter(category => !isFree(category) && !isDeferredCategory(category))
+    .reduce((sum, category) => sum + category.tokens, 0);
+  return {
+    ...detail,
+    maxTokens,
+    percentage: maxTokens ? (detail.totalTokens / maxTokens) * 100 : 0,
+    categories: detail.categories
+      ?.filter(category => maxTokens > 0 || !isFree(category))
+      .map(category =>
+        isFree(category)
+          ? { ...category, tokens: Math.max(0, maxTokens - held) }
+          : category
+      ),
+  };
 }
 
 /**
@@ -307,7 +340,8 @@ export function buildTrimSuggestions(
   const messageTokens = categoryTokens(detail, "Messages");
   if (
     messageTokens > 0 &&
-    (messageTokens >= MESSAGES_SHARE_OF_WINDOW * detail.maxTokens ||
+    ((detail.maxTokens > 0 &&
+      messageTokens >= MESSAGES_SHARE_OF_WINDOW * detail.maxTokens) ||
       (detail.percentage >= CONTEXT_FULL_PERCENT &&
         messageTokens >= MESSAGES_SHARE_OF_USED * detail.totalTokens))
   ) {

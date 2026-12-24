@@ -10,6 +10,7 @@
 import fs from "fs/promises";
 import { basename, dirname, join } from "node:path";
 
+import { configuration } from "@/configuration";
 import { logger } from "@/ui/logger";
 import { TmuxManager } from "@/tmux";
 import {
@@ -17,12 +18,21 @@ import {
   isTmuxTimeoutError,
   TMUX_READ_TIMEOUT_MS,
 } from "@/tmux/TmuxManager";
-import { readOwnWindowState, windowsRunning } from "@/tmux/ownWindowState";
+import {
+  isDoubt,
+  type OwnWindowState,
+  readOwnWindowState,
+  readWindowState,
+  WindowDoubt,
+  windowsRunning,
+} from "@/tmux/ownWindowState";
+import { sessionRunsBelowTmux } from "@/tmux/sessionProcess";
 import {
   describeOwnershipFailure,
   resolveOwnedWindow,
 } from "@/tmux/windowOwnership";
 import { createSessionStore } from "@/sessionPersistence";
+import { isPendingKillStale } from "@/sessionPersistence/types";
 import type { PersistedSession, SessionStatus } from "@/sessionPersistence";
 import { prunedSideFilePath } from "@/sessionPersistence/sessionStore";
 import {
@@ -35,7 +45,14 @@ import {
   type SourceBranchFetch,
 } from "@/daemon/worktree";
 import { ResumeConfigResyncQueue } from "./resumeConfigResync";
+import {
+  NotOwnPlaceError,
+  openOwnFolder,
+  type OwnFolder,
+  removeOwnEntryInTurns,
+} from "@hapi/protocol/ownFolder";
 import type {
+  RecoveryOutcome,
   RecoveryStatus,
   RecoveryResult,
   RecoveryError,
@@ -51,6 +68,29 @@ export { isHapimaticPrivateCwd } from "./resumeConfigResync";
  * all because tmux had stopped answering.
  */
 type SkipCause = "timeout" | "fault" | "unread";
+
+/**
+ * Issue #7546: a read after the start, by `readAgain`. It ends no window and
+ * writes no record, only a status, and that only while `stillWanted()` is true:
+ * a start of the session or a caller that waited too long can have overtaken it.
+ */
+interface LateRead {
+  stillWanted: () => boolean;
+  /** Only "does ANOTHER session run in its window?": it stops right after that
+   *  question and never looks through the other windows. */
+  glance?: boolean;
+}
+
+/** What `recoverSession` hands to the late judgement of one window (#7546). */
+interface JudgedRead extends Pick<LateRead, "glance"> {
+  result: RecoveryResult;
+  setStatus: (status: SessionStatus) => Promise<void>;
+  skip: (
+    read: string,
+    error: unknown,
+    window?: { id: string; name?: string }
+  ) => RecoveryResult;
+}
 
 /** #4453: this many timed-out skips in a row end a round. */
 const TIMEOUTS_ENDING_A_ROUND = 2;
@@ -72,6 +112,22 @@ async function strictRead<T>(
   } catch (error) {
     return { ok: false, error };
   }
+}
+
+/**
+ * Issue #7546: `readWindowState`, with the empty shell asked before the tag. The
+ * shell an ended session left can carry that session's tag in its environment,
+ * and it is empty all the same.
+ */
+async function readLateState(
+  tmux: TmuxManager,
+  id: string
+): Promise<OwnWindowState> {
+  const pane = await tmux.probePaneState(id);
+  if (pane.exists && !pane.paneDead && (await tmux.windowIsIdleShell(id))) {
+    return "idle";
+  }
+  return readWindowState(tmux, id);
 }
 
 export class RecoveryService {
@@ -100,6 +156,18 @@ export class RecoveryService {
    * and `initializeRecovery` skips `cleanupGhostWindows` too.
    */
   private storeReadable = true;
+
+  /** #7546: the sessions this start left unread, by tag, each with the reason. */
+  private readonly unread = new Map<string, string>();
+
+  /** #7546: how many of them have lost their folder, and were judged all the same. */
+  private foldersGone = 0;
+
+  /** #7546: how many this start could not judge. */
+  private unjudged = 0;
+
+  /** #7546: the sessions this start found running, by tag. */
+  private ran: string[] = [];
 
   constructor(options: RecoveryServiceOptions) {
     this.hapiHome = options.hapiHome;
@@ -158,6 +226,12 @@ export class RecoveryService {
             `[RecoveryService] Session not found on server, marking as error: ${session.hapiSessionId}`
           );
           await store.updateStatus(session.hapiSessionId, "error");
+        } else if (
+          session.pendingKill &&
+          isPendingKillStale(session.pendingKill)
+        ) {
+          // #4453: that delete did not go through, so the session is recovered.
+          await store.clearPendingKill(session.hapiSessionId);
         }
       }
     }
@@ -340,16 +414,40 @@ export class RecoveryService {
    * PersistedSession record. A record in ANY status (active/offline/error/
    * needs-reconnect) protects its dir, so a resumable session's resume JSONL is
    * never GC'd. Covers the daemon-crash-before-stopTmuxSession leak case.
+   *
+   * Issue #7606: only the real `codex-homes` folder is cleaned up. A link in its
+   * place, or at an entry of it, is never followed.
    */
   private async gcOrphanCodexHomes(
     store: ReturnType<typeof createSessionStore>
   ): Promise<void> {
-    const codexHomesBase = join(this.hapiHome, "codex-homes");
+    let codexHomes: OwnFolder;
+    try {
+      codexHomes = openOwnFolder(this.hapiHome, ["codex-homes"]);
+    } catch (err) {
+      // Dir absent (no codex tmux session ever created one) — nothing to GC.
+      if (err instanceof NotOwnPlaceError) {
+        logger.warn(
+          `[RecoveryService] Codex-home GC skipped (#7606): ${err.message}`
+        );
+      }
+      return;
+    }
+    try {
+      await this.removeOrphanCodexHomes(codexHomes, store);
+    } finally {
+      codexHomes.close();
+    }
+  }
+
+  private async removeOrphanCodexHomes(
+    codexHomes: OwnFolder,
+    store: ReturnType<typeof createSessionStore>
+  ): Promise<void> {
     let entries: string[];
     try {
-      entries = await fs.readdir(codexHomesBase);
+      entries = await fs.readdir(codexHomes.inside);
     } catch {
-      // Dir absent (no codex tmux session ever created one) — nothing to GC.
       return;
     }
     // #4320 R5: a strict read. A missing or unparseable store must never read
@@ -377,17 +475,14 @@ export class RecoveryService {
       if (liveIds.has(entry) || pruned.ids.has(entry)) {
         continue; // has a record (any status) or was pruned recently: keep the dir.
       }
-      const orphanDir = join(codexHomesBase, entry);
-      await fs
-        .rm(orphanDir, { recursive: true, force: true })
-        .then(() =>
-          logger.info(`[RecoveryService] GC'd orphan CODEX_HOME: ${entry}`)
-        )
-        .catch(err =>
-          logger.debug(
-            `[RecoveryService] Failed to GC orphan CODEX_HOME ${orphanDir}: ${err}`
-          )
+      try {
+        await removeOwnEntryInTurns(codexHomes, entry);
+        logger.info(`[RecoveryService] GC'd orphan CODEX_HOME: ${entry}`);
+      } catch (err) {
+        logger.debug(
+          `[RecoveryService] Failed to GC orphan CODEX_HOME ${join(codexHomes.path, entry)}: ${err}`
         );
+      }
     }
   }
 
@@ -413,8 +508,12 @@ export class RecoveryService {
     const allSessions = await store.getAll();
 
     // Filter out sessions already marked as error (e.g., from server validation)
-    // These should NOT participate in recovery and should NOT claim tmux windows
-    const sessions = allSessions.filter(s => s.status !== "error");
+    // These should NOT participate in recovery and should NOT claim tmux windows.
+    // #4453: nor does a record whose window is still to be ended: the hub asked for
+    // its delete, and the minute loop finishes it.
+    const sessions = allSessions.filter(
+      s => s.status !== "error" && !s.pendingKill
+    );
     const alreadyFailed = allSessions.length - sessions.length;
 
     this.status.totalPersisted = allSessions.length;
@@ -423,12 +522,13 @@ export class RecoveryService {
     this.status.errors = [];
 
     logger.info(
-      `[RecoveryService] Attempting to recover ${sessions.length} sessions (${alreadyFailed} already marked as error)`
+      `[RecoveryService] Attempting to recover ${sessions.length} sessions (${alreadyFailed} already marked as error, or waiting for their window to be ended)`
     );
 
     // Issue #5117: one fetch per (clone, source branch) for this pass.
     const passFetch = createSourceBranchFetchCoalescer();
     const skips = new Map<string, SkipCause>();
+    this.foldersGone = 0;
     const recoverOne = (session: PersistedSession): Promise<RecoveryResult> =>
       this.recoverSession(session, tmux, store, skips, passFetch);
 
@@ -457,10 +557,35 @@ export class RecoveryService {
         results[at] = second;
       }
     }
-    if (skips.size > 0) {
+    // #7546: "not read" is not "dead". The daemon keeps these apart
+    // (`daemon/unreadSessions.ts`) until a later read shows what they are.
+    this.unread.clear();
+    this.ran = results
+      .filter(({ outcome }) => outcome === "running")
+      .map(({ hapiSessionId }) => hapiSessionId);
+    for (const { hapiSessionId, outcome, error } of results) {
+      if (skips.has(hapiSessionId) || outcome === "unread") {
+        this.unread.set(hapiSessionId, error ?? "not read");
+      }
+    }
+    this.unjudged = this.unread.size - this.foldersGone;
+    if (this.unread.size > 0) {
       logger.warn(
-        `[RecoveryService] ${skips.size} session(s) not recovered, for the reasons above; their status and windows are left as they are until the next daemon start: ${[...skips.keys()].join(", ")}`
+        `[RecoveryService] ${this.unread.size} session(s) not recovered, for the reasons above; their windows are left as they are, and the daemon reads them again every minute and before a Reconnect: ${[...this.unread.keys()].join(", ")}`
       );
+    }
+
+    // #7546: a session marked for a restart can run again before that comes, and
+    // it may never come. So it is read again, until the restart ends its window.
+    for (const { hapiSessionId, needsReconnect } of results) {
+      if (needsReconnect) this.unread.set(hapiSessionId, "not restarted");
+    }
+    // #4453: nor was a session read whose delete is not finished, and the hub can
+    // still list it. One the hub is known to lack ("error") is nobody's question.
+    for (const { hapiSessionId, pendingKill, status } of allSessions) {
+      if (pendingKill && status !== "error") {
+        this.unread.set(hapiSessionId, "its delete is not finished");
+      }
     }
 
     this.status.lastRecoveryAt = new Date().toISOString();
@@ -490,6 +615,7 @@ export class RecoveryService {
         skips.set(session.hapiSessionId, "unread");
         results.push({
           hapiSessionId: session.hapiSessionId,
+          outcome: "unread",
           success: false,
           error: `not read: tmux did not answer for ${TIMEOUTS_ENDING_A_ROUND} sessions in a row`,
           tmuxWindowExists: false,
@@ -552,13 +678,16 @@ export class RecoveryService {
   /**
    * Recover a single session. Issue #4453: a tmux read that faults puts the
    * session in `skips` and returns: no status is written, no window is ended.
+   * Issue #7546: with `late`, a read after the start. It looks for the window in
+   * the same way, and `judgeLate` says what it shows.
    */
   private async recoverSession(
     session: PersistedSession,
     tmux: TmuxManager,
     store: ReturnType<typeof createSessionStore>,
     skips: Map<string, SkipCause>,
-    resyncFetch?: SourceBranchFetch
+    resyncFetch?: SourceBranchFetch,
+    late?: LateRead
   ): Promise<RecoveryResult> {
     logger.debug(
       `[RecoveryService] Recovering session: ${session.hapiSessionId}`
@@ -566,6 +695,8 @@ export class RecoveryService {
 
     const result: RecoveryResult = {
       hapiSessionId: session.hapiSessionId,
+      // #7546: every return below that knows better says so.
+      outcome: "unread",
       success: false,
       tmuxWindowExists: false,
       processAlive: false,
@@ -577,17 +708,35 @@ export class RecoveryService {
       ...(session.codexHome ? { codexHome: session.codexHome } : {}),
     };
 
-    /** A fault proves nothing: leave the record and the window for a later try. */
-    const skip = (read: string, error: unknown): RecoveryResult => {
+    /**
+     * A fault proves nothing: leave the record and the window for a later try.
+     * `window`: the one the doubt is about, for the person who has to look (#7546).
+     */
+    const skip: JudgedRead["skip"] = (read, error, window) => {
       result.error = `${read} failed: ${describeTmuxFailure(error)}`;
-      skips.set(
-        session.hapiSessionId,
-        isTmuxTimeoutError(error) ? "timeout" : "fault"
-      );
-      logger.warn(
-        `[RecoveryService] ${result.error}; skipping ${session.hapiSessionId} this pass`
-      );
+      result.outcome = isDoubt(error) ? "unclear" : "unread";
+      result.timedOut = isTmuxTimeoutError(error);
+      result.windowId = window?.id;
+      result.windowName = window?.name ?? (window && session.tmuxWindow);
+      skips.set(session.hapiSessionId, result.timedOut ? "timeout" : "fault");
+      const line = `[RecoveryService] ${result.error}; skipping ${session.hapiSessionId} this pass`;
+      // Every minute while it lasts: the daemon's own line says it then (#7546).
+      if (late) logger.debug(line);
+      else logger.warn(line);
       return result;
+    };
+    /** #7546: a late read writes a status only while somebody still wants it. */
+    const setStatus: JudgedRead["setStatus"] = async status => {
+      if (late && !late.stillWanted()) return;
+      try {
+        await store.updateStatus(session.hapiSessionId, status);
+      } catch (error) {
+        if (!late) throw error;
+        // What was read stays true; the next start writes the status anew.
+        logger.warn(
+          `[RecoveryService] #7546: status "${status}" of ${session.hapiSessionId} not written: ${describeTmuxFailure(error)}`
+        );
+      }
     };
 
     try {
@@ -596,8 +745,11 @@ export class RecoveryService {
       const exists = await strictRead(() => tmux.sessionExists(true));
       if (!exists.ok) return skip("tmux session read", exists.error);
       if (!exists.value) {
+        const hidden = late?.glance ? null : this.runsUnseen(session);
+        if (hidden) return skip(...hidden);
         result.error = "tmux session does not exist";
-        await store.updateStatus(session.hapiSessionId, "error");
+        result.outcome = "ended";
+        await setStatus("error");
         return result;
       }
 
@@ -629,7 +781,11 @@ export class RecoveryService {
           result.tmuxWindowExists = true;
         } else if (byId.kind === "fault") {
           // Keep the id and the status; the second try reads again.
-          return skip(`tmux ownership read for window ${windowId}`, byId.error);
+          return skip(
+            `tmux ownership read for window ${windowId}`,
+            byId.error,
+            { id: windowId }
+          );
         } else {
           // Keep the id (operator ruling on the #4218 close, overriding 4238-3):
           // clearing it made the record look id-less, so the next daemon start
@@ -640,7 +796,7 @@ export class RecoveryService {
           // replaces it when the identity row is found. Those two sites now
           // check ownership of a kept id before reading, renaming or killing
           // through it (#4038), so a recycled id reaches no other window.
-          logger.warn(
+          logger[late ? "debug" : "warn"](
             `[RecoveryService] stale window id ${windowId} for ${session.hapiSessionId} (tmux server restarted?) — kept; identity tier only`
           );
         }
@@ -658,7 +814,7 @@ export class RecoveryService {
         // terminal has: the window whose process carries its HAPI_SESSION_ID.
         // Never for a record that had an @N (#4218 F2), and never by NAME
         // (#4453): another window can hold it, and tmux then answers for that.
-        if (!own && !hadWindowId) {
+        if (!own && !hadWindowId && !late?.glance) {
           const byProcess = await strictRead(() =>
             windowsRunning(tmux, listing.value, session.hapiSessionId)
           );
@@ -666,25 +822,50 @@ export class RecoveryService {
             return skip("search for its process", byProcess.error);
           }
           const { found, unreadable } = byProcess.value;
-          const named = listing.value.some(r => r.name === session.tmuxWindow);
+          const named = listing.value.filter(
+            r => r.name === session.tmuxWindow
+          );
           if (found.length === 1) {
             own = found[0];
             how = "its process";
-          } else if (found.length > 1 || unreadable.length > 0 || named) {
+          } else if (found.length > 1 || unreadable.length > 0) {
+            const [other] = [...found, ...unreadable];
             return skip(
               "search for its window",
-              new Error(
+              new WindowDoubt(
                 found.length > 1
-                  ? `it runs in ${found.length} windows`
-                  : unreadable.length > 0
-                    ? `the processes of window ${unreadable[0].id} cannot be read`
-                    : `only a window named "${session.tmuxWindow}" was found, and nothing proves that it is this session's`
-              )
+                  ? `it runs in the windows ${found.map(r => r.id).join(", ")}`
+                  : `the processes of window ${other.id} cannot be read`
+              ),
+              other
+            );
+          } else if (named.length > 0 && !late) {
+            return skip(
+              "search for its window",
+              new WindowDoubt(
+                `only a window named "${session.tmuxWindow}" was found, and nothing proves that it is this session's`
+              ),
+              named[0]
+            );
+          }
+          // #7546 (D1): a Reconnect opens a window of its own for such a session,
+          // and with the tmux launcher the new process takes the remote window in
+          // which the old one works. So every window of its name is read first.
+          for (const row of own ? [] : named) {
+            const state = await strictRead(() => readLateState(tmux, row.id));
+            if (state.ok && state.value !== "running") continue;
+            if (state.ok) result.another = true;
+            return skip(
+              `check of window ${row.id}`,
+              state.ok
+                ? new WindowDoubt("another session runs in it")
+                : state.error,
+              row
             );
           }
         }
         if (own) {
-          logger.info(
+          logger[late ? "debug" : "info"](
             `[RecoveryService] Resolved session ${session.hapiSessionId} to window ${own.id} by ${how}`
           );
           winTarget = own.id;
@@ -696,7 +877,8 @@ export class RecoveryService {
           }
           // Keep the stored name a hint in step with the resolved window.
           if (own.name) session.tmuxWindow = own.name;
-          await store.save(session);
+          // #7546: the whole record would put a rename written meanwhile back.
+          if (!late) await store.save(session);
           result.tmuxWindowExists = true;
         }
       }
@@ -705,8 +887,24 @@ export class RecoveryService {
         result.error = hadWindowId
           ? `tmux window for ${session.hapiSessionId} not found (its stored window id was stale and no @hapi_identity row matched)`
           : `tmux window "${session.tmuxWindow}" does not exist`;
-        await store.updateStatus(session.hapiSessionId, "error");
+        // #7546: "not there" can be an empty answer about a living one. Without a
+        // window number the search above has asked every window.
+        if (hadWindowId && !late?.glance) {
+          const elsewhere = await this.runsElsewhere(session, tmux);
+          if (elsewhere) return skip(...elsewhere);
+        }
+        const hidden = late?.glance ? null : this.runsUnseen(session);
+        if (hidden) return skip(...hidden);
+        result.outcome = "ended";
+        await setStatus("error");
         return result;
+      }
+
+      if (late) {
+        return await this.judgeLate(session, tmux, winTarget, {
+          ...{ result, setStatus, skip },
+          glance: late.glance,
+        });
       }
 
       // Check if the process is still alive (#3734: by the resolved @N target,
@@ -720,7 +918,7 @@ export class RecoveryService {
         // The process is dead but its window lingers: end it, on the facts of
         // that one window (#4453, `readOwnWindowState`). An identity-less
         // window with a dead process cannot prove its owner, so it never gets
-        // here, and no other reaper takes it (#4453 tracks that leak).
+        // here: the minute loop ends it (`reconcileOrphanWindows`).
         const owned = await resolveOwnedWindow(
           tmux,
           winTarget,
@@ -746,31 +944,23 @@ export class RecoveryService {
             new Error(`it read as dead and then as ${state.value}`)
           );
         }
-        await tmux.killWindow(owned.target);
+        // Tested once more by tmux as it ends it: a session that was started
+        // again in this pane meanwhile is kept. Only "killed" is an end.
+        const end = await tmux.killWindowIf(owned.target, "pane-dead");
+        if (end !== "killed") {
+          return skip(
+            `end of window ${winTarget}`,
+            new Error(`tmux did not end it (${end})`)
+          );
+        }
         logger.info(
           `[RecoveryService] Killed orphan tmux window "${session.tmuxWindow}" (${winTarget}) for session ${session.hapiSessionId}`
         );
         result.error =
           "Process in tmux window is not alive (window cleaned up)";
+        result.outcome = "ended";
         await store.updateStatus(session.hapiSessionId, "error");
         return result;
-      }
-
-      // Check if session CWD still exists on disk — a deleted worktree
-      // means this session can never be reconnected successfully. (#956)
-      if (session.cwd) {
-        try {
-          await fs.access(session.cwd);
-        } catch {
-          // expected: non-existent CWD is the trigger condition for marking
-          // the session as error and cleaning up the orphan tmux window (#956).
-          logger.warn(
-            `[RecoveryService] Session ${session.hapiSessionId} has non-existent CWD: ${session.cwd} — marking as error`
-          );
-          result.error = `Session working directory no longer exists: ${session.cwd}`;
-          await store.updateStatus(session.hapiSessionId, "error");
-          return result;
-        }
       }
 
       // Verify the alive process is actually a HAPI session, not a zombie
@@ -804,6 +994,37 @@ export class RecoveryService {
             `check of window ${winTarget}`,
             new Error(`it read as idle and then as ${state.value}`)
           );
+        }
+      }
+
+      // Check if session CWD still exists on disk — a deleted worktree
+      // means this session can never be reconnected successfully. (#956)
+      // #7546: after the look at what runs in the window, so that a folder that is
+      // gone hides no doubt about that.
+      if (session.cwd) {
+        try {
+          await fs.access(session.cwd);
+        } catch (error) {
+          // #7546: any other error says that the folder did not answer, not that
+          // it is gone.
+          const code = (error as { code?: unknown } | null)?.code;
+          if (code !== "ENOENT" && code !== "ENOTDIR") {
+            const unread = skip(`read of its folder ${session.cwd}`, error);
+            unread.outcome = "unread";
+            return unread;
+          }
+          // expected: non-existent CWD is the trigger condition for marking
+          // the session as error and cleaning up the orphan tmux window (#956).
+          // #7546: its process lives (read above), and the folder can be back
+          // by the next question: a drive that was away, a moved worktree.
+          result.outcome = "unread";
+          logger.warn(
+            `[RecoveryService] Session ${session.hapiSessionId} has non-existent CWD: ${session.cwd} — marking as error`
+          );
+          result.error = `Session working directory no longer exists: ${session.cwd}`;
+          await store.updateStatus(session.hapiSessionId, "error");
+          this.foldersGone++;
+          return result;
         }
       }
 
@@ -855,6 +1076,8 @@ export class RecoveryService {
             `[RecoveryService] Window "${session.tmuxWindow}" is archive-tagged (@hapi_archive) — preserving as archived, NOT reconnecting: ${session.hapiSessionId}`
           );
           await store.updateStatus(session.hapiSessionId, "offline");
+          // #7546: the tag shows an archive, not that the shell is empty.
+          result.outcome = "unclear";
           result.success = true;
           result.needsReconnect = false;
           return result;
@@ -867,6 +1090,7 @@ export class RecoveryService {
           `[RecoveryService] Window "${session.tmuxWindow}" is alive but has no HAPI_SESSION_ID — marking for reconnect: ${session.hapiSessionId}`
         );
         await store.updateStatus(session.hapiSessionId, "needs-reconnect");
+        result.outcome = "ended";
         result.success = true;
         result.needsReconnect = true;
         return result;
@@ -878,12 +1102,16 @@ export class RecoveryService {
           `[RecoveryService] Window "${session.tmuxWindow}" has mismatched HAPI_SESSION_ID: expected ${session.hapiSessionId}, found ${windowHapiId}`
         );
         await store.updateStatus(session.hapiSessionId, "error");
+        result.outcome = "unclear"; // #7546: a session runs there, another one
         result.error = `HAPI_SESSION_ID mismatch: expected ${session.hapiSessionId}, found ${windowHapiId}`;
         return result;
       }
 
       // Success! Real HAPI session running in this window.
       await store.updateStatus(session.hapiSessionId, "active");
+      result.outcome = "running";
+      result.windowId = winTarget;
+      result.windowName = session.tmuxWindow;
       result.success = true;
 
       logger.info(
@@ -891,7 +1119,17 @@ export class RecoveryService {
       );
     } catch (error) {
       result.error = error instanceof Error ? error.message : String(error);
-      await store.updateStatus(session.hapiSessionId, "error");
+      // #7546: nothing was shown, so the daemon reads it again.
+      result.outcome = "unread";
+      result.success = false;
+      if (late) return result;
+      await store
+        .updateStatus(session.hapiSessionId, "error")
+        .catch((writeError: unknown) =>
+          logger.warn(
+            `[RecoveryService] status of ${session.hapiSessionId} not written: ${writeError}`
+          )
+        );
       logger.warn(
         `[RecoveryService] Failed to recover session ${session.hapiSessionId}: ${result.error}`
       );
@@ -937,35 +1175,192 @@ export class RecoveryService {
     return sessions.filter(s => s.status === "needs-reconnect");
   }
 
+  /** Issue #7546: the sessions this start left unread, by tag, with the reason;
+   *  also those it marked for a restart that has not ended their window. */
+  unreadAfterStart(): ReadonlyMap<string, string> {
+    return this.unread;
+  }
+
+  /** Issue #7546: the restart of a marked session has ended its window. */
+  windowEnded(hapiSessionId: string): void {
+    this.unread.delete(hapiSessionId);
+  }
+
+  /** Issue #7546: how many sessions this start could not judge. One that has only
+   *  lost its folder was judged: it is known what runs in its window. */
+  unjudgedAtStart(): number {
+    return this.unjudged;
+  }
+
+  /** Issue #7546: the sessions this start found running, by tag. The daemon fills
+   *  its list from the store, and a read of that can come back empty. */
+  ranAtStart(): readonly string[] {
+    return this.ran;
+  }
+
   /**
-   * Retry recovery for a failed session
+   * Issue #7546: reads one session again after the start and says what it is.
+   * Every tmux read is bounded, no window is ended, and the record is not put
+   * back: only its status is written, and only while `stillWanted()` is true.
    */
-  async retryRecovery(hapiSessionId: string): Promise<RecoveryResult> {
+  async readAgain(
+    hapiSessionId: string,
+    stillWanted: () => boolean,
+    glance = false
+  ): Promise<RecoveryResult> {
     const store = createSessionStore(this.hapiHome);
     const tmux = new TmuxManager({
       sessionName: this.tmuxSessionName,
       socketName: this.tmuxSessionName,
+      readTimeoutMs: TMUX_READ_TIMEOUT_MS,
     });
-
-    const session = await store.get(hapiSessionId);
-    if (!session) {
-      return {
-        hapiSessionId,
-        success: false,
-        error: "Session not found",
-        tmuxWindowExists: false,
-        processAlive: false,
-        needsReconnect: false,
-      };
+    const without = (
+      outcome: RecoveryOutcome,
+      error: string
+    ): RecoveryResult => ({
+      ...{ hapiSessionId, outcome, error },
+      success: false,
+      tmuxWindowExists: false,
+      processAlive: false,
+      needsReconnect: false,
+    });
+    // Strict: a store that cannot be read is not a record that is gone.
+    const records = await strictRead(() => store.getAllStrict());
+    if (!records.ok) {
+      return without("unread", `session store read failed: ${records.error}`);
     }
+    const session = records.value.find(s => s.hapiSessionId === hapiSessionId);
+    if (!session) return without("ended", "Session not found");
+    return this.recoverSession(session, tmux, store, new Map(), undefined, {
+      ...{ stillWanted, glance },
+    });
+  }
 
-    await store.updateStatus(hapiSessionId, "recovering");
-    const skips = new Map<string, SkipCause>();
-    const result = await this.recoverSession(session, tmux, store, skips);
-    // #4453: a skip leaves the record as it was, so take "recovering" back.
-    // Nothing calls retryRecovery today; a caller to come gets the same rule.
-    if (skips.size > 0) await store.updateStatus(hapiSessionId, session.status);
+  /**
+   * Issue #7546: the name of the session's own window when ANOTHER session runs
+   * in it, else null, a failed read included. It writes nothing. The window keeps
+   * the identity of the session that ended there, and a Reconnect goes by that.
+   */
+  async windowOfAnother(hapiSessionId: string): Promise<string | null> {
+    const found = await this.readAgain(hapiSessionId, () => false, true);
+    return found.another ? (found.windowName ?? "unknown") : null;
+  }
+
+  /**
+   * Issue #7546: what runs in `id`, the window found to be the session's own, by
+   * a read after the start. It never gets to the lines that end a window. The
+   * session's folder has no say: a session that runs is running, folder or not.
+   */
+  private async judgeLate(
+    session: PersistedSession,
+    tmux: TmuxManager,
+    id: string,
+    { result, setStatus, skip, glance }: JudgedRead
+  ): Promise<RecoveryResult> {
+    const window = { id };
+    const what = `check of window ${id}`;
+    const env = await strictRead(() => tmux.probeWindowHapiSessionId(id));
+    if (!env.ok) return skip(what, env.error, window);
+    let state: OwnWindowState = "idle";
+    if (env.value) {
+      // The shell an ended session left can carry a tag, and is empty all the same.
+      const empty = await strictRead(() => tmux.windowIsIdleShell(id));
+      if (!empty.ok) return skip(what, empty.error, window);
+      if (!empty.value && env.value !== session.hapiSessionId) {
+        // The window keeps this session's identity when a person starts another
+        // session in the shell it left, and a Reconnect would replace that one.
+        const other = new WindowDoubt(`session ${env.value} runs in it`);
+        result.another = true;
+        return skip(what, other, window);
+      }
+      if (!empty.value) {
+        result.processAlive = true;
+        await setStatus("active");
+        result.outcome = "running";
+        result.windowId = id;
+        result.windowName = session.tmuxWindow;
+        result.record = session;
+        result.success = true;
+        return result;
+      }
+    } else if (!glance) {
+      const read = await strictRead(() => readWindowState(tmux, id));
+      if (!read.ok) return skip(what, read.error, window);
+      if (read.value === "running") {
+        const changed = new Error("it read as empty and then as running");
+        return skip(what, changed, window);
+      }
+      state = read.value;
+    }
+    if (glance) return result;
+    const elsewhere = await this.runsElsewhere(session, tmux, id);
+    if (elsewhere) return skip(...elsewhere);
+    // The window stays, for the Reconnect that takes it over. "offline", not
+    // "needs-reconnect", which only a start reads.
+    await setStatus(state === "dead" ? "error" : "offline");
+    result.outcome = "ended";
+    result.error = `its process has ended (window ${id}: ${state})`;
     return result;
+  }
+
+  /**
+   * Issue #7546: tmux shows no window of the session, and that alone is no proof
+   * of its end: /proc is asked too (`tmux/sessionProcess.ts`). Hands back the
+   * arguments of `skip` when it runs, and when /proc does not say. Both are a
+   * read to be made again, never a doubt about a window that somebody can look at.
+   */
+  private runsUnseen(
+    session: PersistedSession
+  ): Parameters<JudgedRead["skip"]> | null {
+    let why = "it runs below a tmux server, and tmux shows no window of it";
+    try {
+      const names = {
+        daemon: this.tmuxSessionName,
+        launcher: configuration.tmuxRemoteSessionName,
+      };
+      if (!sessionRunsBelowTmux(session.hapiSessionId, names)) return null;
+    } catch (error) {
+      why = `/proc does not say: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    return ["search for its process", new Error(why)];
+  }
+
+  /**
+   * Issue #7546: "ended" also needs that no OTHER window runs the session. A
+   * window whose processes may not be read does not count, or one of them would
+   * hold back every ended session. A second window with the session's identity
+   * does count, and an empty shell with its tag does not. Hands back the
+   * arguments of `skip`.
+   */
+  private async runsElsewhere(
+    session: PersistedSession,
+    tmux: TmuxManager,
+    own?: string
+  ): Promise<Parameters<JudgedRead["skip"]> | null> {
+    const search = await strictRead(async () => {
+      const rows = await tmux.listWindowsWithIdentity();
+      const others = rows
+        .filter(row => row.id !== own)
+        .map(row => ({ ...row, identity: null }));
+      const { found, unreadable } = await windowsRunning(
+        tmux,
+        others,
+        session.hapiSessionId
+      );
+      for (const row of found) {
+        if ((await readLateState(tmux, row.id)) === "running") return row;
+      }
+      // One that carries the session's identity and hides what it runs.
+      const mine = new Set(
+        rows.filter(r => r.identity === session.hapiSessionId).map(r => r.id)
+      );
+      return unreadable.find(row => mine.has(row.id));
+    });
+    if (!search.ok) return ["search for its process", search.error];
+    const other = search.value;
+    if (!other) return null;
+    const doubt = new WindowDoubt(`it runs, or may run, in window ${other.id}`);
+    return ["search for its process", doubt, other];
   }
 }
 

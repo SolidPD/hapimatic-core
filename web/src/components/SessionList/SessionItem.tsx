@@ -58,8 +58,9 @@ import {
 import { useSessionActionPending } from "@/hooks/useSessionActionPending";
 import { useProtectedSeatToggle } from "@/hooks/useProtectedSeatGuard";
 import { useSessionStaleness } from "@/hooks/useSessionStaleness";
+import { isInOwnBox } from "@/lib/ownBox";
 import { queryKeys } from "@/lib/query-keys";
-import { getReconnectErrorToastOptions } from "@/lib/reconnectError";
+import { showReconnectError } from "@/lib/reconnectError";
 import {
   markActionPending,
   reconcileActionPending,
@@ -69,6 +70,7 @@ import {
   getHapiShortId,
   getSessionTitle,
   getSessionTypeInfo,
+  isForkSession,
 } from "@/lib/sessionHelpers";
 import {
   useCallback,
@@ -527,7 +529,7 @@ export function SessionItem(props: {
   const isManaged = isManagedPeer || isManagedParent;
   // A branch child is a parentSessionId child that is NOT a managed peer
   // (relationship "branch" or legacy-null). Branch chrome must exclude spawns (R-3).
-  const isBranchChild = branchDepth > 0 && !isManagedPeer;
+  const isBranchChild = branchDepth > 0 && isForkSession(s);
 
   // #2479: relationship-aware left accent + row tint. Managed rows (spawn peer OR
   // a parent of spawn peers) get the muted-gold accent + fill; branch children keep
@@ -595,6 +597,9 @@ export function SessionItem(props: {
         // row's Enter/Space is free to navigate.
         {...dragRowListeners}
         onClick={e => {
+          // #7544: a tap in a dialog or bubble that this row holds (Node Health,
+          // the loop dialog) comes up here through React; it is not the row's.
+          if (!isInOwnBox(e)) return;
           // Tap navigation — skip while editing, and when the press began on an
           // interactive child (buttons/inputs/links/.icon-row already stopProp,
           // but this keeps the guard explicit).
@@ -609,13 +614,14 @@ export function SessionItem(props: {
           onSelect(s.id);
         }}
         onKeyDown={e => {
+          // #7544: nor is a key pressed in such a dialog or in a portaled menu.
+          if (!isInOwnBox(e)) return;
           // Enter/Space on the focused row navigates (primary button action);
           // in Select Mode it toggles selection instead (#3292).
           if (isEditing) return;
-          // #6660 (R14): a key press on an interactive child — the kebab
-          // trigger, or an entry of its menu, portaled to <body> but still
-          // bubbling here through React — acts on that control only, the same
-          // guard the tap handler above applies.
+          // #6660 (R14): a key press on an interactive child (the kebab
+          // trigger) acts on that control only, the same guard the tap handler
+          // above applies.
           if (isInteractiveTarget(e.target)) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
@@ -1143,10 +1149,7 @@ export function SessionItem(props: {
             // always returns a message, so the old non-empty-message guard is
             // gone. The 90s safety timeout (above) remains the backstop for silent/
             // non-throwing failures (Fallback Preservation Rule).
-            // #4461: the action ("Log in" on the refusing node) rides with the
-            // message, matching the SSE toast so the pair collapses into one.
-            const { message, action } = getReconnectErrorToastOptions(err);
-            showToast(message, { type: "warning", duration: 6000, action });
+            showReconnectError(showToast, err, s.id);
             setReconnectInitiated(false);
           }
         }}

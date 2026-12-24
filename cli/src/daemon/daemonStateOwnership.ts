@@ -17,12 +17,18 @@
  * namespace, start time), never a bare pid: a record the probe cannot verify is
  * `unverifiable` (no write, no shutdown) unless the lock this daemon holds is
  * provably its own (R9). Reasons never carry a token value or file content.
+ *
+ * What is no file at all in the record's place is nobody's record (#7627): while the lock
+ * is this daemon's own, it stays the owner and goes on with its maintenance. A pipe, a
+ * socket or a link that leads in a circle is replaced by its next write. A FOLDER cannot
+ * be, so it writes nothing there and says so once.
  */
-import {
-  daemonLockIsMine,
-  type DaemonLocallyPersistedState,
-  type DaemonStateReadResult,
+import { configuration } from "@/configuration";
+import type {
+  DaemonLocallyPersistedState,
+  DaemonStateReadResult,
 } from "@/persistence";
+import { daemonLockIsMine } from "./daemonLock";
 import {
   probeDaemonIdentity,
   type IdentityProbeResult,
@@ -166,8 +172,9 @@ export interface OwnStateWriter {
    * SYNCHRONOUSLY right before writing, so no `await` separates the check from
    * the write. Across processes it is check-then-write with a sub-ms window:
    * ownership is re-checked every tick, and the structural close is #4161.
-   * Writes nothing on an unreadable record. Returns true iff the record was
-   * written.
+   * Writes nothing on an unreadable record. Returns true when the caller may go
+   * on: the record was written, or a folder stands in its place (#7627), where
+   * nothing is written and the daemon stays the owner.
    */
   persist(state: DaemonLocallyPersistedState): boolean;
   /**
@@ -183,6 +190,33 @@ export interface OwnStateWriter {
 export const REPLACED_DAEMON_MESSAGE =
   "A different daemon was started without killing us. We should kill ourselves.";
 
+/**
+ * The one write of the record at a daemon's start. A folder in the record's place does not
+ * end the start (#7627): it is left alone and named. Any other failure does, as ever.
+ */
+export function writeBootState(
+  state: DaemonLocallyPersistedState,
+  writeState: (state: DaemonLocallyPersistedState) => void,
+  warn: (message: string) => void
+): void {
+  try {
+    writeState(state);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EISDIR") throw error;
+    warn(
+      `${configuration.daemonStateFile} is a folder, so this daemon's record is not written; left alone. Sessions and logins go on, but no command can reach this daemon until the folder is moved away (#7627)`
+    );
+  }
+}
+
+/** What a read of the record answers when no file is there, but something else. */
+const NO_FILE: ReadonlySet<string> = new Set([
+  "EISDIR", // a folder
+  "not-a-file", // a pipe or a device (`readDaemonStateText`)
+  "ENXIO", // a socket
+  "ELOOP", // a link that leads in a circle
+]);
+
 export function createOwnStateWriter(deps: OwnStateWriterDeps): OwnStateWriter {
   const probe: IdentityProbe = deps.probe ?? (r => probeDaemonIdentity(r));
   const lockIsMine = deps.lockIsMine ?? daemonLockIsMine;
@@ -196,13 +230,39 @@ export function createOwnStateWriter(deps: OwnStateWriterDeps): OwnStateWriter {
   // #4196/#4161: the cause while the record stays unreadable or unverifiable;
   // one warning per streak, reset by the first readable, verifiable record.
   let unreadable: string | undefined;
-  type Classified = DaemonStateOwnership | { kind: "lock-proven"; pid: number };
+  // #7627: whether the folder in the record's place was told; again after a change.
+  let toldFolder = false;
+  type Classified =
+    | DaemonStateOwnership
+    | { kind: "lock-proven"; pid: number }
+    | { kind: "folder" };
   const classify = (): Classified => {
     const ownership = classifyDaemonStateRead(
       deps.readState(),
       deps.self,
       probe
     );
+    if (
+      ownership.kind === "unreadable" &&
+      NO_FILE.has(ownership.errorKind) &&
+      lockIsMine()
+    ) {
+      unreadable = undefined;
+      if (ownership.errorKind !== "EISDIR") {
+        return {
+          kind: "unowned",
+          reason: `it is no file (${ownership.errorKind})`,
+        };
+      }
+      if (!toldFolder) {
+        deps.warn(
+          "A folder stands in the place of daemon.state.json: this daemon writes no record there and goes on (#7627)"
+        );
+      }
+      toldFolder = true;
+      return { kind: "folder" };
+    }
+    toldFolder = false;
     // #4161 (R9): a lock proven to be this daemon's own outranks a record that
     // names another (unverifiable or live) pid: reclaim, never yield or stall.
     if (
@@ -249,6 +309,7 @@ export function createOwnStateWriter(deps: OwnStateWriterDeps): OwnStateWriter {
       if (ownership.kind === "live-foreign") return yieldTo(ownership.pid);
       if (ownership.kind === "unreadable" || ownership.kind === "unverifiable")
         return false;
+      if (ownership.kind === "folder") return true;
       if (ownership.kind === "lock-proven") {
         deps.warn(
           `Reclaiming daemon.state.json: it names pid ${ownership.pid}, but the lock this daemon holds is provably its own (#4161 R9)`

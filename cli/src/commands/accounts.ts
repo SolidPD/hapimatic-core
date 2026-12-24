@@ -21,6 +21,7 @@ import {
   type RemoteBindingInput,
 } from "@/daemon/sessionLiveness";
 import { parseSignInAgesFlags, runSignInAges } from "./accountsSignInAges";
+import { nodeAccountFoldersOffLimits } from "@/utils/testInstanceProcess";
 import { authenticateCli } from "./cliAuth";
 import type { CommandDefinition } from "./types";
 
@@ -204,7 +205,7 @@ async function runForceRefresh(
   return exitCodeForReport(report);
 }
 
-function printSweepHuman(result: LegacySweepResult): void {
+export function printSweepHuman(result: LegacySweepResult): void {
   console.log("");
   console.log(
     `Migrate config dirs → machine-global SHARED (#1643)${result.dryRun ? " — DRY RUN, no changes written" : ""}:`
@@ -218,8 +219,16 @@ function printSweepHuman(result: LegacySweepResult): void {
     console.log(`  Migrated:          ${result.migrated}`);
     console.log(`  No legacy dir:     ${result.none}`);
     console.log(`  Skipped/no-op:     ${result.skipped}`);
-    if (result.deleteLegacy) {
-      console.log("  (legacy dirs deleted after successful migration)");
+    const dirs = (n: number): string => `${n} legacy dir${n === 1 ? "" : "s"}`;
+    if (result.legacyDeleted > 0) {
+      console.log(
+        `  (${dirs(result.legacyDeleted)} deleted after successful migration)`
+      );
+    }
+    if (result.legacyKeptForTranscripts > 0) {
+      console.log(
+        `  (${dirs(result.legacyKeptForTranscripts)} kept: transcripts inside, or a folder that cannot be read, #7056)`
+      );
     }
   }
   console.log(`  Legacy remaining:  ${result.legacyRemaining}`);
@@ -236,6 +245,13 @@ function printSweepHuman(result: LegacySweepResult): void {
 }
 
 async function runMigrateConfigDirs(args: string[]): Promise<number> {
+  // #7030: the folders this makes are the logins the node's own sessions run on.
+  if (nodeAccountFoldersOffLimits()) {
+    console.error(
+      "Error: migrate-config-dirs does not run on a test instance, because it writes the node's own account folders (#7030). Run it on the node's own instance."
+    );
+    return 1;
+  }
   const json = args.includes("--json") || args.includes("-j");
   const dryRun = args.includes("--dry-run") || args.includes("-n");
   const deleteLegacy = args.includes("--delete-legacy");

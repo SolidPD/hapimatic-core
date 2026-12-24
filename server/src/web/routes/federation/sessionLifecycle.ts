@@ -19,6 +19,11 @@ import {
   ProtectedSeatRefusal,
   seatIsGuarded,
 } from "../../../sync/protectedSeat";
+import {
+  RECORD_CHANGED_CODE,
+  WINDOW_UNCLEAR_CODE,
+  WINDOW_UNREAD_CODE,
+} from "../../../sync/respawnBase";
 import { spawnForPeer } from "./peerSpawn";
 import {
   dismissPendingSpawn,
@@ -38,11 +43,21 @@ import { cataloged } from "../../../capabilities/cataloged";
 import {
   generateStoredFilename,
   isSafeUploadFilename,
+  removeUpload,
+  storeUpload,
   uploadServeHeaders,
-  verifyWrittenFile,
   logUploadAudit,
   MAX_FILE_SIZE,
 } from "../upload";
+
+/** Issue #7748: the refusals that the same machine's route answers with 409 too. */
+const EARLY_REFUSALS = new Set<string | undefined>([
+  RECORD_CHANGED_CODE,
+  WINDOW_UNREAD_CODE,
+  WINDOW_UNCLEAR_CODE,
+]);
+/** The asking node gives up after 10 s (`NodeRegistry`). */
+const EARLY_REFUSAL_WAIT_MS = 5_000;
 
 export function createSessionLifecycleRoutes(
   deps: FederationDeps & TrackingReceiverDeps
@@ -420,9 +435,9 @@ export function createSessionLifecycleRoutes(
   );
 
   // ─── Node-to-node endpoint: POST /federation/sessions/:id/reconnect ─
-  // Fire-and-forget: validates the session then kicks off reconnect
-  // asynchronously.  The hub's rapidPollUntilActive discovers the real
-  // active state; we don't block on the (potentially 30s+) spawn RPC.
+  // Validates the session, kicks off reconnect in the background and waits at
+  // most 5 s for an early refusal (#7748), never for the (potentially 30s+)
+  // spawn RPC.  The hub's rapidPollUntilActive discovers the real active state.
   app.post(
     "/federation/sessions/:id/reconnect",
     cataloged(
@@ -512,16 +527,26 @@ export function createSessionLifecycleRoutes(
         );
       }
 
-      // Kick off reconnect in the background — don't await.
-      void engine.reconnectSession(sessionId).then(result => {
-        if (result.type === "error") {
-          console.error(
-            `[Federation] Background reconnect failed for ${sessionId}: ${result.message}`
-          );
-        }
+      // The reconnect goes on in the background. Issue #7748: a refusal that comes
+      // early is answered, so that the person at the asking node reads why.
+      const reconnect = engine.reconnectSession(sessionId).then(result => {
+        if (result.type !== "error") return null;
+        console.error(
+          `[Federation] Background reconnect failed for ${sessionId}: ${result.message}`
+        );
+        return EARLY_REFUSALS.has(result.code) ? result : null;
       });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const goesOn = new Promise<null>(resolve => {
+        timer = setTimeout(() => resolve(null), EARLY_REFUSAL_WAIT_MS);
+      });
+      const refusal = await Promise.race([reconnect, goesOn]);
+      clearTimeout(timer);
+      if (refusal) {
+        return c.json({ error: refusal.message, code: refusal.code }, 409);
+      }
 
-      // Return immediately — the session ID stays the same on reconnect.
+      // The session ID stays the same on reconnect.
       return c.json({ ok: true, newSessionId: sessionId });
     }
   );
@@ -772,22 +797,8 @@ export function createSessionLifecycleRoutes(
       // Generate stored filename using shared helper
       const storedName = generateStoredFilename(file.name, buffer);
 
-      // Create UserFileUploads directory if needed
-      const { join } = await import("node:path");
-      const { mkdir, writeFile, rm } = await import("node:fs/promises");
-      const { existsSync } = await import("node:fs");
-      const uploadsDir = join(cwd, "UserFileUploads");
-      if (!existsSync(uploadsDir)) {
-        await mkdir(uploadsDir, { recursive: true });
-      }
-
-      // Write file to disk with post-write verification (issue #1442).
-      // Identical hardening to the primary upload route (see upload.ts). This is
-      // the proxied/remote-node write path used by worktree + multi-node sessions
-      // — both sites shared the same vulnerable `writeFile -> success` pattern, so
-      // both apply verifyWrittenFile + logUploadAudit via the shared helpers.
-      const filePath = join(uploadsDir, storedName);
-      const fileExists = existsSync(filePath);
+      // Write the file and check it on the disk (issue #1442), with the main
+      // route's own function: this is the write path for another node's session.
       const relativePath = `UserFileUploads/${storedName}`;
       const auditBase = {
         sessionId: session.id,
@@ -798,50 +809,25 @@ export function createSessionLifecycleRoutes(
         site: "federation" as const,
       };
 
-      if (!fileExists) {
-        await writeFile(filePath, buffer);
-        const persisted = await verifyWrittenFile(filePath, buffer.length);
-        if (!persisted) {
-          await rm(filePath, { force: true }).catch(() => {});
-          logUploadAudit(deps.errorLogger, {
-            ...auditBase,
-            dedupSkip: false,
-            postStatOk: false,
-          });
-          return c.json(
-            {
-              success: false,
-              error: "Upload verification failed: persisted size mismatch",
-            },
-            500
-          );
-        }
-      } else {
-        let persisted = await verifyWrittenFile(filePath, buffer.length);
-        if (!persisted) {
-          await writeFile(filePath, buffer);
-          persisted = await verifyWrittenFile(filePath, buffer.length);
-          if (!persisted) {
-            await rm(filePath, { force: true }).catch(() => {});
-            logUploadAudit(deps.errorLogger, {
-              ...auditBase,
-              dedupSkip: true,
-              postStatOk: false,
-            });
-            return c.json(
-              {
-                success: false,
-                error: "Upload verification failed: persisted size mismatch",
-              },
-              500
-            );
-          }
-        }
+      const { persisted, existed } = await storeUpload(cwd, storedName, buffer);
+      if (!persisted) {
+        logUploadAudit(deps.errorLogger, {
+          ...auditBase,
+          dedupSkip: existed,
+          postStatOk: false,
+        });
+        return c.json(
+          {
+            success: false,
+            error: "Upload verification failed: persisted size mismatch",
+          },
+          500
+        );
       }
 
       logUploadAudit(deps.errorLogger, {
         ...auditBase,
-        dedupSkip: fileExists,
+        dedupSkip: existed,
         postStatOk: true,
       });
 
@@ -993,14 +979,12 @@ export function createSessionLifecycleRoutes(
         );
       }
 
-      const { join } = await import("node:path");
-      const { rm } = await import("node:fs/promises");
       let deleted = 0;
       for (const filename of filenames) {
         if (typeof filename !== "string" || !isSafeUploadFilename(filename)) {
           return c.json({ error: "Invalid filename" }, 400);
         }
-        await rm(join(cwd, "UserFileUploads", filename), { force: true });
+        await removeUpload(cwd, filename);
         deleted += 1;
       }
 

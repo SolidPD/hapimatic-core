@@ -292,9 +292,11 @@ export const PIN_TOOL_SPECS = {
     title: "Withdraw Pin",
     description:
       "Withdraw one of your pins, by key, when its question no longer applies. " +
+      "A withdrawal decides nothing: another session's open pin that repeats yours stays open, and the result names it if it is on the same node; it closes with yours only if that session's working folder is gone. " +
       "With id (a Detected pin's ID) and reason instead of key, retire that Detected pin as superseded: allowed for the Project Manager that started its session, " +
       "or for its own session only with proof: ref, a closed pin the operator or a Project Manager settled after the Detected pin was made (your session's, or one that lists it in repeats), " +
       "or, with no ref, a message the operator typed in the web app since. It is never recorded as the operator's answer, and the operator can reopen it. " +
+      "It counts as a decision: it closes the open pins of other sessions that repeat the Detected pin, a Project Manager's own copy included. " +
       "A Detected pin the operator starred, wrote on or reopened is refused.",
     inputSchema: pinWithdrawInputSchema,
   },
@@ -621,6 +623,68 @@ function detectedOpenOf(
     .map(row => ({ pinId: row.pinId, title: listRowTitle(row.title).title }));
 }
 
+/** An open pin of another session that repeats a withdrawn one (#7198). */
+type RepeatedBy = {
+  pinId: string;
+  sessionId: string;
+  sessionName: string | null;
+  running: boolean;
+};
+
+/**
+ * #7198: the server's `repeatedBy` list on a withdraw's answer, read loosely.
+ * None from an older server, whose answer then reads as before.
+ */
+function repeatedByOf(data: Record<string, unknown>): {
+  rows: RepeatedBy[];
+  more: number;
+} {
+  const list = Array.isArray(data.repeatedBy) ? data.repeatedBy : [];
+  const rows = list
+    .map(asRecord)
+    .filter(
+      (row): row is Record<string, unknown> =>
+        typeof row?.pinId === "string" && typeof row.sessionId === "string"
+    )
+    .map(row => ({
+      pinId: row.pinId as string,
+      sessionId: row.sessionId as string,
+      sessionName: typeof row.sessionName === "string" ? row.sessionName : null,
+      running: row.running === true,
+    }));
+  const more = data.repeatedByMore;
+  return {
+    rows,
+    more: rows.length > 0 && typeof more === "number" && more > 0 ? more : 0,
+  };
+}
+
+/** #7198: the withdraw's closing line, by pin and session ID only. */
+function stillOpenNote(rows: RepeatedBy[], more: number): string | undefined {
+  if (rows.length === 0) return undefined;
+  const names = rows.map(row => `${row.pinId} of session ${row.sessionId}`);
+  if (more > 0) names.push(`${more} more`);
+  const last = names.pop();
+  const one = names.length === 0;
+  const listed = one ? last : `${names.join(", ")} and ${last}`;
+  // A message to a session that is not running reaches nobody. Whether the sessions
+  // that are only counted run is not known, so then the line names both ways.
+  const stopped = rows.filter(row => !row.running).length;
+  const known = more === 0;
+  const them = one ? "it" : "them";
+  const turnTo =
+    stopped === 0 && known
+      ? `write to ${them}`
+      : stopped === rows.length && known
+        ? `${one ? "it is" : "they are"} not running, so tell your operator or project manager`
+        : `write to ${them}, or tell your operator or project manager for one that is not running`;
+  return (
+    `Still open for the operator: ${listed} ${one ? "repeats" : "repeat"} the pin you withdrew. ` +
+    `A withdrawal decides nothing, so ${one ? "it stays" : "they stay"}. ` +
+    `${one ? "Its session is" : "Their sessions are"} not told; ${turnTo}, if ${one ? "its" : "their"} ask is settled.`
+  );
+}
+
 /** Factory for the six pin tools. Tests inject `fetchFn`; nothing is mocked. */
 export function createPinTools(deps: CapabilityToolDeps) {
   const doFetch: FetchLike = deps.fetchFn ?? ((url, init) => fetch(url, init));
@@ -918,6 +982,7 @@ export function createPinTools(deps: CapabilityToolDeps) {
       return closedResult(key, sent.status, pin);
     }
     const answer = answerOnRecord(pin);
+    const { rows: repeatedBy, more } = repeatedByOf(sent.data);
     return result(
       {
         ...writeView(pin, openPinCount, changed),
@@ -925,8 +990,11 @@ export function createPinTools(deps: CapabilityToolDeps) {
           ? {}
           : { note: `the pin was already ${pin.status}; nothing changed` }),
         ...(answer ? { answer: answerView(answer) } : {}),
+        ...(repeatedBy.length > 0 ? { repeatedBy } : {}),
+        ...(more > 0 ? { repeatedByMore: more } : {}),
       },
-      false
+      false,
+      stillOpenNote(repeatedBy, more)
     );
   }
 

@@ -11,7 +11,10 @@
  * and session metadata and daemon.state.json all name the build that is running.
  * Always take the version from here, never from cli/package.json.
  */
-import { compareBuildVersions } from "@hapi/protocol";
+import {
+  compareBuildVersions,
+  LEGACY_RECORD_CLI_VERSION,
+} from "@hapi/protocol";
 import { VERSION, VERSION_TIMESTAMP } from "../../server/src/version.generated";
 
 export const CLI_VERSION: string = VERSION;
@@ -20,6 +23,22 @@ export const CLI_VERSION_TIMESTAMP: string = VERSION_TIMESTAMP;
 // Issue #6800: the build order moved to shared, so the server's sign-in warning
 // and the CLI's shared-chain detector use the same rule.
 export { compareBuildVersions } from "@hapi/protocol";
+
+/**
+ * Issue #7602: the version fields of this daemon's record, for every writer of
+ * it. The old field says 0.6.0 so that old programs leave this daemon alone; the
+ * real build is beside it. Always keep the file's time out of here: the oldest
+ * programs compare it first (`oldProgramRecord.test.ts` pins both).
+ */
+export function daemonRecordVersionFields(): {
+  startedWithCliVersion: string;
+  buildVersion: string;
+} {
+  return {
+    startedWithCliVersion: LEGACY_RECORD_CLI_VERSION,
+    buildVersion: CLI_VERSION,
+  };
+}
 
 /**
  * The line `hapi doctor` and `daemon start` print when the running daemon

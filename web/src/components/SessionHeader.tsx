@@ -12,6 +12,7 @@ import {
   formatRelativeTimeCompact,
   getHapiShortId,
   getSessionTypeInfo,
+  isForkSession,
 } from "@/lib/sessionHelpers";
 import { BranchIcon, ChevronIcon, PencilIcon } from "@/components/icons";
 import type {
@@ -33,7 +34,7 @@ import {
   markActionPending,
   reconcileActionPending,
 } from "@/lib/session-action-pending";
-import { getReconnectErrorToastOptions } from "@/lib/reconnectError";
+import { showReconnectError } from "@/lib/reconnectError";
 import { queryKeys } from "@/lib/query-keys";
 import { useBranchInfo } from "@/hooks/queries/useBranchInfo";
 import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
@@ -228,8 +229,7 @@ export function SessionHeader(props: {
     : null;
   // #2479: a managed peer (parentRelationship === "spawn") is NOT a branch —
   // exclude it so the branch chrome (border/icon/count) never mislabels it.
-  const isBranch =
-    Boolean(session.parentSessionId) && session.parentRelationship !== "spawn";
+  const isBranch = isForkSession(session);
   const navigate = useNavigate();
 
   // Whether the badge is clickable (navigates to schedules page for spawning event)
@@ -947,10 +947,7 @@ export function SessionHeader(props: {
           // fallback) — getReconnectErrorToast always returns a message, so the
           // old non-empty-message guard is gone.
           setReconnectInitiated(false);
-          // #4461: the action ("Log in" on the refusing node) rides with the
-          // message, matching the SSE toast so the pair collapses into one.
-          const { message, action } = getReconnectErrorToastOptions(err);
-          showToast(message, { type: "warning", duration: 6000, action });
+          showReconnectError(showToast, err, session.id);
         }}
       />
 

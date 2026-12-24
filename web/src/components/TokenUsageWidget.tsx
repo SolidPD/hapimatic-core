@@ -14,7 +14,7 @@ import {
   splitCost,
   type SessionCostSplit,
 } from "@/lib/costEstimate";
-import type { AuthBinding } from "@hapi/protocol";
+import { contextMeter, type AuthBinding } from "@hapi/protocol";
 import { getContextBudgetTokens } from "@/chat/modelConfig";
 import { tokens } from "@/design/tokens";
 import { Button } from "@/components/ui/button";
@@ -846,7 +846,23 @@ function TokenUsageSectionView({
     onCollapseChange?.(!next);
   }, [isExpanded, onCollapseChange]);
 
-  const contextBudget = getContextBudgetTokens(contextWindowTokens);
+  // Issue #7428: used tokens alone when the window is not known or cannot hold
+  // them (`contextMeter`). The used figure falls from the exact count to the
+  // percentage's, then, beside a window, to the client's own estimate.
+  const meter = useMemo(
+    () =>
+      contextMeter({
+        contextWindowTokens,
+        contextUsedTokens:
+          contextUsedTokens ??
+          (contextWindowTokens && contextPercentage === undefined
+            ? contextSize
+            : undefined),
+        contextPercentage,
+      }),
+    [contextUsedTokens, contextPercentage, contextWindowTokens, contextSize]
+  );
+  const contextBudget = getContextBudgetTokens(meter.windowTokens);
 
   // The API value, inline in the heading after the context figures — the same
   // figure, formatted the same way, as the expanded "API value" row, so the
@@ -871,29 +887,20 @@ function TokenUsageSectionView({
   // Heading summary (issue #4344): context fill vs the TOTAL context window (raw
   // size, not the headroom-adjusted budget), consistent with `% left`. The used
   // figure is the context the model currently holds (it falls after a compaction),
-  // NOT the cumulative input+output lifetime total. Precedence mirrors percentLeft:
-  // the first-order get_context_usage value (contextUsedTokens), then the
-  // percentage-derived figure, then the client-side contextSize estimate.
-  const headingSummary = useMemo(() => {
-    if (!contextWindowTokens) return null;
-    let contextUsed: number | null = null;
-    if (typeof contextUsedTokens === "number") {
-      contextUsed = contextUsedTokens;
-    } else if (typeof contextPercentage === "number") {
-      contextUsed = Math.round((contextPercentage / 100) * contextWindowTokens);
-    } else if (typeof contextSize === "number") {
-      contextUsed = contextSize;
-    }
-    if (contextUsed === null) return null;
-    return `(${formatTokens(contextUsed)} / ${formatTokens(contextWindowTokens)})`;
-  }, [contextUsedTokens, contextPercentage, contextWindowTokens, contextSize]);
+  // NOT the cumulative input+output lifetime total.
+  const headingSummary =
+    meter.usedTokens === undefined
+      ? null
+      : meter.windowTokens === undefined
+        ? `(${formatTokens(meter.usedTokens)} used)`
+        : `(${formatTokens(meter.usedTokens)} / ${formatTokens(meter.windowTokens)})`;
 
   // Compute % left based on latest context size (what the model actually sees)
   const percentLeft = useMemo(() => {
     let pctRemaining: number | null = null;
     if (typeof contextPercentage === "number") {
       // First-order: get_context_usage.percentage is authoritative usage.
-      pctRemaining = Math.max(0, 100 - contextPercentage);
+      if (meter.percentage !== undefined) pctRemaining = 100 - meter.percentage;
     } else if (contextBudget && contextSize) {
       // Fallback: derive from the accumulated client-side estimate.
       pctRemaining = Math.max(0, 100 - (contextSize / contextBudget) * 100);
@@ -903,7 +910,7 @@ function TokenUsageSectionView({
     if (pctRemaining <= 5) color = "text-red-500";
     else if (pctRemaining <= 10) color = "text-amber-500";
     return { pct: Math.round(pctRemaining), color };
-  }, [contextPercentage, contextBudget, contextSize]);
+  }, [contextPercentage, meter.percentage, contextBudget, contextSize]);
 
   // In the merged dock row the fraction is the first thing to give way: when
   // the row cannot hold every heading at its natural width, this heading drops

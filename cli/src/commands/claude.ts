@@ -11,6 +11,7 @@ import { spawnHappyCLI } from "@/utils/spawnHappyCLI";
 import { maybeAutoStartServer } from "@/utils/autoStartServer";
 import { withBunRuntimeEnv } from "@/utils/bunRuntime";
 import { describeDaemonBuildSkew, formatDaemonBuildSkew } from "@/version";
+import { recordedDaemonBuild } from "@hapi/protocol";
 import { parseClaudeCommandArgs } from "./claudeCommandArgs";
 import { buildRootHelpText } from "./helpText";
 import type { CommandDefinition } from "./types";
@@ -37,7 +38,7 @@ export async function ensureDaemonForSession(
     const state = await readDaemonState();
     const skewLine = formatDaemonBuildSkew({
       running: true,
-      skew: describeDaemonBuildSkew(state?.startedWithCliVersion),
+      skew: describeDaemonBuildSkew(recordedDaemonBuild(state)),
     });
     if (skewLine) {
       // A daemon-spawned session's console is a tmux pane nobody reads.

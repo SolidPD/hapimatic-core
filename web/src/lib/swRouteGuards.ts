@@ -33,6 +33,12 @@
  * Pure and window-free: this module is bundled into the service worker.
  */
 
+/**
+ * The notes' own read of a session (#7742): the worker leaves it alone, so it
+ * fails with the network and never gets the copy, which may be older.
+ */
+export const isLiveRead = (url: URL): boolean => url.searchParams.has("live");
+
 /** The part of a `ServiceWorkerRegistration` the guard reads. */
 export interface RegistrationLike {
   readonly waiting: unknown;

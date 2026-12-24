@@ -12,6 +12,7 @@ import type {
 } from "@/api/types";
 import { logger } from "@/ui/logger";
 import { readClaudeAccountInfo } from "@/utils/claudeCredentials";
+import { reportAtWrapperExit } from "@/utils/wrapperExitReport";
 import type {
   BackgroundAgentsSnapshot,
   ClaudeAccountInfo,
@@ -146,6 +147,9 @@ export class AgentSessionBase<Mode> {
   protected contextWindowTokens?: number;
   protected contextUsedTokens?: number;
   protected contextPercentage?: number;
+  // Issue #7428: what the wrapper knows about that window (WindowFlags).
+  protected contextWindowGuessed?: boolean;
+  protected compactsAtSetting?: boolean;
 
   constructor(opts: AgentSessionBaseOptions<Mode>) {
     this.path = opts.path;
@@ -162,6 +166,7 @@ export class AgentSessionBase<Mode> {
     this.permissionMode = opts.permissionMode;
     this.modelMode = opts.modelMode;
     this.effort = opts.effort;
+    reportAtWrapperExit(this.giveUpWaitingMessages);
 
     this.client.keepAlive(this.thinking, this.mode, this.getKeepAliveRuntime());
     this.keepAliveInterval = setInterval(() => {
@@ -472,6 +477,9 @@ export class AgentSessionBase<Mode> {
     contextWindowTokens?: number;
     contextUsedTokens?: number;
     contextPercentage?: number;
+    // Issue #7428: absent when the wrapper cannot tell (the server decides then).
+    contextWindowGuessed?: boolean;
+    compactsAtSetting?: boolean;
     // Issue #1653: always present (null when no pending prompt). Unlike the
     // sticky fields above, this is NOT gated behind the all-undefined early
     // return — the server always-assigns it (mirroring `thinking`), so it must
@@ -516,6 +524,8 @@ export class AgentSessionBase<Mode> {
       contextWindowTokens: this.contextWindowTokens,
       contextUsedTokens: this.contextUsedTokens,
       contextPercentage: this.contextPercentage,
+      contextWindowGuessed: this.contextWindowGuessed,
+      compactsAtSetting: this.compactsAtSetting,
       blockedOnTuiPrompt: this.blockedOnTuiPrompt,
       rateLimited: this.rateLimited,
       backgroundAgents: this.backgroundAgentTracker.snapshot(),
@@ -552,10 +562,33 @@ export class AgentSessionBase<Mode> {
     };
   }
 
-  /** Issue #4194 (Task 2): a message was pushed into the child (or taken). */
+  /**
+   * Issue #4194 (Task 2): a message was pushed into the child (or taken).
+   * Issue #7442: the report stays below the lowest waiting message above it.
+   */
   noteMessageConsumed = (identity: MessageIdentity | undefined): void => {
     if (!this.consumedAckDeclared || !identity) return;
-    this.client.sendMessageConsumed(this.consumedWatermark.consume(identity));
+    this.client.sendMessageConsumed(
+      this.consumedWatermark.consume(identity, this.queue.waitingSeqs())
+    );
+  };
+
+  /**
+   * Issue #7442 (R-3): the wrapper ends while messages wait in its queue. A
+   * session that declared the consumed ack leaves them to its next wrapper; for
+   * any other the hub starts that one after the newest message, so they are lost
+   * and this line is all that says so. It takes them out of the queue and stays
+   * registered: a live frame held behind a running backfill can still follow.
+   */
+  private readonly giveUpWaitingMessages = (): void => {
+    reportAtWrapperExit(this.giveUpWaitingMessages);
+    if (this.consumedAckDeclared) return;
+    const seqs = this.queue.waitingSeqs().join(", ") || "unknown";
+    const waiting = this.queue.drainAll().length;
+    if (waiting === 0) return;
+    logger.debug(
+      `[${this.sessionLabel}] the wrapper ends with ${waiting} waiting message(s) never handed to the agent (seq ${seqs})`
+    );
   };
 
   /** Issue #4194 (Task 2): a bounce handed back messages from `first` on. */
@@ -745,11 +778,16 @@ export class AgentSessionBase<Mode> {
     contextWindowTokens: number;
     contextUsedTokens: number;
     contextPercentage: number;
+    contextWindowGuessed?: boolean;
+    compactsAtSetting?: boolean;
   }) => {
     this.resolvedModel = usage.resolvedModel;
     this.contextWindowTokens = usage.contextWindowTokens;
     this.contextUsedTokens = usage.contextUsedTokens;
     this.contextPercentage = usage.contextPercentage;
+    // They describe this report's window: one without them clears the last.
+    this.contextWindowGuessed = usage.contextWindowGuessed;
+    this.compactsAtSetting = usage.compactsAtSetting;
     this.client.keepAlive(this.thinking, this.mode, this.getKeepAliveRuntime());
     logger.debug(
       "[" +

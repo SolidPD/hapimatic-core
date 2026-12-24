@@ -13,6 +13,10 @@
  *   HAPI_WORKFLOW_RECONCILE_INTERVAL_MS  poll cadence ms (default: 300000 = 5 min,
  *                                        matching github.ts ISSUE_CACHE_TTL_MS)
  */
+import type { InstanceKind } from "@hapi/protocol/instanceKind";
+import { getServerInstanceKind } from "../services/serverInstanceKind";
+import { hostGitHubOff, logHostGitHubOff } from "../utils/hostGitHub";
+
 export interface WorkflowReconcileConfig {
   enabled: boolean;
   intervalMs: number;
@@ -20,8 +24,17 @@ export interface WorkflowReconcileConfig {
 
 const DEFAULT_INTERVAL_MS = 5 * 60 * 1000;
 
-export function loadWorkflowReconcileConfig(): WorkflowReconcileConfig {
-  const enabled = process.env.HAPI_WORKFLOW_RECONCILE_ENABLED === "true";
+/**
+ * #7031: on a test instance the poller reads as DISABLED whatever the switch says, because it
+ * reads GitHub with the node's own login. Leaving it enabled would be worse than useless: the
+ * link trigger clears a session's rows first and then fails to fetch new ones.
+ */
+export function loadWorkflowReconcileConfig(
+  kind: InstanceKind = getServerInstanceKind()
+): WorkflowReconcileConfig {
+  const switchedOn = process.env.HAPI_WORKFLOW_RECONCILE_ENABLED === "true";
+  const enabled = switchedOn && !hostGitHubOff(kind);
+  if (switchedOn && !enabled) logHostGitHubOff();
   const raw = process.env.HAPI_WORKFLOW_RECONCILE_INTERVAL_MS;
   const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
   const intervalMs =

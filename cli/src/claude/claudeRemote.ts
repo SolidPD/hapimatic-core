@@ -27,10 +27,33 @@ import { buildImageContent } from "./utils/parseImageAttachments";
 import {
   cleanupHookSettingsFile,
   generateApiKeyHelperSettingsFile,
+  retentionSettingsJson,
 } from "./utils/generateHookSettings";
-import { readBoundApiKeyBinding } from "./accountTokenInjection";
+import {
+  readBoundAccountUuid,
+  readBoundApiKeyBinding,
+} from "./accountTokenInjection";
+import {
+  noteRunningLaunch,
+  noteWindowIgnored,
+  planSdkLaunch,
+  reportedWindowFlags,
+  type WindowFlags,
+} from "./modelLaunch";
+import {
+  REFUSED_SDK_LINE,
+  isWindowRefusal,
+  processWindowRefusals,
+  type WindowRefusals,
+} from "./windowRefusal";
 import { sdkStartPermissionMode } from "./spawnPermissionSeed";
 import { classifyInitModelMismatch } from "./utils/harnessSignals";
+import {
+  COMPACTION_STARTED_LINE,
+  COMPACTION_UNFINISHED_LINE,
+  CompactOutcomeReader,
+} from "./utils/compactOutcome";
+import { UnansweredMessages } from "./utils/unansweredMessages";
 import { sessionConfigDirOverride } from "./testInstanceConfigDir";
 import type { ClaudePermissionMode } from "@hapi/protocol/modes";
 import type { EffortLevel } from "@hapi/protocol/effort";
@@ -44,7 +67,8 @@ import type { MessageIdentity, QueueControl } from "@/utils/MessageQueue2";
 
 /**
  * Issue #6627: how long the end of claudeRemote() waits for a resolved fetch's
- * handling (a local image read) before it returns.
+ * handling (a local image read) before it returns. Issue #7449: and for the
+ * fetch that a hand-back wakes.
  */
 const FETCH_HANDOFF_WAIT_MS = 5_000;
 
@@ -71,6 +95,11 @@ export function readBackAppliedEffort(
     });
 }
 
+/**
+ * Runs one Claude child until its input ends. Issue #7428: resolves
+ * "start-over" when it ended a healthy child only so that the next one starts
+ * without the 1M option, which is no launch failure.
+ */
 export async function claudeRemote(opts: {
   // Fixed parameters
   sessionId: string | null;
@@ -98,18 +127,27 @@ export async function claudeRemote(opts: {
     mode: EnhancedMode;
     /** Issue #6559: on the initial item only; "reset" starts a fresh conversation. */
     control?: QueueControl;
+    /** Issue #7428: on the initial item only, for a message put back again. */
+    isolate?: boolean;
     /** Issue #4194: the stored message the item came from, when it has one. */
     identity?: MessageIdentity;
+    /** Issue #7449: it got no answer in an earlier conversation and was put back. */
+    handedBack?: true;
   } | null>;
   /**
    * Issue #6627 (R3): hands back a message that a fetch took after this call
    * began to end its claude child, so it reaches the next child, never the
    * ended one. The launcher puts it back at the front of the session queue.
+   * Issue #7449: `how` marks one that got no answer, so it goes back only once.
+   * Issue #7428: it also puts a first message back as it was queued. A caller
+   * without this callback (an editor session) never starts a second child, so
+   * its running one is never ended for a refused 1M option either.
    */
   requeueMessage?: (
     message: string,
     mode: EnhancedMode,
-    identity?: MessageIdentity
+    identity?: MessageIdentity,
+    how?: { handedBack?: true; isolate?: boolean; control?: QueueControl }
   ) => void;
   onReady: () => void;
   isAborted: (toolCallId: string) => boolean;
@@ -120,11 +158,17 @@ export async function claudeRemote(opts: {
    */
   onMessageConsumed?: (identity: MessageIdentity | undefined) => void;
   /**
-   * Issue #4194 (Task 2): the bounce exit hands back messages that were pushed
-   * and reported; this names the first one, so the report is lowered to what
-   * was consumed before it.
+   * Issue #4194 (Task 2): messages that were pushed and reported go back (the
+   * bounce exit; #7449: the hub's interrupt before its kill); this names the
+   * first one, so the report is lowered to what was consumed before it.
    */
   onConsumedRewind?: (first: MessageIdentity) => void;
+  /**
+   * Issue #7449: whether the abort of `signal` is the hub's interrupt before it
+   * kills this wrapper. While Claude is in no turn, a message with no answer (not
+   * begun, or only empty results) then goes back, so the next wrapper gets it.
+   */
+  killAhead?: () => boolean;
 
   // Callbacks
   onSessionFound: (id: string) => void;
@@ -136,7 +180,11 @@ export async function claudeRemote(opts: {
     contextWindowTokens: number;
     contextUsedTokens: number;
     contextPercentage: number;
+    contextWindowGuessed?: WindowFlags["contextWindowGuessed"];
+    compactsAtSetting?: WindowFlags["compactsAtSetting"];
   }) => void;
+  /** Issue #7428: refusals of the 1M option; without it, this process's own. */
+  windowRefusals?: WindowRefusals;
   // Issue #6550: Claude Code's stderr marker for a model it does not recognize.
   onUnrecognizedModel?: (model: string, querySource: string | null) => void;
   // Issue #6550 (R7): a system.init model other than the one asked for.
@@ -188,7 +236,7 @@ export async function claudeRemote(opts: {
    * the pre-#6617 {@link sdkStartPermissionMode} value.
    */
   startPermissionMode?: () => ClaudePermissionMode;
-}) {
+}): Promise<void | "start-over"> {
   const debugPrefix = "[claudeRemote][async-debug]";
 
   // Issue #6980: where this child's transcripts are, on a test instance; else undefined.
@@ -363,16 +411,15 @@ export async function claudeRemote(opts: {
       return;
     }
 
-    // Handle /compact command
-    let isCompactCommand = false;
+    // Handle /compact command. Issue #7442 (R4): the reader below says from
+    // Claude Code's own frames whether the compaction worked.
+    let compaction: CompactOutcomeReader | null = null;
     if (specialCommand.type === "compact") {
       logger.debug(
         "[claudeRemote] /compact command detected - will process as normal but with compaction behavior"
       );
-      isCompactCommand = true;
-      if (opts.onCompletionEvent) {
-        opts.onCompletionEvent("Compaction started");
-      }
+      compaction = new CompactOutcomeReader();
+      opts.onCompletionEvent?.(COMPACTION_STARTED_LINE);
     }
 
     // Prepare SDK options
@@ -437,12 +484,25 @@ export async function claudeRemote(opts: {
       }
     }
 
+    // Issue #7428: what this start gets so that Claude Code runs the model at the
+    // window the live list has. The session's own pick (`initial.mode`) stays.
+    const claudePath = getDefaultClaudeCodePath();
+    const refusals = opts.windowRefusals ?? processWindowRefusals;
+    const launch = await planSdkLaunch({
+      command: claudePath,
+      model: initial.mode.model,
+      childEnv: opts.claudeEnvVars,
+      cwd: opts.path,
+      refused: refusals.read(),
+      signal: opts.signal,
+    });
+
     const sdkOptions: Options = {
       cwd: opts.path,
       resume: startFrom ?? undefined,
       mcpServers: spawnTimeSafeMode ? {} : opts.mcpServers,
       permissionMode: effectivePermissionMode,
-      model: initial.mode.model,
+      model: launch.model,
       fallbackModel: initial.mode.fallbackModel,
       // Issue #6550: the stderr unrecognized-model marker.
       onUnrecognizedModel: opts.onUnrecognizedModel,
@@ -465,9 +525,12 @@ export async function claudeRemote(opts: {
         options: { signal: AbortSignal }
       ) => opts.canCallTool(toolName, input, mode, options),
       abort: opts.signal,
-      pathToClaudeCodeExecutable: getDefaultClaudeCodePath(),
+      pathToClaudeCodeExecutable: claudePath,
+      // Issue #7056 (R9): a keyless safe-mode spawn carries the retention key
+      // alone, inline and never as a file, while the transcript archive holds
+      // it, else nothing. A key session's helper file carries the key itself.
       settingsPath: spawnTimeSafeMode
-        ? safeModeHelperSettingsPath
+        ? (safeModeHelperSettingsPath ?? retentionSettingsJson())
         : opts.hookSettingsPath,
       safeMode: spawnTimeSafeMode,
       forkSession: spawnTimeForkSession,
@@ -475,7 +538,8 @@ export async function claudeRemote(opts: {
       // from it (buildSdkSpawnEnv) instead of trusting the ambient process.env, which
       // by now is ambient ∪ explicit (the write above) and may carry a stray
       // onboarding token that would override an isolated CLAUDE_CONFIG_DIR.
-      bindingEnvVars: opts.claudeEnvVars,
+      // Issue #7428: with the compaction window, when the launch plan adds one.
+      bindingEnvVars: launch.env,
       // Issue #4568 (F1): a key session's credential is its settings-file
       // `apiKeyHelper`; query() strips the env credentials that outrank it.
       apiKeyHelperSession: opts.apiKeyHelperSession,
@@ -545,6 +609,8 @@ export async function claudeRemote(opts: {
       options: sdkOptions,
     });
 
+    noteRunningLaunch(response, launch.running);
+
     // Expose Query to the caller (e.g. the remote launcher) so it can dispatch
     // out-of-band control requests such as mcp-toggle. Invoked once per
     // claudeRemote() call; ownership ends when this function returns.
@@ -570,6 +636,9 @@ export async function claudeRemote(opts: {
     // message, where the query is provably active) to push the first-order model
     // name + context window. Reset on each result (turn boundary).
     let contextUsageNeedsRefresh = true;
+    // Issue #7428: a report whose flags waited for the hub never lands on a newer one.
+    let usageAsked = 0;
+    let usageReported = 0;
 
     // Issue #6166: read the applied effort once per query start — on the FIRST
     // system/init of this call (init is re-emitted at turn starts). `queryEnded`
@@ -583,13 +652,28 @@ export async function claudeRemote(opts: {
       message: string;
       mode: EnhancedMode;
       identity?: MessageIdentity;
+      handedBack?: true;
+      isolate?: boolean;
+      control?: QueueControl;
     };
+
+    // Issue #7428: the message no reply has answered yet, whether the API refused
+    // the 1M option in this turn, and whether the next message starts a new child.
+    let unreplied: QueuedMessage | null = initial;
+    let windowRefused = false;
+    let startOver = false;
+
     const handBack = (next: QueuedMessage, why: string): void => {
       try {
         if (!opts.requeueMessage) {
           throw new Error("no requeueMessage was supplied");
         }
-        opts.requeueMessage(next.message, next.mode, next.identity);
+        const { handedBack, isolate, control } = next; // #7449: a mark it came with stays
+        opts.requeueMessage(next.message, next.mode, next.identity, {
+          handedBack,
+          isolate,
+          control,
+        });
         logger.debug(`${debugPrefix} message handed back (${why})`);
       } catch (error) {
         logger.warn(
@@ -598,14 +682,33 @@ export async function claudeRemote(opts: {
         );
       }
     };
+    // Issue #4194 (Task 2): a message that was pushed and reported goes back, so
+    // the report is lowered to what was consumed before it.
+    const rewindConsumed = (first: MessageIdentity | undefined): void => {
+      if (!first) return;
+      try {
+        opts.onConsumedRewind?.(first);
+      } catch (error) {
+        logger.debug(`${debugPrefix} the consumed rewind failed`, error);
+      }
+    };
     // Issue #6627: the handling of a fetch that has resolved (its image read and
     // its push or hand-back). The finally waits for it, so a message handed back
     // late never lands behind one the next child has already taken.
     let fetchedInFlight: Promise<void> | null = null;
-    // Issue #6627: messages pushed while results come back empty with no API
-    // time. If the bounce exit follows, none of them got an answer and no tool
-    // ran for them, so they are handed back to the fresh session.
-    let pushedDuringEmptyStreak: QueuedMessage[] = [];
+    // Issue #7449: the last fetch, from its start to its end.
+    let lastFetch: Promise<void> = Promise.resolve();
+    // Issues #6627, #7449: the messages pushed since the last answer. If the
+    // bounce exit follows, they got nothing but empty results (what those are:
+    // UnansweredMessages) and go back to the fresh session, the first included.
+    // Never a `/compact`: its result is no answer (at most why it did nothing),
+    // and it has its own line (#7442). Messages pushed after it here are kept.
+    const unanswered = new UnansweredMessages<QueuedMessage>();
+    if (!compaction) unanswered.pushed(initial);
+    // Issue #7449: Claude has begun a turn that has no result yet. Every frame
+    // says so but a `system` one (a hook's, a task's notice), which can come with
+    // no turn; `init` does, as the frames after it can lie unread for a while.
+    let turnBegun = false;
 
     const scheduleNextMessage = () => {
       if (nextMessageFetchInFlight || inputEnded) {
@@ -622,7 +725,7 @@ export async function claudeRemote(opts: {
       logger.debug(
         `${debugPrefix} scheduleNextMessage start fetchId=${fetchId}`
       );
-      void (async () => {
+      lastFetch = (async () => {
         try {
           const next = await opts.nextMessage();
           if (!next) {
@@ -648,6 +751,14 @@ export async function claudeRemote(opts: {
               );
               return;
             }
+            // Issue #7428: as at a mode change, the message ends this child and
+            // starts the next one, which goes without the 1M option.
+            if (startOver) {
+              inputEnded = true;
+              handBack(next, "the next child starts without the 1M option");
+              messages.end();
+              return;
+            }
             // Hapimatic-specific: convert image attachments to base64 content blocks
             const nextContent = await buildImageContent(
               next.message,
@@ -667,8 +778,9 @@ export async function claudeRemote(opts: {
               type: "user",
               message: { role: "user", content: nextContent },
             });
+            unreplied = next;
             reportConsumed(next.identity); // #4194 (Task 2): after the real push
-            if (consecutiveEmptyResults > 0) pushedDuringEmptyStreak.push(next);
+            unanswered.pushed(next);
           } finally {
             fetchedInFlight = null;
             handled();
@@ -701,6 +813,7 @@ export async function claudeRemote(opts: {
     let exitReason:
       | "aborted-tool"
       | "bounce-reset"
+      | "window-refused"
       | "stream-error"
       | "aborted"
       | "stream-ended" = "stream-ended";
@@ -722,6 +835,25 @@ export async function claudeRemote(opts: {
 
         // Handle messages
         opts.onMessage(message);
+        compaction?.observe(message);
+        if (message.type !== "system" || message.subtype === "init") {
+          turnBegun = message.type !== "result";
+        }
+
+        // Issue #7428: the raw message, because the converter drops the marks.
+        if (message.type === "assistant") {
+          const { suffixedModel } = launch.running;
+          if (suffixedModel !== null && isWindowRefusal(message)) {
+            launch.running.suffixedModel = null; // once per child
+            windowRefused = true;
+            refusals.record({
+              accountUuid: readBoundAccountUuid(),
+              model: suffixedModel,
+            });
+          } else {
+            unreplied = null;
+          }
+        }
 
         // Issue #1469: on the first assistant message of each turn, fetch the
         // first-order context usage (model + window) while the query is active.
@@ -735,11 +867,24 @@ export async function claudeRemote(opts: {
           contextUsageNeedsRefresh = false;
           const onContextUsage = opts.onContextUsage;
           const onMcpContextCosts = opts.onMcpContextCosts;
+          const asked = ++usageAsked;
           void response
             .getTurnContextUsage()
-            .then(({ usage: u, mcpServers }) => {
+            .then(async ({ usage: u, mcpServers }) => {
               // Issue #6171: the session decides whether this list is new.
               onMcpContextCosts?.(mcpServers);
+              // Issue #7428: with the suffix still on the model.
+              const { windowIgnored, ...flags } = await reportedWindowFlags(
+                launch.running,
+                u,
+                refusals.read()
+              );
+              if (queryEnded || asked < usageReported) return;
+              usageReported = asked;
+              if (windowIgnored && !startOver) {
+                noteWindowIgnored(launch.running);
+                startOver = opts.requeueMessage !== undefined;
+              }
               // Strip the tier suffix (e.g. "claude-opus-4-8[1m]" ->
               // "claude-opus-4-8") so formatModelName matches. The "[" only ever
               // appears as the tier suffix in a model id.
@@ -751,6 +896,7 @@ export async function claudeRemote(opts: {
                 contextWindowTokens: u.maxTokens,
                 contextUsedTokens: u.totalTokens,
                 contextPercentage: u.percentage,
+                ...flags,
               });
             })
             .catch(() => {
@@ -790,7 +936,7 @@ export async function claudeRemote(opts: {
           // Issue #6550 (R7): a model other than the one asked for is a session
           // error. Before the session-file wait; resolvedModel stays unchanged (D1).
           checkInitModelMismatch({
-            launchModel: initial.mode.model,
+            launchModel: launch.model,
             fallbackModel: initial.mode.fallbackModel,
             lastSetModel: response.lastSetModel,
             inflightModel: response.inflightModel,
@@ -861,8 +1007,8 @@ export async function claudeRemote(opts: {
               `claudeSessionId=${resultMsg.session_id ?? "unknown"}`
           );
 
-          // Bounce detection: degenerate sessions return instant empty results
-          // without hitting the Anthropic API (duration_api_ms === 0)
+          // Bounce detection: `duration_api_ms` (SDKResultMessage) 0 and an empty
+          // result. What 0 means is observed (#635, utils/unansweredMessages.ts).
           const isEmptyBounce =
             resultMsg.duration_api_ms === 0 &&
             (!resultMsg.result || resultMsg.result === "");
@@ -876,6 +1022,11 @@ export async function claudeRemote(opts: {
                 `stop_reason=${resultMsg.stop_reason ?? "null"}, ` +
                 `num_turns=${resultMsg.num_turns}`
             );
+            // Issue #7449: named here, not at the third one.
+            for (const line of unanswered.empty()) {
+              logger.warn("[claudeRemote] No answer a second time; not resent");
+              opts.onCompletionEvent?.(line);
+            }
 
             if (consecutiveEmptyResults >= MAX_CONSECUTIVE_EMPTY_RESULTS) {
               logger.warn(
@@ -904,7 +1055,7 @@ export async function claudeRemote(opts: {
           } else {
             // Successful result — reset bounce counter
             consecutiveEmptyResults = 0;
-            pushedDuringEmptyStreak = [];
+            unanswered.answered();
           }
 
           // Fallback: Extract session ID from result message if not found from system.init
@@ -930,13 +1081,28 @@ export async function claudeRemote(opts: {
             }
           }
 
-          // Send completion messages
-          if (isCompactCommand) {
-            logger.debug("[claudeRemote] Compaction completed");
-            if (opts.onCompletionEvent) {
-              opts.onCompletionEvent("Compaction completed");
+          // Issue #7428: the API refused the 1M option in this turn. A message
+          // that got no reply goes back and starts once more without the option;
+          // after a reply or a tool call nothing is sent again.
+          if (windowRefused) {
+            windowRefused = false;
+            startOver = opts.requeueMessage !== undefined;
+            if (startOver && unreplied) {
+              exitReason = "window-refused";
+              return "start-over";
             }
-            isCompactCommand = false;
+            opts.onCompletionEvent?.(REFUSED_SDK_LINE);
+          }
+          unreplied = null;
+
+          // Issue #7442 (R4): the compaction's outcome, once. A stop the user
+          // asked for has its own line.
+          const compactionLine = opts.signal?.aborted
+            ? null
+            : compaction?.settle(resultMsg);
+          if (compactionLine) {
+            logger.debug(`[claudeRemote] ${compactionLine}`);
+            opts.onCompletionEvent?.(compactionLine);
           }
 
           // Send ready event
@@ -1005,6 +1171,37 @@ export async function claudeRemote(opts: {
       inputEnded = true;
       messages.end();
       opts.onQueryEnding?.();
+      // The bounce exit: the messages pushed since the last answer got nothing but
+      // empty results, so they go back to the queue below. Issue #7449: the same
+      // before the hub's kill, unless Claude is in a turn: an interrupt ends
+      // the turn it was sent for, and that turn is not run a second time.
+      const bounced = exitReason === "bounce-reset";
+      const stoppedForKill = opts.signal?.aborted && opts.killAhead?.();
+      const goBack =
+        bounced || (stoppedForKill && !turnBegun) ? unanswered.takeAll() : [];
+      // Issue #4194 (Task 2): these were pushed and reported; lower the report
+      // to what was consumed before the first of them. Issue #7449: before the
+      // wait for the child (up to 8 s), because a wrapper killed in that wait
+      // hands nothing back, and the next one gets only what stands above the
+      // report. Nothing is pushed or reported any more (inputEnded).
+      const firstReported = goBack.find(
+        queued => queued.identity !== undefined
+      )?.identity;
+      if (firstReported) {
+        try {
+          opts.onConsumedRewind?.(firstReported);
+        } catch (error) {
+          logger.debug(`${debugPrefix} the consumed rewind failed`, error);
+        }
+      }
+      // Issue #7428: so does a message the API refused the 1M option for, also when
+      // the hub's interrupt cut its turn before the result.
+      const refused =
+        exitReason === "window-refused" || (windowRefused && stoppedForKill)
+          ? unreplied
+          : null;
+      const refusedBack = refused && !goBack.includes(refused) ? refused : null;
+      if (refusedBack) rewindConsumed(refusedBack.identity);
       try {
         await response.end(exitReason);
       } catch (error) {
@@ -1018,29 +1215,36 @@ export async function claudeRemote(opts: {
       if (fetchedInFlight) {
         await Promise.race([fetchedInFlight, delay(FETCH_HANDOFF_WAIT_MS)]);
       }
-      // The bounce exit: messages pushed during the empty streak got no answer
-      // and ran no tool. Unshifted newest first, so they keep their order.
-      if (exitReason === "bounce-reset") {
-        // Issue #4194 (Task 2): these were pushed and reported; lower the report
-        // to what was consumed before the first of them, then hand them back.
-        const firstReported = pushedDuringEmptyStreak.find(
-          queued => queued.identity !== undefined
-        )?.identity;
-        if (firstReported) {
-          try {
-            opts.onConsumedRewind?.(firstReported);
-          } catch (error) {
-            logger.debug(`${debugPrefix} the consumed rewind failed`, error);
-          }
-        }
-        for (const queued of [...pushedDuringEmptyStreak].reverse()) {
-          handBack(queued, "pushed during the empty results of a bounce");
-        }
+      // Unshifted newest first, so they keep their order.
+      for (const queued of [...goBack].reverse()) {
+        if (!bounced) handBack(queued, "not begun before the hub's kill");
+        else handBack({ ...queued, handedBack: true }, "no answer (bounce)");
+      }
+      if (refusedBack) handBack(refusedBack, "the API refused the 1M option");
+      // Issue #7449: a fetch that still waits on the queue is woken by the
+      // first of them, takes the front one and hands it back again. Let it end
+      // first, or the next child could take the second one before the first.
+      if (
+        goBack.length > 0 &&
+        opts.requeueMessage &&
+        nextMessageFetchInFlight
+      ) {
+        await Promise.race([lastFetch, delay(FETCH_HANDOFF_WAIT_MS)]);
+      }
+      // Issue #7442 (R5): Claude ended before the compaction had an outcome,
+      // and nobody asked it to stop.
+      if (
+        compaction?.open &&
+        (exitReason === "stream-ended" || exitReason === "stream-error") &&
+        !opts.signal?.aborted
+      ) {
+        opts.onCompletionEvent?.(COMPACTION_UNFINISHED_LINE);
       }
       updateThinking(false);
       queryEnded = true;
       opts.onQueryEnd?.();
     }
+    if (startOver) return "start-over";
   } finally {
     // #1734 / #7083 (ruling P8-1): restore process.env for every key
     // opts.claudeEnvVars overwrote, so a binding var (e.g.

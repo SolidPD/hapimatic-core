@@ -173,6 +173,17 @@ export function createSessionDataRoutes(
       if (!session) {
         return c.json({ error: "Session not found" }, 404);
       }
+      // #7676 (#1097): re-assert the caller's namespace before any further read.
+      // A hub names nobody when it was built before #7676, and when it looks
+      // whether its own delete went through (NodeRegistry.confirmDeletedOnNode).
+      const namespaceError = checkCallerNamespaceIfPresent(
+        c,
+        session,
+        deps,
+        "GET /federation/sessions/:id",
+        "#7676, or a hub that checks its own delete"
+      );
+      if (namespaceError) return namespaceError;
 
       const messageCount = engine.getMessageCountForSession(sessionId);
       return c.json({
@@ -189,11 +200,10 @@ export function createSessionDataRoutes(
   // Answers the passthrough from the hub's GET /api/sessions/:id/capabilities
   // (issue #2418) for a session that lives on THIS node. Returns the same
   // {ok,data:{sessionId,capabilities}} envelope the local route returns, so the
-  // hub relays the body verbatim. Federation-token-gated only — like the sibling
-  // per-session reads above, no X-Hapi-Caller-Namespace check. The hub's GET
-  // passthrough does not forward it, and the hub cannot assert ownership of a
-  // remote session itself (its cached summary carries no namespace). The session
-  // file-op receivers below check a forwarded namespace (#6224).
+  // hub relays the body verbatim. The hub cannot assert ownership of a remote
+  // session itself (its cached summary carries no namespace), so it names the
+  // caller and this node checks the name, as for the other reads of one session
+  // here (#7676).
   app.get(
     "/federation/sessions/:id/capabilities",
     cataloged(
@@ -227,7 +237,18 @@ export function createSessionDataRoutes(
 
       const sessionId = c.req.param("id");
       const capabilities = engine.getSessionCapabilities(sessionId);
-      if (capabilities === null) {
+      // #7676: a live socket without a session row belongs to no namespace, so a
+      // named caller is refused. A refusal reads like an unknown session.
+      const notFound =
+        capabilities === null ||
+        checkCallerNamespaceIfPresent(
+          c,
+          engine.getSession(sessionId) ?? { namespace: "" },
+          deps,
+          "GET /federation/sessions/:id/capabilities",
+          "#7676"
+        ) !== null;
+      if (notFound) {
         // No live /cli socket on the owning node (or unknown session). The hub
         // discards this non-2xx and returns its own envelope 404 (R4).
         return c.json(
@@ -275,6 +296,14 @@ export function createSessionDataRoutes(
       if (!session) {
         return c.json({ error: "Session not found" }, 404);
       }
+      const namespaceError = checkCallerNamespaceIfPresent(
+        c,
+        session,
+        deps,
+        "GET /federation/sessions/:id/messages",
+        "#7676"
+      );
+      if (namespaceError) return namespaceError;
 
       const query = c.req.query();
       const limit = Math.min(
@@ -471,6 +500,14 @@ export function createSessionDataRoutes(
       if (!session) {
         return c.json({ error: "Session not found" }, 404);
       }
+      const namespaceError = checkCallerNamespaceIfPresent(
+        c,
+        session,
+        deps,
+        "GET /federation/sessions/:id/approval-state/:challengeId",
+        "#7676"
+      );
+      if (namespaceError) return namespaceError;
       const repoPath = session.metadata?.path;
       if (!repoPath) {
         return c.json({ error: "Session has no working path" }, 409);
@@ -529,6 +566,14 @@ export function createSessionDataRoutes(
       if (!session) {
         return c.json({ error: "Session not found" }, 404);
       }
+      const namespaceError = checkCallerNamespaceIfPresent(
+        c,
+        session,
+        deps,
+        "GET /federation/sessions/:id/slash-commands",
+        "#7676"
+      );
+      if (namespaceError) return namespaceError;
 
       const agent = session.metadata?.flavor ?? "claude";
       try {

@@ -51,8 +51,8 @@ export async function waitUntil(
   pred: () => boolean | Promise<boolean>,
   { timeoutMs = 5000, intervalMs = 25 }: WaitOptions = {}
 ): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
     if (await pred()) return true;
     await new Promise(resolve => setTimeout(resolve, intervalMs));
   }

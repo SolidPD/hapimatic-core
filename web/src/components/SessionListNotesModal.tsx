@@ -48,13 +48,14 @@ export function SessionListNotesModal(props: {
   // (both the save-envelope baseline and the live getAttachments source).
   const parsed = useMemo(() => parseNotes(initialNotes), [initialNotes]);
 
-  const { notes, handleChange, flush } = useSessionNotesAutosave({
-    api,
-    sessionId,
-    initialNotes: parsed.text,
-    initialAttachments: parsed.attachments,
-    getAttachments: () => parsed.attachments,
-  });
+  const { notes, handleChange, flush, typing, error, kept } =
+    useSessionNotesAutosave({
+      api,
+      sessionId,
+      initialNotes: parsed.text,
+      initialAttachments: parsed.attachments,
+      getAttachments: () => parsed.attachments,
+    });
 
   // Flush any pending debounced save before closing so the circle-i title /
   // hover preview reflect the edit immediately (the flush routes through the
@@ -74,6 +75,9 @@ export function SessionListNotesModal(props: {
     notes,
     onChange: handleChange,
     maxLength: MAX_NOTES_LENGTH,
+    typing,
+    error,
+    kept,
     onPopOutOpen: () => setDialogSuppressed(true),
     onPopOutClose: () => setDialogSuppressed(false),
   });
@@ -91,6 +95,9 @@ export function SessionListNotesModal(props: {
           notes={notes}
           onChange={handleChange}
           maxLength={MAX_NOTES_LENGTH}
+          typing={typing}
+          error={error}
+          kept={kept}
           size="threeQuarter"
           title={sessionName}
           onPopOut={

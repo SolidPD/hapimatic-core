@@ -50,31 +50,27 @@ import { runForceRefreshHarness } from "@/accounts/forceRefreshHarness";
 import { probeAccessToken } from "@/accounts/isolatedSnapshotRecovery";
 import { logger } from "@/ui/logger";
 import { authAndSetupMachineIfNeeded } from "@/ui/auth";
-import { CLI_VERSION, formatDaemonBuildSkew } from "@/version";
+import { daemonRecordVersionFields, formatDaemonBuildSkew } from "@/version";
 import { getEnvironmentInfo } from "@/ui/doctor";
 import {
   writeDaemonState,
   readDaemonStateResultSync,
   DaemonLocallyPersistedState,
-  acquireDaemonLock,
-  releaseDaemonLock,
   updateSettings,
 } from "@/persistence";
+import { acquireDaemonLock, releaseDaemonLock } from "./daemonLock";
 import {
   JobRegistry,
   SupervisedLoop,
   harnessEgressHosts,
 } from "@hapi/protocol";
-import { isProcessAlive, isWindows } from "@/utils/process";
+import { isWindows } from "@/utils/process";
 import { readSelfIdentity } from "@/utils/processIdentity";
 import {} from "@/utils/processTree";
 
-import {
-  cleanupDaemonState,
-  getInstalledCliMtimeMs,
-  readDaemonBuildSkew,
-} from "./controlClient";
+import { cleanupDaemonState, readDaemonBuildSkew } from "./controlClient";
 import { startDaemonControlServer } from "./controlServer";
+import { getSpawnPaused } from "./spawnPauseState";
 import {
   startEgressBroker,
   setActiveEgressBrokerPort,
@@ -84,10 +80,11 @@ import { resolveEgressAllowlist } from "@/sandbox/egressPolicy";
 import { DAEMON_DELETE_AT_START_ENV_VARS } from "@/sandbox/secretEnvVars";
 import { runSystemdInvariantsCheck } from "./systemdInvariants";
 import { bootDaemonInstanceKind } from "./instanceKindBoot";
-import { createOwnStateWriter } from "./daemonStateOwnership";
+import { createOwnStateWriter, writeBootState } from "./daemonStateOwnership";
 import {} from "./orphanCheckDecision";
 import { buildMachineMetadata } from "@/agent/sessionFactory";
 import {
+  getRecoveryService,
   initializeRecovery,
   isTmuxPersistenceEnabled,
 } from "./recoveryIntegration";
@@ -107,10 +104,10 @@ import {
   makeRemoteChainFingerprintsFetcher,
   mintLocalServerJwt,
 } from "@/accounts/remoteChainIndependence";
-import { TmuxManager } from "@/tmux";
 import type { DaemonContext } from "./daemonContext";
 import { createSessionTracker, resolveMaxConcurrent } from "./sessionTracker";
 import { createSessionSpawner } from "./sessionSpawner";
+import { createUnreadSessions, loadRecovered } from "./unreadSessions";
 import { createHealthScheduler } from "./healthScheduler";
 import { createWorktreeCollector } from "./worktreeCollector";
 import { startSlicePressureWatchdog } from "./slicePressureWatchdog";
@@ -335,13 +332,13 @@ export async function startDaemon(
   runSystemdInvariantsCheck();
 
   // Acquire exclusive lock (proves daemon is running)
-  const daemonLockHandle = await acquireDaemonLock(5, 200, logger);
-  if (!daemonLockHandle) {
-    logger.debug(
-      "[DAEMON RUN] Daemon lock file already held, another daemon is running"
-    );
-    process.exit(0);
+  const lock = await acquireDaemonLock(5, 200, logger);
+  if (lock.kind !== "acquired") {
+    const seen = lock.kind === "running";
+    logger.debug(`[DAEMON RUN] No lock; another daemon is running: ${seen}`);
+    process.exit(seen ? 0 : 1); // #7390: 0 only for a living daemon that was seen
   }
+  const daemonLockHandle = lock.handle;
 
   // At this point we should be safe to startup the daemon:
   // 1. Not have a stale daemon state
@@ -405,35 +402,15 @@ export async function startDaemon(
         `[DAEMON RUN] ${reconnecting.length} session(s) are auto-reconnecting (zombie shells killed, server spawning new processes)`
       );
     }
+    // #7546: a session the start could not read, or whose process id it could not
+    // read, is "not read yet" (`unreadSessions.ts`), never forgotten.
+    const unreadAtStart = new Map(getRecoveryService()?.unreadAfterStart());
     if (genuinelyRecovered.length > 0 && isTmuxPersistenceEnabled()) {
-      const tmux = new TmuxManager({
-        sessionName: configuration.tmuxSessionName,
-        socketName: configuration.tmuxSessionName,
-      });
-      for (const recovered of genuinelyRecovered) {
-        // #3734 (V2 cross-adoption fix): resolve the recovered window's pid by
-        // its @N so two same-titled recovered sessions each map to THEIR OWN
-        // pane pid. A name first-match would map both to the first window's pid,
-        // collapsing them to one tracking-map entry (the AC forbids this).
-        const windowPid = await tmux.getWindowPid(
-          recovered.tmuxWindowId ?? recovered.tmuxWindow
-        );
-        if (windowPid && isProcessAlive(windowPid)) {
-          const trackedSession: TrackedSession = {
-            startedBy: "daemon",
-            pid: windowPid,
-            tmuxSessionId: recovered.hapiSessionId,
-            tmuxWindow: recovered.tmuxWindow,
-            tmuxWindowIndex: recovered.tmuxWindowIndex, // #1316
-            tmuxWindowId: recovered.tmuxWindowId, // #3734
-            persistedHapiSessionId: recovered.hapiSessionId,
-          };
-          pidToTrackedSession.set(windowPid, trackedSession);
-          logger.info(
-            `[DAEMON RUN] Loaded recovered session into tracking map: ${recovered.hapiSessionId} (PID ${windowPid})`
-          );
-        }
-      }
+      const noPid = await loadRecovered(
+        pidToTrackedSession,
+        genuinelyRecovered
+      );
+      for (const [tag, why] of noPid) unreadAtStart.set(tag, why);
       logger.info(
         `[DAEMON RUN] Tracking map populated with ${pidToTrackedSession.size} recovered sessions (max: ${await resolveMaxConcurrent()})`
       );
@@ -464,7 +441,24 @@ export async function startDaemon(
       isTmuxWindowWrapperAlive,
       stopSession,
     } = tracker;
-    const { spawnSession } = createSessionSpawner(ctx, tracker);
+    const { spawnSession, isStarting } = createSessionSpawner(ctx, tracker);
+    const unread = createUnreadSessions(ctx, {
+      readAgain: (tag, stillWanted) => {
+        const recovery = getRecoveryService();
+        if (!recovery) throw new Error("the recovery service is not there");
+        return recovery.readAgain(tag, stillWanted);
+      },
+      isStarting,
+      isWrapperAlive: isTmuxWindowWrapperAlive,
+      windowOfAnother: async tag =>
+        (await getRecoveryService()?.windowOfAnother(tag)) ?? null,
+    });
+    // `add` leaves out what the list holds.
+    for (const tag of getRecoveryService()?.ranAtStart() ?? []) {
+      unread.add(tag, "it ran at the start, and the list did not get it");
+    }
+    for (const [tag, why] of unreadAtStart) unread.add(tag, why);
+    ctx.unread = unread;
 
     // Late-bound force-refresh handler (issue #1547). The control server starts
     // BEFORE tokenRefreshService + restartBoundSessions are constructed (further
@@ -551,7 +545,6 @@ export async function startDaemon(
       getJobs: () => daemonJobRegistry.list(),
     });
 
-    const startedWithCliMtimeMs = getInstalledCliMtimeMs();
     const selfIdentity = { pid: process.pid, ...readSelfIdentity() };
 
     // Write initial daemon state (no lock needed for state file)
@@ -562,8 +555,7 @@ export async function startDaemon(
       // DaemonState below — see initialDaemonState).
       controlToken,
       startTime: new Date().toLocaleString(),
-      startedWithCliVersion: CLI_VERSION,
-      startedWithCliMtimeMs,
+      ...daemonRecordVersionFields(), // #7602
       daemonLogPath: logger.logFilePath,
       // Issue #6617 (R8): the narrowing switch value every tmux worker this
       // daemon spawns receives (the forward always writes one), so
@@ -587,7 +579,9 @@ export async function startDaemon(
     // the lock, so it asserts ownership — the newest daemon wins, and an older
     // one yields at its next ownership check (#4155 D2).
     if (!shutdownRequested) {
-      writeDaemonState(fileState);
+      writeBootState(fileState, writeDaemonState, message =>
+        logger.warn(`[DAEMON RUN] ${message}`)
+      );
       logger.debug("[DAEMON RUN] Daemon state written");
     } else {
       logger.debug(
@@ -661,62 +655,33 @@ export async function startDaemon(
       spawnSession,
       stopSession,
       requestShutdown: () => requestShutdown("hapi-app"),
-      // Issue #1661: authoritative session-liveness probe for the server's
-      // reconnect re-attach gate + the 5-min force-kill watchdog. Resolves the
-      // tag to a tracked session, then checks pane liveness. Returns:
-      //   true  — tracked AND pane not dead (re-attach; do NOT respawn)
-      //   false — untracked OR dead (caller may respawn the bash-occupied pane)
-      //   null  — tracked but no tmux window to probe, OR any fault (uncertain;
-      //           caller falls through to respawn — Fallback Preservation Rule)
-      isSessionAlive: async (sessionTag: string): Promise<boolean | null> => {
-        try {
-          let tracked: TrackedSession | undefined;
-          for (const session of pidToTrackedSession.values()) {
-            if (
-              session.happySessionId === sessionTag ||
-              session.persistedHapiSessionId === sessionTag ||
-              session.tmuxSessionId === sessionTag
-            ) {
-              tracked = session;
-              break;
-            }
-          }
-          if (!tracked) return false;
-          if (!tracked.tmuxWindow) return null;
-          // #3734: probe by the tracked session's @N when known, so a
-          // same-title collision reports on THIS window, not a sibling's.
-          return await isTmuxWindowWrapperAlive(
-            tracked.tmuxWindowId ?? tracked.tmuxWindow
-          );
-        } catch (error) {
-          logger.warn(
-            `[DAEMON RUN] isSessionAlive(${sessionTag}) failed: ${error instanceof Error ? error.message : String(error)}`
-          );
-          return null;
-        }
-      },
-      // Issue #2299 (Task 3): read-only capacity probe for switchAccount's
-      // pre-kill pre-check. Answers "would a reused-window respawn of
-      // creditHapiSessionId be admitted right now?" WITHOUT spawning or killing —
-      // it reuses the SAME credited computeEffectiveCount the spawn gate uses, so
-      // the probe and the gate can never disagree (#1477 single-closure principle).
-      // Because a currently-counted own slot is always self-creditable (KD-3),
-      // wouldAdmit is true for the common switch-at-capacity case; it is false only
-      // in a genuinely un-creditable state (the session no longer occupies a
-      // countable slot). Never mutates session state.
+      isSessionAlive: unread.isSessionAlive,
+      // Issue #2299 (Task 3): read-only capacity probe, asked before the kill of an
+      // account switch or a sign-in renewal (no other restart asks): "would
+      // creditHapiSessionId's respawn be admitted right now?" It reads the SAME credited
+      // computeEffectiveCount as the spawn gate (#1477); the credit finds only a session
+      // the daemon runs in tmux. No while an npm update has paused new sessions (#6553).
+      // Else below the limit, after the credit, the answer is yes. At or over it, yes
+      // only for a credited session and a hub that asks with `ownRestart`
+      // (#7444): an older hub does not mark its restarts, and the gate would refuse one
+      // after the kill. Never mutates session state.
       capacityProbe: async (
-        creditHapiSessionId?: string
+        creditHapiSessionId?: string,
+        ownRestart?: boolean
       ): Promise<{
         effectiveCount: number;
         maxConcurrent: number;
         wouldAdmit: boolean;
       }> => {
-        const { effectiveCount, max } =
+        const { effectiveCount, max, credited } =
           await computeEffectiveCount(creditHapiSessionId);
         return {
           effectiveCount,
           maxConcurrent: max,
-          wouldAdmit: effectiveCount < max,
+          // #6553: the spawn gate refuses every start while it is paused.
+          wouldAdmit:
+            !getSpawnPaused() &&
+            (effectiveCount < max || (ownRestart === true && credited)),
         };
       },
     });
@@ -1366,7 +1331,6 @@ export async function startDaemon(
     ctx.daemonJobNode = daemonJobNode;
     ctx.daemonJobRegistry = daemonJobRegistry;
     ctx.controlPort = controlPort;
-    ctx.startedWithCliMtimeMs = startedWithCliMtimeMs;
     ctx.fileState = fileState;
     ctx.requestShutdown = (source, errorMessage) =>
       requestShutdown(source, errorMessage);

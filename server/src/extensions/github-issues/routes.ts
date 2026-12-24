@@ -25,6 +25,7 @@ import {
   listOpenIssuesViaBroker,
   resolveGithubBrokerConfig,
 } from "../../utils/githubBrokerClient";
+import { HostGitHubOffError, hostGitHubOff } from "../../utils/hostGitHub";
 
 /**
  * `GITHUB_REASON_MESSAGE` — short human text for each failure reason (#2327) —
@@ -84,8 +85,14 @@ async function fetchIssueWithGhCli(
   owner: string,
   repo: string,
   number: number,
-  errorLogger?: ErrorLogger | null
-): Promise<GitHubIssueResult | null> {
+  errorLogger?: ErrorLogger | null,
+  deps: GitHubFetchDeps = {}
+): Promise<GitHubIssueResult | "timed_out" | null> {
+  // #7031: the shared runner and the injected seams, like `listOpenIssues` below.
+  const runGh = deps.runGh ?? runGhWithBunSpawn;
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const env = deps.env ?? process.env;
+
   const cacheKey = `${owner}/${repo}#${number}`;
   const cached = issueCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < ISSUE_CACHE_TTL_MS) {
@@ -93,27 +100,19 @@ async function fetchIssueWithGhCli(
   }
 
   try {
-    const proc = Bun.spawn(
-      [
-        "gh",
-        "issue",
-        "view",
-        String(number),
-        "--repo",
-        `${owner}/${repo}`,
-        "--json",
-        "number,title,state,labels,body",
-      ],
-      {
-        stdout: "pipe",
-        stderr: "pipe",
-      }
-    );
-
-    const [exitCode, stdoutText, stderrText] = await Promise.all([
-      proc.exited,
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
+    const {
+      code: exitCode,
+      stdout: stdoutText,
+      stderr: stderrText,
+    } = await runGh([
+      "gh",
+      "issue",
+      "view",
+      String(number),
+      "--repo",
+      `${owner}/${repo}`,
+      "--json",
+      "number,title,state,labels,body",
     ]);
     // #2327: a non-zero exit must NOT short-circuit — it falls through to the
     // REST fallback below, exactly like a thrown (missing-binary) invocation.
@@ -145,7 +144,9 @@ async function fetchIssueWithGhCli(
     }
     console.error(`[GitHub] gh issue view failed: ${stderrText}`);
   } catch (error) {
-    if (errorLogger) {
+    if (error instanceof HostGitHubOffError) {
+      // #7031: a refusal, not a failure. The runner wrote its one line; no stack here.
+    } else if (errorLogger) {
       errorLogger.warn("[GitHub] Failed to fetch issue", {
         category: "github-fetch-issue",
         stack: error instanceof Error ? error.stack : null,
@@ -159,15 +160,20 @@ async function fetchIssueWithGhCli(
   // #2327: `gh` did not produce the issue (on a cloud VM it is not installed at
   // all). Fall back to the token-backed REST transport. Same contract as the gh
   // path — `null` on failure — so the route's existing `success: false` /404
-  // envelope is unchanged; this commit adds a transport, not a contract.
-  const token = resolveGitHubToken();
+  // envelope is unchanged; this commit adds a transport, not a contract. The one
+  // exception is a read that the time limit ended (#7646).
+  const token = resolveGitHubToken(env);
   if (!token) {
     // #3013: no local token — broker fallback for a provisioned VM. Non-broker hosts keep
-    // the pre-#3013 behavior (null → the route's existing 404). This helper is not
-    // dependency-injected (it spawns `gh` inline), so the broker call uses the process env
-    // + global fetch, exactly like the REST branch below.
-    if (!resolveGithubBrokerConfig()) return null;
-    const broker = await fetchIssueViaBroker(owner, repo, number);
+    // the pre-#3013 behavior (null → the route's existing 404).
+    if (!resolveGithubBrokerConfig(env)) return null;
+    const broker = await fetchIssueViaBroker(
+      owner,
+      repo,
+      number,
+      env,
+      fetchImpl
+    );
     if (!broker.ok) {
       errorLogger?.warn("[GitHub] Failed to fetch issue via broker", {
         category: "github-fetch-issue",
@@ -190,13 +196,14 @@ async function fetchIssueWithGhCli(
     issueCache.set(cacheKey, { data: brokerResult, timestamp: Date.now() });
     return brokerResult;
   }
-  const rest = await fetchIssueViaRest(token, owner, repo, number);
+  const rest = await fetchIssueViaRest(token, owner, repo, number, fetchImpl);
   if (!rest.ok) {
     errorLogger?.warn("[GitHub] Failed to fetch issue via REST", {
       category: "github-fetch-issue",
       context: { owner, repo, number, restReason: rest.reason },
     });
-    return null;
+    // #7646: the issue may well exist, so the route must not say "not found".
+    return rest.timedOut ? "timed_out" : null;
   }
   const restState = rest.data.state.toLowerCase();
   const restResult: GitHubIssueResult = {
@@ -212,6 +219,22 @@ async function fetchIssueWithGhCli(
   }
   issueCache.set(cacheKey, { data: restResult, timestamp: Date.now() });
   return restResult;
+}
+
+/**
+ * #7031: what both issue reads answer on a test instance with no loopback stand-in broker, or
+ * null when the read could have run. Each route sends it with HTTP 200, because the page takes
+ * the sentence from a 200 body.
+ */
+function testInstanceRefusal(
+  env: Record<string, string | undefined> = process.env
+): { success: false; error: string; reason: "test_instance" } | null {
+  if (!hostGitHubOff() || resolveGithubBrokerConfig(env)) return null;
+  return {
+    success: false,
+    error: GITHUB_REASON_MESSAGE.test_instance,
+    reason: "test_instance",
+  };
 }
 
 /** One row of the repo-issue list the Link Issue field consumes. */
@@ -293,7 +316,9 @@ export async function listOpenIssues(
     // Fall through to REST rather than returning — #2327.
     console.error(`[GitHub] gh issue list failed: ${stderrText}`);
   } catch (error) {
-    if (errorLogger) {
+    if (error instanceof HostGitHubOffError) {
+      // #7031: a refusal, not a failure. The runner wrote its one line; no stack here.
+    } else if (errorLogger) {
       errorLogger.warn("[GitHub] Failed to list issues", {
         category: "github-list-issues",
         stack: error instanceof Error ? error.stack : null,
@@ -365,8 +390,7 @@ export function createGitHubRoutes(options?: {
   getNodeRegistry?: () => NodeRegistry | null;
   errorLogger?: ErrorLogger | null;
   /**
-   * Test seam (#6109): the `gh` runner, REST fetch and env for the repo-issues, accounts and
-   * repos routes. Unset in production, where each call uses its real default. `Bun.spawn`
+   * Test seam (#6109): the `gh` runner, REST fetch and env for the four GitHub reads. Unset in production, where each call uses its real default. `Bun.spawn`
    * hands a child the environment the process started with, not later `process.env`
    * edits, so a test cannot make `gh` hermetic by editing env; it injects a runner instead.
    */
@@ -413,9 +437,23 @@ export function createGitHubRoutes(options?: {
       }
 
       const { owner, repo, number } = parsed.data;
-      const issue = await fetchIssueWithGhCli(owner, repo, number, errorLogger);
+      const issue = await fetchIssueWithGhCli(
+        owner,
+        repo,
+        number,
+        errorLogger,
+        githubDeps
+      );
 
+      if (issue === "timed_out") {
+        return c.json({
+          success: false,
+          error: "GitHub did not answer in time",
+        });
+      }
       if (!issue) {
+        const refusal = testInstanceRefusal(githubDeps?.env);
+        if (refusal) return c.json(refusal);
         return c.json(
           { success: false, error: `Issue #${number} not found` },
           404
@@ -581,6 +619,7 @@ export function createGitHubRoutes(options?: {
         return c.json({
           success: false,
           error: "Failed to fetch issues",
+          ...testInstanceRefusal(githubDeps?.env),
           repo: repoName,
           issues: [],
           directoryIsGitRepo,

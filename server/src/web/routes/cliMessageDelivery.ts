@@ -9,6 +9,7 @@ import {
   forgetConsumedCursor,
   getConsumedCursor,
   resetCursorAtAttach,
+  silentPlaceSeq,
 } from "../../socket/handlers/cli/consumedCursors";
 
 /**
@@ -27,6 +28,15 @@ export const getMessagesQuerySchema = z.object({
   exactCursor: z.coerce.number().int().min(0).max(1).optional(),
 });
 
+/** What the attach knows about the new process and the one before it. */
+type AttachFacts = {
+  runnerKey: string | null;
+  /** #7531: this process is the session's recorded runner (#6647). */
+  recorded?: boolean;
+  /** #7531: the process before it ran the SDK launcher, which reports. */
+  afterSdk?: boolean;
+};
+
 /**
  * The `POST /cli/sessions` body: the session plus the wrapper's delivery
  * floor. Every web or server send stored after this call gets a higher seq
@@ -40,18 +50,13 @@ export const getMessagesQuerySchema = z.object({
 export function sessionCreateResponse<S extends { id: string }>(
   engine: Pick<SyncEngine, "getMaxSeq">,
   session: S,
-  attach?: { store?: Store; runnerKey: string | null }
+  attach?: AttachFacts & { store?: Store }
 ): { session: S; deliveryFloorSeq: number } {
   const maxSeq = engine.getMaxSeq(session.id);
   if (!attach?.store) return { session, deliveryFloorSeq: maxSeq };
   return {
     session,
-    deliveryFloorSeq: attachFloorSeq(
-      attach.store,
-      session.id,
-      maxSeq,
-      attach.runnerKey
-    ),
+    deliveryFloorSeq: attachFloorSeq(attach.store, session.id, maxSeq, attach),
   };
 }
 
@@ -59,18 +64,56 @@ export function sessionCreateResponse<S extends { id: string }>(
  * #4682 and #4194 (Task 6): the `POST /cli/sessions` answer for one attach;
  * with a store, the floor sits at the previous process's consumed cursor when
  * it declared the ack. Kept here so `cli.ts` stays under its length limit.
+ * The stored launcher kind is still the previous process's: a new one writes
+ * its own after the attach (cli/src/claude/runClaude.ts).
  */
-export function attachAnswer<S extends { id: string }>(
-  engine: Pick<SyncEngine, "getMaxSeq">,
+export function attachAnswer<S extends AttachedSession>(
+  engine: AttachEngine,
   session: S,
   store: Store | undefined,
   parsed: { data: { runner?: { id: string } } }
 ): { session: S; deliveryFloorSeq: number } {
   const runner = parsed.data.runner;
+  const runnerKey = runner ? runnerKeyOf(runner.id) : null;
   return sessionCreateResponse(engine, session, {
     store,
-    runnerKey: runner ? runnerKeyOf(runner.id) : null,
+    runnerKey,
+    recorded: isRecordedRunner(engine, session, store, runnerKey),
+    afterSdk: session.metadata?.launcherKind === "sdk",
   });
+}
+
+type AttachEngine = Pick<SyncEngine, "getMaxSeq"> &
+  Partial<Pick<SyncEngine, "getRunnerIdentity">>;
+
+type AttachedSession = {
+  id: string;
+  namespace?: string;
+  metadata?: { launcherKind?: string } | null;
+};
+
+/**
+ * #7531: whether this attach's process is the session's recorded runner. The
+ * identity registry is asked first, because a record that could not be written
+ * stands only there. What cannot be read counts as not recorded, and the floor
+ * is then as before.
+ */
+function isRecordedRunner(
+  engine: AttachEngine,
+  session: AttachedSession,
+  store: Store | undefined,
+  runnerKey: string | null
+): boolean {
+  const { id, namespace } = session;
+  if (!store || runnerKey === null || namespace === undefined) return false;
+  try {
+    const record =
+      engine.getRunnerIdentity?.()?.recordOf(id, namespace) ??
+      store.sessions.getRunnerRecord(id, namespace);
+    return record?.runnerKey === runnerKey;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -82,17 +125,25 @@ export function attachAnswer<S extends { id: string }>(
  * is read BEFORE it is reset for the new process, which starts not capable,
  * its floor row and runner key recorded. Any failure keeps MAX(seq) and
  * records nothing (the Fallback Preservation Rule).
+ *
+ * #7531 (R9): when the previous process ran the SDK launcher and ended before
+ * its first report, its own place is handed on unchanged, as often as that
+ * happens, so what waited is not lost with it. Both processes must be the
+ * session's recorded runner (R10). What this can hand out twice: the message a
+ * process took whose report never arrived, and everything since the attach of a
+ * wrapper older than v1.8.0, which takes messages and never reports (L11).
  */
 function attachFloorSeq(
   store: Store,
   sessionId: string,
   maxSeq: number,
-  runnerKey: string | null
+  { runnerKey, recorded = false, afterSdk = false }: AttachFacts
 ): number {
   try {
     const previous = getConsumedCursor(store, sessionId);
-    const consumed = consumedFloorSeq(store, sessionId);
-    const floor = consumed === null ? maxSeq : Math.min(maxSeq, consumed);
+    const kept = recorded && afterSdk ? silentPlaceSeq(store, sessionId) : null;
+    const place = consumedFloorSeq(store, sessionId) ?? kept;
+    const floor = place === null ? maxSeq : Math.min(maxSeq, place);
     let floorMessageId: string | null = null;
     if (floor > 0) {
       const row = store.messages.getMessagesAfter(sessionId, floor - 1, 1)[0];
@@ -104,13 +155,20 @@ function attachFloorSeq(
     }
     // Fix round 1 (F2): the floor row counts as taken only when the previous
     // process declared and an ack named that row: its own watermark, or the
-    // row its attach recorded as taken.
+    // row its attach recorded as taken. A kept place (#7531) keeps that too.
     const taken =
       floorMessageId !== null &&
-      previous?.capable === true &&
-      (previous.lastConsumedMessageId === floorMessageId ||
+      (previous?.capable === true || kept !== null) &&
+      (previous?.lastConsumedMessageId === floorMessageId ||
         takenFloorIds(store).get(sessionId) === floorMessageId);
-    resetCursorAtAttach(store, sessionId, floorMessageId, runnerKey, floor);
+    resetCursorAtAttach(
+      store,
+      sessionId,
+      floorMessageId,
+      runnerKey,
+      floor,
+      recorded
+    );
     if (taken) takenFloorIds(store).set(sessionId, floorMessageId as string);
     else takenFloorIds(store).delete(sessionId);
     return floor;

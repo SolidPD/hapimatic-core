@@ -20,9 +20,14 @@
  *                             Read HERE (env) and injected into `verifyToken`,
  *                             with a `homedir()`-based fallback. `$APPROVAL_STATE_DIR`
  *                             parity with every rp1-home producer/consumer.
+ *
+ * The instance kind rides along for the same reason (#7031): the service reads no
+ * environment, and on a test instance it grants nothing.
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { InstanceKind } from "@hapi/protocol/instanceKind";
+import { getServerInstanceKind } from "../services/serverInstanceKind";
 
 export interface ApprovalTokensConfig {
   /** True iff the permission allowlist is enforced (R7 — default false). */
@@ -37,6 +42,11 @@ export interface ApprovalTokensConfig {
    * (`{ allowlistEnabled: false }`) still type-checks.
    */
   globalStateDir?: string;
+  /**
+   * This instance's kind (#7031). On `test`, `verifyToken` grants no approval at all.
+   * Absent means a real instance.
+   */
+  instanceKind?: InstanceKind;
 }
 
 /** Read the token-gate config from the environment once (call at boot). */
@@ -48,5 +58,9 @@ export function loadApprovalTokensConfig(): ApprovalTokensConfig {
   const globalStateDir =
     process.env.APPROVAL_STATE_DIR?.trim() ||
     join(homedir(), ".claude", "state");
-  return { allowlistEnabled, globalStateDir };
+  return {
+    allowlistEnabled,
+    globalStateDir,
+    instanceKind: getServerInstanceKind(),
+  };
 }

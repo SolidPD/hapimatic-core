@@ -108,7 +108,7 @@ function NameList({
             onClick={() => onSelect(name)}
             data-testid={`row-${kind}`}
             aria-pressed={selectedName === name}
-            className={`h-auto w-full justify-start whitespace-normal rounded px-1 py-2 text-left font-mono text-[length:var(--text-body)] font-normal transition-colors hover:text-[var(--app-fg)] ${
+            className={`h-auto w-full justify-start whitespace-normal [overflow-wrap:anywhere] rounded px-1 py-2 text-left font-mono text-[length:var(--text-body)] font-normal transition-colors hover:text-[var(--app-fg)] ${
               selectedName === name
                 ? "bg-accent/15 text-[var(--app-fg)]"
                 : "text-[var(--app-fg)] hover:bg-[var(--app-secondary-bg)]"
@@ -204,7 +204,7 @@ function HooksView({
                     <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 flex-shrink-0 text-ok" />
                   )}
                   <div className="min-w-0 flex-1">
-                    <div className="text-[length:var(--text-body)] font-medium text-[var(--app-fg)]">
+                    <div className="[overflow-wrap:anywhere] text-[length:var(--text-body)] font-medium text-[var(--app-fg)]">
                       {h.event}
                       {h.matcher ? (
                         <span className="text-[var(--app-hint)]">
@@ -413,7 +413,7 @@ function PreviewPane({
     >
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
-          <div className="text-[length:var(--text-caption)] font-semibold uppercase tracking-wide text-[var(--app-hint)]">
+          <div className="[overflow-wrap:anywhere] text-[length:var(--text-caption)] font-semibold uppercase tracking-wide text-[var(--app-hint)]">
             {selected.dimension} · {selected.name}
           </div>
           {data?.path && (
@@ -532,7 +532,13 @@ export function InstalledConfigTabs() {
     ImportPlanSummary | undefined
   >(undefined);
 
-  const tabs: { id: TabId; label: string; count?: number }[] = [
+  // `labelRest` is the part of a label that only a screen reader gets on a phone.
+  const tabs: {
+    id: TabId;
+    label: string;
+    labelRest?: string;
+    count?: number;
+  }[] = [
     { id: "skills", label: "Skills", count: data?.skills.length },
     {
       id: "hooks",
@@ -541,7 +547,7 @@ export function InstalledConfigTabs() {
         ? data.hooks.files.length + data.hooks.registrations.length
         : undefined,
     },
-    { id: "mcp", label: "MCP Servers" },
+    { id: "mcp", label: "MCP", labelRest: " Servers" },
     { id: "agents", label: "Agents", count: data?.agents.length },
   ];
 
@@ -549,8 +555,12 @@ export function InstalledConfigTabs() {
 
   return (
     <section data-testid="installed-config-tabs">
+      {/* #7656: where the tabs do not fit on one line the bar wraps. It must not
+          become a sideways scroller: the app shell's touch guard
+          (`usePreventRubberBand`) cancels a sideways swipe when nothing above
+          the finger scrolls vertically. */}
       <div
-        className="flex items-center gap-1 border-b border-[var(--app-border)]"
+        className="flex flex-wrap items-center gap-1 border-b border-[var(--app-border)] max-sm:gap-0"
         role="tablist"
       >
         {tabs.map(t => (
@@ -562,13 +572,18 @@ export function InstalledConfigTabs() {
             aria-selected={active === t.id}
             onClick={() => selectTab(t.id)}
             data-testid={`tab-${t.id}`}
-            className={`-mb-px h-auto rounded-none border-b-2 px-3 py-2 text-[length:var(--text-body)] font-medium transition-colors hover:text-[var(--app-fg)] ${
+            className={`-mb-px h-auto rounded-none border-b-2 px-3 max-sm:px-1.5 py-2 text-[length:var(--text-body)] font-medium transition-colors hover:text-[var(--app-fg)] ${
               active === t.id
                 ? "border-accent text-[var(--app-fg)]"
                 : "border-transparent text-[var(--app-hint)] hover:text-[var(--app-fg)]"
             }`}
           >
-            {t.label}
+            <span>
+              {t.label}
+              {t.labelRest && (
+                <span className="max-sm:sr-only">{t.labelRest}</span>
+              )}
+            </span>
             {typeof t.count === "number" && (
               <span className="ml-1 text-[var(--app-hint)]">({t.count})</span>
             )}
@@ -584,7 +599,7 @@ export function InstalledConfigTabs() {
           aria-selected={active === "import"}
           onClick={() => selectTab("import")}
           data-testid="tab-import"
-          className={`ml-auto my-1.5 h-auto rounded-lg border border-accent px-3 py-1.5 text-[length:var(--text-body)] font-medium text-accent transition-colors hover:text-accent ${
+          className={`ml-auto my-1.5 h-auto rounded-lg border border-accent px-3 max-sm:px-2 py-1.5 text-[length:var(--text-body)] font-medium text-accent transition-colors hover:text-accent ${
             active === "import" ? "bg-accent/15" : "hover:bg-accent/10"
           }`}
         >

@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { AccountExhaustion } from "@hapi/protocol";
+import type { AccountExhaustion, NotesWrite } from "@hapi/protocol";
 import type { NativeSessionConfigApplied } from "@hapi/protocol/schemas";
 import { z } from "zod";
 import type { Context, Hono } from "hono";
-import { defineCapability, sessionNameSchema } from "@hapi/protocol";
+import {
+  defineCapability,
+  MAX_NOTES_SEEN,
+  NOTES_NEWER_CODE,
+  sessionNameSchema,
+} from "@hapi/protocol";
 import type { CatalogEntry } from "@hapi/protocol";
 import {
   CeilingGuardConfigPatchSchema,
@@ -176,12 +181,16 @@ export interface SessionFieldDescriptor<V> {
   readonly schema: z.ZodType<unknown>;
   /** Pull the typed field value from the parsed body. */
   readonly extractValue: (parsed: unknown) => V;
-  /** Apply the mutation to a LOCAL session via the engine. */
+  /**
+   * Apply the mutation to a LOCAL session via the engine. A result it returns is
+   * the answer on both entries: a refusal that only the owning node can give
+   * (#3636, notes). Nothing returned: it was applied.
+   */
   readonly applyLocal: (
     engine: SyncEngine,
     sessionId: string,
     value: V
-  ) => Promise<void>;
+  ) => Promise<void | SessionMutationResult>;
   /** Build the JSON body forwarded when proxying to the owning peer node. */
   readonly proxyBody: (value: V) => unknown;
   /**
@@ -228,7 +237,7 @@ function defineFieldMutation<S extends z.ZodTypeAny, V>(d: {
     engine: SyncEngine,
     sessionId: string,
     value: V
-  ) => Promise<void>;
+  ) => Promise<void | SessionMutationResult>;
   proxyBody: (value: V) => unknown;
   applyCache?: (registry: NodeRegistry, sessionId: string, value: V) => void;
   preHook?: (
@@ -252,7 +261,11 @@ const emojiSchema = z.object({ emoji: z.string().max(10).nullable() });
 // 5000-char text body (which keeps its own cap inside NotesContentSchema). This
 // single schema is the source of truth for BOTH the hub route and the federation
 // receiver (#2082), so no second edit is needed. Matches promptDraftSchema below.
-const notesSchema = z.object({ notes: z.string().max(20000).nullable() });
+// #3636: `seen` names the stored versions the writer has seen (`notesStamp`).
+const notesSchema = z.object({
+  notes: z.string().max(20000).nullable(),
+  seen: z.array(z.string().max(32)).min(1).max(MAX_NOTES_SEEN).optional(),
+});
 // Issue #3286 (View Picker): the persisted selected view. Enum-validated on BOTH
 // the client route and the federation receiver via the shared SessionViewSchema
 // (single source of truth), mirroring notesSchema.
@@ -645,6 +658,15 @@ export const UI_COLLAPSE_STATE_MUTATION = defineFieldMutation({
   federationErrorFallback: "Failed to update session UI collapse state",
 });
 
+/** #3636: the owning node keeps notes that the writer has not seen. */
+const NOTES_NEWER: SessionMutationResult = {
+  type: "error",
+  status: 409,
+  code: NOTES_NEWER_CODE,
+  message:
+    "Nothing was saved: this would remove notes text that was not seen in its newest version.",
+};
+
 export const NOTES_MUTATION = defineFieldMutation({
   name: "notes",
   pathSuffix: "/notes",
@@ -667,11 +689,15 @@ export const NOTES_MUTATION = defineFieldMutation({
   }),
   method: "PUT",
   schema: notesSchema,
-  extractValue: p => p.notes,
-  applyLocal: (engine, id, value) => engine.updateSessionNotes(id, value),
-  proxyBody: value => ({ notes: value }),
+  extractValue: (p): NotesWrite => ({ notes: p.notes, seen: p.seen }),
+  applyLocal: async (engine, id, value) =>
+    (await engine.updateSessionNotes(id, value)) === "refused"
+      ? NOTES_NEWER
+      : undefined,
+  // An absent `seen` stays absent in the JSON body.
+  proxyBody: value => value,
   applyCache: (registry, id, value) =>
-    registry.updateCachedSessionNotes(id, value),
+    registry.updateCachedSessionNotes(id, value.notes),
   clientInvalidBodyMessage:
     "Invalid body: notes is required (string up to 20000 chars or null)",
   federationErrorCategory: "federation-update-notes",
@@ -867,8 +893,8 @@ export async function localOrProxyMutation<V>(
   }
 
   if (ctx.engine.getSession(sessionId) !== undefined) {
-    await descriptor.applyLocal(ctx.engine, sessionId, value);
-    return { type: "success" };
+    const answer = await descriptor.applyLocal(ctx.engine, sessionId, value);
+    return answer ?? { type: "success" };
   }
 
   const result = await ctx.proxy(
@@ -959,11 +985,17 @@ export function registerFederationFieldReceiver<V>(
       }
 
       try {
-        await descriptor.applyLocal(
+        const answer = await descriptor.applyLocal(
           engine,
           sessionId,
           descriptor.extractValue(parsed.data)
         );
+        if (answer?.type === "error") {
+          return c.json(
+            { error: answer.message, code: answer.code },
+            answer.status as 409
+          );
+        }
         return c.json({ ok: true });
       } catch (error) {
         return logAndJson(c, error, 500, {

@@ -23,6 +23,7 @@
  */
 
 import { z } from "zod";
+import { fnv1a32 } from "./pinFiles";
 
 /** Max attachments per notes entry (client + schema enforced). */
 export const MAX_NOTES_ATTACHMENTS = 10;
@@ -68,6 +69,12 @@ export const NotesPersistedSchema = z.union([
   z.null(),
 ]);
 
+/**
+ * How stored notes are READ: longer text than the field takes is still notes.
+ * The caps hold for what a person enters.
+ */
+const StoredNotesSchema = NotesContentSchema.extend({ text: z.string() });
+
 export type NotesAttachment = z.infer<typeof NotesAttachmentSchema>;
 export type NotesContent = z.infer<typeof NotesContentSchema>;
 
@@ -98,7 +105,7 @@ export function parseNotes(raw: unknown): NotesContent {
     if (trimmed.startsWith("{")) {
       try {
         const decoded: unknown = JSON.parse(raw);
-        const parsed = NotesContentSchema.safeParse(decoded);
+        const parsed = StoredNotesSchema.safeParse(decoded);
         if (parsed.success) return parsed.data;
       } catch {
         // Not valid JSON after all — fall through to legacy-string handling.
@@ -107,7 +114,7 @@ export function parseNotes(raw: unknown): NotesContent {
     return { text: raw, attachments: [] };
   }
 
-  const parsed = NotesContentSchema.safeParse(raw);
+  const parsed = StoredNotesSchema.safeParse(raw);
   return parsed.success ? parsed.data : emptyNotes();
 }
 
@@ -120,4 +127,63 @@ export function serializeNotes(content: NotesContent | null): string | null {
   if (!content) return null;
   if (!content.text && content.attachments.length === 0) return null;
   return JSON.stringify(content);
+}
+
+// ── The write contract (issue #3636) ────────────────────────────────
+
+/**
+ * One save of a session's notes. `seen` names the stored versions its writer
+ * has seen, by their {@link notesStamp}: what the text was typed on top of, and
+ * the writer's own saves since. At most {@link MAX_NOTES_SEEN}.
+ */
+export type NotesWrite = { notes: string | null; seen?: string[] };
+
+export const MAX_NOTES_SEEN = 9;
+
+/** `code` of the 409 a save gets that would remove what its writer has not seen. */
+export const NOTES_NEWER_CODE = "notes_newer";
+
+/** The version of stored notes: the exact stored string's own stamp. */
+export function notesStamp(raw: string | null | undefined): string {
+  return raw ? `${raw.length}-${fnv1a32(raw)}` : "none";
+}
+
+/** Without a version, a save that takes out more words than this is logged. */
+const SMALL_CORRECTION_WORDS = 3;
+
+/** One piece of `text` replaced: few words out, and no more than what stays. */
+function isSmallCorrection(text: string, next: string): boolean {
+  const shorter = Math.min(text.length, next.length);
+  let start = 0;
+  while (start < shorter && text[start] === next[start]) start++;
+  let end = 0;
+  while (end < shorter - start && text.at(-1 - end) === next.at(-1 - end))
+    end++;
+  const removed = text.slice(start, text.length - end);
+  const words = removed.split(/\s+/).filter(Boolean).length;
+  return words <= SMALL_CORRECTION_WORDS && removed.length <= start + end;
+}
+
+/**
+ * The one rule for replacing stored notes; the store asks it before every write
+ * (`updateSessionNotes`). A save may
+ * - store what is stored already, or write over notes with no text and no file;
+ * - do anything to a version it names as seen;
+ * - and, when it names none, make one small correction that keeps every file.
+ *   The hub writes more than that too, and logs it (`notesGuard`, #7742).
+ */
+export function mayReplaceNotes(
+  stored: string | null | undefined,
+  next: string | null,
+  seen?: readonly string[]
+): boolean {
+  if ((stored || null) === (next || null)) return true;
+  const before = parseNotes(stored);
+  if (!before.text.trim() && before.attachments.length === 0) return true;
+  if (seen) return seen.includes(notesStamp(stored));
+  const after = parseNotes(next);
+  return (
+    before.attachments.every(a => after.attachments.some(b => b.id === a.id)) &&
+    isSmallCorrection(before.text, after.text)
+  );
 }

@@ -53,6 +53,7 @@ import {
   type FeedbackInboxResult,
 } from "../../feedback/inboxClient";
 import { runGhWithBunSpawn, type GhRunner } from "../../utils/githubCli";
+import { hostGitHubOff, logHostGitHubOff } from "../../utils/hostGitHub";
 import type { WebAppEnv } from "../middleware/auth";
 import { operatorOnly } from "../middleware/operatorOnly";
 import { createRateLimiter } from "../middleware/rateLimit";
@@ -291,6 +292,12 @@ export function createFeedbackInboxProxyRoutes(
     gate,
     convertLimiter,
     async c => {
+      // #7031: a test instance files no issue under this node's login. Refused before the
+      // row is read or claimed, so nothing is left half done.
+      if (hostGitHubOff()) {
+        logHostGitHubOff();
+        return c.json({ error: "test_instance", code: "test_instance" }, 409);
+      }
       if (options.issueRepo === null) {
         return c.json({ error: "issue_repo_invalid" }, 503);
       }

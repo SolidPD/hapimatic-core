@@ -38,7 +38,7 @@ import {
   dismissPendingSpawn,
   markSpawnFailed,
 } from "@/lib/pending-spawns";
-import { apiErrorMessage } from "@/lib/apiErrorMessage";
+import { apiErrorMessage, apiErrorServerMessage } from "@/lib/apiErrorMessage";
 import { randomUuid } from "@/lib/randomUuid";
 import { exhaustedLimitText, readAccountExhausted } from "@/lib/accountLimit";
 import { beginSpawnHandover, takeRetryForm } from "@/lib/spawn-draft";
@@ -152,6 +152,7 @@ import {
   noteTrackedStart,
   type TrackedStart,
 } from "@/lib/trackedStarts";
+import { buttonsToHubDays } from "@/lib/scheduleDays";
 import { CollapsibleLayer } from "./CollapsibleLayer";
 import {
   MonitorIcon,
@@ -1703,9 +1704,7 @@ export const NewSession = forwardRef<
       // 5-Layer Temporal Model
       operatingSchedule: JSON.stringify({
         everyNWeeks: s.everyNWeeks,
-        activeDays: s.activeDays
-          .map((enabled, i) => (enabled ? i : -1))
-          .filter(i => i >= 0),
+        activeDays: buttonsToHubDays(s.activeDays),
         clockIn: s.clockIn,
         clockOut: s.clockOut,
       }),
@@ -1771,7 +1770,10 @@ export const NewSession = forwardRef<
       props.onScheduleCreated?.();
     } catch (e) {
       haptic.notification("error");
-      setError(e instanceof Error ? e.message : "Failed to create schedule");
+      setError(
+        apiErrorServerMessage(e) ??
+          (e instanceof Error ? e.message : "Failed to create schedule")
+      );
     }
   }
 

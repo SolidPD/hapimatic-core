@@ -1,7 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { Session } from "@hapi/protocol/types";
 import { respawnYoloFromPosture } from "@hapi/protocol";
+import { OWN_RESTART } from "./ownPlace";
 import type { SpawnSessionOptions } from "./syncEngine";
+
+/**
+ * Issue #7463: a Reconnect ended because its session was changed twice while it
+ * waited. No failure of the session: a caller must not start a fresh one for it.
+ */
+export const RECORD_CHANGED_CODE = "record_changed";
+
+/**
+ * Issue #7546: the daemon refused a Reconnect and ended nothing, because it could
+ * not show that the session's process has ended. So the session may still work,
+ * and a caller must not start a fresh one beside it.
+ * `WINDOW_UNREAD_CODE`: its tmux window could not be read; the next try can.
+ * `WINDOW_UNCLEAR_CODE`: something runs in that window and nothing shows what, or
+ * another session does, and the message says which of the two. It lasts until
+ * somebody ends that, so the person has to read the message.
+ */
+export const WINDOW_UNREAD_CODE = "window_unread";
+export const WINDOW_UNCLEAR_CODE = "window_unclear";
 
 /**
  * Issue #6171: the per-session pins EVERY respawn and inheriting spawn carries
@@ -41,6 +60,11 @@ export function inheritedSessionPins(
  * ⚠️ KEEP IN SYNC with `SpawnSessionOptions`: when a new spawn-frozen field that
  * must survive a respawn is added (mirroring safeMode / launcher / sessionRole /
  * outputStyle), add it here so BOTH respawn paths preserve it.
+ *
+ * ⚠️ Use it only for a start that follows the hub's own kill (issue #7444): the
+ * base says "a running session's own restart" (`OWN_RESTART`), which the daemon
+ * lets pass its session limit and its memory check. A start with no kill before
+ * it builds its own options, as reconnect and branch do.
  *
  * NOTE: `sessionConfigRestart` still builds this list inline (untested lifecycle
  * code left untouched under #2149) — the sole remaining inline holdout, a tracked
@@ -107,5 +131,25 @@ export function buildRespawnBase(
     rawModel: session.metadata?.rawModel,
     // Issue #1555: return on child-start, not full cold-MCP boot.
     awaitWebhook: false,
+    // Issue #7444: the hub just ended this session; its return is not refused.
+    [OWN_RESTART]: true,
   };
+}
+
+/**
+ * Issue #7463: every field a respawn carries, and the conversation, as one text, so
+ * a Reconnect can see whether its session's record has changed. Only to compare: it
+ * starts nothing, and JSON leaves the builder's `OWN_RESTART` out.
+ */
+export function respawnRecordText(
+  session: Session,
+  place: { machineId: string; directory: string; sessionTag: string }
+): string {
+  return JSON.stringify([
+    session.metadata?.codexSessionId,
+    buildRespawnBase(session, {
+      ...place,
+      claudeSessionId: session.metadata?.claudeSessionId,
+    }),
+  ]);
 }

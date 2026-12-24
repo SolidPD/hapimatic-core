@@ -3,6 +3,7 @@ import { useState } from "react";
 import { ScrollText } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import type { TranscriptSort, TranscriptSummary } from "@hapi/protocol/schemas";
+import type { TranscriptArchiveStatus } from "@hapi/protocol/transcriptArchive";
 import {
   SettingsSectionHeader,
   TitleChip,
@@ -16,6 +17,7 @@ import {
 } from "@/components/ui/SegmentedToggle";
 import { Button } from "@/components/ui/button";
 import { BareButton } from "@/components/ui/BareButton";
+import { HoverTooltip } from "@/components/ui/tooltip";
 import { useToast } from "@/components/Toast";
 import { DirectoryBrowser } from "@/components/NewSession/DirectoryBrowser";
 import { TranscriptReader } from "@/components/transcripts/TranscriptReader";
@@ -23,6 +25,8 @@ import type { ApiClient } from "@/api/client";
 import { useAppContext } from "@/lib/app-context";
 import { useDocumentTitle } from "@/hooks/useDocumentTitle";
 import { useEmojiFavicon } from "@/hooks/useEmojiFavicon";
+import { formatRelativeTime } from "@/lib/sessionHelpers";
+import { formatBytes } from "@/utils/formatBytes";
 import {
   type TranscriptFilters,
   useResumeTranscript,
@@ -86,6 +90,98 @@ function fmtSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+/** #7056: the pause while a start checks the archive; the one that is no fault. */
+const CHECKING = "reconciling";
+
+/**
+ * #7056: the transcript archive's pause codes in plain words (the server's
+ * `services/transcriptArchive/archiver.ts` `runTick` and `archiveRoot.ts`
+ * `validate`). An unknown code is shown as it is.
+ */
+const ARCHIVE_PAUSE_TEXT: Record<string, string> = {
+  "disk-low": "free space is below the floor",
+  "preflight-space": "not enough free space for the first copy",
+  "lock-held": "another server holds the archive",
+  "lock-held-elsewhere":
+    "another machine holds the archive, nothing here is copied",
+  "lock-failed": "the archive's lock file cannot be opened",
+  [CHECKING]: "the archive is being checked",
+  "reconcile-failed": "the archive check failed",
+  "tmp-cross-device": "the archive's tmp folder is on another disk",
+  "copy-failing": "the archive folder takes no copies",
+  "tick-failed": "the last pass failed",
+  "settings-unreadable": "the server's settings file cannot be read",
+  "root-missing": "the archive folder is missing",
+  "root-not-mounted": "the archive disk is not mounted",
+  "root-unwritable": "the archive folder is not writable",
+  "root-unreadable": "the archive folder cannot be read",
+  "root-timeout": "the archive folder does not answer",
+  "root-not-owned": "the archive folder belongs to another user",
+  "root-invalid": "the archive folder setting is not valid",
+  "root-in-source-repo": "the archive folder is inside the source repository",
+  "root-in-index-root": "the archive folder is inside a transcript folder",
+  "root-in-claude-dir": "the archive folder is inside ~/.claude",
+  "root-in-git-worktree": "the archive folder is inside a git work tree",
+  "root-in-uploads": "the archive folder is inside an uploads folder",
+};
+
+/** #7056 R11: why the keep-time hold is off, in plain words. */
+const ARCHIVE_HOLD_TEXT: Record<string, string> = {
+  "version-unknown": "Claude Code version unknown",
+  "version-older": "Claude Code older than 2.1.310",
+  managed: "a managed setting sets the keep-time",
+  "source-disk-low": "the transcript disk is low",
+  "state-unwritten": "its state file is not written",
+  "host-settings-unreadable": "~/.claude/settings.json cannot be read",
+  stopped: "the archive stopped",
+  test: "test instance",
+};
+
+/**
+ * The archive's one status line (#7056 R11): "Archive: N transcripts, size ·
+ * last check <age>" (the end of the last scan, whether or not it copied), or
+ * "Archive paused: <reason>"; what cannot be read comes first, as "Archive
+ * incomplete: N folders or files cannot be read"; a keep-time hold that is off adds "· keep-time
+ * hold off: <reason>" (the reason is left out while paused, where it would
+ * repeat the line).
+ */
+export function archiveStatusLine(archive: TranscriptArchiveStatus): string {
+  const lastCheck =
+    archive.lastPassAtMs === null
+      ? "first pass running"
+      : `last check ${formatRelativeTime(archive.lastPassAtMs) ?? "unknown"}`;
+  const missed = archive.unreadable ?? 0;
+  const label = missed
+    ? `Archive incomplete: ${missed.toLocaleString()} ${missed === 1 ? "folder or file" : "folders or files"} cannot be read ·`
+    : "Archive:";
+  const head =
+    archive.paused !== null
+      ? `Archive paused: ${ARCHIVE_PAUSE_TEXT[archive.paused] ?? archive.paused}`
+      : `${label} ${archive.transcripts.toLocaleString()} transcripts, ${formatBytes(archive.gzBytes)} · ${lastCheck}`;
+  if (archive.hold === "on") return head;
+  const reason = archive.hold.startsWith("off:")
+    ? archive.hold.slice("off:".length)
+    : archive.hold;
+  // The other server's own state file decides the hold there.
+  if (archive.paused === "lock-held") return head;
+  if (reason === "paused") return `${head} · keep-time hold off`;
+  return `${head} · keep-time hold off: ${ARCHIVE_HOLD_TEXT[reason] ?? reason}`;
+}
+
+/** The line's tooltip: what the archive is, and the counts the line leaves out. */
+function archiveTooltip(archive: TranscriptArchiveStatus): string {
+  const floor =
+    archive.daysToFloor === null
+      ? ""
+      : ` About ${Math.floor(archive.daysToFloor)} days until free space reaches the floor.`;
+  return (
+    `${archiveStatusLine(archive)}. Hapimatic's own verified copy of every Claude Code transcript on this node: ` +
+    `${archive.files.toLocaleString()} files, ${formatBytes(archive.bytes)} before compression, ` +
+    `${archive.pendingFiles.toLocaleString()} waiting, ${archive.errors.toLocaleString()} errors.${floor} ` +
+    "While the keep-time hold is on, Hapimatic tells every Claude Code session it starts to keep its transcripts; a claude started elsewhere can still remove them."
+  );
+}
+
 type PickerState = {
   ccSessionId: string;
   machineId: string;
@@ -130,6 +226,7 @@ export default function TranscriptsPage() {
 
   const rows = list.transcripts;
   const status = list.status;
+  const archive = list.archive;
 
   function doResume(ccSessionId: string, directory?: string) {
     resume.mutate(
@@ -212,6 +309,26 @@ export default function TranscriptsPage() {
             Indexed {status.indexed} of {status.total}
             {status.fts5 ? "" : " · search is running in basic mode"}
           </p>
+        ) : null}
+
+        {archive ? (
+          // #7056 R11: one line, truncated on a narrow screen; the tooltip
+          // carries the whole line and the counts it leaves out.
+          <HoverTooltip content={archiveTooltip(archive)} align="start">
+            <p
+              tabIndex={0}
+              className={`truncate text-xs ${
+                (archive.paused !== null && archive.paused !== CHECKING) ||
+                archive.hold !== "on" ||
+                archive.unreadable
+                  ? "text-[var(--status-warn)]"
+                  : "text-[var(--app-hint)]"
+              }`}
+              data-testid="transcripts-archive-status"
+            >
+              {archiveStatusLine(archive)}
+            </p>
+          </HoverTooltip>
         ) : null}
 
         <form

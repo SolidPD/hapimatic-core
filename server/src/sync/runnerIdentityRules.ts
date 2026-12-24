@@ -150,8 +150,32 @@ export type RunnerSocketLike = {
     evicted?: boolean;
     /** F1: the runner's auth declared it reads `runner-superseded` (a PR2 binary). */
     readsStop?: boolean;
+    /** #7754: the runner's auth declared that it keeps a message that waits in it. */
+    keepsWaitingMessages?: boolean;
   };
 };
+
+/**
+ * #7754: whether every program connected for a session has said that it keeps
+ * a message that waits in it, through everything that empties or ends it, and
+ * is the one the session's record names. A session with no program connected
+ * has nobody who says so, and a program whose successor has attached but not
+ * connected yet does not speak for the one that will take the message.
+ */
+export function allKeepWaitingMessages(
+  sockets: RunnerSocketLike[],
+  record: RunnerRecord | null
+): boolean {
+  const current = hasRecord(record) ? record.runnerKey : null;
+  return (
+    current !== null &&
+    sockets.length > 0 &&
+    sockets.every(
+      ({ data }) =>
+        data.keepsWaitingMessages === true && data.runnerKey === current
+    )
+  );
+}
 
 /**
  * Task 9: the first reason a session's live process cannot be named as its

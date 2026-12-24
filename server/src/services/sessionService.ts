@@ -1260,14 +1260,14 @@ export class SessionService {
 
   async updateNotes(
     sessionId: string,
-    notes: string | null,
+    write: import("@hapi/protocol").NotesWrite,
     namespace: string
   ): Promise<SessionMutationResult> {
     return localOrProxyMutation(
       this.mutationContext(),
       NOTES_MUTATION,
       sessionId,
-      notes,
+      write,
       namespace
     );
   }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {
+  type InfiniteData,
   notifyManager,
   useInfiniteQuery,
   useQuery,
@@ -8,6 +9,7 @@ import {
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import type { ApiClient } from "@/api/client";
 import type { DecryptedMessage, MessagesResponse } from "@/types/api";
+import { landMessagePages } from "@/lib/landMessagePages";
 import { mergeMessages, reconcileOptimisticStore } from "@/lib/messages";
 import {
   describeNodeUnavailableAfterRetries,
@@ -19,6 +21,13 @@ import { queryKeys } from "@/lib/query-keys";
 // Stable empty default so the client-only optimistic-store read never returns a
 // fresh array identity on each render (issue #2556).
 const EMPTY_BUBBLES: DecryptedMessage[] = [];
+
+// The query option is typed for any data; this query holds message pages.
+const landPages = (current: unknown, landed: unknown): unknown =>
+  landMessagePages(
+    current as InfiniteData<MessagesResponse> | undefined,
+    landed as InfiniteData<MessagesResponse>
+  );
 
 export function useMessages(
   api: ApiClient | null,
@@ -56,6 +65,8 @@ export function useMessages(
     initialPageParam: null,
     getNextPageParam: lastPage =>
       lastPage.page.hasMore ? lastPage.page.nextBeforeSeq : undefined,
+    // #7581: a fetch that lands replaces the pages; keep what arrived live meanwhile.
+    structuralSharing: landPages,
     // #1083: default enabled (true) preserves every existing caller; the peek
     // passes enabled:false until it is open so the query stays idle per row.
     enabled: Boolean(api && sessionId) && (options?.enabled ?? true),
@@ -95,16 +106,25 @@ export function useMessages(
     return { messages: merged, survivingStore };
   }, [query.data?.pages, optimisticStore]);
 
-  // Prune the store to the bubbles still shown — a bubble the server has echoed
-  // was dropped from `messages` by mergeMessages, so drop it from the store too
-  // (keeps the store bounded; cannot resurrect an already-delivered message).
+  // Prune the store: a bubble the server has echoed was dropped from `messages`
+  // by mergeMessages, so drop it from the store too (keeps the store bounded;
+  // cannot resurrect an already-delivered message). #7548: take only those
+  // bubbles off the CURRENT store. `survivingStore` is the store as this render
+  // read it, so writing it back would undo what was written since: a new
+  // bubble, a "failed" status, a queue row's id. Match by `id`, because a
+  // queued bubble's `localId` changes.
   useEffect(() => {
-    if (survivingStore.length !== optimisticStore.length) {
-      queryClient.setQueryData<DecryptedMessage[]>(
-        queryKeys.optimisticMessages(resolvedSessionId),
-        survivingStore
-      );
-    }
+    if (survivingStore.length === optimisticStore.length) return;
+    const echoed = new Set(
+      optimisticStore.filter(b => !survivingStore.includes(b)).map(b => b.id)
+    );
+    queryClient.setQueryData<DecryptedMessage[]>(
+      queryKeys.optimisticMessages(resolvedSessionId),
+      current =>
+        current?.some(b => echoed.has(b.id))
+          ? current.filter(b => !echoed.has(b.id))
+          : current
+    );
   }, [survivingStore, optimisticStore, queryClient, resolvedSessionId]);
 
   const warning = useMemo(() => {

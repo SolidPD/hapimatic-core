@@ -148,8 +148,9 @@ const BRANCH_CHILDREN_CARD_WITH_SEPARATOR = `${BRANCH_CHILDREN_CARD} border-t-[c
 export function SessionList(props: {
   sessions: SessionSummary[];
   /**
-   * #6253: false while `sessions` may lack other nodes' sessions (the federated
-   * read has not answered), so per-session local state is not pruned yet.
+   * #6253: false while `sessions` may lack a node's sessions (this node's own
+   * read or the federated one has not answered, or its last fetch failed), so
+   * per-session local state is not pruned yet.
    * Absent → prune as before.
    */
   pruneReady?: boolean;
@@ -404,8 +405,8 @@ export function SessionList(props: {
     // Don't prune when sessions list is empty - could be loading state
     // This prevents wiping all timer data when navigating back to list view
     if (props.sessions.length === 0) return;
-    // #6253: a local-only list on a federation hub would drop every remote
-    // session's muted, order, expanded and draft entries.
+    // #6253: a list that lacks a node's sessions would drop their muted, order,
+    // expanded, branch and Pins view entries.
     if (props.pruneReady === false) return;
 
     const validIds = new Set(props.sessions.map(s => s.id));

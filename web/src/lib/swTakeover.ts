@@ -36,12 +36,15 @@ import { getCacheNameForServiceWorker } from "@/lib/storage-keys";
 /**
  * Bump this in any release that changes how open tabs share what they store
  * (the Pins staging record: web/src/lib/pins/staging.ts and stagingMerge.ts),
- * so that release's update takes over every open tab at once. #7297 (the
- * lasting cure, which changes what is stored) is the first expected bump. Any
- * generation that differs takes over at once, so a rollback to an older
- * generation takes over at once too.
+ * or what they must send with a save, so that release's update takes over every
+ * open tab at once. #7297 (the lasting cure, which changes what is stored) is the
+ * next expected bump. Any generation that differs takes over at once, so a
+ * rollback to an older generation takes over at once too.
+ *
+ * 1: #7310. 2: #3636, the hub refuses to remove notes a page has not seen; an
+ * older page names no version with its saves, so its words would be refused.
  */
-export const TAKEOVER_GENERATION = 1;
+export const TAKEOVER_GENERATION = 2;
 
 /** The instance-scoped cache holding the marker (like the preferences cache). */
 export const TAKEOVER_MARKER_CACHE =

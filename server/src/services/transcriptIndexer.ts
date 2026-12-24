@@ -22,6 +22,7 @@ import {
 } from "../store/transcriptIndexStore";
 import { parseAccessToken } from "../utils/accessToken";
 import { getKnownSecretLiterals } from "./knownSecretLiterals";
+import { notifySessionEnded as notifyArchiverSessionEnded } from "./transcriptArchive/archiver";
 
 /**
  * Transcript indexer (issue #3839) — keeps `transcripts.db` in step with the
@@ -325,10 +326,11 @@ export async function extractTranscript(
   return out;
 }
 
-async function listDir(dir: string) {
+async function listDir(dir: string, onUnread?: (err: unknown) => void) {
   try {
     return await readdir(dir, { withFileTypes: true });
-  } catch {
+  } catch (err) {
+    onUnread?.(err);
     return [];
   }
 }
@@ -382,7 +384,9 @@ export async function resolveRoots(candidates: string[]): Promise<string[]> {
  * would be deduped anyway, but skipping it avoids the extra realpath).
  */
 export async function defaultRootCandidates(
-  dataDir: string
+  dataDir: string,
+  /** Told of each folder that could not be listed, absent ones included. */
+  onUnread?: (err: unknown) => void
 ): Promise<string[]> {
   const candidates = [join(homedir(), ".claude", "projects")];
   if (process.env.CLAUDE_CONFIG_DIR?.trim()) {
@@ -393,10 +397,10 @@ export async function defaultRootCandidates(
     join(xdg, "hapimatic", "account-configs"),
     join(dataDir, "account-configs"),
   ]) {
-    for (const entry of await listDir(base)) {
+    for (const entry of await listDir(base, onUnread)) {
       if (!entry.isDirectory()) continue;
       const projects = join(base, entry.name, "projects");
-      const inner = (await listDir(join(base, entry.name))).find(
+      const inner = (await listDir(join(base, entry.name), onUnread)).find(
         e => e.name === "projects"
       );
       if (inner && inner.isDirectory() && !inner.isSymbolicLink()) {
@@ -995,6 +999,8 @@ export function stop(): void {
 export function notifySessionEnded(
   claudeSessionId: string | null | undefined
 ): void {
+  // #7056: session end reaches the transcript archive even with indexing off.
+  notifyArchiverSessionEnded(claudeSessionId);
   // Disabled: an unknown session id would otherwise trigger a full sweep.
   if (!instance || !indexing) return;
   instance.notifySessionEnded(claudeSessionId).catch(error => {

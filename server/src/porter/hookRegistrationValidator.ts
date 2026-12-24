@@ -130,8 +130,8 @@ const NON_HOOK_DIRS = new Set([
 /**
  * Tolerant `settings.json` read — a missing, unparseable or special (FIFO,
  * socket, device) file yields `{}` (no registrations), never a throw. The
- * missing/unparseable tolerance mirrors the CLI's
- * `claudeSettings.readClaudeSettings`; that reader has no special-file case.
+ * tolerance mirrors the CLI's `claudeSettings.readClaudeSettings`, which has
+ * treated a special file as absent too since #7473.
  */
 async function readSettingsHooks(
   claudeDir: string

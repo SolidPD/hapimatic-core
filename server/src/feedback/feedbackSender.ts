@@ -234,6 +234,12 @@ export function buildFeedbackEmail(
 }
 
 /**
+ * Half of the 30 s the browser waits, so the hub still answers it; the gateway
+ * gives the same service the same time (#7634, #7646).
+ */
+export const FEEDBACK_MAIL_TIMEOUT_MS = 15_000;
+
+/**
  * Send the feedback email through the configured transport (R8/R10). NEVER
  * throws: an unconfigured transport returns `skipped`, and any network/HTTP
  * failure returns `error` — the caller persists the row regardless, so a failed
@@ -265,6 +271,7 @@ export async function sendFeedbackEmail(
           authorization: `Bearer ${config.apiKey}`,
           "content-type": "application/json",
         },
+        signal: AbortSignal.timeout(FEEDBACK_MAIL_TIMEOUT_MS),
         body: JSON.stringify({
           to: config.destination,
           subject: content.subject,
@@ -287,12 +294,11 @@ export async function sendFeedbackEmail(
         }),
       });
       if (!res.ok) {
-        const bodyText = await res.text().catch(() => "");
+        // The status only: the service's own text can hold an address, and
+        // this goes into the log and the row (#7646).
         return {
           status: "error",
-          error: `AgentMail send failed: HTTP ${res.status}${
-            bodyText ? ` — ${bodyText.slice(0, 300)}` : ""
-          }`,
+          error: `AgentMail send failed: HTTP ${res.status}`,
         };
       }
       let json: Record<string, unknown>;

@@ -8,6 +8,7 @@ import { extensionsMetadata } from "@hapi/protocol/extensionsMetadata";
 import type { ExtensionMetadata, ExtensionSummary } from "@hapi/protocol/ext";
 
 import type { WebAppEnv } from "../middleware/auth";
+import { ownerOnly } from "../middleware/ownerOnly";
 import type { Store } from "../../store";
 
 /**
@@ -42,6 +43,10 @@ import type { Store } from "../../store";
  * **If you move this mount above the global gate, `extensionAdmin.test.ts`'s
  * auth-differential test fails.** That test is the regression guard.
  */
+
+/** Said to anybody but the hub's owner (#7566). */
+const EXTENSIONS_OWNER_ONLY =
+  "Only the owner of this hub can change its extensions.";
 
 /** `PUT /extension-prefs/:id` request body. */
 const ExtensionPrefUpdateSchema = z.object({
@@ -191,6 +196,7 @@ export function createExtensionAdminRoutes(
         availability: { scope: "operator" },
       })
     ),
+    ownerOnly(EXTENSIONS_OWNER_ONLY),
     async c => {
       const id = c.req.param("id");
 

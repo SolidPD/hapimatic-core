@@ -16,7 +16,6 @@
  * launcher, not this path.
  */
 
-import fs from "fs/promises";
 import { join } from "path";
 
 import { configuration } from "@/configuration";
@@ -25,10 +24,16 @@ import type { PersistedSession } from "@/sessionPersistence";
 import { shellSingleQuote } from "@/claude/launcherShared";
 import { readSettings } from "@/persistence";
 import {
-  writeOpenRouterCodexHome,
-  writeChatGptCodexHome,
+  buildChatGptCodexConfigToml,
+  buildComposedCodexConfigToml,
 } from "./utils/codexProviderConfig";
 import { logger } from "@/ui/logger";
+import {
+  NotOwnPlaceError,
+  openOwnFolder,
+  type OwnFolder,
+  writeOwnFile,
+} from "@hapi/protocol/ownFolder";
 
 /**
  * Hapimatic-internal flag carrying the codex session id to resume, threaded
@@ -140,6 +145,20 @@ export async function getRecoverableCodexSessions(): Promise<
   return sessions.filter(s => s.agent === "codex");
 }
 
+interface CodexHomeOptions {
+  hapiSessionId: string;
+  token?: string;
+  openRouterModel?: string;
+  /** Issue #3348: ChatGPT-token native model id (baked into config.toml `model`). */
+  chatgptModel?: string;
+  /** Issue #3348: codex reasoning effort (baked into `model_reasoning_effort`). */
+  chatgptReasoningEffort?: string;
+}
+
+type CodexHomeSetup =
+  | { codexHome: string; extraEnv: Record<string, string> }
+  | { error: string };
+
 /**
  * Issue #1082 (ruling D4): set up a DURABLE session-scoped CODEX_HOME for a
  * codex session on the tmux-persistence path. Unlike #1733's direct-spawn
@@ -166,19 +185,9 @@ export async function getRecoverableCodexSessions(): Promise<
  * on the Task-1 spike (codex's auth.json re-read tolerance) and is a documented
  * follow-up.
  */
-export async function setupCodexHomeForTmux(opts: {
-  hapiSessionId: string;
-  token?: string;
-  openRouterModel?: string;
-  /** Issue #3348: ChatGPT-token native model id (baked into config.toml `model`). */
-  chatgptModel?: string;
-  /** Issue #3348: codex reasoning effort (baked into `model_reasoning_effort`). */
-  chatgptReasoningEffort?: string;
-}): Promise<
-  | { codexHome: string; extraEnv: Record<string, string> }
-  | { error: string }
-  | null
-> {
+export async function setupCodexHomeForTmux(
+  opts: CodexHomeOptions
+): Promise<CodexHomeSetup | null> {
   if (!opts.token && !opts.openRouterModel) {
     // A host-auth (token-less) codex keeps its own durable ~/.codex: no
     // CODEX_HOME override (seeding host auth into a DURABLE tmux CODEX_HOME
@@ -193,8 +202,36 @@ export async function setupCodexHomeForTmux(opts: {
     "codex-homes",
     opts.hapiSessionId
   );
-  await fs.mkdir(codexHome, { recursive: true, mode: 0o700 });
+  let folder: OwnFolder | undefined;
+  try {
+    folder = openOwnFolder(
+      configuration.happyHomeDir,
+      ["codex-homes", opts.hapiSessionId],
+      true
+    );
+    return await fillCodexHome(folder, codexHome, opts);
+  } catch (error) {
+    if (!(error instanceof NotOwnPlaceError)) throw error;
+    logger.warn(
+      `[DAEMON RUN] Codex start refused for session ${opts.hapiSessionId} (#7606): ${error.message}`
+    );
+    return {
+      error:
+        error.kind === "name"
+          ? "Codex cannot start: the id of this session cannot be the name of a folder (#7606)."
+          : `Codex cannot start: ${error.place} in Hapimatic's own folder is a link, or not a plain file or folder. Move it away and start again (#7606).`,
+    };
+  } finally {
+    folder?.close();
+  }
+}
 
+/** Write the files of a Codex start into `folder`, the opened `codexHome`. */
+async function fillCodexHome(
+  folder: OwnFolder,
+  codexHome: string,
+  opts: CodexHomeOptions
+): Promise<CodexHomeSetup> {
   if (opts.openRouterModel) {
     // R4: fail fast if OpenRouter is selected but no key is configured — never
     // fall through to a default provider or hang.
@@ -210,7 +247,11 @@ export async function setupCodexHomeForTmux(opts: {
       };
     }
     // OpenRouter (R2/R3): config.toml provider table (NOT a secret) + env key.
-    await writeOpenRouterCodexHome(codexHome, { model: opts.openRouterModel });
+    writeOwnFile(
+      folder,
+      "config.toml",
+      buildComposedCodexConfigToml({ model: opts.openRouterModel })
+    );
     return {
       codexHome,
       extraEnv: {
@@ -222,19 +263,21 @@ export async function setupCodexHomeForTmux(opts: {
 
   if (opts.token) {
     // ChatGPT-auth codex: write the OAuth token to auth.json (0600, owner-only).
-    const authPath = join(codexHome, "auth.json");
-    await fs.writeFile(authPath, opts.token, { mode: 0o600 });
-    await fs.chmod(authPath, 0o600).catch(() => {});
+    writeOwnFile(folder, "auth.json", opts.token);
     // Issue #3348: bake the ChatGPT-token model + reasoning effort into
     // config.toml (codex's built-in openai provider; no provider table), in the
     // SAME CODEX_HOME as auth.json. Gated on a managed token being present so
     // this CODEX_HOME always carries auth. A model-less/effort-less codex session
     // writes only auth.json, byte-identical to pre-#3348.
     if (opts.chatgptModel || opts.chatgptReasoningEffort) {
-      await writeChatGptCodexHome(codexHome, {
-        model: opts.chatgptModel,
-        reasoningEffort: opts.chatgptReasoningEffort,
-      });
+      writeOwnFile(
+        folder,
+        "config.toml",
+        buildChatGptCodexConfigToml({
+          model: opts.chatgptModel,
+          reasoningEffort: opts.chatgptReasoningEffort,
+        })
+      );
     }
   }
   // #3348 display marker: buildSessionMetadata stamps metadata.nativeModel from

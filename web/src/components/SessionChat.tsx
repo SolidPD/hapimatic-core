@@ -20,6 +20,7 @@ import {
   getComposerModelProps,
   getEffectiveEffort,
   getSessionTitle,
+  isForkSession,
 } from "@/lib/sessionHelpers";
 import { useSessionAccountEmail } from "@/hooks/queries/useSessionAccountEmail";
 import { EditSessionParamsModal } from "@/components/session";
@@ -41,7 +42,11 @@ import { SessionOfflineBar } from "@/components/session/SessionOfflineBar";
 import { useToast } from "@/components/Toast";
 import { apiErrorServerMessage } from "@/lib/apiErrorMessage";
 import { SessionNotes } from "@/components/SessionNotes";
-import { MAX_NOTES_LENGTH } from "@/hooks/useSessionNotesAutosave";
+import {
+  MAX_NOTES_LENGTH,
+  saveWithoutField,
+  useOneNotesFieldPerSession,
+} from "@/hooks/useSessionNotesAutosave";
 import { parseNotes, type EffortLevel } from "@hapi/protocol";
 import type { UiCollapseState } from "@hapi/protocol/schemas";
 import { type Attachment } from "@/lib/attachment-store";
@@ -165,8 +170,11 @@ export function SessionChat(props: {
     () => parseNotes(props.session.notes),
     [props.session.notes]
   );
-  // State for bidirectional text transfer between composer and notes
-  const [notesText, setNotesText] = useState(parsedSessionNotes.text);
+  // Text moved between composer and notes; one notes field per session (#3636).
+  const { notesText, setNotesText, notesFieldKey } = useOneNotesFieldPerSession(
+    props.session.id,
+    parsedSessionNotes.text
+  );
   // Mirror of notesText read synchronously by handleMoveComposerToNotes so the
   // push-down server write (#2766) sees the latest value without a stale closure
   // (matches the composerTextRef pattern in HappyComposer).
@@ -342,13 +350,18 @@ export function SessionChat(props: {
     onSwipeBack: props.onBack,
   });
 
+  // #2904: only a fork shows its parent's messages; a PM-spawned peer never does.
+  const parentMessages = isForkSession(props.session)
+    ? props.parentMessages
+    : undefined;
+
   // User message navigation - use the viewport ref from scroll state.
   // totalUserMessages is conversation-wide truth: server's per-session user count
   // plus the inherited parent tail (for branched sessions).
   const viewportRefForNav = scrollState?.viewportRef ?? { current: null };
   const parentUserMessageCount = useMemo(
-    () => props.parentMessages?.filter(isUserMessage).length ?? 0,
-    [props.parentMessages]
+    () => parentMessages?.filter(isUserMessage).length ?? 0,
+    [parentMessages]
   );
   const totalUserMessages =
     (props.serverMessageCount ?? 0) + parentUserMessageCount;
@@ -420,7 +433,7 @@ export function SessionChat(props: {
   // Sync notes text when session changes (#1075: parse the envelope for text).
   useEffect(() => {
     setNotesText(parseNotes(props.session.notes).text);
-  }, [props.session.id, props.session.notes]);
+  }, [props.session.id, props.session.notes, setNotesText]);
 
   const normalizedMessages: NormalizedMessage[] = useMemo(() => {
     const cache = normalizedCacheRef.current;
@@ -448,16 +461,16 @@ export function SessionChat(props: {
   // Normalize parent session messages for branch context carry-over.
   // Parent messages are tagged with isInherited so renderers can apply muted styling.
   const parentNormalized: NormalizedMessage[] = useMemo(() => {
-    if (!props.parentMessages?.length) return [];
+    if (!parentMessages?.length) return [];
     const result: NormalizedMessage[] = [];
-    for (const message of props.parentMessages) {
+    for (const message of parentMessages) {
       const next = normalizeDecryptedMessage(message);
       if (next) {
         result.push({ ...next, isInherited: true });
       }
     }
     return result;
-  }, [props.parentMessages]);
+  }, [parentMessages]);
 
   // Compute branch context summary from parent messages for orientation card.
   const branchSummary = useBranchSummary(
@@ -688,25 +701,11 @@ export function SessionChat(props: {
       }
       const textToAdd = payload.text;
       const prev = notesTextRef.current;
-      const newText = (prev ? `${prev}${textToAdd}` : textToAdd).slice(
-        0,
-        MAX_NOTES_LENGTH
-      );
+      const newText = prev ? `${prev}${textToAdd}` : textToAdd;
       setNotesText(newText);
-      // Preserve any already-persisted attachments (#1075) — the fallback has no
-      // live notes-attachment state, so read them from the session's envelope.
-      const existingAttachments = parseNotes(props.session.notes).attachments;
-      void props.api
-        .updateSessionNotes(props.session.id, {
-          text: newText,
-          attachments: existingAttachments,
-        })
-        .catch(() => {
-          // Non-blocking: a failed persist leaves the optimistic local value in
-          // place; the next Notes edit/blur retries the write.
-        });
+      void saveWithoutField(props.api, props.session, newText);
     },
-    [props.api, props.session.id, props.session.notes]
+    [props.api, props.session, setNotesText]
   );
 
   // Issue #1671: server-authoritative session token stats (totals + per-turn
@@ -827,15 +826,16 @@ export function SessionChat(props: {
   // Issue #1079: Notes and Token Usage each render in either a merged row
   // (chromeless) or their own expanded row. The two call sites are identical
   // apart from `chromeless`, so one render helper each keeps them from drifting.
-  // Each remounts when it moves between the merged row and its own row (different
-  // parent) — SAFE per Decision 4 (notes text is lifted to `notesText` and
-  // re-seeded via `initialNotes`; Token Usage is derived, no editing state).
+  // Each remounts when it moves between the merged row and its own row: SAFE per
+  // Decision 4 (the notes stay in their keeper, #3636; Token Usage is derived).
   const renderNotes = (chromeless: boolean) => (
     <SessionNotes
+      key={notesFieldKey}
       api={props.api}
       sessionId={props.session.id}
       sessionName={getSessionTitle(props.session)}
-      initialNotes={notesText}
+      // #3636: the stored text and files as ONE value, never the field's own.
+      initialNotes={parsedSessionNotes.text}
       initialNotesAttachments={parsedSessionNotes.attachments}
       onMoveToComposer={handleMoveNotesToComposer}
       onReceiveMoveRef={fn => {
@@ -1414,7 +1414,10 @@ export function SessionChat(props: {
                   className="px-3 pt-0.5 pb-0.5"
                 >
                   <div className="mx-auto w-full max-w-content">
-                    <div className="flex min-h-[var(--control-touch)] items-center gap-2">
+                    {/* #3636: Notes opens here by itself when words are held
+                        back. It then takes the whole width below the headings,
+                        or its symbols do not fit on a phone. */}
+                    <div className="flex min-h-[var(--control-touch)] items-center gap-2 has-[[data-notes-open]]:flex-wrap">
                       {group.sections
                         .filter(s => s !== "tokenUsage")
                         .map(section =>
@@ -1431,7 +1434,10 @@ export function SessionChat(props: {
                             // Notes shrinks and ellipsis-truncates when space
                             // is tight (R9); otherwise it takes natural width
                             // so Usage packs directly beside it.
-                            <div key="notes" className="min-w-0">
+                            <div
+                              key="notes"
+                              className="min-w-0 has-[[data-notes-open]]:order-last has-[[data-notes-open]]:w-full"
+                            >
                               {renderNotes(true)}
                             </div>
                           )

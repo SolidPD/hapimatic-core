@@ -24,6 +24,7 @@ import { FederationStatusDot } from "./FederationStatusDot";
 import { NodeAccountRow } from "./NodeAccountRow";
 import { Button } from "@/components/ui/button";
 import type { AccountLabelSource } from "@/hooks/queries/useAccountLabels";
+import { isInOwnBox } from "@/lib/ownBox";
 
 export type NodeCardReading = {
   value: number | null;
@@ -115,9 +116,13 @@ function DimensionBar({
  * → navigates to the per-node detail view (R7). A chevron toggles the expanded
  * summary (mini-sparklines + Active Account row, R8) without navigating. The
  * card never renders full per-dimension meters — those live on #1444's page.
+ * The account dialog behind Switch is drawn into `<body>`, but React passes its
+ * clicks up to this card; the card drops every click from outside its own box
+ * (#7544), so no dialog in it has to hold its clicks back.
  * Under the header, the accounts signed in on the node (#6884,
  * `NodeAccountRow`): one line at any account count, so the collapsed card
- * keeps one height; its controls never open the node.
+ * keeps one height; its controls never open the node. A node that has removed
+ * leftover login locks shows their count on one line below it (#7554, LK9).
  */
 export function FederationNodeCard({
   api,
@@ -134,6 +139,7 @@ export function FederationNodeCard({
   accountLabels,
 }: FederationNodeCardProps) {
   const [expanded, setExpanded] = useState(false);
+  const locksRemoved = accountRow?.leftoverLoginLocks?.removed ?? 0;
 
   const navigate = () => onOpen(nodeId);
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -153,7 +159,9 @@ export function FederationNodeCard({
       role="button"
       tabIndex={0}
       data-testid={`federation-node-card-${nodeId}`}
-      onClick={navigate}
+      onClick={e => {
+        if (isInOwnBox(e)) navigate();
+      }}
       onKeyDown={onKeyDown}
       className="flex cursor-pointer flex-col gap-2 rounded-lg border border-[var(--app-border)] bg-[var(--app-secondary-bg)] p-3 text-left transition-colors hover:border-[var(--app-link)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-link)]"
     >
@@ -213,6 +221,20 @@ export function FederationNodeCard({
         read={accountsRead}
         labels={accountLabels}
       />
+
+      {locksRemoved > 0 && (
+        <div
+          data-testid="node-leftover-locks"
+          className="flex items-center justify-between gap-2 text-[length:var(--text-caption)]"
+        >
+          <span className="min-w-0 truncate text-[var(--app-hint)]">
+            leftover login locks removed
+          </span>
+          <span className="flex-shrink-0 text-[var(--app-fg)]">
+            {locksRemoved}
+          </span>
+        </div>
+      )}
 
       {/* Expanded summary: mini-sparklines + Active Account row. */}
       {expanded && (

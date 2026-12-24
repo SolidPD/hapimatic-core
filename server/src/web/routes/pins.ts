@@ -17,6 +17,7 @@ import {
   PIN_LEGACY_NOTE_MAX_CHARS,
   PIN_SUBMISSION_NOTE_MAX_CHARS,
   PIN_SUBMISSION_REQUEST_MAX_BYTES,
+  namesUnknownKey,
   PIN_MESSAGE_UNSUPPORTED_CODE,
   PinSubmissionRequestSchema,
   PinSubmissionResponseSchema,
@@ -33,9 +34,9 @@ import type { ErrorLogger } from "../../logging/errorLogger";
 import type { SessionService } from "../../services/sessionService";
 import type { PinSessionRef, PinService } from "../../sync/pinService";
 import { hubNoteMax } from "../../sync/pinById";
+import { submitPinAnswersAndMessage } from "../../sync/pinOwnMessage";
 import {
   browserOrHostTimeZone,
-  submitPinAnswers,
   type PinSubmissionOutcome,
 } from "../../sync/pinSubmission";
 import { readPinsId } from "../../sync/pinWordsHold";
@@ -118,20 +119,19 @@ function peerRefusedFields(
 }
 
 /**
- * A peer that predates the Submit request's `message` (the operator's own
- * words, sent with the answers) refuses it at the request's root, before
- * anything is sent: `Unrecognized key: "message"`. Matched on that text and on
- * a request that carries one, nothing looser.
+ * A peer that predates one of the two fields for the operator's words refuses
+ * it at the request's root, before anything is sent: `Unrecognized key:
+ * "message"` (#7266) or `"ownMessage"` (#7440). Matched on that text, nothing
+ * looser, and only on a request that carries his words.
  */
-function peerRefusedMessage(
-  result: { status: number; message: string },
-  request: PinSubmissionRequest
+function peerRefusedWords(
+  result: ProxyResult,
+  field: "message" | "ownMessage"
 ): boolean {
   return (
+    result.type === "error" &&
     result.status === 400 &&
-    request.message !== undefined &&
-    result.message.includes("Unrecognized key") &&
-    result.message.includes('"message"')
+    namesUnknownKey(result.message, field)
   );
 }
 
@@ -1007,7 +1007,7 @@ export function createPinsRoutes(
         const sessionId = c.req.param("id");
         // #6715 (R3): the forwarded origin carries the hub's verdict and its
         // node id; the owning node keeps them as `via`.
-        const forward = (
+        const proxySubmit = (
           service: Pick<SessionService, "proxyPinRequest">,
           r: PinSubmissionRequest
         ) =>
@@ -1019,6 +1019,24 @@ export function createPinsRoutes(
             { ...r, origin: { ...origin, ...forwarderNodeOf() } },
             idHeaders
           );
+        // #7440: his words are offered first under the name only a node with
+        // this version knows. One from before it refuses that name with nothing
+        // sent, and then has the request as it came, a check and a Send alike:
+        // toward it, this hub does what version 1.9 did.
+        const forward = async (
+          service: Pick<SessionService, "proxyPinRequest">,
+          r: PinSubmissionRequest
+        ): Promise<ProxyResult> => {
+          const { message, ...rest } = r;
+          if (message === undefined) return proxySubmit(service, r);
+          const result = await proxySubmit(service, {
+            ...rest,
+            ownMessage: message,
+          });
+          return peerRefusedWords(result, "ownMessage")
+            ? proxySubmit(service, r)
+            : result;
+        };
         if (pinsClient === undefined) {
           const outdated = await refuseOutdatedCopy(
             c,
@@ -1026,10 +1044,15 @@ export function createPinsRoutes(
             target.kind === "local"
               ? {
                   local: async probe =>
-                    submitPinAnswers(target.engine, target.record, probe, {
-                      origin,
-                      timeZone: await getTimeZone(probe.timeZone),
-                    }),
+                    submitPinAnswersAndMessage(
+                      target.engine,
+                      target.record,
+                      probe,
+                      {
+                        origin,
+                        timeZone: await getTimeZone(probe.timeZone),
+                      }
+                    ),
                 }
               : { remote: probe => forward(target.service, probe) }
           );
@@ -1038,11 +1061,16 @@ export function createPinsRoutes(
         if (target.kind === "local") {
           return pinSubmissionResponse(
             c,
-            await submitPinAnswers(target.engine, target.record, request, {
-              origin,
-              timeZone: await getTimeZone(request.timeZone),
-              ...ids,
-            })
+            await submitPinAnswersAndMessage(
+              target.engine,
+              target.record,
+              request,
+              {
+                origin,
+                timeZone: await getTimeZone(request.timeZone),
+                ...ids,
+              }
+            )
           );
         }
         const result = await forward(target.service, request);
@@ -1066,10 +1094,10 @@ export function createPinsRoutes(
         if (refused.length > 0) {
           return c.json(refusedFieldsBody(refused), 501);
         }
-        // The peer predates a message with the answers: nothing was sent. The
-        // dialog then sends the answers alone and leaves the operator's words
-        // in the prompt field.
-        if (result.type === "error" && peerRefusedMessage(result, body.data)) {
+        // The peer predates a message with the answers (#7266): nothing was
+        // sent. The dialog then sends the answers alone and leaves the
+        // operator's words in the prompt field.
+        if (peerRefusedWords(result, "message")) {
           return c.json(
             {
               error:

@@ -10,8 +10,9 @@
  * shutdown, no reap, no signal (each caller maps it to its own safe side).
  *
  * EPERM never decides alone (R10): with a recorded identity the process start
- * time decides; without one, EPERM is `unknown`. `isProcessAlive`
- * (`utils/process.ts`) stays boolean for its non-daemon callers.
+ * time decides; without one, EPERM is `unknown`, and for a lock file its owner is
+ * asked as well (rule 7). `isProcessAlive` (`utils/process.ts`) stays boolean for
+ * its non-daemon callers.
  *
  * A `reason` names a path, a pid, a field or an error code only, never file
  * content (#4155 R10).
@@ -36,10 +37,16 @@
  *      written.
  *   5. A sidecar belongs to its lock file by inode, modification time and pid,
  *      never by device number: a disk gets that number when it is attached or
- *      mounted (`boundSidecar`, persistence.ts).
+ *      mounted (`boundSidecar`, daemon/daemonLock.ts).
  *   6. A lock judged dead is removed only under the kernel's lock on that very
  *      file (`removeFreeLockFile`), so of several starters one removes it, and
- *      none ever takes a new daemon's lock file off its path.
+ *      none ever takes a new daemon's lock file off its path. A lock that names
+ *      no process and is 10 s old goes the same way (#7390), so a starter that
+ *      stalled looks once more before it counts itself the owner: the path names
+ *      its file, and it holds the kernel's lock or the file is still young.
+ *   7. A process makes a file as its own user (#7390). When a lock with no
+ *      identity is this user's file and its number is another user's process,
+ *      that process did not write it: its daemon has ended (`probeDaemonLock`).
  * Every cell of the rule is a case in `daemon/daemonIdentityCells.test.ts`.
  */
 import { spawnSync } from "node:child_process";
@@ -56,7 +63,12 @@ import { parseProcStat } from "@/daemon/orphanMcpReaper";
 
 export type IdentityVerdict = "alive" | "dead" | "unknown";
 
-export type IdentityProbeResult = { verdict: IdentityVerdict; reason: string };
+export type IdentityProbeResult = {
+  verdict: IdentityVerdict;
+  reason: string;
+  /** With `unknown`, and only for a record with no identity: `kill`'s error. */
+  errorKind?: string;
+};
 
 /** One field read from /proc: its value, or the error code that stopped it. */
 export type FieldRead =
@@ -235,6 +247,7 @@ function probeLegacy(
     return {
       verdict: "unknown",
       reason: `pid ${pid}: kill(0) ${kind}, no recorded identity`,
+      errorKind: kind,
     };
   }
 }

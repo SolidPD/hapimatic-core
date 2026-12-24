@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { ApiClient } from "@/api/client";
+import { apiErrorMessage } from "@/lib/apiErrorMessage";
 import { queryKeys } from "@/lib/query-keys";
 import type { TriggerAnalysisResponse } from "@/types/harnessUpdates";
 
@@ -43,11 +44,6 @@ export function useReviewImpact(api: ApiClient | null): {
   return {
     reviewImpact: mutation.mutateAsync,
     isPending: mutation.isPending,
-    error:
-      mutation.error instanceof Error
-        ? mutation.error.message
-        : mutation.error
-          ? "Failed to start impact analysis"
-          : null,
+    error: mutation.error ? apiErrorMessage(mutation.error) : null,
   };
 }

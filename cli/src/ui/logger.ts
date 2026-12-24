@@ -7,10 +7,22 @@
  */
 
 import chalk from "chalk";
-import { appendFileSync } from "fs";
 import { configuration } from "@/configuration";
-import { existsSync, readdirSync, statSync } from "node:fs";
-import { join, basename } from "node:path";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { join, basename, dirname } from "node:path";
+import {
+  NotOwnPlaceError,
+  openFolderToWrite,
+  openOwnFile,
+  type OwnFolder,
+} from "@hapi/protocol/ownFolder";
 import { readDaemonState } from "@/persistence";
 
 /**
@@ -67,7 +79,27 @@ function getSessionLogPath(): string {
   return join(configuration.logsDir, filename);
 }
 
+/**
+ * The folder of the log file at `logFilePath`. Only Hapimatic's own logs folder is
+ * checked, and only while the sandbox is on (#7606): a folder its owner linked keeps
+ * working while it is off.
+ */
+function openLogFolder(logFilePath: string): OwnFolder {
+  const { logsDir, omniboxSandboxEnabled } = configuration;
+  const folder = dirname(logFilePath);
+  return folder === logsDir
+    ? openFolderToWrite(dirname(logsDir), [basename(logsDir)], {
+        sandboxOn: omniboxSandboxEnabled,
+      })
+    : openFolderToWrite(folder, [], { sandboxOn: false });
+}
+
 class Logger {
+  /** The log file's folder, once it was opened. */
+  private folder: OwnFolder | undefined;
+  /** The refusal was said, and no line has landed since. */
+  private refusalSaid = false;
+
   constructor(public readonly logFilePath = getSessionLogPath()) {}
 
   // Use local timezone for simplicity of locating the logs,
@@ -277,8 +309,13 @@ class Logger {
 
     // Handle async file path
     try {
-      appendFileSync(this.logFilePath, logLine);
+      this.appendLine(logLine);
+      this.refusalSaid = false;
     } catch (appendError) {
+      if (appendError instanceof NotOwnPlaceError) {
+        this.sayRefusal(appendError);
+        return;
+      }
       if (process.env.DEBUG) {
         console.error(
           "[DEV MODE ONLY THROWING] Failed to append to log file:",
@@ -288,6 +325,50 @@ class Logger {
       }
       // In production, fail silently to avoid disturbing Claude session
     }
+  }
+
+  private appendLine(logLine: string): void {
+    const held = this.folder !== undefined;
+    try {
+      this.appendOnce(logLine);
+    } catch (error) {
+      this.folder?.close();
+      this.folder = undefined;
+      // A person may have cleared the logs folder since it was opened.
+      if (!held || (error as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw error;
+      }
+      this.appendOnce(logLine);
+    }
+  }
+
+  /** Append through what was opened: a link or a pipe in the file's place is refused. */
+  private appendOnce(logLine: string): void {
+    this.folder ??= openLogFolder(this.logFilePath);
+    const { O_WRONLY, O_APPEND, O_CREAT } = constants;
+    const fd = openOwnFile(
+      this.folder,
+      basename(this.logFilePath),
+      O_WRONLY | O_APPEND | O_CREAT,
+      0o666
+    );
+    try {
+      writeFileSync(fd, logLine);
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  /**
+   * #7606: the log file cannot say why it gets no lines, so the daemon says it once on
+   * its standard error (the journal). Any other process stays silent, as for a full disk.
+   */
+  private sayRefusal(error: NotOwnPlaceError): void {
+    if (this.refusalSaid || !configuration.isDaemonProcess) return;
+    this.refusalSaid = true;
+    console.error(
+      `[LOGGER] log lines are not written to the file (#7606): ${error.message}`
+    );
   }
 }
 

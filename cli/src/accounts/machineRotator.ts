@@ -63,8 +63,10 @@ import {
 } from "@/accounts/accountConfigDir";
 import { UUID_REGEX } from "@/accounts/accountStore";
 import { isTenantVm } from "@/accounts/tenantMode";
+import { saveLockBlocked } from "@/accounts/deadLoginLock";
 import {
   NATIVE_LOCK_BUDGETS,
+  NATIVE_STORAGE_WRITE_LOCK_NAME,
   POST_REFRESH_WRITE_DEADLINE_MS,
   withNativeRefreshLock,
   type NativeLockBudgetSet,
@@ -802,7 +804,8 @@ export interface HeldPairReport {
 export type IsolatedRotationOutcome = (
   | { status: "success"; accessToken: string }
   | { status: "permanent"; detail: string; rejectedTokenFingerprint: string }
-  | { status: "transient"; detail: string }
+  /** `lockUnavailable` (#7554): the login's locks could not be taken; nothing was sent. */
+  | { status: "transient"; detail: string; lockUnavailable?: true }
   | { status: "not-found" }
   /**
    * Issue #5058 (R4): OAuth consumed the presented token but the credentials
@@ -992,6 +995,7 @@ export async function rotateIsolatedCredentials(
   // Filled under the locks (ruling R4M): a call that never got them touched
   // no held pair.
   const heldReport: HeldPairReport = {};
+  let locked = false;
   try {
     const outcome = await withAccountCredentialLock(
       uuid,
@@ -999,7 +1003,10 @@ export async function rotateIsolatedCredentials(
       () =>
         withNativeRefreshLock(
           accountConfigDirFor(uuid),
-          () => rotateLocked(deps, heldReport),
+          () => {
+            locked = true;
+            return rotateLocked(deps, heldReport);
+          },
           (deps.nativeLockBudgets ?? NATIVE_LOCK_BUDGETS).refresh
         ),
       deps.budgets
@@ -1013,7 +1020,10 @@ export async function rotateIsolatedCredentials(
     logger.warn(
       `[TOKEN_REFRESH] isolated rotation for ${uuid} → transient: ${detail}`
     );
-    return withHeldReport({ status: "transient", detail }, heldReport);
+    // A throw before the locks were held: they could not be taken (#7554).
+    const lockUnavailable = locked ? undefined : true;
+    const outcome = { status: "transient", detail, lockUnavailable } as const;
+    return withHeldReport(outcome, heldReport);
   }
 }
 
@@ -1186,6 +1196,22 @@ async function rotateLocked(
   }
   if (decision.action === "adopt") {
     return await adoptOnDisk(deps, onDisk);
+  }
+
+  // Issue #7554 (LK14): a leftover save lock that holds a file blocks every save
+  // of this login until the leftover pass has removed it, so nothing is sent now
+  // and the next try comes later.
+  if (
+    saveLockBlocked(
+      join(accountConfigDirFor(uuid), NATIVE_STORAGE_WRITE_LOCK_NAME),
+      (deps.nativeLockBudgets ?? NATIVE_LOCK_BUDGETS).storageWrite.staleMs
+    )
+  ) {
+    const detail = "the login's save lock is blocked";
+    logger.warn(
+      `[TOKEN_REFRESH] isolated rotation for ${uuid} refused: ${detail} (#7554); no OAuth call`
+    );
+    return { status: "transient", detail, lockUnavailable: true };
   }
 
   const presented = decision.refreshToken;

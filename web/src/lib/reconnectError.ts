@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ApiError } from "@/api/client";
+import type { useToast } from "@/components/Toast";
 import { apiErrorServerMessage } from "@/lib/apiErrorMessage";
 import { reloginToastFromError } from "@/lib/reloginLink";
 
@@ -30,8 +31,11 @@ export const ACCOUNT_UNREFRESHABLE_TOAST_MESSAGE =
  *   - `account_unrefreshable` (409) → the shared re-login message above, or
  *     "Re-login required on <node>" when the 409 names its node (#4461; see
  *     {@link getReconnectErrorToastOptions}, which also carries the action).
- *   - `native_sign_in_unreadable` (409, #7178) → the server's own line, else
- *     the generic fallback below.
+ *   - `native_sign_in_unreadable` (409, #7178) and `account_folders_not_kept`
+ *     (409, #7522) → the server's own line, else the generic fallback below.
+ *   - `window_unread` / `window_unclear` (409, #7546) → the daemon's own
+ *     sentence, which stays until somebody closes it ({@link showReconnectError}).
+ *     `record_changed` (#7463) → the hub's, in the same way.
  *   - anything else (a code-less 500, a thrown network/timeout error, a plain
  *     `Error`, or a non-error value) → a generic "try again" fallback.
  *
@@ -104,8 +108,15 @@ function reconnectErrorMessage(err: unknown): string {
   // #7178 S1-7178: a reconnect refused because the native account's sign-in
   // could not be read (409, `sessions.ts`). The server's line claims no end and
   // points to a retry, then Sign in again; show it as is. With no readable line,
-  // fall through to the generic text below.
-  if (err instanceof ApiError && err.code === "native_sign_in_unreadable") {
+  // fall through to the generic text below. #7522: the sandbox's refusal names
+  // the path and what to do, so it is shown the same way.
+  // #7546: the same for a session that was left as it is.
+  if (
+    err instanceof ApiError &&
+    (err.code === "native_sign_in_unreadable" ||
+      err.code === "account_folders_not_kept" ||
+      isRefusal(err))
+  ) {
     const line = apiErrorServerMessage(err);
     if (line) return line;
   }
@@ -113,4 +124,42 @@ function reconnectErrorMessage(err: unknown): string {
   // network/timeout error, a plain Error, or a non-error value) now gets a
   // generic fallback toast instead of silently clearing the spinner.
   return "Couldn't reconnect this session. Please try again.";
+}
+
+/**
+ * Issue #7546: the daemon refused the Reconnect and ended nothing, because the
+ * session may still work. `window_unclear` names a window in which the person has
+ * to end a program, so its sentence is an instruction and not a passing note.
+ * `record_changed` (#7463) is the hub's: the session was changed meanwhile.
+ */
+const REFUSALS = ["window_unread", "window_unclear", "record_changed"];
+const isRefusal = (err: unknown): boolean =>
+  err instanceof ApiError && REFUSALS.includes(err.code ?? "");
+
+/** A failed Reconnect stays this long, a refusal of #7546 until it is closed. */
+const FAILED_RECONNECT_MS = 6000;
+/** The longest time `setTimeout` can hold (24 days); a longer one fires at once. */
+const UNTIL_CLOSED_MS = 2 ** 31 - 1;
+
+/** The one toast of a session that holds a refusal of #7546: a next refusal takes
+ *  its place, and a Reconnect that goes through clears it (`useSessionActions`). */
+export const reconnectRefusalKey = (sessionId: string): string =>
+  `reconnect-refused:${sessionId}`;
+
+/** Shows why a Reconnect failed. */
+export function showReconnectError(
+  showToast: ReturnType<typeof useToast>["showToast"],
+  err: unknown,
+  sessionId: string
+): void {
+  // #4461: the action ("Log in" on the refusing node) rides with the message,
+  // matching the SSE toast so the pair collapses into one.
+  const { message, action } = getReconnectErrorToastOptions(err);
+  showToast(message, {
+    type: "warning",
+    action,
+    ...(isRefusal(err)
+      ? { duration: UNTIL_CLOSED_MS, key: reconnectRefusalKey(sessionId) }
+      : { duration: FAILED_RECONNECT_MS }),
+  });
 }

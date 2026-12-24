@@ -44,3 +44,16 @@ export function generateSessionId(): string {
   const timestamp = Date.now();
   return `hapi-${timestamp}-${randomBase36(8)}`;
 }
+
+const PLAIN_TAG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/**
+ * Whether a session's tag may become a part of a path (#7627): a letter or digit, then
+ * letters, digits, `.`, `_` or `-`, at most 128 in all. A Codex home and a worktree are
+ * named after it, so nothing else is let in where a session registers (the hub) or is
+ * started (the daemon). Every tag Hapimatic makes passes: `generateSessionId` above and
+ * a plain UUID (`cli/src/agent/sessionFactory.ts`).
+ */
+export function isPlainSessionTag(tag: string): boolean {
+  return PLAIN_TAG.test(tag);
+}

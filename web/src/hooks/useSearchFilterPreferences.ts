@@ -1,118 +1,56 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useCallback, useEffect, useRef } from "react";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useSyncExternalStore } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ApiClient } from "@/api/client";
 import type { SearchFilterPreferences } from "@hapi/protocol/schemas";
 import { queryKeys } from "@/lib/query-keys";
-
-const DEFAULTS: SearchFilterPreferences = {
-  searchText: "",
-  filters: {
-    status: "all",
-    type: "all",
-    project: "all",
-    node: "all",
-    harness: "all",
-    account: "all",
-    provider: "all",
-    review: "all",
-    linkedIssue: "all",
-    // #6646 (FLT-MENU): the Filter menu's Billable section; Clear filters and
-    // Revert reset it.
-    billable: "all",
-  },
-  sort: "updated",
-  sortDirection: "desc",
-};
+import {
+  SEARCH_FILTER_DEFAULTS,
+  searchFilterEditsOf,
+  type SearchFilterChange,
+} from "@/lib/searchFilterEdits";
 
 /**
  * Server-synced search/filter/sort bar preferences.
  *
  * Reads preferences from the server on mount. Text/selection changes are
  * debounced; sort-direction and clear-all apply immediately. (issue #942)
+ *
+ * A change goes through `searchFilterEdits`, which shows it in the same event
+ * and keeps it over the server's answers until it is saved, so no typed letter
+ * is lost (#7686).
  */
 export function useSearchFilterPreferences(api: ApiClient | null) {
   const queryClient = useQueryClient();
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const edits = searchFilterEditsOf(queryClient);
 
   const query = useQuery({
     queryKey: queryKeys.searchFilterPreferences,
     queryFn: async () => {
       if (!api) throw new Error("API unavailable");
-      return await api.getSearchFilterPreferences();
+      return await edits.load(api);
     },
     enabled: Boolean(api),
     staleTime: 60_000, // Preferences don't change often
+    // The value itself is read below; this draws the page when an answer comes.
+    notifyOnChangeProps: ["data", "isLoading"],
   });
 
-  const prefs = query.data ?? DEFAULTS;
-
-  // Optimistic mutation for immediate feedback
-  const mutation = useMutation({
-    mutationFn: async (newPrefs: SearchFilterPreferences) => {
-      if (!api) throw new Error("API unavailable");
-      return await api.setSearchFilterPreferences(newPrefs);
-    },
-    onMutate: async (newPrefs: SearchFilterPreferences) => {
-      await queryClient.cancelQueries({
-        queryKey: queryKeys.searchFilterPreferences,
-      });
-      const snapshot = queryClient.getQueryData<SearchFilterPreferences>(
-        queryKeys.searchFilterPreferences
-      );
-      queryClient.setQueryData(queryKeys.searchFilterPreferences, newPrefs);
-      return { snapshot };
-    },
-    onError: (_err, _newPrefs, context) => {
-      if (context?.snapshot) {
-        queryClient.setQueryData(
-          queryKeys.searchFilterPreferences,
-          context.snapshot
-        );
-      }
-    },
-    onSettled: () => {
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.searchFilterPreferences,
-      });
-    },
-  });
-
-  // Cleanup debounce on unmount
-  useEffect(() => {
-    return () => {
-      if (debounceRef.current) clearTimeout(debounceRef.current);
-    };
-  }, []);
+  // Not `query.data`: that reaches the page a moment after the key's event, and
+  // React has put the old text back into the field by then.
+  const prefs =
+    useSyncExternalStore(edits.subscribe, edits.read) ?? SEARCH_FILTER_DEFAULTS;
 
   // Immediate update (for sort direction, clear-all)
   const updateImmediate = useCallback(
-    (partial: Partial<SearchFilterPreferences>) => {
-      const merged = { ...prefs, ...partial };
-      if (partial.filters) {
-        merged.filters = { ...prefs.filters, ...partial.filters };
-      }
-      mutation.mutate(merged);
-    },
-    [prefs, mutation]
+    (change: SearchFilterChange) => edits.change(api, change, "now"),
+    [api, edits]
   );
 
   // Debounced update (for text input, selection changes)
   const updateDebounced = useCallback(
-    (partial: Partial<SearchFilterPreferences>) => {
-      const merged = { ...prefs, ...partial };
-      if (partial.filters) {
-        merged.filters = { ...prefs.filters, ...partial.filters };
-      }
-      // Optimistic local update immediately
-      queryClient.setQueryData(queryKeys.searchFilterPreferences, merged);
-      // Debounce the server write
-      if (debounceRef.current) clearTimeout(debounceRef.current);
-      debounceRef.current = setTimeout(() => {
-        mutation.mutate(merged);
-      }, 500);
-    },
-    [prefs, mutation, queryClient]
+    (change: SearchFilterChange) => edits.change(api, change, "soon"),
+    [api, edits]
   );
 
   const setSearchText = useCallback(
@@ -124,73 +62,73 @@ export function useSearchFilterPreferences(api: ApiClient | null) {
 
   const setFilterStatus = useCallback(
     (status: SearchFilterPreferences["filters"]["status"]) => {
-      updateDebounced({ filters: { ...prefs.filters, status } });
+      updateDebounced({ filters: { status } });
     },
-    [prefs.filters, updateDebounced]
+    [updateDebounced]
   );
 
   const setFilterType = useCallback(
     (type: SearchFilterPreferences["filters"]["type"]) => {
-      updateDebounced({ filters: { ...prefs.filters, type } });
+      updateDebounced({ filters: { type } });
     },
-    [prefs.filters, updateDebounced]
+    [updateDebounced]
   );
 
   const setFilterProject = useCallback(
     (project: SearchFilterPreferences["filters"]["project"]) => {
-      updateDebounced({ filters: { ...prefs.filters, project } });
+      updateDebounced({ filters: { project } });
     },
-    [prefs.filters, updateDebounced]
+    [updateDebounced]
   );
 
   const setFilterNode = useCallback(
     (node: SearchFilterPreferences["filters"]["node"]) => {
-      updateDebounced({ filters: { ...prefs.filters, node } });
+      updateDebounced({ filters: { node } });
     },
-    [prefs.filters, updateDebounced]
+    [updateDebounced]
   );
 
   const setFilterHarness = useCallback(
     (harness: SearchFilterPreferences["filters"]["harness"]) => {
-      updateDebounced({ filters: { ...prefs.filters, harness } });
+      updateDebounced({ filters: { harness } });
     },
-    [prefs.filters, updateDebounced]
+    [updateDebounced]
   );
 
   const setFilterAccount = useCallback(
     (account: SearchFilterPreferences["filters"]["account"]) => {
-      updateDebounced({ filters: { ...prefs.filters, account } });
+      updateDebounced({ filters: { account } });
     },
-    [prefs.filters, updateDebounced]
+    [updateDebounced]
   );
 
   const setFilterProvider = useCallback(
     (provider: SearchFilterPreferences["filters"]["provider"]) => {
-      updateDebounced({ filters: { ...prefs.filters, provider } });
+      updateDebounced({ filters: { provider } });
     },
-    [prefs.filters, updateDebounced]
+    [updateDebounced]
   );
 
   const setFilterReview = useCallback(
     (review: SearchFilterPreferences["filters"]["review"]) => {
-      updateDebounced({ filters: { ...prefs.filters, review } });
+      updateDebounced({ filters: { review } });
     },
-    [prefs.filters, updateDebounced]
+    [updateDebounced]
   );
 
   const setFilterLinkedIssue = useCallback(
     (linkedIssue: SearchFilterPreferences["filters"]["linkedIssue"]) => {
-      updateDebounced({ filters: { ...prefs.filters, linkedIssue } });
+      updateDebounced({ filters: { linkedIssue } });
     },
-    [prefs.filters, updateDebounced]
+    [updateDebounced]
   );
 
   // #6646 (FLT-MENU): the Billable section's choice, applied at once.
   const setFilterBillable = useCallback(
     (billable: SearchFilterPreferences["filters"]["billable"]) => {
-      updateImmediate({ filters: { ...prefs.filters, billable } });
+      updateImmediate({ filters: { billable } });
     },
-    [prefs.filters, updateImmediate]
+    [updateImmediate]
   );
 
   const setSort = useCallback(
@@ -208,22 +146,19 @@ export function useSearchFilterPreferences(api: ApiClient | null) {
   );
 
   const clearAll = useCallback(() => {
-    updateImmediate(DEFAULTS);
+    updateImmediate(SEARCH_FILTER_DEFAULTS);
   }, [updateImmediate]);
 
   // Per-menu clears: reset just the filter groups (leaving sort + search) or
-  // just the sort (leaving filters + search). Atomic single writes — composing
-  // these from the per-field setters would race on a stale `prefs` closure
-  // (each setter closes over the same snapshot, so only the last would land).
-  // (post-#942)
+  // just the sort (leaving filters + search), each in one write. (post-#942)
   const clearFilters = useCallback(() => {
-    updateImmediate({ filters: DEFAULTS.filters });
+    updateImmediate({ filters: SEARCH_FILTER_DEFAULTS.filters });
   }, [updateImmediate]);
 
   const clearSort = useCallback(() => {
     updateImmediate({
-      sort: DEFAULTS.sort,
-      sortDirection: DEFAULTS.sortDirection,
+      sort: SEARCH_FILTER_DEFAULTS.sort,
+      sortDirection: SEARCH_FILTER_DEFAULTS.sortDirection,
     });
   }, [updateImmediate]);
 

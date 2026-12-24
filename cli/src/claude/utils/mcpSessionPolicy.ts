@@ -12,6 +12,7 @@ import { logger } from "@/ui/logger";
 import { wrapperClaudeJson } from "../testInstanceConfigDir";
 import { findCanonicalGitRoot } from "./canonicalGitRoot";
 import { applyDisabledServerToggle } from "./projectMcpConfig";
+import { resolveTranscriptRetentionDays } from "./transcriptRetention";
 
 /**
  * Issue #6171: what a session's MCP set becomes in its `--settings` file.
@@ -213,19 +214,24 @@ export async function applyMcpEnableForProject(
  * two MCP keys, so the probe starts the same servers the session does and gains
  * no hooks. Undefined when the policy writes neither key. The probe adds its
  * closed endpoint to it (#4821, `probeSettingsWithClosedEndpoint`).
+ * Issue #7056 (R9): the probe is a real session, so while the transcript
+ * archive holds the retention it carries `cleanupPeriodDays` too, last, with or
+ * without a policy. Undefined when none of the three keys is written.
  */
 export function buildMcpProbeSettings(
   policy: SessionMcpPolicy | null
 ): string | undefined {
-  if (!policy) return undefined;
   const settings: {
     deniedMcpServers?: Array<{ serverName: string }>;
     disableClaudeAiConnectors?: boolean;
+    cleanupPeriodDays?: number;
   } = {};
-  if (policy.deny.length > 0) {
+  if (policy && policy.deny.length > 0) {
     settings.deniedMcpServers = policy.deny.map(serverName => ({ serverName }));
   }
-  if (policy.connectorsOff) settings.disableClaudeAiConnectors = true;
+  if (policy?.connectorsOff) settings.disableClaudeAiConnectors = true;
+  const retentionDays = resolveTranscriptRetentionDays();
+  if (retentionDays !== undefined) settings.cleanupPeriodDays = retentionDays;
   return Object.keys(settings).length > 0
     ? JSON.stringify(settings)
     : undefined;

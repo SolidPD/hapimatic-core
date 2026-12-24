@@ -188,8 +188,9 @@ export function useFeedbackDraftAssist(params: {
   // `thinking` stays fresh even if an SSE event is missed (mirrors SessionChat's
   // isActiveSession usage), and follow its messages CACHE-ONLY: the app-wide SSE
   // stream upserts the prompt's echo and the reply into that cache. A fetching
-  // observer mounted at the send would refetch every loaded page, and a refetch
-  // that read the server before the prompt landed could overwrite the echo.
+  // observer mounted at the send would refetch every loaded page; this spares
+  // that request. It is not needed to save the echo: since #7581 a page that
+  // lands keeps what arrived live.
   const { session } = useSession(api, querySessionId, isDrafting, {
     enabled: isDrafting,
   });

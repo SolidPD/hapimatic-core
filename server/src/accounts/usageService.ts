@@ -17,7 +17,15 @@ import type {
   AccountService,
   RedactedAccount,
 } from "../services/accountService";
+import {
+  machineWideOffLimits,
+  recordHoldsNodeLogin,
+  signInNotRenewedHere,
+  type IsolatedCredentialsSyncOptions,
+} from "../services/isolatedCredentialsSync";
+import { getServerInstanceKind } from "../services/serverInstanceKind";
 import { VERSION } from "../version.generated";
+import type { InstanceKind } from "@hapi/protocol/instanceKind";
 import {
   isTenantVm,
   providerUsageReadAllowed,
@@ -187,6 +195,12 @@ export interface UsageServiceOptions {
    */
   tenantVm?: () => boolean;
   /**
+   * Issue #7030: this server's kind, asked in each pass (defaults to the boot's reading). On a
+   * test instance with the machine-wide layout, not a tenant VM, the machine-wide folder is the
+   * node's login: its token is not sent, and neither is a record that holds that login.
+   */
+  instanceKind?: () => InstanceKind;
+  /**
    * Resolves an account's user-set nickname for the `AccountUsage.nickname`
    * field. Injected (not imported) so the service stays decoupled from the
    * nickname store. Absent → `nickname` is left undefined.
@@ -225,6 +239,8 @@ export class UsageService {
   private readonly nicknameLookup?: (uuid: string) => string | undefined;
   /** #4349: the tenant predicate (D10). */
   private readonly tenantVm: () => boolean;
+  /** #7030: this server's kind. */
+  private readonly instanceKind: () => InstanceKind;
   private readonly staleAfterMs: number;
   private readonly preserveStaleMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
@@ -260,6 +276,7 @@ export class UsageService {
     this.accountConfigsShared = opts.accountConfigsShared;
     this.nicknameLookup = opts.nicknameLookup;
     this.tenantVm = opts.tenantVm ?? isTenantVm;
+    this.instanceKind = opts.instanceKind ?? getServerInstanceKind;
     this.staleAfterMs = opts.staleAfterMs ?? DEFAULT_USAGE_STALE_AFTER_MS;
     this.preserveStaleMs = opts.preserveStaleMs ?? DEFAULT_PRESERVE_STALE_MS;
     this.sleep =
@@ -381,10 +398,11 @@ export class UsageService {
       // #3809's `providerUsage[]` (D5 = C), out of scope here.
       const accounts = this.anthropicAccounts();
       // #7251 (R8): the Tier 1 order, from ONE layout read for the whole pass.
-      const tier1 = this.tier1Bases();
+      const folders = this.folderOptions();
+      const tier1 = this.tier1Bases(folders);
       const rows = await Promise.all(
         accounts.map(a =>
-          this.classify(a, tier1).catch(() => this.errorResult(a))
+          this.classify(a, tier1, folders).catch(() => this.errorResult(a))
         )
       );
       const merged = this.preserveLastGoodAcrossTransientError(rows, prev);
@@ -472,7 +490,8 @@ export class UsageService {
   /** The classification state machine (mirrors CC's `fetchUtilization`). */
   private async classify(
     account: RedactedAccount,
-    tier1: readonly string[]
+    tier1: readonly string[],
+    folders: IsolatedCredentialsSyncOptions
   ): Promise<AccountUsage> {
     const uuid = account.accountUuid;
     // #4349 (D10): the tenant kill switch — no credential is read at all; "usage unavailable".
@@ -490,6 +509,11 @@ export class UsageService {
       rec?.unrefreshable === true &&
       rec.unrefreshableReason === HOST_CHAIN_SHARED_REASON
     ) {
+      return this.buildUsage(account, "expired", {});
+    }
+    // #7030: on a test instance a record that holds the node's own login needs a sign-in
+    // here too, and its token, which the node's sessions use, is not sent.
+    if (rec && recordHoldsNodeLogin(rec, folders)) {
       return this.buildUsage(account, "expired", {});
     }
     const token = this.resolveToken(uuid, rec, tier1);
@@ -531,10 +555,15 @@ export class UsageService {
     // `expired` here: a human must re-login. This is the one place the sticky flag
     // is still consulted, and correctly so — the call is already skipped (probing
     // a clock-expired token would only 401), so there is no live signal to prefer.
+    // #7030: on a test instance that backstop does not run, and the daemon's own refresh
+    // skips an account whose folder it finds, so an account with one needs a new sign-in
+    // here too (`signInNotRenewedHere`).
     if (this.isExpired(token.expiresAt)) {
+      const needsSignIn =
+        rec?.unrefreshable === true || signInNotRenewedHere(uuid, folders);
       return this.buildUsage(
         account,
-        rec?.unrefreshable === true ? "expired" : "refreshing",
+        needsSignIn ? "expired" : "refreshing",
         {}
       );
     }
@@ -625,18 +654,35 @@ export class UsageService {
   }
 
   /**
-   * Issue #7251 (R8): the isolated bases Tier 1 reads, in order: the
-   * machine-global dir first, unless this node's sessions read the per-instance
-   * layout. A layout read that throws keeps today's order (never fails a pass).
+   * One pass's reading of the layout, the kind and the machine. A layout read that
+   * throws leaves the layout unnamed (never fails a pass).
    */
-  private tier1Bases(): string[] {
+  private folderOptions(): IsolatedCredentialsSyncOptions {
     let shared: boolean | undefined;
     try {
       shared = this.accountConfigsShared?.();
     } catch {
       shared = undefined;
     }
-    return shared === false
+    return {
+      accountConfigsDir: this.accountConfigsDir,
+      perInstanceConfigsDir: this.perInstanceConfigsDir,
+      accountConfigsShared: shared,
+      instanceKind: this.instanceKind(),
+      tenantVm: this.tenantVm,
+    };
+  }
+
+  /**
+   * Issue #7251 (R8): the isolated bases Tier 1 reads, in order: the
+   * machine-global dir first, unless this node's sessions read the per-instance
+   * layout. An unnamed layout keeps today's order. Issue #7030: none where the
+   * machine-global dir is the node's: a session there runs on the store's sign-in, and a
+   * folder left in the per-instance dir can hold the node's login too.
+   */
+  private tier1Bases(folders: IsolatedCredentialsSyncOptions): string[] {
+    if (machineWideOffLimits(folders)) return [];
+    return folders.accountConfigsShared === false
       ? [this.perInstanceConfigsDir, this.accountConfigsDir]
       : [this.accountConfigsDir, this.perInstanceConfigsDir];
   }

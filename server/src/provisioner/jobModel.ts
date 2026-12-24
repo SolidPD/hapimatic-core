@@ -46,7 +46,6 @@ const SUBDOMAIN = /^[a-z0-9][a-z0-9-]*$/; // matches deprovision.sh's own guard
 // "a value can never begin with '-'" invariant (security review 2026-08-01).
 const EMAIL = /^[^\s@-][^\s@]*@[^\s@]+\.[^\s@]+$/;
 const OCID = /^ocid1\.[a-z0-9._-]+$/i;
-const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
 const VM_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$/;
 const SSH_HOST = /^[a-zA-Z0-9._@][a-zA-Z0-9._@:-]*$/; // user@host or host
 const SURFACE = /^[a-z0-9][a-z0-9-]*$/;
@@ -155,7 +154,8 @@ interface ScriptSpec {
 export const SCRIPT_SPECS: Record<JobKind, ScriptSpec> = {
   // scripts/provision.sh — email is the SECOND POSITIONAL (provision has no
   // --email flag; that flag is deprovision-only). Omitted: --deploy-gateway,
-  // --toolkit-branch, --rotate-keys (expert review R03).
+  // --toolkit-branch, --rotate-keys (expert review R03), and --ip, which the
+  // page never sends (#7561).
   provision: {
     scriptRelPath: "scripts/provision.sh",
     positionals: [
@@ -163,7 +163,6 @@ export const SCRIPT_SPECS: Record<JobKind, ScriptSpec> = {
       { name: "email", required: true, pattern: EMAIL },
     ],
     flags: {
-      "--ip": { value: "string", pattern: IPV4 },
       "--create-vm": { value: "none" },
       "--from-image": { value: "string", optional: true, pattern: OCID },
       "--tier": { value: "enum", enumValues: VM_TIERS },
@@ -266,6 +265,53 @@ export const SCRIPT_SPECS: Record<JobKind, ScriptSpec> = {
     },
   },
 };
+
+/**
+ * What the general job road (`POST /admin-vms/jobs`) accepts (#7561): the New VM
+ * job of the page and the two read-only jobs. `null` accepts a kind, a list
+ * accepts it with these flags only (the two looks take the same settings on every
+ * road), a text refuses it and names the road to use. A new kind does not compile
+ * until it has a row here.
+ */
+const GENERAL_ROAD: Record<JobKind, string | readonly string[] | null> = {
+  provision: null,
+  "health-check": ["--dry-run", "--json"],
+  "reconcile-detect": ["--json"],
+  deprovision:
+    "use POST /api/admin-vms/deprovision/dry-run and then POST /api/admin-vms/deprovision/apply",
+  "reconcile-repair": "use POST /api/admin-vms/reconcile/:name/repair",
+  "create-vm": "use the kind 'provision'",
+  "push-update": "run scripts/push-update-to-vms.sh on the operator host",
+};
+
+/**
+ * Throws {@link JobValidationError} for a kind, or a flag of a look, that the
+ * general job road does not accept. The road's handler asks this and not
+ * {@link buildJob}, because the roads that a job has of its own build it with the
+ * same function.
+ */
+export function assertGeneralRoadAccepts(
+  kind: JobKind,
+  flags: JobInputs["flags"] = {}
+): void {
+  const rule = GENERAL_ROAD[kind];
+  if (rule === null) return;
+  if (typeof rule === "string") {
+    throw new JobValidationError(
+      "guard-violation",
+      kind,
+      `the general job road does not accept '${kind}': ${rule}`
+    );
+  }
+  const extra = Object.keys(flags).find(name => !rule.includes(name));
+  if (extra !== undefined) {
+    throw new JobValidationError(
+      "unknown-flag",
+      kind,
+      `the general job road does not accept the flag '${extra}' for '${kind}'`
+    );
+  }
+}
 
 /** Unique set of script paths the module can invoke — reused by capability.ts. */
 export const ALL_SCRIPT_REL_PATHS: readonly string[] = Array.from(
@@ -517,6 +563,16 @@ function applyGuards(
   argvFlags: string[],
   now: number
 ): void {
+  // #7561: the preview and the live form in one call are refused for every kind,
+  // whatever their order: a job is one or the other.
+  if (argvFlags.includes("--dry-run") && argvFlags.includes("--apply")) {
+    throw new JobValidationError(
+      "guard-violation",
+      kind,
+      "--dry-run and --apply cannot stand in one call"
+    );
+  }
+
   // #5731: refuse a reserved subdomain before any VM is created under it.
   if (VM_CREATING_KINDS.has(kind)) {
     const sub = positionals[0];
@@ -574,8 +630,8 @@ function applyGuards(
     // handoff-secret is DETECTION-ONLY (#2316): the tool never transports key
     // material, so there is no automated repair (reconcile-vm.sh's
     // _repair_handoff_secret only prints the rotate procedure and returns 1).
-    // Reject it in this shared build layer so BOTH the generic POST /jobs path
-    // and the dedicated reconcile-repair endpoint refuse it (#2472 R4/Task 2).
+    // Reject it in this shared build layer, so every caller of buildJob refuses
+    // it (#2472 R4/Task 2).
     // surfaceCount === 1 above guarantees exactly one --surface value at
     // surfaceIdx + 1.
     const surfaceIdx = argvFlags.indexOf("--surface");

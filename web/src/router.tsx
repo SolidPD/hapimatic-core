@@ -73,7 +73,11 @@ import { useComposeFocusMarkRead } from "@/hooks/useComposeFocusMarkRead";
 import { useAdminPreferences } from "@/hooks/useAdminPreferences";
 import { useDocumentTitle } from "@/hooks/useDocumentTitle";
 import { useEmojiFavicon } from "@/hooks/useEmojiFavicon";
-import { getSessionTitle, getStatusBreakdown } from "@/lib/sessionHelpers";
+import {
+  getSessionTitle,
+  getStatusBreakdown,
+  isForkSession,
+} from "@/lib/sessionHelpers";
 import type { RecoveryStatus } from "@/types/api";
 import { checkIsWaitingForUserQuestion, LOCAL_NODE_ID } from "@hapi/protocol";
 import {
@@ -219,14 +223,17 @@ function SessionsPage() {
     isLoading,
     error,
     refetch,
+    isSuccess: localReadOk,
   } = useSessions(api);
-  // #6253: per-session local state is pruned only against a list that holds
-  // every node's sessions, i.e. once the federated read has answered.
   const {
     remoteSessions,
     localNode,
     isSuccess: federatedReadOk,
   } = useFederatedSessions(api);
+  // #6253: per-session local state is pruned only against a list that holds
+  // every node's sessions, i.e. once both reads have answered. Either list
+  // alone would prune the other's sessions.
+  const pruneReady = localReadOk && federatedReadOk;
 
   // Schedule data for unified list
   const { schedules } = useSchedules(api);
@@ -906,7 +913,7 @@ function SessionsPage() {
                 ) : null}
                 <SessionList
                   sessions={sessions}
-                  pruneReady={federatedReadOk}
+                  pruneReady={pruneReady}
                   localNodeId={localNode?.nodeId ?? LOCAL_NODE_ID}
                   onSelect={openFromPaneA}
                   onNewSession={() =>
@@ -993,7 +1000,7 @@ function SessionsPage() {
                     ) : null}
                     <SessionList
                       sessions={sessions}
-                      pruneReady={federatedReadOk}
+                      pruneReady={pruneReady}
                       localNodeId={localNode?.nodeId ?? LOCAL_NODE_ID}
                       onSelect={sessionId =>
                         setPaneView("B", { type: "session", sessionId })
@@ -1163,7 +1170,10 @@ function SessionPage() {
     refetch: refetchMessages,
   } = useMessages(api, sessionId);
   const { parentMessages, isLoading: parentMessagesLoading } =
-    useParentMessages(api, session?.parentSessionId);
+    useParentMessages(
+      api,
+      session && isForkSession(session) ? session.parentSessionId : null
+    );
   const { sendMessage, retryMessage, isSending } = useSendMessage(
     api,
     sessionId

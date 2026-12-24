@@ -16,6 +16,7 @@ type PatchResult = FeedbackInboxItem | FeedbackPatchSaved;
 export type FeedbackActionError =
   | { kind: "conflict" }
   | { kind: "gh_unavailable" }
+  | { kind: "test_instance" }
   | { kind: "label_missing" }
   | { kind: "unavailable" }
   | { kind: "failed" };
@@ -23,6 +24,8 @@ export type FeedbackActionError =
 /** Map a thrown action error to a {@link FeedbackActionError}. */
 export function describeFeedbackActionError(err: unknown): FeedbackActionError {
   if (err instanceof ApiError) {
+    // Before the 409 line: a test instance's refusal is a 409 as well (#7031).
+    if (err.code === "test_instance") return { kind: "test_instance" };
     if (err.status === 409) return { kind: "conflict" };
     if (err.code === "gh_unavailable") return { kind: "gh_unavailable" };
     if (err.code === "label_missing") return { kind: "label_missing" };

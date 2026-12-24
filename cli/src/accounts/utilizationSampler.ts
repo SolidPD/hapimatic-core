@@ -32,7 +32,9 @@ import {
   type AccountIndexEntry,
   type StoredAccount,
 } from "@hapi/protocol/accounts";
+import { compareWithFolderLogin } from "@/accounts/accountConfigDir";
 import { logger } from "@/ui/logger";
+import { nodeAccountFoldersOffLimits } from "@/utils/testInstanceProcess";
 import {
   ANTHROPIC_OAUTH_USAGE_URL,
   isTenantVm,
@@ -184,14 +186,23 @@ export async function sampleAccountUtilization(
  * change stops Hapimatic from using — so nothing is called and the snapshot reads
  * `unknown`. Every other record (flagged for any other reason included) keeps
  * its stored access token, as before.
+ *
+ * Issue #7030 (N16): on a test instance, none for a record that holds the node's current
+ * login either. A test instance never uses that login, and this would send its token.
  */
-export function samplingAccessToken(
+export async function samplingAccessToken(
   account: StoredAccount | null | undefined
-): string | null {
+): Promise<string | null> {
   if (!account) return null;
   if (
     account.unrefreshable === true &&
     account.unrefreshableReason === HOST_CHAIN_SHARED_REASON
+  ) {
+    return null;
+  }
+  if (
+    nodeAccountFoldersOffLimits() &&
+    (await compareWithFolderLogin(account)).kind === "same"
   ) {
     return null;
   }

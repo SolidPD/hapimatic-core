@@ -464,10 +464,11 @@ export function buildSubmissionRequest(input: {
    */
   frozen?: boolean;
   /**
-   * What the operator typed in the prompt field, to go in the same message as
-   * the answers (`@/lib/pins/promptAttach`). Blank sends none. It takes its
-   * room in the message first, so entries that no longer fit are held, not
-   * refused by the server.
+   * What the operator typed in the prompt field, to go right after the answers
+   * as a chat message of its own, or inside the answers message
+   * (`@/lib/pins/promptAttach`). Blank sends none. The session's node decides
+   * (#7754), and no page knows how before it asks, so the words take their room
+   * there first: entries that no longer fit are held, not refused for size.
    */
   message?: string;
   /**

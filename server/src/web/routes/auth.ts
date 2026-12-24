@@ -10,6 +10,7 @@ import { getOrCreateOwnerId } from "../../config/ownerId";
 import { defineCapability } from "@hapi/protocol";
 import { cataloged } from "../../capabilities/cataloged";
 import type { WebAppEnv } from "../middleware/auth";
+import { isOwnerNamespace } from "./guards";
 import type { Store } from "../../store";
 import type { ErrorLogger } from "../../logging/errorLogger";
 
@@ -132,6 +133,8 @@ export function createAuthRoutes(
           username,
           firstName,
           lastName,
+          // #7566: the update banner and the backup question ask the owner only.
+          owner: isOwnerNamespace(namespace),
         },
       });
     }

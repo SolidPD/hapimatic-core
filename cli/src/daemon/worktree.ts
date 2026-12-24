@@ -46,6 +46,27 @@ import {
 } from "./worktreeMeta";
 import { resolveWorktreeHostBase } from "./worktreeHostBase";
 import {
+  backUpBranchTip,
+  branchStays,
+  defaultPurgeGuardDeps,
+  deleteBranchAt,
+  finishPurge,
+  isListedWorktree,
+  isPresent,
+  isTrashRecord,
+  judgeTrashEntry,
+  nestedRepositoryProblem,
+  OPERATION_MARKERS,
+  probeRepository,
+  protectBeforePurge,
+  trashEntryName,
+  unsavedInside,
+  writeTrashRecord,
+  type KeepReason,
+  type PurgeGuardDeps,
+} from "./worktreePurgeGuard";
+import { filledSubmoduleFolder } from "./worktreeSubmoduleFolders";
+import {
   evictTrashUnderDiskPressure,
   resolveTrashDiskPct,
   type EvictableMeta,
@@ -108,6 +129,20 @@ export type SoftDeleteMetadata = {
   wipRef?: string;
   /** #6158: the evicted holding dir's `.worktree-meta.json` text (it is gitignored). */
   worktreeMetaJson?: string;
+  /** #4891: the worktree's HEAD when it was deleted, for a folder git has forgotten. */
+  head?: string;
+  /**
+   * #4891: when a purge had proven or backed up everything and began to remove
+   * the folder. A later pass over what is left cannot judge it again.
+   */
+  protectedAt?: string;
+  /**
+   * #4891: false until `git worktree move` ended. Absent in a record from before
+   * #4891, which was written after the move.
+   */
+  moved?: boolean;
+  /** #4891: the `refs/hapimatic-backup/*` references that purge relied on. */
+  backups?: string[];
 };
 
 /**
@@ -210,8 +245,12 @@ export async function isPreservedBranch(args: {
 
 type SoftDeleteResult =
   | { ok: true; holdingPath: string }
-  /** `refused`: the #4450 guard's re-check stopped the move (nothing changed). */
-  | { ok: false; error: string; refused?: true };
+  /**
+   * `refused`: the #4450 guard's re-check stopped the move (nothing changed).
+   * `final`: the caller must not go on to a hard delete (#4891): the record
+   * could not be written, or the folder already lies in the trash.
+   */
+  | { ok: false; error: string; refused?: true; final?: true };
 
 type RecoverResult =
   | { ok: true; info: WorktreeInfo }
@@ -466,6 +505,10 @@ async function resolveBaseBranchShas(
   };
 }
 
+/** The purge guard's git, under the daemon's own timeout (#4891). */
+const purgeGuard = (): PurgeGuardDeps =>
+  defaultPurgeGuardDeps({ timeoutMs: getGitTimeoutMs() });
+
 /**
  * Fail-safe pre-deletion guard for unpushed-branch commits (issue #2007).
  *
@@ -478,20 +521,11 @@ async function resolveBaseBranchShas(
  * commits survive that deletion. Returns the backup ref name when one was
  * created, else `null`.
  *
- * Detection: `git branch -r --contains <tip>` empty ⇒ at-risk. This single check
- * subsumes the issue's "not reachable from origin/dev AND not present on any
- * remote" — being reachable from a remote branch ⟹ that remote-tracking ref
- * contains the tip — and is integration-branch-agnostic (this repo uses
- * `ms-dev`, not `dev`). It reads only local `refs/remotes/*`; it never fetches
- * (no network on the deletion path).
- *
- * NEVER throws and NEVER changes the caller's deletion outcome — any git or
- * detection error degrades to the pre-guard behavior (R3). R3 forbids throwing,
- * NOT logging: a persistent `runGit` timeout on `git branch -r --contains`
- * would otherwise silently disable this safety net on exactly the large repos
- * that need it most, so the `catch` logs a debug breadcrumb rather than going
- * dark (mirrors the never-throw contracts of `gitIsAncestor` and
- * `logProcessHygieneEvent`).
+ * One implementation with every purge (#4891): `backUpBranchTip` in
+ * worktreePurgeGuard.ts proves or backs up, and reads the reference back. Here a
+ * failure is only logged, because this runs at a session delete, before the
+ * worktree goes to the trash with its branch kept; the purge asks again before
+ * it deletes anything, and keeps on a failure.
  *
  * Known benign false positives (fires with a backup ref + warn, never blocks):
  * (i) the local integration branch is AHEAD of origin — a fresh commit-less
@@ -507,44 +541,24 @@ async function backupUnpushedBranch(
   basePath: string,
   branch: string
 ): Promise<string | null> {
-  try {
-    // Resolve the branch tip. If the branch is already gone, there is nothing
-    // to lose — no-op.
-    const tip = (
-      await runGit(["rev-parse", "--verify", `refs/heads/${branch}`], basePath)
-    ).stdout.trim();
-    if (!tip) return null;
-
-    // Any remote-tracking ref that contains the tip means it was pushed and/or
-    // merged onto a remote branch → recoverable → no backup needed (R2).
-    const remotes = (
-      await runGit(["branch", "-r", "--contains", tip], basePath)
-    ).stdout.trim();
-    if (remotes) return null;
-
-    // At-risk: commits exist only in this local clone. Create a durable backup
-    // ref OUTSIDE refs/heads/ so `git branch -D <branch>` cannot remove it and
-    // git will not GC the objects (R4). Timestamp suffix mirrors the .trash
-    // holding-name convention and makes re-deletions collision-free.
-    const backupRef = `refs/hapimatic-backup/${branch}-${Date.now()}`;
-    await runGit(["update-ref", backupRef, tip], basePath);
-
-    logger.warn(
-      `[worktree] issue #2007: branch '${branch}' has commits on no remote ` +
-        `(tip ${tip.slice(0, 12)}). Backed up to '${backupRef}' before deletion. ` +
-        `Recover with: git log ${backupRef}`
-    );
-    return backupRef;
-  } catch (err) {
-    // Fail-safe (R3): any detection/backup error degrades to today's behavior.
-    // Do not go silent — a fully swallowed catch would let a persistent
-    // `git branch -r --contains` timeout inert the safety net invisibly.
+  const saved = await backUpBranchTip(basePath, branch, purgeGuard());
+  if (!saved.ok) {
+    // Do not go silent: a persistent failure would leave the branch to the
+    // purge-time check alone.
     logger.debug(
-      `[worktree] issue #2007: unpushed-branch backup guard degraded to ` +
-        `no-op for '${branch}' (non-fatal): ${err}`
+      `[worktree] issue #2007: no backup of '${branch}' at this point ` +
+        `(${saved.reason}: ${saved.detail}); the purge asks again`
     );
     return null;
   }
+  if (saved.backup) {
+    logger.warn(
+      `[worktree] issue #2007: branch '${branch}' has commits on no remote ` +
+        `(tip ${saved.tip?.slice(0, 12)}). Backed up to '${saved.backup}' before deletion. ` +
+        `Recover with: git log ${saved.backup}`
+    );
+  }
+  return saved.backup;
 }
 
 export async function resolveRepoRoot(basePath: string): Promise<string> {
@@ -3184,7 +3198,11 @@ export async function softDeleteWorktree(options: {
     await mkdir(trashDir, { recursive: true });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return { ok: false, error: `Cannot create trash directory: ${message}` };
+    return recordNotWritten(
+      worktreePath,
+      `cannot create ${trashDir}: ${message}`,
+      !guard
+    );
   }
 
   // #4481: read before the move — the meta file travels with the directory.
@@ -3228,13 +3246,14 @@ export async function softDeleteWorktree(options: {
     });
   }
 
-  try {
-    await runGit(["worktree", "move", worktreePath, holdingPath], basePath);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return { ok: false, error: `git worktree move failed: ${message}` };
-  }
-
+  // #4891 R19: the record comes first, through a temporary file and a rename. On
+  // a full disk the move works and a record written after it has 0 bytes, and
+  // no purge, list or recover ever looks at that folder again.
+  const metaPath = join(trashDir, `${holdingName}.meta.json`);
+  const head = await runGit(["rev-parse", "HEAD"], worktreePath).then(
+    out => out.stdout.trim(),
+    () => undefined // an unborn branch; the purge reads git's own list first
+  );
   const metadata: SoftDeleteMetadata = {
     originalPath: worktreePath,
     branch,
@@ -3243,16 +3262,86 @@ export async function softDeleteWorktree(options: {
     basePath,
     // #4481: omitted for "new" so pre-#4481 trash metas and new ones match.
     ...(branchOrigin !== "new" ? { branchOrigin } : {}),
+    ...(head ? { head } : {}),
+    moved: false,
   };
-
   try {
-    const metaPath = join(trashDir, `${holdingName}.meta.json`);
-    await writeFile(metaPath, JSON.stringify(metadata, null, 2));
-  } catch {
-    // Metadata write failure is non-fatal — the worktree is already moved
+    await writeTrashRecord(metaPath, metadata);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return recordNotWritten(worktreePath, message, !guard);
   }
 
+  try {
+    await runGit(["worktree", "move", worktreePath, holdingPath], basePath);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    // Null: it cannot be told, which is never "it was not moved" (#4891).
+    const there = await isPresent(holdingPath).catch(() => null);
+    if (there === false) {
+      await rm(metaPath, { force: true }).catch(() => {});
+      return { ok: false, error: `git worktree move failed: ${message}` };
+    }
+    // #4891: the folder was renamed and git then failed, so its list still names
+    // the old path. The worktree IS in the trash: repair the registration, and
+    // never let the caller go on to a hard delete.
+    await runGit(["worktree", "repair", holdingPath], basePath).catch(() => {});
+    const listed = await isListedWorktree(basePath, holdingPath, purgeGuard());
+    logger.reportError({
+      message:
+        `[worktree] ${worktreePath} ${there === null ? "may have been" : "was"} moved to ${holdingPath}, and git then failed (${message}); ` +
+        (listed === true
+          ? "its registration was repaired"
+          : (listed === false
+              ? "git does not list it there, so no purge removes it. "
+              : `git's list could not be read then (${listed.detail}); if it names the folder, a purge removes it when its time is up. `) +
+            "To get it back: `git worktree repair <its folder>`, then `hapi-worktree.sh recover <its name>` at once, because a purge takes a folder that git lists again"),
+      category: "daemon-worktree-purge-retained",
+      severity: "warn",
+      context: JSON.stringify({ holdingPath, branch, basePath }),
+    });
+    if (listed !== true) {
+      return {
+        ok: false,
+        final: true,
+        error: `git worktree move failed after the rename: ${message}`,
+      };
+    }
+  }
+
+  // Best effort: when a full disk refuses this, git's own list of the folder at
+  // its new place is the purge's second proof that the move ended.
+  await writeTrashRecord(metaPath, { ...metadata, moved: true }).catch(error =>
+    logger.debug(`[worktree] ${metaPath} does not say "moved": ${error}`)
+  );
   return { ok: true, holdingPath };
+}
+
+/**
+ * #4891 R19: with no trash record the worktree and its branch stay, and one report
+ * names the folder. A session delete has stopped and cleaned the worktree's own
+ * test instance by then; `cleanupIdleWorktree` stops none.
+ */
+function recordNotWritten(
+  worktreePath: string,
+  message: string,
+  instanceStopped: boolean
+): SoftDeleteResult {
+  logger.reportError({
+    message:
+      `[worktree] ${worktreePath} was not deleted: its trash record cannot be written (${message})` +
+      (instanceStopped
+        ? ". Its processes were ended, and the data folder and binary of a test instance of its own may be gone"
+        : ""),
+    category: "daemon-worktree-purge-retained",
+    severity: "error",
+    context: JSON.stringify({ worktreePath, reason: "record-not-written" }),
+  });
+  return {
+    ok: false,
+    final: true,
+    error: `Trash record not written, the worktree and its branch stay: ${message}`,
+  };
 }
 
 /**
@@ -3424,6 +3513,7 @@ export async function cleanupWorktreeAndBranch(options: {
       // Soft-delete succeeded — branch is preserved for the grace period
       return { ok: true };
     }
+    if (softResult.final) return { ok: false, error: softResult.error };
     // Soft-delete failed — fall back to hard delete below
   }
 
@@ -3443,7 +3533,64 @@ export async function cleanupWorktreeAndBranch(options: {
       errors: killResult.errors.length ? killResult.errors : undefined,
       reason: "hard-delete-fallback",
     });
+  }
 
+  // #4891: here the worktree goes at once, with no trash and no 10 days, so it
+  // goes only when nothing in it is unsaved and every commit is safe. Without a
+  // folder the same guard answers for the branch alone.
+  const guard = purgeGuard();
+  const stays =
+    !actualBranch || preserveBranch
+      ? null
+      : await branchStays(
+          {
+            repoRoot: basePath,
+            branch: actualBranch,
+            trashDir: join(
+              resolveWorktreeHostBase(basePath),
+              ".worktrees",
+              TRASH_DIR_NAME
+            ),
+          },
+          guard
+        );
+  const safe = await protectBeforePurge(
+    {
+      repoRoot: basePath,
+      folder: worktreePath,
+      name: worktreePath ? basename(worktreePath) : actualBranch,
+      branch: actualBranch,
+      deletesBranch: !preserveBranch && stays === null,
+      requireClean: true,
+    },
+    guard
+  );
+  if (!safe.ok) {
+    const where = worktreePath ?? `branch ${actualBranch}`;
+    logger.reportError({
+      message:
+        `[worktree] ${where} was not deleted with its session: ${safe.reason} (${safe.detail}). ` +
+        `It could not be moved to the trash either. Its processes are ended, and a test ` +
+        `instance of its own has lost its data folder and binary`,
+      category: "daemon-worktree-purge-retained",
+      severity: "error",
+      context: JSON.stringify({
+        worktreePath,
+        branch: actualBranch,
+        basePath,
+        sessionId,
+        reason: safe.reason,
+      }),
+    });
+    return {
+      ok: false,
+      error: `Kept ${where}: ${safe.reason} (${safe.detail})`,
+    };
+  }
+
+  sayBackups(worktreePath ?? actualBranch, safe.backups);
+
+  if (worktreePath) {
     const removeResult = await removeWorktree({
       repoRoot: basePath,
       worktreePath,
@@ -3465,14 +3612,20 @@ export async function cleanupWorktreeAndBranch(options: {
     logger.info(
       `[worktree] cleanupWorktreeAndBranch: branch ${actualBranch} preserved — pre-existing (branch_origin=existing-local)`
     );
-  } else if (actualBranch) {
-    try {
-      await runGit(["branch", "-D", actualBranch], basePath);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (!message.includes("not found")) {
-        return { ok: false, error: `Branch deletion failed: ${message}` };
-      }
+  } else if (stays !== null) {
+    logger.info(
+      `[worktree] cleanupWorktreeAndBranch: branch ${actualBranch} kept: ${stays}`
+    );
+  } else if (actualBranch && safe.branchTip) {
+    // Only at the commit that was proven: a tip that moved since stays.
+    const gone = await deleteBranchAt(
+      basePath,
+      actualBranch,
+      safe.branchTip,
+      guard
+    );
+    if (!gone.deleted) {
+      return { ok: false, error: `Branch deletion failed: ${gone.detail}` };
     }
   }
 
@@ -3835,7 +3988,7 @@ export async function recoverWorktree(options: {
       } catch {
         continue;
       }
-      if (meta.branch !== branch) continue;
+      if (meta?.branch !== branch) continue;
       const deletedMs = await trashEntryDeletedMs(meta, join(trashDir, file));
       if (deletedMs > newestMs) {
         newestMs = deletedMs;
@@ -3989,9 +4142,59 @@ export async function listSoftDeletedWorktrees(
   return results;
 }
 
+/** #4891: a backup is named where it was made; the record that lists it goes. */
+function sayBackups(of: string, backups: string[]): void {
+  for (const ref of backups) {
+    logger.warn(
+      `[worktree] ${of} held commits on no remote; they are in '${ref}'. ` +
+        `Recover with: git log ${ref}`
+    );
+  }
+}
+
+/** What the hub takes: a longer context and it refuses the whole report (`cliErrorReportSchema`, server/src/web/routes/cli.ts). */
+const REPORT_CONTEXT_MAX = 2000;
+
+/** A report's context that fits: the longest list gives way first, and `leftOut` counts what only the log names (#4891). */
+function reportContext(
+  fixed: object,
+  lists: Record<string, readonly unknown[]>
+): string {
+  const shown = Object.entries(lists).map(
+    ([name, all]) => [name, all.slice(0, 50)] as const
+  );
+  const cut = Object.values(lists).flatMap(all => all.slice(50));
+  for (;;) {
+    const leftOut = cut.length;
+    const context = JSON.stringify({
+      ...fixed,
+      ...(leftOut > 0 ? { leftOut } : {}),
+      ...Object.fromEntries(shown),
+    });
+    const [, longest] = [...shown].sort((a, b) => b[1].length - a[1].length)[0];
+    if (context.length <= REPORT_CONTEXT_MAX || longest.length === 0) {
+      for (const one of cut) {
+        logger.warn(`[worktree] not in the report: ${JSON.stringify(one)}`);
+      }
+      return context;
+    }
+    cut.push(longest.pop());
+  }
+}
+
+const pickReason = (kept: {
+  reason: KeepReason;
+  detail: string;
+}): { reason: KeepReason; detail: string } => ({
+  reason: kept.reason,
+  detail: kept.detail,
+});
+
 /**
  * Purge soft-deleted worktrees older than the retention period.
- * Permanently removes the worktree directory and deletes the branch.
+ * Permanently removes the worktree directory and deletes the branch, but only
+ * what the purge guard proves or backs up first (#4891); the rest stays and is
+ * named in one report.
  *
  * TRIGGER: TWO automatic callers (issue #3451). (1) The spawn-time single-flight
  * `kickExpiredWorktreePurge()` wrapper below, invoked from
@@ -4013,6 +4216,8 @@ export async function purgeExpiredWorktrees(options: {
     statfs?: (path: string) => Promise<StatfsLike>;
     lockPath?: string;
   };
+  /** #4891: told how many entries stayed although they are due or unreadable. */
+  onKept?: (count: number) => void;
 }): Promise<number> {
   const { basePath, retentionDays = DEFAULT_RETENTION_DAYS } = options;
   // Issue #1558: resolve the host base so recover/list/purge operate on the
@@ -4022,31 +4227,10 @@ export async function purgeExpiredWorktrees(options: {
     ".worktrees",
     TRASH_DIR_NAME
   );
-  const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
   let purged = 0;
-
-  // #3451: report a RETAINED (not-purged) entry through the ONLY log channel
-  // that reaches error_logs (logger.reportError POSTs /cli/error-reports;
-  // logger.warn is console+debug only and logProcessHygieneEvent appends JSONL —
-  // neither is queryable). The DISTINCT category `daemon-worktree-purge-retained`
-  // keeps these expected CIFS transients OUT of the V8-gated
-  // `daemon-worktree-purge` category (a retain must not turn that gate red).
-  const reportRetained = (
-    hPath: string,
-    branch: string,
-    reason: string
-  ): void => {
-    const detail =
-      reason === "wrong-root"
-        ? "meta.basePath does not resolve to the purge root"
-        : "holding directory survived removal";
-    logger.reportError({
-      message: `[worktree] purge retained ${hPath}: ${detail}`,
-      category: "daemon-worktree-purge-retained",
-      severity: "warn",
-      context: JSON.stringify({ holdingPath: hPath, branch, basePath, reason }),
-    });
-  };
+  const guard = purgeGuard();
+  // #4891 R17: everything that stays although it is due, or cannot be judged.
+  const kept: { name: string; reason: KeepReason; detail: string }[] = [];
 
   // #3451: normalize a path for the wrong-root comparison. realpath resolves
   // symlinks + CIFS mount indirection so a symlinked root is NOT a false
@@ -4065,131 +4249,137 @@ export async function purgeExpiredWorktrees(options: {
 
   let files: string[];
   try {
-    files = await readdir(trashDir);
-  } catch {
-    return 0;
+    files = (await readdir(trashDir)).sort();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    // #4891: a trash that cannot be read is not an empty one.
+    files = [];
+    kept.push({
+      name: trashDir,
+      reason: "folder-unreadable",
+      detail: error instanceof Error ? error.message : String(error),
+    });
   }
 
-  for (const file of files) {
-    if (!file.endsWith(".meta.json")) continue;
-    const metaPath = join(trashDir, file);
-    let meta: SoftDeleteMetadata;
+  // #4891: whether an entry may go is decided in worktreePurgeGuard.ts, which
+  // both shell purges call too. A repository git cannot walk is one reason for
+  // all of its entries.
+  const records = files.filter(isTrashRecord);
+  const probe =
+    records.length > 0
+      ? await probeRepository(basePath, guard)
+      : { ok: true as const };
+  if (!probe.ok) {
+    kept.push({ name: basePath, reason: probe.reason, detail: probe.detail });
+  }
+  for (const file of probe.ok ? records : []) {
+    const name = trashEntryName(file);
     try {
-      const raw = await readFile(metaPath, "utf-8");
-      meta = JSON.parse(raw) as SoftDeleteMetadata;
-    } catch {
-      continue;
-    }
+      const entry = {
+        repoRoot: basePath,
+        recordPath: join(trashDir, file),
+        retentionDays,
+      };
+      // Read only first, so no process is ended for an entry that stays.
+      const first = await judgeTrashEntry({ ...entry, checkOnly: true }, guard);
+      if (first.verdict === "keep") kept.push({ name, ...pickReason(first) });
+      if (first.verdict !== "purge") continue;
 
-    // #6158: an invalid deletedAt used to read as NaN, and `NaN > cutoff` is
-    // false — the entry was purged (branch included) at once. Age it by the
-    // meta file's mtime instead.
-    const deletedTime = await trashEntryDeletedMs(meta, metaPath);
-    if (deletedTime > cutoff) continue;
+      // Issue #1031: kill any lingering cwd-holders BEFORE the final git remove.
+      // Must run even when the holding directory is already missing (re-entrant
+      // purge).
+      const killResult = await killProcessesWithCwdUnder(first.folder);
+      logProcessHygieneEvent({
+        source: "cli-worktree",
+        action: "kill",
+        path: first.folder,
+        sessionId: first.sessionId ?? undefined,
+        pidsTerminated: killResult.terminated,
+        pidsKilled: killResult.killed,
+        errors: killResult.errors.length ? killResult.errors : undefined,
+        reason: "purge-expired",
+      });
 
-    const holdingName = file.replace(".meta.json", "");
-    const holdingPath = join(trashDir, holdingName);
+      // A process may have committed until it was ended: ask again, and now
+      // write the backups and note in the record that the removal begins.
+      const entryNow = await judgeTrashEntry(entry, guard);
+      if (entryNow.verdict === "keep") {
+        kept.push({ name, ...pickReason(entryNow) });
+      }
+      if (entryNow.verdict !== "purge") continue;
+      sayBackups(name, entryNow.backups);
 
-    // (a) #3451 wrong-root assertion — BEFORE any process kill or git op. Guards
-    // against a misrouted meta whose recorded basePath disagrees with the root
-    // being purged: such an entry's `git branch -D meta.branch` would otherwise
-    // fire in the WRONG repo. Compare realpath-normalized on BOTH sides
-    // (meta.basePath is stored verbatim from the caller, so a symlinked/CIFS
-    // root must not false-positive). A meta with NO basePath field (a pre-field
-    // legacy entry) is NOT flagged: its physical location under THIS trash dir
-    // already proves ownership, and retaining it forever would defeat the
-    // collector's whole purpose.
-    if (meta.basePath) {
-      const metaBaseNorm = await normPath(meta.basePath);
-      if (
-        purgeBaseNorm === null ||
-        metaBaseNorm === null ||
-        metaBaseNorm !== purgeBaseNorm
-      ) {
-        reportRetained(holdingPath, meta.branch, "wrong-root");
+      // (b)+(c) #3451: remove the holding dir (lock, `remove --force --force`,
+      // the strictly scoped convergence fallback) — shared with the #6158
+      // disk-pressure eviction below. Then the branch, the snapshot and the
+      // record, and only when the folder is gone.
+      const removal = await removeTrashHoldingDir(basePath, entryNow.folder);
+      const done = await finishPurge(
+        {
+          repoRoot: basePath,
+          folder: entryNow.folder,
+          branch: entryNow.branch,
+          branchTip: entryNow.branchTip,
+          // The snapshot goes with the branch; a kept branch keeps it.
+          wipRef: entryNow.deletesBranch ? entryNow.wipRef : null,
+          recordPath: entry.recordPath,
+        },
+        guard
+      );
+      if (!done.ok) {
+        const says = removal.why
+          ? `${done.detail}: ${removal.why}`
+          : done.detail;
+        kept.push({ name, reason: done.reason, detail: says });
         continue;
       }
-    }
-
-    // Issue #1031: kill any lingering cwd-holders BEFORE the final git remove.
-    // Insertion point matters — must run even when the holding directory is
-    // already missing (re-entrant purge), so it's outside the try/catch below.
-    const killResult = await killProcessesWithCwdUnder(holdingPath);
-    logProcessHygieneEvent({
-      source: "cli-worktree",
-      action: "kill",
-      path: holdingPath,
-      sessionId: meta.sessionId,
-      pidsTerminated: killResult.terminated,
-      pidsKilled: killResult.killed,
-      errors: killResult.errors.length ? killResult.errors : undefined,
-      reason: "purge-expired",
-    });
-
-    // (b)+(c) #3451: remove the holding dir (lock, `remove --force --force`,
-    // the strictly scoped convergence fallback) — shared with the #6158
-    // disk-pressure eviction below.
-    const removed = await removeTrashHoldingDir(basePath, holdingPath);
-
-    if (removed) {
-      // (Task 3 / R6, #3451) Protect unpushed commits BEFORE deleting the
-      // branch. This must run at PURGE time, not only at soft-delete time — the
-      // bulk of the standing expired backlog was soft-deleted before #2007
-      // landed and so carries no `refs/hapimatic-backup/*` ref. Args are
-      // (basePath, branch) IN THIS ORDER: both are strings, so a swap is
-      // invisible to tsc but would run git with cwd = branch and silently no-op.
-      // The guard never blocks deletion (any error degrades to null).
-      // Delete the branch — unless it pre-existed the session (#4481): the
-      // trash meta carries the worktree's branch_origin from soft-delete time,
-      // and the branch's git-config marker is checked as the second record.
-      if (
-        await isPreservedBranch({
-          repoRoot: basePath,
-          branch: meta.branch,
-          metaOrigin: meta.branchOrigin,
-        })
-      ) {
-        logger.info(
-          `[worktree] purge: branch ${meta.branch} preserved — pre-existing (branchOrigin=existing-local)`
-        );
-      } else if (await otherTrashMetaNamesBranch(trashDir, file, meta.branch)) {
-        // #6158: another trash entry still names this branch. Before eviction,
-        // git refused to delete a branch checked out in a holding dir; an
-        // evicted entry has no holding dir, so check the metas explicitly.
-        logger.info(
-          `[worktree] purge: branch ${meta.branch} kept — another trash entry still names it`
-        );
-      } else {
-        await backupUnpushedBranch(basePath, meta.branch);
-        try {
-          await runGit(["branch", "-D", meta.branch], basePath);
-        } catch {
-          // Branch may already be gone
-        }
-        if (meta.wipRef) {
-          try {
-            await runGit(["update-ref", "-d", meta.wipRef], basePath);
-          } catch {
-            // Already gone
-          }
-        }
+      if (done.snapshotDetail) {
+        logger.warn(`[worktree] purge: snapshot kept: ${done.snapshotDetail}`);
       }
-
-      // Remove metadata file — ONLY after a confirmed removal (meta-leak fix).
-      try {
-        await rm(metaPath);
-      } catch {
-        // Non-fatal
+      const branchKept = entryNow.branchStays ?? done.branchDetail;
+      if (branchKept) {
+        logger.info(
+          `[worktree] purge: branch ${entryNow.branch} kept: ${branchKept}`
+        );
       }
-
       purged += 1;
+    } catch (error) {
+      // One entry never ends the run for the entries after it.
+      kept.push({
+        name,
+        reason: "error",
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  // A folder with no record is one that no purge, list or recover looks at.
+  for (const name of files) {
+    if (isTrashRecord(name) || records.includes(`${name}.meta.json`)) continue;
+    const isFolder = await lstat(join(trashDir, name)).then(
+      found => found.isDirectory(),
+      error => errnoCode(error) !== "ENOENT" // unreadable is not "not there"
+    );
+    // Written since the listing: a session delete that is moving it now.
+    if (!isFolder || (await pathExists(join(trashDir, `${name}.meta.json`)))) {
       continue;
     }
-
-    // (d) #3451 retain + report: the holding directory survived removal. Keep
-    // the meta (list/recover still see it; the next sweep retries), keep the
-    // branch (recover needs it), and do NOT count it as purged.
-    reportRetained(holdingPath, meta.branch, "remove-failed");
+    kept.push({ name, reason: "no-record", detail: "no record names it" });
+  }
+  if (kept.length > 0) {
+    options.onKept?.(kept.length);
+    // ONE report per pass (#4891): past 100 a minute the server refuses the rest
+    // unread. The distinct category keeps these out of `daemon-worktree-purge`.
+    logger.reportError({
+      message:
+        `[worktree] purge kept ${kept.length} in ${trashDir}: ` +
+        [...new Set(kept.map(entry => entry.reason))].join(", "),
+      category: "daemon-worktree-purge-retained",
+      severity: "warn",
+      context: reportContext(
+        { basePath, count: kept.length },
+        { kept: kept.map(e => ({ ...e, detail: e.detail.slice(0, 120) })) }
+      ),
+    });
   }
 
   // #6158 D4: with the disk at or above the threshold, evict the oldest trash
@@ -4208,7 +4398,8 @@ export async function purgeExpiredWorktrees(options: {
 
 /**
  * Remove a trash holding directory: steps (b)+(c) of the #3451 purge, shared
- * with the #6158 disk-pressure eviction. True when the directory is gone.
+ * with the #6158 disk-pressure eviction. `gone` only when the directory is proven
+ * not to be there; else `why` holds git's own words (#4891).
  * `removeTimeout` bounds the `git worktree remove` calls (the eviction passes
  * the worktree-add budget: deleting a full worktree outlasts the generic one).
  */
@@ -4216,7 +4407,12 @@ async function removeTrashHoldingDir(
   basePath: string,
   holdingPath: string,
   removeTimeout?: { timeoutMs: number; timeoutEnvHint: string }
-): Promise<boolean> {
+): Promise<{ gone: boolean; why: string }> {
+  const isGone = (): Promise<boolean> =>
+    isPresent(holdingPath).then(
+      there => !there,
+      () => false
+    );
   // (b) #3451 capture whether the worktree directory was actually removed. The
   // pre-#3451 code swallowed this failure and then rm'd the meta
   // unconditionally, leaking an invisible holding dir (list/recover/purge all
@@ -4253,7 +4449,7 @@ async function removeTrashHoldingDir(
   } catch (err) {
     removeError = err;
   }
-  if (!removed && !(await pathExists(holdingPath))) {
+  if (!removed && (await isGone())) {
     // Already gone (re-entrant purge or a prior partial remove) — removed.
     removed = true;
   }
@@ -4272,22 +4468,17 @@ async function removeTrashHoldingDir(
     const underTrash = resolve(holdingPath).startsWith(trashRoot + sep);
     if (withinBase && underTrash) {
       try {
-        const listed = (
-          await runGit(["worktree", "list", "--porcelain"], basePath)
-        ).stdout;
-        const resolvedHolding = resolve(holdingPath);
-        const stillRegistered = listed
-          .split("\n")
-          .some(
-            line =>
-              line === `worktree ${holdingPath}` ||
-              line === `worktree ${resolvedHolding}`
-          );
-        if (!stillRegistered) {
+        const listed = await isListedWorktree(
+          basePath,
+          holdingPath,
+          purgeGuard()
+        );
+        if (listed === false) {
           // Unregistered: git will never reap it via `worktree remove` — the
-          // directory outlived its registration. rm -rf + prune converges it.
+          // directory outlived its registration. rm -rf converges it. No `git
+          // worktree prune` here (#4891): that drops the registration of every
+          // other lane whose folder is not visible just now.
           await rm(holdingPath, { recursive: true, force: true });
-          await runGit(["worktree", "prune"], basePath);
         } else if (
           /locked/i.test(
             removeError instanceof Error
@@ -4304,10 +4495,11 @@ async function removeTrashHoldingDir(
             removeTimeout
           );
         }
-      } catch {
-        // Convergence is best-effort; the re-probe below decides the outcome.
+      } catch (error) {
+        // Best effort; the re-probe below decides the outcome.
+        removeError = error;
       }
-      if (!(await pathExists(holdingPath))) {
+      if (await isGone()) {
         removed = true;
       }
     }
@@ -4320,7 +4512,14 @@ async function removeTrashHoldingDir(
       // best effort
     }
   }
-  return removed;
+  const says =
+    removeError instanceof Error
+      ? removeError.message
+      : String(removeError ?? "");
+  const word = says.split("\n").find(line => /^(error|fatal):/.test(line));
+  // Git names the whole path first; the report has room for the reason behind it.
+  const why = (word ?? says).replaceAll(holdingPath, basename(holdingPath));
+  return { gone: removed, why: removed ? "" : why.slice(0, 300) };
 }
 
 /** `deletedAt` as epoch ms, or the meta file's mtime when it does not parse (#6158). */
@@ -4336,32 +4535,6 @@ async function trashEntryDeletedMs(
   } catch {
     return Date.now();
   }
-}
-
-/** True when a trash meta other than `selfFile` names `branch` (#6158). */
-async function otherTrashMetaNamesBranch(
-  trashDir: string,
-  selfFile: string,
-  branch: string
-): Promise<boolean> {
-  let files: string[];
-  try {
-    files = await readdir(trashDir);
-  } catch {
-    return false;
-  }
-  for (const file of files) {
-    if (file === selfFile || !file.endsWith(".meta.json")) continue;
-    try {
-      const other = JSON.parse(
-        await readFile(join(trashDir, file), "utf-8")
-      ) as { branch?: unknown };
-      if (other.branch === branch) return true;
-    } catch {
-      // A malformed meta names nothing
-    }
-  }
-  return false;
 }
 
 /** The host-wide lock that serializes evictions across repo roots and instances. */
@@ -4452,8 +4625,9 @@ export async function snapshotTrashWip(
     // A nested repository (an untracked one, or an initialized submodule) enters the
     // index as a gitlink only: its files, uncommitted work and own commits all live
     // inside the holding dir and are NOT in the snapshot. Refuse such an entry, so it
-    // is never evicted. A gitlink path with no .git (an uninitialized submodule)
-    // holds nothing to lose. -z: raw paths, never core.quotePath-quoted.
+    // is never evicted. Nor is one with files in the folder of a submodule that was
+    // never initialised (#4891): `git add -A` leaves those out without a word.
+    // -z: raw paths, never core.quotePath-quoted.
     const staged = (
       await runGit(["ls-files", "-s", "-z"], holdingPath, {
         env,
@@ -4476,9 +4650,23 @@ export async function snapshotTrashWip(
         return null;
       }
     }
+    const filled = await filledSubmoduleFolder(holdingPath, staged);
+    if (filled !== null) {
+      logger.debug(
+        `[worktree] #4891: not snapshotting ${holdingPath}: files in ${filled}, a submodule that was never initialised`
+      );
+      return null;
+    }
     const tree = (
       await runGit(["write-tree"], holdingPath, { env })
     ).stdout.trim();
+    const missed = await stagedButNotIn(tree, holdingPath);
+    if (missed !== null) {
+      logger.debug(
+        `[worktree] #4891: not snapshotting ${holdingPath}: the staged version of ${missed} would not be in it`
+      );
+      return null;
+    }
     const commit = (
       await runGit(
         [
@@ -4509,6 +4697,72 @@ export async function snapshotTrashWip(
   }
 }
 
+/**
+ * #4891: the first path whose staged version this snapshot does not hold, or null.
+ * A snapshot starts from HEAD and reads the disk, so it misses a file staged with
+ * `git add -f` under an ignored path, and a staged version the disk no longer has.
+ */
+async function stagedButNotIn(
+  snapshot: string,
+  holdingPath: string
+): Promise<string | null> {
+  const stagedSince = async (tree: string): Promise<string[]> => {
+    const { stdout } = await runGit(
+      // prettier-ignore
+      ["diff-index", "--cached", "--name-only", "-z", "--diff-filter=d", "--ignore-submodules=none", tree],
+      holdingPath,
+      {
+        env: { GIT_CEILING_DIRECTORIES: dirname(holdingPath) },
+        maxBuffer: GIT_WHOLE_INDEX_MAX_BUFFER,
+      }
+    );
+    return stdout.split("\0").filter(Boolean);
+  };
+  const staged = new Set(await stagedSince("HEAD"));
+  if (staged.size === 0) return null;
+  return (await stagedSince(snapshot)).find(path => staged.has(path)) ?? null;
+}
+
+/**
+ * #4891: what the entry itself holds and no snapshot does: a git operation in
+ * progress, whose autostash only its git directory names, files in a submodule
+ * folder, and staged versions that `wipRef` misses (a later pass takes an earlier
+ * one's snapshot as it is).
+ * Null without a `.git`: that is what a removal which was cut off has left.
+ */
+async function heldByNoSnapshot(
+  holdingPath: string,
+  wipRef?: string
+): Promise<{ reason: KeepReason; detail: string } | null> {
+  try {
+    if (!(await isPresent(join(holdingPath, ".git")))) return null;
+    const env = { GIT_CEILING_DIRECTORIES: dirname(holdingPath) };
+    const asked = ["rev-parse", "--absolute-git-dir"];
+    const gitDir = (await runGit(asked, holdingPath, { env })).stdout.trim();
+    for (const marker of OPERATION_MARKERS) {
+      if (await isPresent(join(gitDir, marker))) {
+        return { reason: "operation-in-progress", detail: marker };
+      }
+    }
+    const { stdout } = await runGit(["ls-files", "-s", "-z"], holdingPath, {
+      env,
+      maxBuffer: GIT_WHOLE_INDEX_MAX_BUFFER,
+    });
+    const filled = await filledSubmoduleFolder(holdingPath, stdout);
+    if (filled !== null) {
+      const detail = `${filled}: files in a submodule that was never initialised`;
+      return { reason: "uncommitted-work", detail };
+    }
+    const missed = wipRef ? await stagedButNotIn(wipRef, holdingPath) : null;
+    if (missed === null) return null;
+    const detail = `${missed}: its staged version is in no snapshot`;
+    return { reason: "uncommitted-work", detail };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return { reason: "folder-unreadable", detail };
+  }
+}
+
 /** #6158 D4: wire the real side effects into the disk-pressure eviction. Never throws. */
 async function evictTrashForDiskPressure(
   basePath: string,
@@ -4532,6 +4786,48 @@ async function evictTrashForDiskPressure(
     }
     if (thresholdPct === null) return;
 
+    // #4891: `git add -A` skips a repository in an ignored folder, so the
+    // snapshot never sees it and its own commits would go with the folder.
+    // The same questions keep a link, another disk and what cannot be read.
+    const stays = new Map<string, string>();
+    const mustStay = async (entry: TrashEntry): Promise<boolean> => {
+      const listed =
+        entry.meta.moved === false
+          ? await isListedWorktree(basePath, entry.holdingPath, purgeGuard())
+          : true;
+      if (listed !== true) {
+        stays.set(
+          entry.holdingName,
+          listed === false
+            ? "move-unfinished: git does not list it"
+            : `${listed.reason}: ${listed.detail}`
+        );
+        return true;
+      }
+      const worktrees: { at: string; label: string }[] = [];
+      const nested = await nestedRepositoryProblem(
+        {
+          repoRoot: basePath,
+          folder: entry.holdingPath,
+          originalPath:
+            typeof entry.meta.originalPath === "string"
+              ? entry.meta.originalPath
+              : undefined,
+          worktrees,
+        },
+        purgeGuard()
+      );
+      // Their unsaved files are in no snapshot either; the 10 days still hold.
+      const problem =
+        nested ??
+        (await unsavedInside(worktrees, purgeGuard())) ??
+        (await heldByNoSnapshot(entry.holdingPath, entry.meta.wipRef));
+      if (problem) {
+        stays.set(entry.holdingName, `${problem.reason}: ${problem.detail}`);
+      }
+      return problem !== null;
+    };
+
     const result = await evictTrashUnderDiskPressure(
       { trashDir, thresholdPct },
       {
@@ -4553,7 +4849,10 @@ async function evictTrashForDiskPressure(
             } catch {
               continue;
             }
-            if (meta.evictedAt || typeof meta.branch !== "string") continue;
+            // A record holding `null` ended the whole pass here (#4891).
+            if (!meta || meta.evictedAt || typeof meta.branch !== "string") {
+              continue;
+            }
             // The purge's wrong-root assertion (a), applied before any git op.
             if (meta.basePath) {
               const metaBaseNorm = await normPath(meta.basePath);
@@ -4594,8 +4893,10 @@ async function evictTrashForDiskPressure(
             reason: "purge-disk-pressure",
           });
         },
-        snapshotWip: entry =>
-          snapshotTrashWip(entry.holdingPath, entry.meta.branch),
+        snapshotWip: async entry =>
+          (await mustStay(entry))
+            ? null
+            : snapshotTrashWip(entry.holdingPath, entry.meta.branch),
         snapshotExists: async (_entry, ref) => {
           try {
             await runGit(
@@ -4617,11 +4918,20 @@ async function evictTrashForDiskPressure(
             return null;
           }
         },
-        removeHoldingDir: entry =>
-          removeTrashHoldingDir(basePath, entry.holdingPath, {
-            timeoutMs: getWorktreeAddTimeoutMs(),
-            timeoutEnvHint: "HAPI_GIT_WORKTREE_ADD_TIMEOUT_MS",
-          }),
+        removeHoldingDir: async entry => {
+          // An entry whose snapshot an earlier pass took skips `snapshotWip`.
+          if (entry.meta.wipRef && (await mustStay(entry))) return false;
+          const { gone, why } = await removeTrashHoldingDir(
+            basePath,
+            entry.holdingPath,
+            {
+              timeoutMs: getWorktreeAddTimeoutMs(),
+              timeoutEnvHint: "HAPI_GIT_WORKTREE_ADD_TIMEOUT_MS",
+            }
+          );
+          if (!gone) stays.set(entry.holdingName, `remove-failed: ${why}`);
+          return gone;
+        },
         writeMeta: async (entry, meta) => {
           const tmp = `${entry.metaPath}.tmp-${process.pid}`;
           await writeFile(tmp, JSON.stringify(meta, null, 2));
@@ -4656,14 +4966,24 @@ async function evictTrashForDiskPressure(
           `now ${result.usedAfter ?? "?"}%`,
         category: "daemon-worktree-trash-evicted",
         severity: "warn",
-        context: JSON.stringify({
-          basePath,
-          thresholdPct,
-          usedBefore: result.usedBefore,
-          usedAfter: result.usedAfter,
-          evicted: result.evicted,
-          kept: result.kept,
-        }),
+        context: reportContext(
+          {
+            basePath,
+            thresholdPct,
+            usedBefore: result.usedBefore,
+            usedAfter: result.usedAfter,
+          },
+          {
+            evicted: result.evicted,
+            kept: result.kept.map(entry => ({
+              ...entry,
+              reason: (stays.get(entry.holdingName) ?? entry.reason).slice(
+                0,
+                160
+              ),
+            })),
+          }
+        ),
       });
     }
   } catch (err) {
@@ -4715,11 +5035,17 @@ export function kickExpiredWorktreePurge(
     const existing = expiredWorktreePurgeInFlight.get(basePath);
     if (existing) return existing;
 
-    const run = purgeExpiredWorktrees({ basePath })
+    let kept = 0;
+    const run = purgeExpiredWorktrees({
+      basePath,
+      onKept: count => {
+        kept = count;
+      },
+    })
       .then(purged => {
-        if (purged > 0) {
+        if (purged > 0 || kept > 0) {
           logger.debug(
-            `[DAEMON RUN] Purged ${purged} expired worktrees (background)`
+            `[DAEMON RUN] Purged ${purged} expired worktrees (background), kept ${kept}`
           );
         }
         return purged;

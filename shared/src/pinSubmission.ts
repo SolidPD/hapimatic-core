@@ -34,14 +34,32 @@ export const PIN_SUBMISSION_NOTE_MAX_CHARS = 10_000;
  */
 export const PIN_SUBMISSION_WRITE_IN_MAX_CHARS = 2048;
 /**
- * The operator's own message, at most, when it rides a Submit (`message` on the
- * request). Their words are not a pin answer and are recorded on no pin, so no
- * record cap applies; the composed message still keeps to
- * `PIN_ANSWERS_MESSAGE_MAX_CHARS`, whatever this allows.
+ * The operator's own message, at most, when it goes with a Submit (`message` on
+ * the request). Their words are not a pin answer and are recorded on no pin, so
+ * no record cap applies. The page takes their room from the answers, because it
+ * cannot know whether the session's node puts them inside the answers message.
  */
 export const PIN_SUBMISSION_MESSAGE_MAX_CHARS = 20_000;
 /** A node that predates `message` refused it; the hub answers 501 with this code. */
 export const PIN_MESSAGE_UNSUPPORTED_CODE = "pin_message_unsupported";
+
+/**
+ * #7440 (R4): the `localId` of the operator's own message of one Submit, beside
+ * its answers' `pins-<id>`. A submission id holds no colon, so no answers
+ * message can have this id.
+ */
+export function ownMessageLocalId(submissionId: string): string {
+  return `pins-${submissionId}:message`;
+}
+
+/**
+ * Whether `message` is a strict schema's refusal of `key` as a field it does
+ * not know (`Unrecognized key: "<key>"`): how a node or hub that predates a
+ * field answers it, before anything is sent. Nothing looser.
+ */
+export function namesUnknownKey(message: string, key: string): boolean {
+  return message.includes("Unrecognized key") && message.includes(`"${key}"`);
+}
 
 /**
  * The fields a dismissal refuses beside it (#6539): each one answers the pin, or
@@ -209,70 +227,90 @@ export function hasPinAnswer(
   );
 }
 
+/** What the operator typed, as a Submit carries it (`ownMessage`, `message`). */
+const OperatorWordsSchema = z
+  .string()
+  .max(PIN_SUBMISSION_MESSAGE_MAX_CHARS)
+  .refine(text => text.trim() !== "", "must not be blank")
+  .optional();
+
 /**
  * `POST .../pin-answers`. The same `submissionId` on a retry delivers no second
  * message and records nothing twice. `dryRun` checks and composes without
  * sending, for the Submit dialog's preview.
  */
-export const PinSubmissionRequestSchema = z.strictObject({
-  submissionId: z
-    .string()
-    .regex(
-      /^[A-Za-z0-9_-]{8,80}$/,
-      "must be 8 to 80 letters, digits, '-' or '_'"
-    ),
-  dryRun: z.boolean().optional(),
-  /**
-   * The submitting browser's IANA zone. The summary line uses it when the
-   * operator set no Time Log timezone; the server ignores an unknown zone.
-   */
-  timeZone: z
-    .string()
-    .min(1)
-    .max(PIN_SUBMISSION_TIME_ZONE_MAX_CHARS)
-    .optional(),
-  entries: z
-    .array(PinSubmissionEntrySchema)
-    .min(1)
-    .max(PIN_SUBMISSION_MAX_ENTRIES),
-  /**
-   * Relay the answers to this running session, the stopped session's Project
-   * Manager, instead (#6454): its spawn parent, or a session whose live dashboard
-   * names it in a lane, on the same node. The answers are still recorded on the
-   * stopped session's pins. An older node refuses the field (400), so nothing is
-   * sent to the wrong place.
-   */
-  deliverTo: z.string().min(1).max(200).optional(),
-  /**
-   * What the operator typed in the prompt field, delivered in the SAME user
-   * message as the answers, after the answers block (`appendOperatorMessage`
-   * says why after, never before). It is chat text: recorded on no pin, and
-   * sent only when at least one entry is. Never with `deliverTo`, because a
-   * relay goes to another session's chat; the server refuses the pair. An
-   * older node refuses the field (400), so the hub answers 501
-   * `pin_message_unsupported` and nothing is sent.
-   */
-  message: z
-    .string()
-    .max(PIN_SUBMISSION_MESSAGE_MAX_CHARS)
-    .refine(text => text.trim() !== "", "must not be blank")
-    .optional(),
-  /**
-   * #6994 (R13, ER1): the submitting copy of the app's id, one per origin
-   * store. Every Submit a copy with the unsent-words hold builds carries it;
-   * the hub's `/api` route answers 426 `pins_client_outdated` to an
-   * undelivered request without it, so a copy that predates the hold cannot
-   * send a bare pick. The hub strips it before it calls the session's node,
-   * whose own schema (an older peer's included) never sees it.
-   */
-  pinsClient: z
-    .string()
-    .regex(
-      /^[A-Za-z0-9_-]{8,80}$/,
-      "must be 8 to 80 letters, digits, '-' or '_'"
-    )
-    .optional(),
-});
+export const PinSubmissionRequestSchema = z
+  .strictObject({
+    submissionId: z
+      .string()
+      .regex(
+        /^[A-Za-z0-9_-]{8,80}$/,
+        "must be 8 to 80 letters, digits, '-' or '_'"
+      ),
+    dryRun: z.boolean().optional(),
+    /**
+     * The submitting browser's IANA zone. The summary line uses it when the
+     * operator set no Time Log timezone; the server ignores an unknown zone.
+     */
+    timeZone: z
+      .string()
+      .min(1)
+      .max(PIN_SUBMISSION_TIME_ZONE_MAX_CHARS)
+      .optional(),
+    entries: z
+      .array(PinSubmissionEntrySchema)
+      .min(1)
+      .max(PIN_SUBMISSION_MAX_ENTRIES),
+    /**
+     * Relay the answers to this running session, the stopped session's Project
+     * Manager, instead (#6454): its spawn parent, or a session whose live dashboard
+     * names it in a lane, on the same node. The answers are still recorded on the
+     * stopped session's pins. An older node refuses the field (400), so nothing is
+     * sent to the wrong place.
+     */
+    deliverTo: z.string().min(1).max(200).optional(),
+    /**
+     * What the operator typed in the prompt field, as every page sends it. The
+     * session's program decides its form (`pinOwnMessage.ts` on the hub, #7754):
+     * a chat message of his own right after the answers message (#7440), or
+     * inside the answers message, and then `messageApart` is absent from the
+     * answer. It is recorded on no pin, and goes only when the answers message
+     * of this Submit is stored in this session's chat. Never with `deliverTo`,
+     * because a relay goes to another session's chat; the server refuses the
+     * pair. A node from before #7440 always puts it inside.
+     */
+    message: OperatorWordsSchema,
+    /**
+     * #7440: the same words from a hub to a session's node, never from a page. A
+     * node from before it refuses the field by name (400) before anything is
+     * sent, so the hub knows it and sends the request on as it came.
+     */
+    ownMessage: OperatorWordsSchema,
+    /**
+     * #6994 (R13, ER1): the submitting copy of the app's id, one per origin
+     * store. Every Submit a copy with the unsent-words hold builds carries it;
+     * the hub's `/api` route answers 426 `pins_client_outdated` to an
+     * undelivered request without it, so a copy that predates the hold cannot
+     * send a bare pick. The hub strips it before it calls the session's node,
+     * whose own schema (an older peer's included) never sees it.
+     */
+    pinsClient: z
+      .string()
+      .regex(
+        /^[A-Za-z0-9_-]{8,80}$/,
+        "must be 8 to 80 letters, digits, '-' or '_'"
+      )
+      .optional(),
+  })
+  .superRefine((request, ctx) => {
+    if (request.ownMessage === undefined || request.message === undefined)
+      return;
+    ctx.addIssue({
+      code: "custom",
+      path: ["ownMessage"],
+      message: "does not go with message",
+    });
+  });
 export type PinSubmissionRequest = z.infer<typeof PinSubmissionRequestSchema>;
 
 /** #6994 (R13): the hub's refusal of a Submit from a copy of the app without `pinsClient`. */
@@ -346,14 +384,30 @@ export const PinSubmissionResponseSchema = z
     /** The session the message went to, when relayed to a Project Manager (#6454). */
     deliveredTo: z.string().optional(),
     /**
-     * Whether the operator's own words (`message` on the request) are in the
-     * delivered message: true when they were sent or already had been, false
-     * when the Submit succeeded without sending a message at all (only saves
-     * the agent already had). Absent when the request carried none, on a dry
-     * run, and when nothing was delivered. The web drops the words from the
-     * prompt field only on true.
+     * Whether the operator's own words went: true when his message of this
+     * Submit is stored in this session's chat, or stands inside the stored
+     * answers message, false when the answers went and his
+     * message did not, or nothing went out at all (only saves the agent already
+     * had). Absent when the request carried none, and when nothing was
+     * delivered. The web drops the words from the prompt field only on true.
      */
     messageDelivered: z.boolean().optional(),
+    /**
+     * #7440: the operator's words are a message of their own for this session.
+     * On every answer to a request that carries them, a check too. Absent when
+     * they go inside the answers message: the session's program does not keep a
+     * message that waits (#7754), or the node is from before #7440. The page
+     * then does what version 1.9 did.
+     */
+    messageApart: z.boolean().optional(),
+    /**
+     * #7440: why his message did not go though the answers did. Nothing writes
+     * or reads it since the hub stores the answers and his message in one step.
+     */
+    messageHeld: z
+      .object({ title: z.string(), text: z.string().optional() })
+      .loose()
+      .optional(),
   })
   .loose();
 export type PinSubmissionResponse = z.infer<typeof PinSubmissionResponseSchema>;

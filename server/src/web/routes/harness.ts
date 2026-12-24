@@ -5,6 +5,7 @@ import { z } from "zod";
 import { defineCapability } from "@hapi/protocol";
 import { cataloged } from "../../capabilities/cataloged";
 import type { WebAppEnv } from "../middleware/auth";
+import { ownerOnly } from "../middleware/ownerOnly";
 import { createRateLimiter } from "../middleware/rateLimit";
 import { logAndJson } from "./routeErrorHelper";
 import type { ErrorLogger } from "../../logging/errorLogger";
@@ -43,7 +44,15 @@ import {
  * v1.0.644 pre-gate-mount security fix). The redaction lives in the service's
  * `getStatus()` (server-side, next to the registry), so this route cannot
  * construct an unredacted payload.
+ *
+ * The three changing routes answer the hub's owner (#7566, which closes #7547);
+ * the reading ones answer everybody who is signed in.
  */
+/** Said to anybody but the hub's owner, by every changing route of the agent
+ *  programs' page: here, in harnessUpdate.ts and in harnessAnalysis.ts (#7566). */
+export const PROGRAMS_OWNER_ONLY =
+  "Only the owner of this hub can check or update its agent programs.";
+
 /** The 503 a handler returns when its service getter yields null (should not
  *  happen: both services are always constructed at boot). */
 const serviceUnavailable = (
@@ -171,6 +180,7 @@ export function createHarnessRoutes(
         availability: { scope: "operator" },
       })
     ),
+    ownerOnly(PROGRAMS_OWNER_ONLY),
     checkLimiter,
     async c => {
       const svc = getHarnessPollService();
@@ -262,6 +272,7 @@ export function createHarnessRoutes(
         availability: { scope: "operator" },
       })
     ),
+    ownerOnly(PROGRAMS_OWNER_ONLY),
     modelRefreshLimiter,
     async c => {
       const svc = modelSupport();
@@ -340,6 +351,7 @@ export function createHarnessRoutes(
         availability: { scope: "operator" },
       })
     ),
+    ownerOnly(PROGRAMS_OWNER_ONLY),
     async c => {
       const svc = getHarnessPollService();
       if (!svc) return serviceUnavailable(c);

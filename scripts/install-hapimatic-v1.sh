@@ -743,11 +743,13 @@ cmd_doctor() {
     log "hapi install doctor (install-hapimatic v$INSTALLER_VERSION)"
 
     # binary version (#3984)
-    if [ -x "$dst" ] && v="$("$dst" --version 2>/dev/null | head -1)"; then
+    if [ -x "$dst" ] && v="$("$dst" --version 2>/dev/null)"; then
+        v=${v%%$'\n'*}   # the first line; a pipe into head can fail under pipefail (#7639)
         dr_ok "binary version" "$v ($dst)"
     elif command -v "$BIN_NAME" >/dev/null 2>&1; then
         local p; p="$(command -v "$BIN_NAME")"
-        if [ -f "$p" ] && [ ! -L "$p" ] && v="$("$p" --version 2>/dev/null | head -1)"; then
+        if [ -f "$p" ] && [ ! -L "$p" ] && v="$("$p" --version 2>/dev/null)"; then
+            v=${v%%$'\n'*}
             dr_ok "binary version" "$v ($p)"
         else
             dr_warn "binary version" "'$BIN_NAME' on PATH is not an installer-owned file at $dst"

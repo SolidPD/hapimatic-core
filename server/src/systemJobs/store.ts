@@ -1,18 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  writeFileSync,
-} from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 
 import {
   validateSystemJobsRegistry,
   type SystemJob,
   type SystemJobsRegistry,
 } from "@hapi/protocol";
+import { inOwnFolder, replaceOwnFile } from "@hapi/protocol/ownFolder";
 
 import { systemJobsRegistry } from "./registry";
 
@@ -163,12 +158,13 @@ export class SystemJobsStore {
   }
 
   private writeAtomic(registry: SystemJobsRegistry): void {
-    const dir = dirname(this.filePath);
-    if (!existsSync(dir)) {
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-    }
-    const tmp = `${this.filePath}.tmp`;
-    writeFileSync(tmp, JSON.stringify(registry, null, 2));
-    renameSync(tmp, this.filePath);
+    const text = JSON.stringify(registry, null, 2);
+    const name = basename(this.filePath);
+    inOwnFolder(
+      dirname(this.filePath),
+      [],
+      folder => replaceOwnFile(folder, name, text),
+      true
+    );
   }
 }

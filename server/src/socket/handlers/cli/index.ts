@@ -52,6 +52,10 @@ type SessionAlivePayload = {
   contextWindowTokens?: number;
   contextUsedTokens?: number;
   contextPercentage?: number;
+  // Issue #7428: the window is an assumption of Claude Code's; whether the
+  // session compacts at the setting (both judged in sessionCache).
+  contextWindowGuessed?: boolean;
+  compactsAtSetting?: boolean;
   // Issue #4383: background-agents snapshot forwarded whole (K11).
   backgroundAgents?: BackgroundAgentsSnapshot | null;
   // #4194 (Task 3): the consumed watermark's repair copy (SDK launcher only).

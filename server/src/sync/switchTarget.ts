@@ -83,11 +83,12 @@ export interface SwitchTargetDeps {
  * returns "admit" — an unverifiable capacity must NEVER strand a live session
  * behind an at_capacity it cannot confirm (Fallback Preservation Rule; the
  * existing kill+respawn + R4 rollback still guard a genuine failure, and the
- * daemon-side own-slot credit already makes a counted session's own respawn
- * admissible). Because a currently-counted session is always self-creditable
- * (KD-3), the COMMON switch-at-capacity case returns "admit" on the first probe
- * and never actually waits; the loop only engages in the rare genuinely-
- * un-creditable edge.
+ * daemon-side own-slot credit already makes a credited session's own respawn
+ * admissible). A session the daemon runs in tmux is credited (KD-3), and over the
+ * limit the hub's mark lets its restart pass (#7444), so its switch returns "admit"
+ * on the first probe and never waits. A session outside tmux is recorded without
+ * its tag and is not credited: at the limit its switch waits here, and is refused
+ * when no slot frees.
  */
 export async function waitForCapacityBeforeKill(
   deps: SwitchTargetDeps,

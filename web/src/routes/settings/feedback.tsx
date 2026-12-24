@@ -153,6 +153,8 @@ const ACTION_ERROR_TEXT: Record<FeedbackActionError["kind"], string> = {
     "Another operator acted on this row. It now shows its current state.",
   gh_unavailable:
     "Convert needs the GitHub CLI, which is not available on this node.",
+  test_instance:
+    "Convert is off on a test instance: it uses no GitHub login of this node.",
   label_missing:
     "The target repo has no “🏷️ type: ✉️ feedback” label, so no issue was filed.",
   unavailable: "The inbox could not be reached. Try again.",

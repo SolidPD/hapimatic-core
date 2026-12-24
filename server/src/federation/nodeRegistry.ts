@@ -2216,8 +2216,8 @@ export class NodeRegistry {
 
   /** Reconnect a session on a remote node via its federation API.
    *
-   * The node-side endpoint is fire-and-forget: it validates the session,
-   * kicks off reconnect in the background, and returns immediately.
+   * The node-side endpoint validates the session, kicks off reconnect in the
+   * background, and answers within 5 s: with an early refusal, or `ok` (#7748).
    * We then rapid-poll to discover when the session becomes genuinely active.
    *
    * `namespace` is the JWT caller's namespace. It is forwarded as
@@ -2238,7 +2238,7 @@ export class NodeRegistry {
 
     const url = `${state.config.url}/api/federation/sessions/${encodeURIComponent(sessionId)}/reconnect`;
     try {
-      // Default timeout is fine — node responds immediately (fire-and-forget).
+      // The default timeout of 10 s leaves room for the node's wait of 5 s.
       const res = await this.fetchWithAuth(url, "POST", {}, undefined, {
         "X-Hapi-Caller-Namespace": namespace,
       });
@@ -3627,12 +3627,14 @@ export class NodeRegistry {
    * `{ type: "error" }` shape via `proxyToNode` (graceful degradation, R2).
    */
   async listSystemJobsOnNode(
-    nodeId: string
+    nodeId: string,
+    namespace: string
   ): Promise<ListJobsResult | { type: "error"; message: string }> {
     return this.proxyToNode<ListJobsResult>(
       nodeId,
       "/api/federation/system-jobs/list",
-      {}
+      {},
+      namespace
     );
   }
 
@@ -3644,12 +3646,14 @@ export class NodeRegistry {
    */
   async mutateSystemJobOnNode(
     nodeId: string,
-    body: SystemJobMutateBody
+    body: SystemJobMutateBody,
+    namespace: string
   ): Promise<MutateResult | { type: "error"; message: string }> {
     return this.proxyToNode<MutateResult>(
       nodeId,
       "/api/federation/system-jobs/mutate",
-      body
+      body,
+      namespace
     );
   }
 
@@ -3664,12 +3668,14 @@ export class NodeRegistry {
    */
   async loopCronMutateOnNode(
     nodeId: string,
-    body: LoopCronMutateBody
+    body: LoopCronMutateBody,
+    namespace: string
   ): Promise<LoopCronDispatchResult | { type: "error"; message: string }> {
     return this.proxyToNode<LoopCronDispatchResult>(
       nodeId,
       "/api/federation/system-jobs/loop-cron/mutate",
-      body
+      body,
+      namespace
     );
   }
 
@@ -3914,11 +3920,16 @@ export class NodeRegistry {
     }
   }
 
-  /** Generic proxy helper: POST JSON to a node's federation endpoint. */
+  /**
+   * Generic proxy helper: POST JSON to a node's federation endpoint. A
+   * `namespace` says who asks (`X-Hapi-Caller-Namespace`), with this helper's own
+   * time limit and error text; `proxyToNodeAsCaller` has a shorter limit (#7690).
+   */
   private async proxyToNode<T>(
     nodeId: string,
     endpoint: string,
-    body: unknown
+    body: unknown,
+    namespace?: string
   ): Promise<T | { type: "error"; message: string }> {
     const state = this.nodeStates.get(nodeId);
     if (!state || state.status === "offline") {
@@ -3927,7 +3938,15 @@ export class NodeRegistry {
 
     const url = `${state.config.url}${endpoint}`;
     try {
-      const res = await this.fetchWithAuth(url, "POST", body);
+      const res = await this.fetchWithAuth(
+        url,
+        "POST",
+        body,
+        undefined,
+        namespace === undefined
+          ? undefined
+          : { "X-Hapi-Caller-Namespace": namespace }
+      );
       if (!res.ok) {
         const text = await res.text().catch(() => "");
         return {

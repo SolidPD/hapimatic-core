@@ -55,6 +55,7 @@ import {
   refuseReservedPinKey,
   withPinErrors,
 } from "./pinRouteHelpers";
+import { withRepeatedBy } from "./pinRepeatedBy";
 
 const bearerSchema = z.string().regex(/^Bearer\s+\S.*$/i);
 
@@ -499,7 +500,14 @@ export function createCliPinRoutes(
         const foreign = refuseForeignPinWrite(c, ownerOf(target));
         if (foreign) return foreign;
         if (target.kind === "local") {
-          return pinWriteResponse(c, target.pins.withdraw(target.session, key));
+          return pinWriteResponse(
+            c,
+            withRepeatedBy(
+              getSyncEngine(),
+              target.session,
+              target.pins.withdraw(target.session, key)
+            )
+          );
         }
         const result = await target.service.proxyPinRequest(
           target.sessionId,

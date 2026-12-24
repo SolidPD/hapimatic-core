@@ -2,15 +2,14 @@
 /**
  * Pin answers that go out WITH the operator's next message.
  *
- * Submit used to send staged answers as a message of their own, so an operator
- * who also had something to say about them sent two messages, and the agent
- * read them in two turns. With "With prompt" on (this device's default), Submit
- * instead ATTACHES the staged answers to the session's prompt field: the
- * operator types what they have to say and presses Send once, and the server
- * delivers the answers and the words as one message (`message` on the Submit
- * request; `appendOperatorMessage` in `@hapi/protocol` says how they are laid
- * out and why). Nothing is sent before that Send, and staging by itself
- * attaches nothing: Submit stays the one step that commits the answers.
+ * With "With prompt" on (this device's default), Submit does not send the
+ * staged answers: it ATTACHES them to the session's prompt field. The operator
+ * types what they have to say and presses Send once, and the server delivers
+ * both (`message` on the Submit request): the answers, then the words as a chat
+ * message of their own (#7440), or, where the session's program does not keep a
+ * message that waits, the words inside the answers message, where a typed line
+ * approves nothing (#7754). Nothing is sent before that Send, and staging by
+ * itself attaches nothing: Submit stays the one step that commits the answers.
  *
  * Three things live here, all free of Zod so the main bundle can hold them:
  *  - this device's "With prompt" preference;
@@ -208,10 +207,8 @@ export type PromptSendRoute =
  *    hold an approval token, it has files, it is a slash command, or it is
  *    over the Submit's limit.
  *
- * An approval token goes by itself because words sent with answers are
- * machine text to the session's hooks: they approve nothing, and the server
- * takes a token out of them. Sent as an ordinary message it works as it does
- * with no answers attached.
+ * An approval token goes by itself, at once (#7440, ruling Q1), so an answer
+ * that cannot go never holds an approval back.
  */
 export function promptSendRoute(input: {
   attached: boolean;

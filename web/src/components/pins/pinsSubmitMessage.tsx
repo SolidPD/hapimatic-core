@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * The Submit dialog's handling of the operator's own message: what they typed
- * in the prompt field, sent in the same message as the answers
- * (`@/lib/pins/promptAttach`). Out of `PinsSubmitDialog.tsx` so the component
- * stays under the `max-lines` guard (#2077).
+ * in the prompt field, sent right after the answers as a chat message of its
+ * own (#7440; `@/lib/pins/promptAttach`) or inside the answers message (#7754).
+ * The session's node says in its answer when it is a message of its own
+ * (`messageApart`), and the dialog's words follow it. Out of
+ * `PinsSubmitDialog.tsx` so the component stays under the `max-lines` guard
+ * (#2077).
  */
 import { useEffect, useRef, useState, type ReactElement } from "react";
 import {
@@ -20,6 +23,13 @@ import {
   refusalOf,
   sentKeepUnsent,
 } from "./pinsSubmitRecovery";
+import { sentToastText } from "./pinsSubmitText";
+
+/** The answers of a request, without the operator's words. */
+function withoutWords(request: PinSubmissionRequest): PinSubmissionRequest {
+  const { message: _words, ...answers } = request;
+  return answers;
+}
 
 /**
  * The request for one target: the session (no `deliverTo`) or its Project
@@ -32,31 +42,75 @@ export function requestFor(
 ): PinSubmissionRequest | null {
   if (!request) return null;
   const { deliverTo: _previous, ...rest } = request;
-  if (!target) return rest;
-  const { message: _words, ...answers } = rest;
-  return { ...answers, deliverTo: target };
+  return target ? { ...withoutWords(rest), deliverTo: target } : rest;
 }
 
 /**
  * The operator's words a delivered Submit carried, or undefined. The request
  * carrying them is not enough: a Submit can succeed without sending a message
- * at all (only saves the agent already had), so the server says whether they
- * are in the delivered message (`messageDelivered`), and the prompt field
- * drops its words only on that.
+ * at all (only saves the agent already had), and the answers can go without
+ * his message, so the server says whether his went (`messageDelivered`), and
+ * the prompt field drops its words only on that.
  */
 export function deliveredWords(
   request: PinSubmissionRequest | null | undefined,
   result: Pick<PinSubmissionResponse, "messageDelivered">
 ): string | undefined {
-  return request?.message && result.messageDelivered === true
-    ? request.message
-    : undefined;
+  return result.messageDelivered === true ? request?.message : undefined;
 }
 
 /** The session's node predates a message with the answers; nothing was sent. */
 export function isMessageRefusal(error: unknown): boolean {
   return refusalOf(error)?.code === PIN_MESSAGE_UNSUPPORTED_CODE;
 }
+
+/**
+ * The check of a pending Submit, whole, so the hub can say whether his words
+ * went too; the answers alone when his words are what the node refuses.
+ */
+export async function checkPending(
+  submit: (request: PinSubmissionRequest) => Promise<PinSubmissionResponse>,
+  request: PinSubmissionRequest
+): Promise<PinSubmissionResponse> {
+  try {
+    return await submit({ ...request, dryRun: true });
+  } catch (error) {
+    if (!isMessageRefusal(error)) throw error;
+    return submit({ ...withoutWords(request), dryRun: true });
+  }
+}
+
+/**
+ * The machine said that the answers went and that the message this Submit
+ * carried did not (#7440, R3). Not beside a dropped answer: another device may
+ * have sent the same answer with the same words first, so his words can stand
+ * in the chat. The page then does what 1.9 does.
+ */
+export function answersWentAlone(
+  request: PinSubmissionRequest | null,
+  result: Pick<PinSubmissionResponse, "messageDelivered" | "entries">
+): boolean {
+  return (
+    result.messageDelivered === false &&
+    request?.message !== undefined &&
+    result.entries.every(entry => entry.outcome !== "dropped")
+  );
+}
+
+/** The same, and the prompt field still holds that message. */
+export function wordsStayed(
+  request: PinSubmissionRequest | null,
+  result: Pick<PinSubmissionResponse, "messageDelivered" | "entries">,
+  field: string | undefined
+): boolean {
+  return (
+    answersWentAlone(request, result) &&
+    request?.message?.trim() === field?.trim()
+  );
+}
+
+export const MESSAGE_NOT_WITH_THEM_TEXT =
+  "Your answers were sent. Your message was not";
 
 /** Said once the dialog has dropped the words from a Submit an older node refused. */
 export const MESSAGE_UNSUPPORTED_TEXT =
@@ -67,6 +121,9 @@ export const MESSAGE_NOT_CARRIED_TEXT =
   "Your message is not part of this Submit. It stays in the prompt field";
 export const MESSAGE_EARLIER_TEXT =
   "This finishes an earlier Submit, with the message you sent then. Your new words stay in the prompt field";
+/** #7440: the same, when the prompt field holds no other words. */
+export const MESSAGE_FINISHES_TEXT =
+  "This finishes an earlier Submit, with the message you sent then.";
 
 /**
  * Said while messages are queued in the prompt field: a message with answers
@@ -79,15 +136,17 @@ export function queuedAheadText(queued: number): string {
 }
 
 /**
- * The same answers without the operator's words, as a new Submit: the node
- * refused the first outright, so nothing of it was delivered and its id is
- * not reused.
+ * The same answers without the operator's words. As a new Submit when the node
+ * refused the first outright, because nothing of it was delivered; under the
+ * SAME id while an earlier outcome is `uncertain`, because that attempt may
+ * have been delivered, and a new id would then send the answers twice.
  */
 export function requestWithoutMessage(
-  request: PinSubmissionRequest
+  request: PinSubmissionRequest,
+  uncertain: boolean
 ): PinSubmissionRequest {
-  const { message: _words, ...answers } = request;
-  return { ...answers, submissionId: makeSubmissionId() };
+  const answers = withoutWords(request);
+  return uncertain ? answers : { ...answers, submissionId: makeSubmissionId() };
 }
 
 /**
@@ -141,13 +200,14 @@ export function mayAutoSend(input: {
  * answers, and why the words in the prompt field do not when they do not.
  *
  * `sent` is what the request about to go carries, which is not always what the
- * prompt field holds: a Submit whose answer never arrived is finished under
- * its own request, with the words it had then. The line shows the words that
- * go, never the field's, so the dialog cannot say one message and send
- * another (#7266 review).
+ * prompt field holds: a Submit whose answer never arrived is finished whole,
+ * under its own request, with the words it had then (`earlier`). The page
+ * cannot know why the field holds others, or none, so it asks the field
+ * nothing: it shows the words that go, and says before the press that they are
+ * from an earlier Submit (#7440).
  *
  * While some staged answers are held back, the line says how many the words
- * go with, so "with your message" is not read as "with all your answers".
+ * go after, so it is not read as "after all your answers".
  */
 export function MessageLine(props: {
   /** The words in the prompt field when Send was pressed. */
@@ -156,6 +216,10 @@ export function MessageLine(props: {
   sent: string | undefined;
   /** The answers go to the Project Manager instead of the session. */
   relayed: boolean;
+  /** The node says that his words go as a message of their own. */
+  apart: boolean;
+  /** The request about to go is one an earlier Submit saved. */
+  earlier?: boolean;
   /** How many answers go with the words, of how many are staged. */
   answers?: { going: number; staged: number };
 }): ReactElement | null {
@@ -164,11 +228,15 @@ export function MessageLine(props: {
   if (words === "" && sent === "") return null;
   const label =
     props.answers && props.answers.staged > props.answers.going
-      ? `Your message goes with ${props.answers.going} of ${props.answers.staged} answers`
-      : "With your message";
+      ? `Your message goes ${props.apart ? "after" : "with"} ${props.answers.going} of ${props.answers.staged} answers`
+      : props.apart
+        ? "Then your message, on its own"
+        : "With your message";
   const left =
     words === "" || words === sent
-      ? null
+      ? props.earlier && sent !== ""
+        ? MESSAGE_FINISHES_TEXT
+        : null
       : sent !== ""
         ? MESSAGE_EARLIER_TEXT
         : props.relayed
@@ -212,8 +280,11 @@ export function MessageLine(props: {
 export function usePromptMessage(input: {
   open: boolean;
   sessionId: string;
-  /** The dialog's phase; only a `preview` phase is read, with its check. */
-  phase: { kind: string; preview?: PinSubmissionResponse };
+  phase: {
+    kind: string;
+    preview?: PinSubmissionResponse;
+    result?: PinSubmissionResponse;
+  };
   /** The check on screen, in whichever phase holds one. */
   preview: PinSubmissionResponse | undefined;
   /** The request built for this opening (`BuiltSubmission.request`). */
@@ -222,6 +293,8 @@ export function usePromptMessage(input: {
   submitted: Readonly<Record<string, unknown>> | undefined;
   /** Staged pins the request left out (`BuiltSubmission.held`). */
   held: number;
+  /** That request is one an earlier Submit saved. */
+  earlier: boolean | undefined;
   /** The Project Manager the answers go to, or null for the session itself. */
   target: string | null;
   sessionRunning: boolean;
@@ -238,7 +311,7 @@ export function usePromptMessage(input: {
   onSendDelivered: ((when: "now" | "earlier") => void) | undefined;
   /** The dialog has something to say first (a relay, a carry-over, moved staging). */
   notices: boolean;
-  /** Read when the effect runs: an earlier Submit is being finished, or its outcome is unknown. */
+  /** Read when called: an earlier Submit is being finished, or its outcome is unknown. */
   pending: () => boolean;
   send: () => unknown;
 }): {
@@ -265,6 +338,12 @@ export function usePromptMessage(input: {
    * before any render.
    */
   wordsToSend: () => string | undefined;
+  /** `message`, while no Submit of this opening delivered any words. */
+  unheard: () => string | undefined;
+  closingText: (
+    request: PinSubmissionRequest,
+    result: PinSubmissionResponse
+  ) => string;
 } {
   const going = requestFor(input.request, input.target);
   const queued = input.queued ?? 0;
@@ -282,6 +361,9 @@ export function usePromptMessage(input: {
     const words = input.message?.trim() ?? "";
     return words !== "" && words === delivered ? undefined : input.message;
   };
+  // The sentences of #7440 stand only while this opening has heard of no words
+  // that went, because it remembers the last ones alone; else as 1.10.1.
+  const unheard = () => (deliveredNow.current ? undefined : input.message);
   // The record is one opening's: closed, the dialog starts over.
   useEffect(() => {
     if (input.open) return;
@@ -310,7 +392,16 @@ export function usePromptMessage(input: {
     });
     if (clean) void input.send();
   });
+  const left = stillToSend(deliveredShown);
+  // The page says of his message only what the machine has answered about it;
+  // else it shows what 1.9 shows (#7440, the ruling of 2026-12-23).
+  const { kind } = input.phase;
+  const result = deliveredShown ? undefined : input.phase.result;
+  const said = !result
+    ? null
+    : answersWentAlone(going, result) && MESSAGE_NOT_WITH_THEM_TEXT;
   return {
+    closingText: sentToastText,
     // The words a delivered request carried can leave the prompt field.
     onDelivered: (request, result, sent) => {
       const words = deliveredWords(request, result);
@@ -329,21 +420,27 @@ export function usePromptMessage(input: {
     },
     going,
     wordsToSend: () => stillToSend(deliveredNow.current),
-    messageLine:
-      input.preview || input.phase.kind === "unsupported" ? (
-        <>
+    unheard,
+    messageLine: said ? (
+      <div className="py-1 text-[var(--status-warn)]">{said}</div>
+    ) : (
+      <>
+        {input.preview || kind === "unsupported" ? (
           <MessageLine
-            message={stillToSend(deliveredShown)}
+            message={left}
             sent={input.preview ? going?.message : undefined}
+            apart={input.preview?.messageApart === true}
+            earlier={input.earlier}
             relayed={input.target !== null}
             answers={{ going: goingCount, staged: goingCount + input.held }}
           />
-          {queued > 0 && input.phase.kind === "preview" ? (
-            <div className="py-1 text-[var(--status-warn)]">
-              {queuedAheadText(queued)}
-            </div>
-          ) : null}
-        </>
-      ) : null,
+        ) : null}
+        {queued > 0 && kind === "preview" ? (
+          <div className="py-1 text-[var(--status-warn)]">
+            {queuedAheadText(queued)}
+          </div>
+        ) : null}
+      </>
+    ),
   };
 }

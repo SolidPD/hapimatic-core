@@ -6,12 +6,14 @@ import { nodeAccountFoldersOffLimits } from "@/utils/testInstanceProcess";
 import type { JobHealthStatus, JobRegistry } from "@hapi/protocol";
 import {
   DEGRADED_HOLD_AXES,
+  LOGIN_LOCK_HOLD,
   REMOTE_SESSION_HOLD_PREFIX,
   holdCauseKind,
   scrubbedErrorDetail,
   type DegradedAxis,
 } from "@hapi/protocol";
 import {
+  accountConfigDirFor,
   isIsolatedAccountAnywhere,
   listPendingWriteBackUuids,
   PENDING_WRITE_BACK_NO_DEADLINE_MAX_AGE_MS,
@@ -39,6 +41,10 @@ import {
   type SiblingBindingScan,
 } from "@/accounts/machineRotator";
 import { runIsolatedCredentialsMirror } from "@/accounts/isolatedCredentialsMirror";
+import {
+  LeftoverLoginLockPass,
+  type LeftoverLoginLockPassDeps,
+} from "@/accounts/leftoverLoginLocks";
 import {
   mergeParkedPair,
   repairPendingWriteBackReport,
@@ -467,6 +473,8 @@ export interface TokenRefreshServiceOptions {
    * Production uses `productionQuarantineDeps`; tests pass fakes.
    */
   hostChainQuarantineDeps?: Partial<HostChainQuarantineDeps>;
+  /** #7554: the clocks of the leftover login lock pass (a test seam). */
+  leftoverLoginLockDeps?: LeftoverLoginLockPassDeps;
   /**
    * Issue #6756 (TC1, R5): this daemon's instance kind (`ctx.instanceKind`). On a `test`
    * instance the isolated-credentials mirror is off and the shared-chain pass flags
@@ -585,7 +593,7 @@ export interface TokenRefreshServiceOptions {
 type RefreshOutcome =
   | { status: "success"; accessToken: string }
   | { status: "permanent"; detail?: string; rejectedTokenFingerprint?: string }
-  | { status: "transient"; detail?: string }
+  | { status: "transient"; detail?: string; lockUnavailable?: true }
   // Issue #4423: an isolated rotation found no readable credentials once it held
   // the machine lock. Never produced by the store-token path (refreshOnceImpl).
   | { status: "not-found" }
@@ -630,7 +638,10 @@ export type PendingRepairSeams = Partial<
 >;
 /** Issue #5058 (ruling R3M): the isolated rotation's seams a test may set. */
 export type RotationSeams = Partial<
-  Pick<IsolatedRotationDeps, "writeRotated" | "writePending">
+  Pick<
+    IsolatedRotationDeps,
+    "writeRotated" | "writePending" | "nativeLockBudgets"
+  >
 >;
 /** Issue #5058 (R13): a credentials temp file older than this is a dead writer's. */
 const STALE_CREDENTIAL_TEMP_FILE_MS = 10 * 60_000;
@@ -692,7 +703,8 @@ export type ForceRefreshOutcome =
   | { kind: "success"; accessToken: string }
   // #4423: `rejectedTokenFingerprint` names the token that failed (isolated path).
   | { kind: "permanent"; detail: string; rejectedTokenFingerprint?: string }
-  | { kind: "transient"; detail: string }
+  // #7554: `lockUnavailable`, the login's locks could not be taken (isolated path).
+  | { kind: "transient"; detail: string; lockUnavailable?: true }
   | { kind: "not-found" }
   // Issue #5058 (R4): the refresh succeeded but the new pair is not yet saved.
   | { kind: "unsaved"; detail: string };
@@ -735,6 +747,7 @@ function toForceRefreshOutcome(outcome: RefreshOutcome): ForceRefreshOutcome {
       return {
         kind: "transient",
         detail: outcome.detail ?? "transient refresh failure",
+        lockUnavailable: outcome.lockUnavailable,
       };
     case "not-found":
       return { kind: "not-found" };
@@ -878,6 +891,9 @@ export class TokenRefreshService {
   ) => Promise<string | null>;
   /** #6800: the detector's machine-seam overrides (see the option). */
   private readonly hostChainQuarantineDeps: Partial<HostChainQuarantineDeps>;
+  /** #7554: the pass and its readings; made on the first tick that runs it. */
+  private leftoverLoginLockPass?: LeftoverLoginLockPass;
+  private readonly leftoverLoginLockDeps?: LeftoverLoginLockPassDeps;
   /** #6756: a test instance (mirror off, shared-chain pass flag-only). */
   private readonly testInstance: boolean;
   /** #6756 (row SR-TICK): the store predates this work; `tick` renews none of it. */
@@ -1046,6 +1062,7 @@ export class TokenRefreshService {
     this.readSignInMarker =
       options.readSignInMarkerFingerprint ?? readSignInMarkerFingerprint;
     this.hostChainQuarantineDeps = options.hostChainQuarantineDeps ?? {};
+    this.leftoverLoginLockDeps = options.leftoverLoginLockDeps;
     this.testInstance = options.instanceKind?.kind === "test";
     this.inheritedStore =
       this.testInstance && options.instanceKind?.inheritedStore !== undefined;
@@ -1458,7 +1475,11 @@ export class TokenRefreshService {
           rejectedTokenFingerprint: outcome.rejectedTokenFingerprint,
         };
       case "transient":
-        return { status: "transient", detail: outcome.detail };
+        return {
+          status: "transient",
+          detail: outcome.detail,
+          lockUnavailable: outcome.lockUnavailable,
+        };
       case "not-found":
         return { status: "not-found" };
       case "unsaved":
@@ -1599,6 +1620,34 @@ export class TokenRefreshService {
     } catch (err) {
       logger.warn(
         `[TOKEN_REFRESH] pending write-back pass error: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  /**
+   * Issue #7554 (LK1 to LK17): remove leftover login lock folders that hold a
+   * file from the account folders {@link retryPendingWriteBacks} visits; the
+   * conditions are in `leftoverLoginLocks.ts`. The caller runs it only in the
+   * machine's rotator daemon (LK15). Skipped on a test instance (#6756), whose
+   * process opens no folder of the node. Never throws.
+   */
+  async removeLeftoverLoginLocks(): Promise<void> {
+    if (this.inheritedStore || this.testInstance) return;
+    try {
+      this.leftoverLoginLockPass ??= new LeftoverLoginLockPass(
+        this.leftoverLoginLockDeps
+      );
+      const uuids = new Set([
+        ...(await listPendingWriteBackUuids()),
+        ...this.heldPairs.keys(),
+        ...(await this.listAnthropicEntries()).map(e => e.accountUuid),
+      ]);
+      await this.leftoverLoginLockPass.run(
+        [...uuids].map(uuid => accountConfigDirFor(uuid))
+      );
+    } catch (err) {
+      logger.warn(
+        `[TOKEN_REFRESH] leftover login lock pass error: ${err instanceof Error ? err.message : String(err)}`
       );
     }
   }
@@ -2191,7 +2240,16 @@ export class TokenRefreshService {
         // Issue #7206 (R6, M1): the pass chose to rotate, so no hold applies;
         // a failed, refused or not-found rotation removes the stored hold, so
         // the copy reads stalled instead of an old deferred for up to 2 h.
-        if (rotationOutcomeClearsHold(outcome.kind)) {
+        if (outcome.kind === "transient" && outcome.lockUnavailable) {
+          // Issue #7554 (R9): the login's locks could not be taken, so the record
+          // names that cause. Another cause goes first: its run is over, and the
+          // hour of this one starts now.
+          const cleared = await this.clearHold(
+            account,
+            cause => cause !== LOGIN_LOCK_HOLD
+          );
+          await this.recordHold(cleared, LOGIN_LOCK_HOLD, []);
+        } else if (rotationOutcomeClearsHold(outcome.kind)) {
           await this.clearHold(account, () => true);
         }
         // #6997 PR 2 (RR2-A, the epic #6799 PM's ruling): a chain the

@@ -27,6 +27,9 @@ export function g1NegativeControl(
   session: PersistedSession
 ): void {
   // @ts-expect-error G1: raw persisted id is not an OwnedWindowTarget
+  void tmux.killWindowIf(session.tmuxWindowId!, "pane-dead");
+
+  // @ts-expect-error G1: raw persisted id is not an OwnedWindowTarget
   void tmux.killWindow(session.tmuxWindowId!);
   // @ts-expect-error G1: a raw number is not an OwnedWindowTarget
   void tmux.killWindow(1);

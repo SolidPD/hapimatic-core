@@ -50,6 +50,8 @@ export function HarnessUpdateCard({
   onCheckNow,
   checkingNow = false,
   checkNote = null,
+  checkError = null,
+  reviewError = null,
 }: {
   descriptor: RedactedHarnessDescriptor;
   state: HarnessDetectionState | null;
@@ -62,6 +64,9 @@ export function HarnessUpdateCard({
   onCheckNow?: () => void;
   checkingNow?: boolean;
   checkNote?: string | null;
+  /** #7566: why the last check or review failed, each beside its own button. */
+  checkError?: string | null;
+  reviewError?: string | null;
 }) {
   const installed = state?.installed_version ?? "unknown";
   const latest = state?.latest_version ?? "unknown";
@@ -177,13 +182,23 @@ export function HarnessUpdateCard({
             />
             {checkingNow ? "Checking…" : "Check now"}
           </Button>
-          {checkNote && (
+          {checkError ? (
             <span
-              data-testid={`harness-check-note-${descriptor.id}`}
-              className="text-[length:var(--text-body-dense)] text-[var(--app-hint)]"
+              role="alert"
+              data-testid={`harness-check-error-${descriptor.id}`}
+              className="text-[length:var(--text-body-dense)] text-hot"
             >
-              {checkNote}
+              {checkError}
             </span>
+          ) : (
+            checkNote && (
+              <span
+                data-testid={`harness-check-note-${descriptor.id}`}
+                className="text-[length:var(--text-body-dense)] text-[var(--app-hint)]"
+              >
+                {checkNote}
+              </span>
+            )
           )}
         </div>
       )}
@@ -204,6 +219,15 @@ export function HarnessUpdateCard({
             />
             {reviewLabel}
           </Button>
+          {reviewError && (
+            <span
+              role="alert"
+              data-testid={`harness-review-error-${descriptor.id}`}
+              className="text-[length:var(--text-body-dense)] text-hot"
+            >
+              {reviewError}
+            </span>
+          )}
           {/* #1774: Update + Rollback buttons mount here (their action components
               land in this same web/src/components/harnessUpdates/ directory, with
               the mutation hook at web/src/hooks/mutations/useApplyHarnessUpdate.ts).

@@ -166,11 +166,15 @@ export function sentToastText(
   });
   const sent = parts.length > 0 ? `Sent ${oxford(parts)}` : "Sent 0 answers";
   if (!request.message) return sent;
-  // The operator's words went in the same message, or the Submit sent no
-  // message at all (`messageDelivered`), and then they are still theirs.
-  return result.messageDelivered === true
-    ? `${sent} with your message`
-    : `${sent}. Your message was not sent and is still in the prompt field`;
+  // The operator's words went, or the Submit sent no message at all
+  // (`messageDelivered`), and then they are still theirs. A node from before
+  // #7440 puts them inside the answers message.
+  if (result.messageDelivered !== true) {
+    return `${sent}. Your message was not sent and is still in the prompt field`;
+  }
+  return result.messageApart === true
+    ? `${sent}, then your message`
+    : `${sent} with your message`;
 }
 
 /**

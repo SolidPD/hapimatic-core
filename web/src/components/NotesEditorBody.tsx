@@ -11,7 +11,69 @@ import {
 } from "@/utils/moveLines";
 import { handleIndentKeyDown } from "@/utils/indentLines";
 import { NotesAttachmentChips } from "@/components/NotesAttachmentChips";
+import { NotesKeptPanel } from "@/components/NotesKeptPanel";
+import { NOTES_CHANGED, type KeptWords } from "@/hooks/notesKeeper";
+import {
+  useNotesCaret,
+  type NotesTyping,
+} from "@/hooks/useSessionNotesAutosave";
 import { type Attachment } from "@/lib/attachment-store";
+
+/** The operator's words for Clear, in every notes field (O2, #3636). */
+export const CLEAR_NOTES_QUESTION =
+  "This clears the notes of this session. The files stay on the server.";
+
+/**
+ * #3636: Clear, once for every notes field. It acts only on what the person saw
+ * when he pressed the trash can: `shown` says what stands there, text and files.
+ * When something else stands there behind the open question, or came while he
+ * pressed, the question says so and its answer removes nothing. One question is
+ * answered once: while it clears, the button waits.
+ */
+export function useClearNotes(
+  shown: string,
+  clear: () => void | Promise<void>
+): {
+  /** For the element around the trash can. */
+  press: { onPointerDownCapture: () => void; onClick: () => void };
+  ask: () => void;
+  dialog: React.ReactNode;
+} {
+  const [asked, setAsked] = useState<string | null>(null);
+  // His own Clear is under way: what it empties is no change from elsewhere.
+  const [isClearing, setIsClearing] = useState(false);
+  // The press takes the cursor out of the text, and that lets a newer text in
+  // before the click arrives. So the press is what counts.
+  const pressedOn = useRef<string | null>(null);
+  const isChanged = asked !== null && asked !== shown && !isClearing;
+  return {
+    press: {
+      onPointerDownCapture: () => void (pressedOn.current = shown),
+      onClick: () => void (pressedOn.current = null),
+    },
+    ask: () => {
+      setIsClearing(false);
+      setAsked(pressedOn.current ?? shown);
+    },
+    dialog: (
+      <ConfirmDialog
+        isOpen={asked !== null}
+        onClose={() => setAsked(null)}
+        title="Clear Notes?"
+        description={isChanged ? NOTES_CHANGED : CLEAR_NOTES_QUESTION}
+        confirmLabel="Clear"
+        confirmingLabel="Clearing..."
+        onConfirm={async () => {
+          if (isChanged || isClearing) return;
+          setIsClearing(true);
+          await clear();
+        }}
+        isPending={isClearing}
+        destructive
+      />
+    ),
+  };
+}
 
 /**
  * useNotesEditor — the shared notes-editor controller (#3517 Task 6).
@@ -20,13 +82,17 @@ import { type Attachment } from "@/lib/attachment-store";
  * header toolbar and the body across the three notes consumers (in-session notes,
  * fullscreen notes Dialog, session-list notes modal — R5 / R10 / R6).
  *
- * Notes-specific vs prompt: a `maxLength` cap on every write, the local mirror
- * synced ONLY on the closed→open transition (a 10s federation poll must never
- * clobber mid-edit state — issue #1617), no kiosk IME, no send/ComposerButtons.
+ * Notes-specific vs prompt: a `maxLength` on every write, no kiosk IME, no
+ * send/ComposerButtons.
  *
- * WORKER DECISION (directive Task 6): `textareaRef` and the `localNotes`
- * text-mirror live HERE in the controller — a single owner, never duplicated in
- * a consumer.
+ * 🔴 #3636: the editor has NO copy of the text. It shows the `notes` it is given
+ * and hands every change back into the same state, the keeper's. A copy of its
+ * own would write older text over a newer one with a valid version. What the
+ * copy was for (#1617: a stale poll must not clobber what is being typed) is the
+ * keeper's rule now.
+ *
+ * WORKER DECISION (directive Task 6): `textareaRef` lives HERE in the
+ * controller — a single owner, never duplicated in a consumer.
  */
 type UseNotesEditorParams = {
   /** Is this notes surface currently shown (dialog/modal open OR popped out)? */
@@ -37,6 +103,8 @@ type UseNotesEditorParams = {
   disabled?: boolean;
   /** Close the current surface (Escape). Dialog: onClose; pop-out: win.close(). */
   onRequestClose: () => void;
+  /** #3636: tells the keeper that the person is in the editor, or composes. */
+  typing?: NotesTyping;
 };
 
 export function useNotesEditor(params: UseNotesEditorParams) {
@@ -47,25 +115,17 @@ export function useNotesEditor(params: UseNotesEditorParams) {
     maxLength,
     disabled = false,
     onRequestClose,
+    typing,
   } = params;
 
-  const [localNotes, setLocalNotes] = useState(notes);
   const [copyFeedback, setCopyFeedback] = useState(false);
   const [cursorPos, setCursorPos] = useState(0);
-  const [clearDialogOpen, setClearDialogOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const { showToast } = useToast();
+  // The text alone: this Clear leaves the files where they are.
+  const clearing = useClearNotes(notes, () => onChange(""));
 
-  // Sync local state ONLY on the closed→open transition (issue #1617). Syncing
-  // on every `notes` change while active would let a 10s federation poll
-  // overwrite mid-edit state; callers round-trip their own onChange.
-  const wasActiveRef = useRef(false);
-  useEffect(() => {
-    if (active && !wasActiveRef.current) {
-      setLocalNotes(notes);
-    }
-    wasActiveRef.current = active;
-  }, [active, notes]);
+  useNotesCaret(textareaRef, notes);
 
   // Focus the textarea when the surface becomes active.
   useEffect(() => {
@@ -80,21 +140,20 @@ export function useNotesEditor(params: UseNotesEditorParams) {
 
   const handleChange = useCallback(
     (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-      const value = e.target.value.slice(0, maxLength);
-      setLocalNotes(value);
-      onChange(value);
+      // The browser stops new words at the limit; `onChange` never cuts.
+      onChange(e.target.value);
     },
-    [maxLength, onChange]
+    [onChange]
   );
 
   const copyToClipboard = useCallback(async () => {
-    if (!localNotes) return;
+    if (!notes) return;
     try {
       if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(localNotes);
+        await navigator.clipboard.writeText(notes);
       } else {
         const textArea = document.createElement("textarea");
-        textArea.value = localNotes;
+        textArea.value = notes;
         textArea.style.position = "fixed";
         textArea.style.left = "-9999px";
         document.body.appendChild(textArea);
@@ -108,34 +167,23 @@ export function useNotesEditor(params: UseNotesEditorParams) {
       console.error("Copy failed:", err);
       showToast("Failed to copy notes", { type: "error" });
     }
-  }, [localNotes, showToast]);
-
-  const doClear = useCallback(async () => {
-    setLocalNotes("");
-    onChange("");
-  }, [onChange]);
-
-  const handleClear = useCallback(() => {
-    setClearDialogOpen(true);
-  }, []);
+  }, [notes, showToast]);
 
   const applyMove = useCallback(
     (moveFn: typeof moveLineUp) => {
       const ta = textareaRef.current;
       if (!ta) return;
       const pos = ta.selectionStart;
-      const result = moveFn(localNotes, pos);
+      const result = moveFn(notes, pos);
       if (!result) return;
-      const value = result.text.slice(0, maxLength);
-      setLocalNotes(value);
-      onChange(value);
+      onChange(result.text);
       setCursorPos(result.cursorPos);
       requestAnimationFrame(() => {
         ta.setSelectionRange(result.cursorPos, result.cursorPos);
         ta.focus();
       });
     },
-    [localNotes, maxLength, onChange]
+    [notes, onChange]
   );
 
   const cursorDebounceRef = useRef<ReturnType<typeof setTimeout> | undefined>(
@@ -150,7 +198,7 @@ export function useNotesEditor(params: UseNotesEditorParams) {
     []
   );
 
-  const hasContent = localNotes.length > 0;
+  const hasContent = notes.length > 0;
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -163,41 +211,37 @@ export function useNotesEditor(params: UseNotesEditorParams) {
         return;
       }
 
-      // Tab / Shift+Tab indent + outdent, capped to maxLength.
+      // Tab / Shift+Tab indent + outdent. Without room for it nothing happens:
+      // the end of the notes would go missing (#3636).
       const indent = handleIndentKeyDown(e, e.currentTarget);
-      if (indent) {
+      if (indent && indent.text.length <= Math.max(maxLength, notes.length)) {
         const ta = e.currentTarget;
-        const value = indent.text.slice(0, maxLength);
-        const selStart = Math.min(indent.selectionStart, value.length);
-        const selEnd = Math.min(indent.selectionEnd, value.length);
-        setLocalNotes(value);
-        onChange(value);
-        setCursorPos(selStart);
+        const { text, selectionStart, selectionEnd } = indent;
+        onChange(text);
+        setCursorPos(selectionStart);
         requestAnimationFrame(() => {
-          ta.setSelectionRange(selStart, selEnd);
+          ta.setSelectionRange(selectionStart, selectionEnd);
         });
       }
     },
-    [maxLength, onChange, onRequestClose]
+    [maxLength, notes, onChange, onRequestClose]
   );
 
   return {
-    localNotes,
+    notes,
+    typing,
     cursorPos,
     copyFeedback,
     hasContent,
-    clearDialogOpen,
-    setClearDialogOpen,
-    doClear,
+    clearing,
     textareaRef,
     handleChange,
     handleCursorChange,
     handleKeyDown,
     copyToClipboard,
     applyMove,
-    handleClear,
-    canMoveUp: hasContent && !disabled && !isFirstLine(localNotes, cursorPos),
-    canMoveDown: hasContent && !disabled && !isLastLine(localNotes, cursorPos),
+    canMoveUp: hasContent && !disabled && !isFirstLine(notes, cursorPos),
+    canMoveDown: hasContent && !disabled && !isLastLine(notes, cursorPos),
     disabled,
     maxLength,
   };
@@ -224,32 +268,37 @@ export function NotesEditorToolbar({
   onAttachmentClick,
 }: NotesEditorToolbarProps) {
   return (
-    <EditorToolbar
-      hasContent={controller.hasContent}
-      copyFeedback={controller.copyFeedback}
-      onCopy={controller.copyToClipboard}
-      onMoveUp={() => controller.applyMove(moveLineUp)}
-      onMoveDown={() => controller.applyMove(moveLineDown)}
-      canMoveUp={controller.canMoveUp}
-      canMoveDown={controller.canMoveDown}
-      onClear={controller.handleClear}
-      clearTitle="Clear notes"
-      attachment={
-        onAttachmentClick
-          ? {
-              count: attachmentCount,
-              hasInvalid: hasInvalidFiles,
-              onClick: onAttachmentClick,
-              disabled: controller.disabled,
-            }
-          : undefined
-      }
-    />
+    <div className="contents" {...controller.clearing.press}>
+      <EditorToolbar
+        hasContent={controller.hasContent}
+        copyFeedback={controller.copyFeedback}
+        onCopy={controller.copyToClipboard}
+        onMoveUp={() => controller.applyMove(moveLineUp)}
+        onMoveDown={() => controller.applyMove(moveLineDown)}
+        canMoveUp={controller.canMoveUp}
+        canMoveDown={controller.canMoveDown}
+        onClear={controller.clearing.ask}
+        clearTitle="Clear notes"
+        attachment={
+          onAttachmentClick
+            ? {
+                count: attachmentCount,
+                hasInvalid: hasInvalidFiles,
+                onClick: onAttachmentClick,
+                disabled: controller.disabled,
+              }
+            : undefined
+        }
+      />
+    </div>
   );
 }
 
 type NotesEditorBodyProps = {
   controller: NotesEditorController;
+  /** #3636: what the notes could not take, below the text. */
+  error?: string | null;
+  kept?: KeptWords[];
   attachments?: Attachment[];
   onRemoveAttachment?: (id: string) => void;
   onPaste?: (e: React.ClipboardEvent<HTMLTextAreaElement>) => void;
@@ -267,6 +316,8 @@ type NotesEditorBodyProps = {
  */
 export function NotesEditorBody({
   controller,
+  error,
+  kept = [],
   attachments,
   onRemoveAttachment,
   onPaste,
@@ -275,6 +326,11 @@ export function NotesEditorBody({
   onDragLeave,
   onDrop,
 }: NotesEditorBodyProps) {
+  // An editor that is closed under the cursor is left without a blur.
+  const { typing } = controller;
+  const leave = typing?.onBlur;
+  useEffect(() => () => void leave?.(), [leave]);
+
   return (
     <>
       {/* overflow-auto (not hidden) so iOS selection handle hit targets aren't clipped.
@@ -293,10 +349,11 @@ export function NotesEditorBody({
         <textarea
           autoCapitalize="none"
           ref={controller.textareaRef}
-          value={controller.localNotes}
+          value={controller.notes}
           onChange={controller.handleChange}
           onSelect={controller.handleCursorChange}
           onKeyDown={controller.handleKeyDown}
+          {...typing}
           onPaste={onPaste}
           onDragOver={onDragOver}
           onDragEnter={onDragEnter}
@@ -308,20 +365,12 @@ export function NotesEditorBody({
           className="w-full min-h-24 flex-1 resize-none rounded-lg bg-[var(--app-secondary-bg)] border border-[var(--app-divider)] px-4 py-3 text-sm text-[var(--app-fg)] placeholder-[var(--app-hint)] focus:outline-none focus:ring-1 focus:ring-[var(--app-link)] disabled:opacity-50 disabled:cursor-not-allowed"
           style={{ fontSize: "16px" }}
         />
+        <div className="shrink-0">
+          <NotesKeptPanel error={error} kept={kept} />
+        </div>
       </div>
 
-      {/* Clear notes confirmation dialog */}
-      <ConfirmDialog
-        isOpen={controller.clearDialogOpen}
-        onClose={() => controller.setClearDialogOpen(false)}
-        title="Clear Notes?"
-        description="This will delete all notes for this session. This action cannot be undone."
-        confirmLabel="Clear"
-        confirmingLabel="Clearing..."
-        onConfirm={controller.doClear}
-        isPending={false}
-        destructive
-      />
+      {controller.clearing.dialog}
     </>
   );
 }

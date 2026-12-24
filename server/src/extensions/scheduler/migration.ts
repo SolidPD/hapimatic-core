@@ -81,6 +81,12 @@
  * (create `_new` → copy → drop → rename → re-index) inside the same transaction.
  * The step inspects the live schema and no-ops once done: extension migrations
  * re-run on every boot, and `schedulerMigration.version` is metadata only.
+ *
+ * ## Phase 4: tasks columns added since (#7487)
+ *
+ * `broken_reason` came after the reconciled 40. Each column in
+ * `ADDED_TASK_COLUMNS` stands last in the DDL below and is added here to a
+ * table that lacks it; the live schema decides, as in phase 3.
  */
 import type { Database } from "bun:sqlite";
 import type { ExtensionMigration } from "@hapi/protocol/ext";
@@ -106,6 +112,9 @@ const LEGACY_EXECS = "task_executions";
  * is deliberately NOT CHECK-constrained — later reaper layers add reasons
  * without another table rebuild. `ON DELETE CASCADE` is kept: #2701 defers the
  * one-shot delete until the session is reaped rather than changing the FK.
+ *
+ * #7528: `quiet_report` holds the whole text of a heartbeat answer that sent no
+ * push. A value there IS the mark that the run was quiet.
  */
 function executionsTableDdl(tableName: string): string {
   return `CREATE TABLE IF NOT EXISTS ${tableName} (
@@ -119,7 +128,8 @@ function executionsTableDdl(tableName: string): string {
     error_message TEXT,
     created_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000),
     reaped_at INTEGER,
-    reap_reason TEXT
+    reap_reason TEXT,
+    quiet_report TEXT
   )`;
 }
 
@@ -172,7 +182,8 @@ const FULL_SCHEMA = `
     session_type TEXT DEFAULT 'simple',
     worktree_branch_name TEXT,
     pre_work_instructions TEXT,
-    closing_instructions TEXT
+    closing_instructions TEXT,
+    broken_reason TEXT
   );
 
   CREATE INDEX IF NOT EXISTS idx_ext_builtin_scheduler_tasks_next
@@ -199,6 +210,9 @@ export interface SchedulerMigrationResult {
    */
   widenedExecutions: boolean;
 }
+
+/** Tasks columns added after the #1274 rename: name and type, in DDL order. */
+const ADDED_TASK_COLUMNS = [["broken_reason", "TEXT"]] as const;
 
 const tableExists = (db: Database, name: string): boolean =>
   Boolean(
@@ -284,6 +298,16 @@ export function migrateSchedulerTables(db: Database): SchedulerMigrationResult {
     // predates `completed` or which lacks the reap columns. A fresh install
     // already has the current shape from phase 2, so this is a no-op there.
     widenedExecutions = widenExecutionsTableIfNeeded(db);
+
+    // ── Phase 4 (#7487): tasks columns an older table does not have yet.
+    const taskColumns = columnNames(db, SCHEDULER_TASKS_TABLE);
+    for (const [name, type] of ADDED_TASK_COLUMNS) {
+      if (!taskColumns.includes(name)) {
+        db.run(
+          `ALTER TABLE ${SCHEDULER_TASKS_TABLE} ADD COLUMN ${name} ${type}`
+        );
+      }
+    }
   });
 
   txn();
@@ -329,7 +353,14 @@ function widenExecutionsTableIfNeeded(db: Database): boolean {
   const existing = columnNames(db, SCHEDULER_EXECS_TABLE);
   const hasCompleted = row.sql.includes("'completed'");
   const hasReapColumns = REAP_COLUMNS.every(c => existing.includes(c));
-  if (hasCompleted && hasReapColumns) return false;
+  if (hasCompleted && hasReapColumns) {
+    if (!existing.includes("quiet_report")) {
+      db.run(
+        `ALTER TABLE ${SCHEDULER_EXECS_TABLE} ADD COLUMN quiet_report TEXT`
+      ); // #7528
+    }
+    return false;
+  }
 
   const tmp = `${SCHEDULER_EXECS_TABLE}_new`;
   db.run(`DROP TABLE IF EXISTS ${tmp}`);

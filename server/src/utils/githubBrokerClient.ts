@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { GitHubFailureReason } from "@hapi/protocol/githubFailureReason";
 import { asGitHubConnectionStatus } from "@hapi/protocol/githubConnection";
+import type { InstanceKind } from "@hapi/protocol/instanceKind";
+import { getServerInstanceKind } from "../services/serverInstanceKind";
 import type { GitHubAccountResult, GitHubRepoResult } from "./githubCli";
 import type { FetchImpl, RepoListing, RestIssueResult } from "./githubRest";
+import { hostGitHubOff } from "./hostGitHub";
 
 /**
  * VM-side client for the gateway GitHub read broker (issue #3013).
@@ -42,6 +45,21 @@ const BROKER_TOKEN_ENV_KEY = "HAPI_GITHUB_BROKER_TOKEN";
 const RELAY_URL_SUFFIX = "/feedback-relay";
 const BROKER_URL_SUFFIX = "/github-broker";
 
+const LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
+  "127.0.0.1",
+  "localhost",
+  "[::1]",
+]);
+
+/** True when the URL's own host is loopback (a userinfo part or a look-alike name is not). */
+function isLoopbackUrl(url: string): boolean {
+  try {
+    return LOOPBACK_HOSTS.has(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
 /** Resolved broker transport config: the gateway broker base + the per-VM auth token. */
 export interface GithubBrokerClientConfig {
   /** e.g. `https://gateway.example.com/api/github-broker`. */
@@ -56,9 +74,13 @@ export interface GithubBrokerClientConfig {
  * don't recognize). Returning `null` is the signal to callers to keep their pre-#3013
  * no-token behavior — the broker is strictly additive, never a behavior change for a
  * non-broker host (RP1 / CI / dev).
+ *
+ * #7031: on a test instance only a loopback broker resolves, because the real gateway reads
+ * GitHub with a login that is not the test instance's own. The lanes' stand-in listens there.
  */
 export function resolveGithubBrokerConfig(
-  env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env,
+  kind: InstanceKind = getServerInstanceKind()
 ): GithubBrokerClientConfig | null {
   const relayUrl = env[BROKER_URL_ENV_KEY]?.trim();
   const token = env[BROKER_TOKEN_ENV_KEY]?.trim();
@@ -68,6 +90,7 @@ export function resolveGithubBrokerConfig(
   // as unprovisioned (null), so a misconfigured URL degrades gracefully rather than POSTing
   // the broker token to an unexpected origin.
   if (!relayUrl.endsWith(RELAY_URL_SUFFIX)) return null;
+  if (hostGitHubOff(kind) && !isLoopbackUrl(relayUrl)) return null;
   const baseUrl =
     relayUrl.slice(0, -RELAY_URL_SUFFIX.length) + BROKER_URL_SUFFIX;
   return { baseUrl, token };

@@ -8,6 +8,7 @@ import type { ApiClient, ScheduleChildDisposition } from "@/api/client";
 import type {
   ScheduledTask,
   HeartbeatConfig,
+  HeartbeatHistoryEntry,
   HeartbeatStatus,
 } from "@/types/api";
 import type { StatusBreakdown } from "@/lib/sessionHelpers";
@@ -40,6 +41,9 @@ import { SCHEDULE_LIST_ITEM_TYPE_INFO } from "@/lib/sessionHelpers";
 import { useToast } from "@/components/Toast";
 import { Button } from "@/components/ui/button";
 import { BareButton } from "@/components/ui/BareButton";
+import { HoverTooltip } from "@/components/ui/tooltip";
+import { apiErrorServerMessage, failureSentence } from "@/lib/apiErrorMessage";
+import { isInOwnBox } from "@/lib/ownBox";
 import {
   formatScheduleRelativeTime,
   formatDateTime,
@@ -177,13 +181,24 @@ export function useSchedulerSubheaderCollapsed(): [
 
 // ── Shared Sub-Components ──────────────────────────────────────────────
 
-export function InfoRow({ label, value }: { label: string; value: string }) {
+export function InfoRow({
+  label,
+  value,
+  isProse = false,
+}: {
+  label: string;
+  value: string;
+  /** Sentences break between words; a path or an id breaks anywhere. */
+  isProse?: boolean;
+}) {
   return (
     <div className="flex items-start gap-2">
       <span className="w-24 shrink-0 text-xs text-[var(--app-hint)]">
         {label}
       </span>
-      <span className="min-w-0 text-xs text-[var(--app-fg)] break-all">
+      <span
+        className={`min-w-0 text-xs text-[var(--app-fg)] ${isProse ? "break-words" : "break-all"}`}
+      >
         {value}
       </span>
     </div>
@@ -282,6 +297,9 @@ export function ExecutionHistory({
                 className={`text-xs font-medium capitalize ${statusColor(exec.status)}`}
               >
                 {exec.status.replaceAll("_", " ")}
+                {exec.quietReport && (
+                  <span className="text-[var(--app-hint)]"> · quiet</span>
+                )}
               </span>
               <span className="text-[length:var(--text-caption-xs)] text-[var(--app-hint)]">
                 {formatDateTime(exec.scheduledFor)}
@@ -297,6 +315,11 @@ export function ExecutionHistory({
                 {exec.errorMessage}
               </div>
             )}
+            {exec.quietReport && exec.quietReport !== "HEARTBEAT_OK" && (
+              <div className="mt-1 text-[length:var(--text-caption-xs)] text-[var(--app-fg)] whitespace-pre-wrap break-words">
+                {exec.quietReport}
+              </div>
+            )}
           </div>
         ))}
       </div>
@@ -308,7 +331,10 @@ export function ExecutionHistory({
 
 export function HeartbeatHistory({ api }: { api: ApiClient | null }) {
   const [history, setHistory] = useState<
-    { timestamp: number; success: boolean; skipped: boolean; error?: string }[]
+    Pick<
+      HeartbeatHistoryEntry,
+      "timestamp" | "success" | "skipped" | "skipReason" | "error"
+    >[]
   >([]);
   const [isLoading, setIsLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
@@ -374,7 +400,7 @@ export function HeartbeatHistory({ api }: { api: ApiClient | null }) {
           >
             <div className="flex items-center justify-between gap-2">
               <span
-                className={`text-xs font-medium ${
+                className={`min-w-0 break-words text-xs font-medium ${
                   entry.skipped
                     ? "text-[var(--app-hint)]"
                     : entry.success
@@ -383,12 +409,12 @@ export function HeartbeatHistory({ api }: { api: ApiClient | null }) {
                 }`}
               >
                 {entry.skipped
-                  ? "Skipped"
+                  ? `Skipped (${entry.skipReason ?? "unknown"})`
                   : entry.success
                     ? "Success"
                     : "Failed"}
               </span>
-              <span className="text-[length:var(--text-caption-xs)] text-[var(--app-hint)]">
+              <span className="shrink-0 text-[length:var(--text-caption-xs)] text-[var(--app-hint)]">
                 {formatDateTime(entry.timestamp)}
               </span>
             </div>
@@ -514,6 +540,32 @@ export function ScheduleDeleteDialog({
   );
 }
 
+/** The chip for what is wrong with a schedule, on its title's row. */
+const PROBLEM_CHIP =
+  "shrink-0 rounded-full bg-red-500/20 px-1.5 py-0.5 text-[length:var(--text-caption-xs)] font-medium text-red-400";
+
+/** How long the hub tries a one-time run again (`ONESHOT_DEFER_WINDOW_MS`). */
+const RETRY_WINDOW_MS = 3_600_000;
+
+/**
+ * Why a schedule is broken, what comes next, and what a person can do (#7487).
+ * A one-time run that the hub holds for its next try may have no stored time; a
+ * failed try that was booked, or the end of its hour, gives it up.
+ */
+function explainProblem(task: ScheduledTask, reason: string): string {
+  const why = reason.charAt(0).toUpperCase() + reason.slice(1);
+  const isOnce = task.scheduleType === "at";
+  const time = (isOnce && !task.consecutiveErrors && task.scheduledAt) || 0;
+  const isHeld = time + RETRY_WINDOW_MS > Date.now();
+  const nextRun = task.nextExecutionAt || (isHeld ? time : 0);
+  let next = "It is tried again at its next run.";
+  if (!nextRun) next = "It does not run until you edit it.";
+  else if (isOnce && nextRun <= Date.now()) {
+    next = "It is tried again for up to an hour.";
+  }
+  return `${why.replace(/\.$/, "")}. ${next}`;
+}
+
 export function ScheduleListRow({
   api,
   task,
@@ -557,6 +609,10 @@ export function ScheduleListRow({
     useScheduleMutations(api, task.id);
   const typeInfo = SCHEDULE_LIST_ITEM_TYPE_INFO;
   const { showToast } = useToast();
+  // One that is switched off may keep its reason, and needs no sign.
+  const problem = (task.enabled && task.brokenReason) || null;
+  const explanation = problem && explainProblem(task, problem);
+  const dotColor = problem ? "bg-red-400" : "bg-green-400";
 
   const handleRunNow = async () => {
     try {
@@ -575,13 +631,17 @@ export function ScheduleListRow({
       await toggleSchedule();
     } catch (err) {
       showToast(
-        err instanceof Error ? err.message : "Failed to toggle schedule",
+        apiErrorServerMessage(err) ??
+          (err instanceof Error ? err.message : "Failed to toggle schedule"),
         { type: "error" }
       );
     }
   };
 
-  const handleRowClick = () => onEdit(task);
+  // A click in the bubble of the chip comes up here too, through its portal.
+  const handleRowClick = (e: React.MouseEvent) => {
+    if (isInOwnBox(e)) onEdit(task);
+  };
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
@@ -624,7 +684,7 @@ export function ScheduleListRow({
             <div className="flex items-center gap-1 min-w-0">
               <div
                 className={`h-2 w-2 shrink-0 rounded-full ${
-                  task.enabled ? "bg-green-400" : "bg-[var(--app-hint)]"
+                  task.enabled ? dotColor : "bg-[var(--app-hint)]"
                 }`}
               />
               <EmojiPickerPopover
@@ -635,10 +695,24 @@ export function ScheduleListRow({
               <span className="truncate text-[length:var(--text-label-strong)] font-medium leading-tight max-w-full">
                 {task.name}
               </span>
-              {task.consecutiveErrors > 0 && (
-                <span className="shrink-0 rounded-full bg-red-500/20 px-1.5 py-0.5 text-[length:var(--text-caption-xs)] font-medium text-red-400">
-                  {task.consecutiveErrors} err
-                </span>
+              {problem ? (
+                // From the chip to the right: centred on a short name, the
+                // bubble would leave the content column.
+                <HoverTooltip content={explanation} align="start">
+                  {/* A tap shows the reason and does not open the form. */}
+                  <span
+                    className={PROBLEM_CHIP}
+                    onClick={e => e.stopPropagation()}
+                  >
+                    problem
+                  </span>
+                </HoverTooltip>
+              ) : (
+                task.consecutiveErrors > 0 && (
+                  <span className={PROBLEM_CHIP}>
+                    {task.consecutiveErrors} err
+                  </span>
+                )
               )}
             </div>
             {/* Row 2: Schedule description — aligned under status dot */}
@@ -646,14 +720,20 @@ export function ScheduleListRow({
               <span className="flex h-3 w-3 items-center justify-center shrink-0">
                 <CalendarClockIcon className="h-3 w-3 text-[var(--app-hint)]" />
               </span>
-              <div className="flex flex-wrap items-center gap-x-1 text-[length:var(--text-body-dense)] text-[var(--app-hint)] min-w-0">
-                <span className="shrink-0">{scheduleDescription(task)}</span>
-                {task.nextExecutionAt && (
-                  <span className="shrink-0">
-                    · next {formatScheduleRelativeTime(task.nextExecutionAt)}
-                  </span>
-                )}
-              </div>
+              {problem ? (
+                <span className="min-w-0 truncate text-[length:var(--text-body-dense)] text-red-400">
+                  {`Problem: ${problem}`}
+                </span>
+              ) : (
+                <div className="flex flex-wrap items-center gap-x-1 text-[length:var(--text-body-dense)] text-[var(--app-hint)] min-w-0">
+                  <span className="shrink-0">{scheduleDescription(task)}</span>
+                  {task.nextExecutionAt && (
+                    <span className="shrink-0">
+                      · next {formatScheduleRelativeTime(task.nextExecutionAt)}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
@@ -734,6 +814,9 @@ export function ScheduleListRow({
 
             {/* Detail fields */}
             <div className="space-y-1.5 text-sm">
+              {explanation && (
+                <InfoRow label="Problem" value={explanation} isProse />
+              )}
               <InfoRow label="Schedule" value={scheduleDescription(task)} />
               <InfoRow label="Timezone" value={task.timezone} />
               <InfoRow label="Overlap" value={task.overlapPolicy} />
@@ -908,10 +991,9 @@ export function HeartbeatListEntry(props: {
     try {
       await updateConfig({ enabled: !config.enabled });
     } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : "Failed to toggle heartbeat",
-        { type: "error" }
-      );
+      showToast(failureSentence(err, "Failed to toggle heartbeat"), {
+        type: "error",
+      });
     }
   };
 
@@ -919,13 +1001,18 @@ export function HeartbeatListEntry(props: {
     if (!api) return;
     setTriggerPending(true);
     try {
-      await api.triggerHeartbeat();
-      showToast("Heartbeat triggered", { type: "success" });
+      const run = await api.triggerHeartbeat();
+      if (run.success && !run.skipReason) {
+        showToast("Heartbeat triggered", { type: "success" });
+      } else {
+        showToast(run.skipReason ?? run.error ?? "The heartbeat did not run", {
+          type: run.success ? "info" : "error",
+        });
+      }
     } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : "Failed to trigger heartbeat",
-        { type: "error" }
-      );
+      showToast(failureSentence(err, "Failed to trigger heartbeat"), {
+        type: "error",
+      });
     } finally {
       setTriggerPending(false);
     }
@@ -936,10 +1023,9 @@ export function HeartbeatListEntry(props: {
       await deleteConfig();
       setDeleteOpen(false);
     } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : "Failed to delete heartbeat",
-        { type: "error" }
-      );
+      showToast(failureSentence(err, "Failed to delete heartbeat"), {
+        type: "error",
+      });
     }
   };
 
@@ -954,7 +1040,11 @@ export function HeartbeatListEntry(props: {
   const actionsPending = isPending || triggerPending;
 
   const handleEmojiSelect = (emoji: string | null) => {
-    void updateConfig({ sessionEmoji: emoji ?? undefined });
+    updateConfig({ sessionEmoji: emoji ?? "" }).catch((err: unknown) =>
+      showToast(failureSentence(err, "Failed to change the emoji"), {
+        type: "error",
+      })
+    );
   };
 
   return (

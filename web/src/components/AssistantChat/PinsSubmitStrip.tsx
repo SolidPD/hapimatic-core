@@ -95,7 +95,7 @@ export const ATTACHED_RULE_TITLE =
  * With "With prompt" on, Submit attaches the staged answers to the prompt
  * field below instead of sending them (`@/lib/pins/promptAttach`): the line
  * then says they go with the next message, and the prompt field's Send hands
- * its words here, to go out through the same dialog in one message. A lane
+ * its words here, to go out through the same dialog after the answers. A lane
  * box (`forName`) is another session's Submit on this page, with no prompt
  * field of its own here, so it always sends directly.
  */

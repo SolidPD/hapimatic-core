@@ -7,17 +7,15 @@
 import { logger } from "@/ui/logger";
 import { configuration } from "@/configuration";
 import {
-  clearDaemonState,
   describeErrorKind,
   readDaemonState,
   type DaemonLocallyPersistedState,
 } from "@/persistence";
+import { clearDaemonState } from "./daemonLock";
 import { Metadata } from "@/api/types";
 import { CLI_VERSION, describeDaemonBuildSkew } from "@/version";
-import { existsSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { isBunCompiled, projectPath } from "@/projectPath";
 import { killProcess } from "@/utils/process";
+import { recordedDaemonBuild } from "@hapi/protocol";
 import {
   carriesIdentity,
   probeDaemonIdentity,
@@ -25,27 +23,6 @@ import {
   type IdentityProbeResult,
   type IdentityVerdict,
 } from "@/utils/processIdentity";
-
-export function getInstalledCliMtimeMs(): number | undefined {
-  if (isBunCompiled()) {
-    try {
-      return statSync(process.execPath).mtimeMs;
-    } catch {
-      return undefined;
-    }
-  }
-
-  const packageJsonPath = join(projectPath(), "package.json");
-  if (!existsSync(packageJsonPath)) {
-    return undefined;
-  }
-
-  try {
-    return statSync(packageJsonPath).mtimeMs;
-  } catch {
-    return undefined;
-  }
-}
 
 async function daemonPost(
   path: string,
@@ -226,7 +203,7 @@ export interface DaemonBuildSkew {
   reason?: string;
   /** The live daemon's pid. */
   pid?: number;
-  /** The build the live daemon recorded at boot (`startedWithCliVersion`). */
+  /** The build the live daemon recorded at boot (`recordedDaemonBuild`). */
   daemonVersion?: string;
   /** This CLI's build. */
   cliVersion: string;
@@ -249,14 +226,15 @@ export async function readDaemonBuildSkew(): Promise<DaemonBuildSkew> {
   if (verdict !== "alive" || !state) {
     return { running: false, verdict, reason, cliVersion, skew: null };
   }
+  const daemonVersion = recordedDaemonBuild(state) ?? undefined;
   return {
     running: true,
     verdict,
     reason,
     pid: state.pid,
-    daemonVersion: state.startedWithCliVersion,
+    daemonVersion,
     cliVersion,
-    skew: describeDaemonBuildSkew(state.startedWithCliVersion, cliVersion),
+    skew: describeDaemonBuildSkew(daemonVersion, cliVersion),
   };
 }
 

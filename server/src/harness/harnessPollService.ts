@@ -467,16 +467,50 @@ export class HarnessPollService {
    * every registry entry. Redaction happens HERE (server-side, next to the
    * registry) so the route cannot accidentally leak a command (R6), and the
    * state getters never carry `changelog_text`. Synchronous: the stored
-   * snapshot, with no refresh (see `getFreshStatus`).
+   * snapshot, with no refresh (see `getFreshStatus`). `prior_version` is the
+   * version "go back" leads to, read from the audit rows (#6553).
    */
   getStatus(): HarnessStatusResponse {
     return {
       node_id: this.nodeId,
       harnesses: this.registry.map(descriptor => ({
         descriptor: toRedactedHarnessDescriptor(descriptor),
-        state: this.store.harness.getDetectionState(this.nodeId, descriptor.id),
+        state: this.withWayBack(
+          this.store.harness.getDetectionState(this.nodeId, descriptor.id)
+        ),
       })),
     };
+  }
+
+  /**
+   * The same answer the update orchestrator acts on (`AuditStore.wayBack`), so
+   * the page offers what "go back" will do, and stops offering it once it was
+   * taken (#6553, F4). When the rows cannot be read, the stored slot stays: the
+   * status page must not fail because of them.
+   */
+  private withWayBack(
+    state: HarnessDetectionState | null
+  ): HarnessDetectionState | null {
+    if (state === null) return null;
+    try {
+      return {
+        ...state,
+        prior_version: this.store.audit.wayBack(
+          state.node_id,
+          state.harness_id,
+          {
+            version: state.installed_version,
+            checkedAt: state.installed_checked_at ?? null,
+          },
+          state.prior_version
+        ),
+      };
+    } catch (err) {
+      this.warn(
+        `[harness-poll] ${state.harness_id}: the way back was not read from the audit rows: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return state;
+    }
   }
 
   /**

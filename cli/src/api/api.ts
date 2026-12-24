@@ -23,7 +23,9 @@ import { getAuthToken } from "@/api/auth";
 import { ApiMachineClient } from "./apiMachine";
 import { ApiSessionClient, type ApiSessionClientOptions } from "./apiSession";
 import {
+  ClaudeModelsResponseSchema,
   RUNNER_REFUSED,
+  type ClaudeModelsResponse,
   type HarnessSignal,
   type RunnerAttachInfo,
 } from "@hapi/protocol";
@@ -61,6 +63,34 @@ function runnerRefusalOf(error: unknown): RunnerRefusedError | null {
       : `The hub refused this runner (${RUNNER_REFUSED}: ${reason}).`;
   const sessionId = typeof body.sessionId === "string" ? body.sessionId : null;
   return new RunnerRefusedError(reason, message, sessionId);
+}
+
+/** Issue #7428: a start of Claude Code waits this long for the hub's list. */
+const CLAUDE_MODELS_TIMEOUT_MS = 4_000;
+
+/**
+ * Issue #7428: the hub's Claude model list, asked for one model id (the hub
+ * looks at Anthropic once when its list lacks it). `null` on any fault: a start
+ * never fails on this.
+ */
+export async function fetchClaudeModels(
+  forId: string
+): Promise<ClaudeModelsResponse | null> {
+  try {
+    const response = await axios.get(
+      `${configuration.serverUrl}/cli/claude/models`,
+      {
+        params: { for: forId },
+        headers: { Authorization: `Bearer ${getAuthToken()}` },
+        timeout: CLAUDE_MODELS_TIMEOUT_MS,
+        signal: AbortSignal.timeout(CLAUDE_MODELS_TIMEOUT_MS),
+      }
+    );
+    const parsed = ClaudeModelsResponseSchema.safeParse(response.data);
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
 }
 
 export class ApiClient {

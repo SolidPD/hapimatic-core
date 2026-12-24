@@ -4,29 +4,39 @@
  * R9 / KD-2).
  *
  * The self-update flow (running in the SERVER process) POSTs
- * `/spawn-paused {paused:true}` to this daemon's control server right before it
- * flips the harness symlink, and `{paused:false}` in its `finally`. While paused,
- * the spawn gate (`sessionSpawner.ts`) rejects new spawns with
- * `code:"spawn_paused"` so a fresh `claude` cannot fork mid-symlink-swap — the
- * narrow spawn race the native installer already makes small.
+ * `/spawn-paused {paused:true}` to this daemon's control server right before an
+ * npm command replaces a harness's files (#6553, D4: not for `claude install`,
+ * which moves one link), and `{paused:false}` in its `finally`. While paused, the
+ * spawn gate (`sessionSpawner.ts`) rejects new spawns with `code:"spawn_paused"`,
+ * and the capacity answer (`run.ts` `capacityProbe`) says no, so an account
+ * switch or a sign-in renewal waits BEFORE it ends a session.
  *
- * INERT BY DEFAULT: `paused` starts `false`, so the gate's pause branch is never
+ * A pause ends by itself after {@link SPAWN_PAUSE_MAX_MS} (#6553, F6): a hub that
+ * dies during the install never sends `{paused:false}`.
+ *
+ * INERT BY DEFAULT: `pausedAt` starts `null`, so the gate's pause branch is never
  * taken unless an update actively pauses — behavior on the hot spawn path is
  * byte-identical to pre-#1774. Module-scope singleton (the daemon is ONE process;
  * the control server and the spawn gate share this import) — mirrors the existing
  * module-scope spawn rate-limit state in `sessionSpawner.ts`.
  */
 
-let paused = false;
+/** The longest a pause lasts. A fixed number, because the daemon does not know
+ *  the hub's limit for an install (5 min by default). */
+export const SPAWN_PAUSE_MAX_MS = 10 * 60_000;
 
-/** True iff spawning is currently quiesced (a harness self-update is flipping
- *  the symlink). Read by the spawn gate. */
+/** When the pause was asked for, on the clock that never steps back
+ *  (`performance.now()`); null: not paused. */
+let pausedAt: number | null = null;
+
+/** True iff spawning is currently quiesced (an npm update of a harness is
+ *  running). Read by the spawn gate and the capacity answer. */
 export function getSpawnPaused(): boolean {
-  return paused;
+  return pausedAt !== null && performance.now() - pausedAt < SPAWN_PAUSE_MAX_MS;
 }
 
 /** Set the spawn-quiesce flag. Called by the control server's `/spawn-paused`
  *  endpoint on behalf of the self-update flow. */
 export function setSpawnPaused(next: boolean): void {
-  paused = next;
+  pausedAt = next ? performance.now() : null;
 }

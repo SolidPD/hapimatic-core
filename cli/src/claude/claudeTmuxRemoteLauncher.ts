@@ -35,6 +35,11 @@ import { ToolErrorDetector } from "./utils/toolErrorDetector";
 import { ApiErrorDetector } from "./utils/apiErrorDetector";
 import { CronUsageDetector } from "./utils/cronUsageDetector";
 import { ContextUsageDetector } from "./utils/contextUsageDetector";
+import { planTerminalLaunch } from "./modelLaunch";
+import {
+  createTerminalRefusalWatch,
+  processWindowRefusals,
+} from "./windowRefusal";
 import {
   SurrogateErrorDetector,
   SURROGATE_LOOP_USER_MESSAGE,
@@ -438,6 +443,10 @@ export async function claudeTmuxRemoteLauncher(
   // (and thus the context window) is known. The scanner closure reads it lazily;
   // scanner messages only arrive after the spawn, so the null guard is sufficient.
   let contextUsageDetector: ContextUsageDetector | null = null;
+  // Issue #7428: the running model whose `[1m]` came from us, and the watch for
+  // the API's refusal of it.
+  let suffixedModel: string | null = null;
+  const isRefusedWindow = createTerminalRefusalWatch(session);
   // Issue #1604: detect the UTF-16 surrogate-truncation 400 death-loop and break
   // it via this launcher's existing terminate (doAbort, defined below — referenced
   // lazily, only fires after spawn). reportError (server error_logs) happens inside
@@ -543,8 +552,13 @@ export async function claudeTmuxRemoteLauncher(
       // older than when the prompt fired; it is a no-op when nothing is blocked.
       session.clearTuiPromptOnActivity(extractActivityEpochMs(message));
       toolErrorDetector.processMessage(message, session.sessionId);
+      // Issue #7428: a refused 1M option is answered in the chat, and neither
+      // auto-recovery nor the rate-limit chip can help with it.
+      const refusedWindow = isRefusedWindow(message, suffixedModel);
       // Detect and report Anthropic API errors to the error log system (#1232)
-      apiErrorDetector.processMessage(message, session.sessionId);
+      if (!refusedWindow) {
+        apiErrorDetector.processMessage(message, session.sessionId);
+      }
       cronUsageDetector.processMessage(message, session.sessionId);
       contextUsageDetector?.processMessage(message, session.sessionId);
       // Detect the surrogate-truncation 400 death-loop (#1604)
@@ -554,7 +568,9 @@ export async function claudeTmuxRemoteLauncher(
       // Latch auth-class 401/403 errors for the R14 fail-fast decision (#1635)
       authErrorDetector.processMessage(message, session.sessionId);
       // Surface the 429 session-limit rate-limited state + clear thinking (#1647)
-      rateLimitDetector.processMessage(message, session.sessionId);
+      if (!refusedWindow) {
+        rateLimitDetector.processMessage(message, session.sessionId);
+      }
       // Clear thinking on a clean turn-end — the Stop hook (#1611) is the fast
       // path but unreliable under tmux/pty; the transcript is the reliable
       // fallback (#1742).
@@ -779,13 +795,26 @@ export async function claudeTmuxRemoteLauncher(
     logger.debug(
       `[tmux-remote]: permission narrowing holds: ${narrowingHolds ? "on" : "off"} (#6617)`
     );
-    const claudeArgsWithModel = await resolveSpawnClaudeArgs(
-      session,
-      accountConfigDir,
-      claudeArgsForSpawn,
-      {},
-      { permission: !narrowingHolds }
-    );
+    // Issue #7428: the launch step on those arguments; the permission flags an
+    // attempt adds below name no model.
+    const launch = await planTerminalLaunch({
+      args: await resolveSpawnClaudeArgs(
+        session,
+        accountConfigDir,
+        claudeArgsForSpawn,
+        {},
+        { permission: !narrowingHolds }
+      ),
+      childEnv,
+      cwd: session.path,
+      refused: processWindowRefusals.read(),
+      signal: processAbortController.signal,
+    });
+    // Switched to local or ended during that wait: there is no child to end, and
+    // the signal has fired, so one started now would never hear of it.
+    if (processAbortController.signal.aborted) return exitReason ?? "exit";
+    const claudeArgsWithModel = launch.args;
+    suffixedModel = launch.suffixedModel;
     // Issue #1488 (Gap 2) + #1556: derive the context window from the spawn
     // `--model` value (pinned entitled model or explicit user selection), OR —
     // for a CLAUDE_CONFIG_DIR-isolated session that carries no `--model` pin
@@ -798,6 +827,7 @@ export async function claudeTmuxRemoteLauncher(
     contextUsageDetector = new ContextUsageDetector({
       contextWindowTokens,
       onContextUsage: session.onContextUsage,
+      compactsAtSetting: launch.compactsAtSetting,
     });
     // Issue #1741: resolve the deaf-launch detection timeouts once per launcher
     // invocation (env-overridable for live tuning, mirroring TMUX_SUBMIT_DELAY_MS).
@@ -843,7 +873,7 @@ export async function claudeTmuxRemoteLauncher(
         sessionId: session.sessionId,
         abort: processAbortController.signal,
         hapiSessionId: session.client.sessionId,
-        claudeEnvVars: childEnv,
+        claudeEnvVars: launch.env,
         claudeArgs: attemptArgs,
         mcpServers: session.mcpServers,
         pinsEnabled: session.pinsEnabled,

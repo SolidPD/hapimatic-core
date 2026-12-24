@@ -18,6 +18,7 @@ import {
   fetchReposViaBroker,
   resolveGithubBrokerConfig,
 } from "./githubBrokerClient";
+import { HostGitHubOffError, spawnHostGh } from "./hostGitHub";
 
 /**
  * GitHub account/repo resolution for the GitHub-account → repo selector
@@ -150,16 +151,10 @@ export interface GitHubFetchDeps {
  * was therefore untestable — can share the SAME default while accepting an
  * injected runner. The transport-parity contract test needs both transports
  * drivable to assert they agree.
+ *
+ * #7031: on a test instance it rejects with `HostGitHubOffError` and starts nothing.
  */
-export const runGhWithBunSpawn: GhRunner = async argv => {
-  const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe" });
-  const [code, stdout, stderr] = await Promise.all([
-    proc.exited,
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-  ]);
-  return { code, stdout, stderr };
-};
+export const runGhWithBunSpawn: GhRunner = argv => spawnHostGh(argv);
 
 interface CacheEntry<T> {
   data: T[];
@@ -221,8 +216,12 @@ function writeCache<T>(
   cache.set(key, { data, timestamp: Date.now(), source, truncated });
 }
 
-/** Classify a THROWN `gh` invocation — a missing binary is the #2327 case. */
+/**
+ * Classify a THROWN `gh` invocation — a missing binary is the #2327 case, and a test
+ * instance's refusal is #7031's.
+ */
 function classifyGhThrow(error: unknown): GitHubFailureReason {
+  if (error instanceof HostGitHubOffError) return "test_instance";
   const message = error instanceof Error ? error.message : String(error);
   if (/executable not found|enoent|no such file/i.test(message)) {
     return "gh_missing";
@@ -255,12 +254,17 @@ function classifyGhExit(stderr: string): GitHubFailureReason {
  *
  * `gh_unauthenticated` is kept because it is strictly more actionable ("run
  * `gh auth login`") than the generic absence of a token, and `rate_limited`
- * because installing a token would not repair a throttled one (#6312). Every
+ * because installing a token would not repair a throttled one (#6312).
+ * `test_instance` is kept because it is a refusal, not a missing login (#7031). Every
  * other `gh` failure — notably the missing-binary cloud-VM case — reports
  * `no_token`, since installing a token is what actually repairs that host.
  */
 function reasonWhenNoToken(ghReason: GitHubFailureReason): GitHubFailureReason {
-  if (ghReason === "gh_unauthenticated" || ghReason === "rate_limited") {
+  if (
+    ghReason === "gh_unauthenticated" ||
+    ghReason === "rate_limited" ||
+    ghReason === "test_instance"
+  ) {
     return ghReason;
   }
   return "no_token";
@@ -438,10 +442,13 @@ export async function fetchGitHubAccounts(
       });
       return { ok: false, reason: broker.reason };
     }
-    errorLogger?.warn("[GitHub] Account resolution unavailable", {
-      category: "github-fetch-accounts",
-      context: { ghReason, restAttempted: false },
-    });
+    // #7031: a test instance's refusal is no failure, and its one log line is written.
+    if (ghReason !== "test_instance") {
+      errorLogger?.warn("[GitHub] Account resolution unavailable", {
+        category: "github-fetch-accounts",
+        context: { ghReason, restAttempted: false },
+      });
+    }
     return { ok: false, reason: reasonWhenNoToken(ghReason) };
   }
 
@@ -733,10 +740,12 @@ export async function fetchGitHubRepos(
       });
       return { ok: false, reason: broker.reason };
     }
-    errorLogger?.warn("[GitHub] Repo resolution unavailable", {
-      category: "github-list-repos",
-      context: { account, ghReason, restAttempted: false },
-    });
+    if (ghReason !== "test_instance") {
+      errorLogger?.warn("[GitHub] Repo resolution unavailable", {
+        category: "github-list-repos",
+        context: { account, ghReason, restAttempted: false },
+      });
+    }
     return { ok: false, reason: reasonWhenNoToken(ghReason) };
   }
 

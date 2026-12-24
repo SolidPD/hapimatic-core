@@ -6,6 +6,7 @@ import type { WatermarkState } from "@hapi/protocol";
 import type { SessionSummary } from "@/types/api";
 import { useAppContext } from "@/lib/app-context";
 import { useSessions } from "@/hooks/queries/useSessions";
+import { formatTokens } from "@/lib/formatTokens";
 import { getModelLabel, getSessionTitle } from "@/lib/sessionHelpers";
 import { useWatermarkAdmin } from "@/hooks/useWatermarkAdmin";
 import type { UseCompactAtPreference } from "@/hooks/useCompactAtPreference";
@@ -396,7 +397,7 @@ function WatchedSessionRow(props: {
           </span>
         </div>
         <p className="truncate text-xs text-[var(--app-hint)]">
-          {Math.round(state.contextPercentage)}% of context used
+          {contextUsed(state.contextPercentage, session)}
           {model ? ` · ${model}` : ""}
           {nodeLabel ? ` · ${nodeLabel}` : ""}
           {issueNumber ? ` · #${issueNumber}` : ""}
@@ -420,4 +421,20 @@ function WatchedSessionRow(props: {
       )}
     </li>
   );
+}
+
+/**
+ * Issue #7428: more than 100 percent means the window is an assumption (a node
+ * that is not updated yet can report one), so the used tokens stand alone, as in
+ * `contextMeter`. The watcher's own state holds only the percentage, and keeps
+ * its last one when nobody knows the window.
+ */
+function contextUsed(percentage: number, session?: SessionSummary): string {
+  if (percentage <= 100 && session?.contextWindowSource !== "unknown") {
+    return `${Math.round(percentage)}% of context used`;
+  }
+  const usedTokens = session?.contextUsedTokens;
+  return usedTokens === undefined
+    ? "Context window not known"
+    : `${formatTokens(usedTokens)} of context used`;
 }

@@ -130,6 +130,12 @@ export const JOB_ALERT_POLICY: Readonly<Record<string, JobAlertPolicy>> = {
     notify: false,
     why: "The search index catches up by itself. Its slow runs are tracked in #4205.",
   },
+  "transcript-archiver": {
+    notify: true,
+    process: "server",
+    affects:
+      "Transcripts are not being copied into the archive, so a transcript can reach its deletion age with no verified copy.",
+  },
   "error-log-cleanup": { notify: false, why: HOUSEKEEPING },
   "notification-purge": { notify: false, why: HOUSEKEEPING },
   "wal-checkpoint": { notify: false, why: HOUSEKEEPING },

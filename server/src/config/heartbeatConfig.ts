@@ -9,6 +9,7 @@
 
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { z } from "zod";
 import {
   getSettingsFile,
   readSettings,
@@ -16,6 +17,49 @@ import {
   type Settings,
 } from "./settings";
 import type { HeartbeatConfig } from "../heartbeat/types";
+
+function isTimezone(value: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The page sends a cleared time as null, and it means the standard hour. */
+const hour = z.number().min(0).max(24).nullable();
+
+/**
+ * What a change of the heartbeat's settings may hold (#7000): only names the
+ * loader below reads, each with its own kind of value. `instructionsFile` is
+ * settled by `heartbeatFile.ts` as well, here and at every use.
+ */
+export const HeartbeatSettingsPatchSchema = z
+  .object({
+    enabled: z.boolean(),
+    every: z.number().positive(),
+    activeHours: z
+      .object({
+        start: hour,
+        end: hour,
+        timezone: z.string().refine(isTimezone, "Unknown timezone"),
+      })
+      .partial()
+      .strict(),
+    instructionsFile: z.string(),
+    sessionDirectory: z.string(),
+    ackMaxChars: z.number().min(0),
+    rotateAfterBeats: z.number().positive(),
+    maxSessionAgeMs: z.number().positive(),
+    machine: z.string(),
+    sessionName: z.string(),
+    sessionEmoji: z.string(),
+    sessionType: z.enum(["simple", "worktree"]),
+    worktreeBranchName: z.string(),
+  })
+  .partial()
+  .strict();
 
 function getDefaults(dataDir: string): HeartbeatConfig {
   return {
@@ -97,7 +141,8 @@ export async function loadHeartbeatConfig(
     ...(typeof hb.sessionName === "string"
       ? { sessionName: hb.sessionName }
       : {}),
-    ...(typeof hb.sessionEmoji === "string"
+    // An empty one is an emoji that was taken away.
+    ...(typeof hb.sessionEmoji === "string" && hb.sessionEmoji
       ? { sessionEmoji: hb.sessionEmoji }
       : {}),
     ...(hb.sessionType === "simple" || hb.sessionType === "worktree"

@@ -50,6 +50,7 @@ export const GITHUB_FAILURE_REASONS = [
   "network",
   "broker_unavailable",
   "broker_not_configured",
+  "test_instance",
   "unknown",
 ] as const;
 
@@ -87,6 +88,9 @@ export const GITHUB_REASON_MESSAGE: Record<GitHubFailureReason, string> = {
   // Part 2). Not an outage, so it never reads as "did not answer" or "retry shortly".
   broker_not_configured:
     "GitHub connections are not set up on hapimatic.com yet",
+  // #7031: a deliberate refusal, not a missing login. Nothing to install or sign in to.
+  test_instance:
+    "GitHub features are off on a test instance: it uses no login of this node",
   unknown: "GitHub resolution failed",
 };
 
@@ -113,6 +117,8 @@ export const GITHUB_REASON_DISPLAY_TEXT: Record<GitHubFailureReason, string> = {
   broker_unavailable: "read broker unavailable",
   // #4793: the gateway's GitHub App is not configured yet — not an outage.
   broker_not_configured: "not set up on hapimatic.com yet",
+  // #7031: a test instance uses none of the node's own logins.
+  test_instance: "off on a test instance",
   unknown: "resolution failed",
 };
 

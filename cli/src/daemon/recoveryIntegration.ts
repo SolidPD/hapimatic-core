@@ -335,7 +335,7 @@ export async function classifyArchivedZombies(
     if (own?.kind === "fault") {
       heldBack.add(session.hapiSessionId);
       logger.warn(
-        `[RecoveryIntegration] #4218: could not resolve zombie ${session.hapiSessionId}'s window (${describeOwnershipFailure(own)}) — holding it back this pass (offline; retried on the next daemon start)`
+        `[RecoveryIntegration] #4218: could not resolve zombie ${session.hapiSessionId}'s window ${session.tmuxWindowId ?? `"${session.tmuxWindow}"`} (${describeOwnershipFailure(own)}) — holding it back this pass (offline; retried on the next daemon start)`
       );
       continue;
     }
@@ -393,7 +393,8 @@ export async function classifyArchivedZombies(
  */
 export async function autoReconnectZombieSessions(
   sessions: PersistedSession[],
-  sessionsMap: Map<string, ServerSession>
+  sessionsMap: Map<string, ServerSession>,
+  service: Pick<RecoveryService, "windowEnded"> | null = recoveryService
 ): Promise<void> {
   if (sessions.length === 0) return;
 
@@ -460,12 +461,26 @@ export async function autoReconnectZombieSessions(
         // #4453: the recovery judged this window a while ago, and the restarts
         // before this one took their time, so read it again right here.
         try {
+          const id = String(zombie.target);
+          const { panePid } = await tmux.probePaneState(id);
           const state = await readOwnWindowState(
             tmux,
-            String(zombie.target),
+            id,
             session.hapiSessionId
           );
-          if (state !== "idle") why = `its window now reads as ${state}`;
+          if (state !== "idle" || panePid === null) {
+            why = `its window now reads as ${state}`;
+          } else {
+            // Tested once more by tmux as it ends it: a pane that was respawned
+            // meanwhile is kept (a session typed at its prompt has the shell's
+            // pid and is not). Only "killed" is an end.
+            // A window that somebody split is kept: the other pane can hold a session.
+            const end = await tmux.killWindowIf(zombie.target, {
+              panePid,
+              onlyPane: true,
+            });
+            if (end !== "killed") why = `tmux did not end it (${end})`;
+          }
         } catch (error) {
           why = describeTmuxFailure(error);
         }
@@ -483,7 +498,8 @@ export async function autoReconnectZombieSessions(
         failed++;
         continue;
       }
-      await tmux.killWindow(zombie.target);
+      // #7546: ended above; not ended, it stays in the set that is read again.
+      service?.windowEnded(session.hapiSessionId);
       logger.info(
         `[RecoveryIntegration] Killed zombie tmux window "${session.tmuxWindow}" (${zombie.target}) for ${session.hapiSessionId}`
       );
@@ -601,12 +617,20 @@ export interface RecoveredSessionInfo {
  * The daemon-start ghost-window cleanup (#4320 R5). Skipped, killing nothing,
  * when this boot's strict store read failed: an unreadable or missing store
  * reads as no sessions, and every window would then look like a ghost.
+ * #7546: skipped too while this start could not judge `unread` sessions.
  * Returns the number cleaned, or null when skipped.
  */
 export async function runBootGhostCleanup(
   storeReadable: boolean,
-  cleanup: () => Promise<number> = cleanupGhostWindows
+  cleanup: () => Promise<number> = cleanupGhostWindows,
+  unread = 0
 ): Promise<number | null> {
+  if (unread > 0) {
+    logger.info(
+      `[RecoveryIntegration] #7546: ghost window cleanup skipped at this start: ${unread} session(s) are not read yet`
+    );
+    return null;
+  }
   if (!storeReadable) {
     logger.warn(
       "[RecoveryIntegration] Ghost window cleanup skipped: the store was not readable at boot"
@@ -667,8 +691,14 @@ export async function initializeRecovery(): Promise<RecoveredSessionInfo[]> {
 
   // Clean up ghost tmux windows (e.g. from tmux-resurrect) that don't belong
   // to any known session, which prevents false rename detections. #4320 R5: not
-  // when this boot's strict store read failed.
-  await runBootGhostCleanup(recoveryService.storeReadableAtBoot());
+  // when this boot's strict store read failed. #7546: nor while a session could not
+  // be judged, because its read of a window's tag takes a fault for "no session". A
+  // folder that is gone does not count, or the ghosts of such a machine never go.
+  await runBootGhostCleanup(
+    recoveryService.storeReadableAtBoot(),
+    cleanupGhostWindows,
+    recoveryService.unjudgedAtStart()
+  );
 
   // After recovery, sync any detected renames to the server
   // This handles cases where tmux window was renamed while daemon was stopped

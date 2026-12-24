@@ -45,6 +45,8 @@ import type {
   SessionView,
   UiCollapseState,
   CacheKeepaliveResponse,
+  ClaudeModelsResponse,
+  NotesWrite,
 } from "@hapi/protocol";
 import {
   JOB_KIND_IN_PROCESS_LOOP,
@@ -109,6 +111,7 @@ import { EventPublisher, type SyncEventListener } from "./eventPublisher";
 import { MachineCache, type Machine } from "./machineCache";
 import {
   MessageService,
+  type FollowingMessage,
   type MessageRecordStep,
   type SendMessageResult,
 } from "./messageService";
@@ -292,6 +295,7 @@ import {
   type DaemonRenewalAnswer,
 } from "./protectedSeat";
 import { isDaemonTokenRefreshPending } from "../utils/daemonControlClient";
+import { OWN_RESTART, resolveOwnPlace, type OwnPlace } from "./ownPlace";
 
 /**
  * Issue #7405: the archive facade's named pass, keyed by a symbol this module
@@ -524,6 +528,9 @@ export interface SpawnSessionOptions {
    *  wrapper instead of SIGTERM-killing an in-flight turn. Threaded field-by-field
    *  through the spawn RPC (the #1262 trap). */
   killLivePane?: boolean;
+  /** Issue #7463: asked right before the order leaves this hub; an answer ends
+   *  the order. It stays in the hub and is no part of the message. */
+  refuseSend?: () => { type: "error"; message: string; code: string } | null;
   /** Issue #3611: the resolved `autoSelectOptimalAccount` opt-in. Callers leave
    *  this unset — `spawnSession` stamps it from the server preference mirror (via
    *  the `setAutoSelectOptimalAccountReader`-injected reader) so EVERY spawn caller
@@ -538,6 +545,15 @@ export interface SpawnSessionOptions {
    *  Absent ⇒ the daemon uses its static fallback lookup (or no clamp). Forwarded
    *  field-by-field on the spawn RPC (the #1262 trap). */
   modelEffortLevels?: EffortLevel[];
+  /** Issue #7444: this start brings back a session the hub itself just ended.
+   *  Set only by the two restart builders (`buildRespawnBase` and the inline twin
+   *  in `sessionConfigRestart`); a symbol, so no request body can hold it. */
+  [OWN_RESTART]?: true;
+  /** Issue #7444: why the daemon may not refuse this start for the session limit.
+   *  Stamped by `spawnSession`; callers leave it unset (a value is dropped).
+   *  Forwarded field-by-field on the spawn RPC (the #1262 trap; guarded by
+   *  syncEngine.spawnOwnPlace.test.ts). */
+  ownPlace?: OwnPlace;
   /**
    * Issue #6646: how this start came about, for the billable switch's start
    * value (the truth table of the plan's Task 1). REQUIRED, so the type checker
@@ -1270,6 +1286,8 @@ export class SyncEngine {
       pins: this.pins,
       getSessionNamespace: sid =>
         this.sessionCache.getSession(sid)?.namespace ?? null,
+      isFolderMissing: sid =>
+        this.sessionCache.getSession(sid)?.workingFolderMissing != null,
       pinsEnabled: resolvePinsEnabled(),
       errorLogger: this.errorLogger,
     });
@@ -1972,6 +1990,20 @@ export class SyncEngine {
     }
   }
 
+  /**
+   * #7754: whether this session's program keeps a message that waits in it, as
+   * it said itself when it connected (`allKeepWaitingMessages`). False with no
+   * program connected, with no identity layer or in its `off`, and on any fault,
+   * because a wrong "yes" can lose what the operator typed.
+   */
+  keepsWaitingMessages(sessionId: string): boolean {
+    try {
+      return this.runnerIdentity?.keepsWaitingMessages(sessionId) ?? false;
+    } catch {
+      return false;
+    }
+  }
+
   /** #6586's count of live attaches, for the identity route's V9 read (#6647). */
   billableLiveAttachCount(): number {
     return this.billableTracker.liveAttachCount();
@@ -2290,6 +2322,9 @@ export class SyncEngine {
     contextWindowTokens?: number;
     contextUsedTokens?: number;
     contextPercentage?: number;
+    // Issue #7428: the window is an assumption of Claude Code's (sessionCache).
+    contextWindowGuessed?: boolean;
+    compactsAtSetting?: boolean;
     // Issue #1653: blocked-on-TUI-prompt state riding the keepAlive runtime.
     blockedOnTuiPrompt?: { message: string; since: number } | null;
     // Issue #1647: rate-limited (429 session-limit) state riding the runtime.
@@ -3846,12 +3881,16 @@ export class SyncEngine {
       // #6715 (R11): a drained message's queue record (`meta.queuedOrigin`);
       // never passed to the hook stage.
       queuedOrigin?: MessageOrigin;
+      // #7669: when a drained message's words were queued or last edited (ms),
+      // written as `meta.queuedAt`; see MessageService.sendMessage.
+      queuedAt?: number;
       // #6452: an in-transaction record step (pins answers commit with their
       // message); see MessageService.sendMessage.
       record?: MessageRecordStep;
       // #6559: `content.meta.contextReset` — passed only by the context-reset
       // service; see MessageService.sendMessage.
       contextReset?: { armId: string };
+      followedBy?: FollowingMessage;
     }
   ): Promise<SendMessageResult> {
     // #7405 Task 26 (LP-5): every send path reaches this entry; an exact
@@ -3964,6 +4003,10 @@ export class SyncEngine {
     clientGeneratedId?: string | null;
     /** #6715 (R11): who queued the message (a record only). */
     origin?: MessageOrigin;
+    // #7669 (R3): the times of a message that is put back after a failed send.
+    // Only the two put-backs pass them; no route does.
+    createdAt?: number;
+    updatedAt?: number;
     // Issue #3235: distinguishes a genuine user enqueue (default) from the
     // #1362 send-failure re-enqueue. QueueDrainObserver level-triggers a drain
     // ONLY on reason "enqueue" — a "requeue" MUST NOT re-drain, else a failing
@@ -4217,6 +4260,8 @@ export class SyncEngine {
         localId: row.id,
         sentFrom: "webapp",
         ...(row.origin ? { queuedOrigin: row.origin } : {}),
+        // #7669: `updatedAt` is the time of queuing, moved by an edit alone.
+        queuedAt: row.updatedAt,
       });
       // #3124: a gate-class message hook DENIED this queued message. A denial is
       // NOT a send failure — the row was already popped, so DROP it (do NOT
@@ -4242,6 +4287,9 @@ export class SyncEngine {
           body: row.body,
           ...(row.origin ? { origin: row.origin } : {}),
           clientGeneratedId: row.clientGeneratedId,
+          // #7669 (R3): a failed send does not make the words younger.
+          createdAt: row.createdAt,
+          updatedAt: row.updatedAt,
           reason: "requeue", // Issue #3235: a re-enqueue MUST NOT re-drain.
         });
         const origMsg = err instanceof Error ? err.message : String(err);
@@ -4631,6 +4679,15 @@ export class SyncEngine {
   }
 
   /**
+   * The text of the message with this `localId`, or undefined when there is none
+   * (#7440): whether an older hub or node folded the operator's words into the
+   * answers message of a pin Submit. A store error is thrown, as above.
+   */
+  messageTextByLocalId(sessionId: string, localId: string): string | undefined {
+    return this.store.messages.textByLocalId(sessionId, localId);
+  }
+
+  /**
    * A session's turn totals alone (#6454): the Project Manager dashboards read
    * one per lane session, so this skips the per-turn breakdown that
    * `getSessionTokenStats` also reads. Keyed by `session.id`, like it.
@@ -4988,9 +5045,9 @@ export class SyncEngine {
 
   async updateSessionNotes(
     sessionId: string,
-    notes: string | null
-  ): Promise<void> {
-    await this.sessionCache.updateSessionNotes(sessionId, notes);
+    write: NotesWrite
+  ): Promise<"saved" | "refused"> {
+    return this.sessionCache.updateSessionNotes(sessionId, write);
   }
 
   async updateSessionView(
@@ -5581,6 +5638,11 @@ export class SyncEngine {
       }
     }
 
+    // Issue #7463: the last word before the order leaves. No `await` may stand
+    // between this and the send, or the record can change in it.
+    const refusal = opts.refuseSend?.();
+    if (refusal) return refusal;
+
     // [perf] issue #2147: universal spawn choke-point timing. Every spawn path
     // (create, reconnect start-fresh, branch, scheduler, federation peer-incoming)
     // funnels through here, so this one stamp gives the local baseline for free
@@ -5611,6 +5673,19 @@ export class SyncEngine {
         // The registry fails open itself; this guards the spawn path regardless.
       }
     }
+
+    // Issue #7444: say why the daemon may not refuse this start for the session
+    // limit. Resolved here, last, from the hub's own record of the tag and its own
+    // word only, so a value a caller put on the options never passes and any other
+    // request stays as it was.
+    const ownPlace = resolveOwnPlace(
+      opts,
+      opts.hapiSessionId
+        ? this.sessionCache.getSessionByTag(opts.hapiSessionId)
+        : undefined
+    );
+    if (ownPlace) opts.ownPlace = ownPlace;
+    else delete opts.ownPlace;
 
     const perfSpawnT0 = Date.now();
     const result = await this.rpcGateway.spawnSession(opts);
@@ -6053,6 +6128,16 @@ export class SyncEngine {
    */
   getHarnessModelGate(): HarnessModelGate | null {
     return this.harnessModelGate;
+  }
+
+  /**
+   * Issue #7428 (D-4): inject the read of the node's model list (wired from
+   * `buildWebApp.ts`). The session cache calls it with the model of a window
+   * Claude Code only assumed, on every keep-alive that reports one, so it must
+   * answer from memory. Unset: such a window is shown as unknown.
+   */
+  setModelCatalogReader(read: (model: string) => ClaudeModelsResponse): void {
+    this.sessionCache.setModelCatalogReader(read);
   }
 
   /**

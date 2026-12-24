@@ -14,16 +14,28 @@ import { usePlatform } from "@/hooks/usePlatform";
 import { Spinner } from "@/components/Spinner";
 
 function SelectionMark(props: { checked: boolean; mode: "single" | "multi" }) {
+  // U+FE0E asks for the text form of the tick. Without it, a phone or a desktop
+  // with an emoji font draws a coloured emoji, which ignores the text colour.
+  // WebKit heeds it only when the font list names no emoji font, and the app's
+  // list does, so the mark has a list of its own.
   const mark =
     props.mode === "multi"
       ? props.checked
-        ? "☑"
+        ? "☑\uFE0E"
         : "☐"
       : props.checked
         ? "●"
         : "○";
   return (
-    <span className="mt-0.5 w-4 shrink-0 text-center text-[var(--app-hint)]">
+    <span
+      aria-hidden="true"
+      className={cn(
+        "mt-0.5 w-4 shrink-0 text-center font-[family-name:ui-sans-serif,system-ui,sans-serif]",
+        props.checked
+          ? "text-[var(--palette-accent-fg)]"
+          : "text-[var(--app-hint)]"
+      )}
+    >
       {mark}
     </span>
   );
@@ -40,25 +52,50 @@ function OptionRow(props: {
   return (
     <Button
       type="button"
+      // A single answer cannot be pressed off again, so it is a radio. Tab moves
+      // between the answers, as in the Settings radio rows.
+      role={props.mode === "multi" ? "checkbox" : "radio"}
+      aria-checked={props.checked}
       variant="ghost"
       className={cn(
         // Full-width row: ghost + convert-with-overrides norm. h-auto/font-normal/
         // whitespace-normal cancel the base control-height/font-medium/nowrap;
         // items-start + justify-start keep the original top-aligned left layout;
-        // the row owns its hover:bg-[var(--app-subtle-bg)] + checked bg.
-        "flex h-auto w-full items-start justify-start gap-2 whitespace-normal rounded-md px-2 py-2 text-left text-sm font-normal hover:bg-[var(--app-subtle-bg)]",
-        props.checked ? "bg-[var(--app-subtle-bg)]" : null
+        // the row owns its rest, hover and checked backgrounds.
+        "flex h-auto w-full items-start justify-start gap-2 whitespace-normal rounded-md px-2 py-2 text-left text-sm font-normal",
+        // A checked row has the accent fill, so that it differs from a hovered
+        // one. It undoes three shared Button defaults (#7432): the ghost
+        // hover would cover the fill, the 50% disabled fade would make the
+        // answer hard to read while it is sent, and the focus ring has the
+        // fill's own colour, so it is drawn 2px away from it.
+        props.checked
+          ? "bg-[var(--app-link)] hover:bg-[var(--app-link)] hover:opacity-90 disabled:opacity-100 focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--app-bg)]"
+          : "hover:bg-[var(--app-subtle-bg)]"
       )}
       disabled={props.disabled}
       onClick={props.onClick}
     >
       <SelectionMark checked={props.checked} mode={props.mode} />
       <span className="min-w-0 flex-1">
-        <div className="font-medium text-[var(--app-fg)] break-words">
+        <div
+          className={cn(
+            "font-medium break-words",
+            props.checked
+              ? "text-[var(--palette-accent-fg)]"
+              : "text-[var(--app-fg)]"
+          )}
+        >
           {props.title}
         </div>
         {props.description ? (
-          <div className="mt-0.5 text-xs text-[var(--app-hint)] break-words">
+          <div
+            className={cn(
+              "mt-0.5 text-xs break-words",
+              props.checked
+                ? "text-[var(--palette-accent-fg)]"
+                : "text-[var(--app-hint)]"
+            )}
+          >
             {props.description}
           </div>
         ) : null}
@@ -344,7 +381,18 @@ export function AskUserQuestionFooter(props: {
             </div>
           </div>
 
-          <div className="mt-3 flex flex-col gap-1">
+          <div
+            // Each question gets rows of its own: a radio must not turn into a
+            // checkbox in place, nor a fill fade over from another question.
+            key={clampedStep}
+            role={mode === "multi" ? "group" : "radiogroup"}
+            aria-label={
+              questions[clampedStep].question ||
+              questions[clampedStep].header ||
+              undefined
+            }
+            className="mt-3 flex flex-col gap-1"
+          >
             {questions[clampedStep].options.map((opt, optIdx) => {
               const selected = (selectedByQuestion[clampedStep] ?? []).includes(
                 optIdx
@@ -374,6 +422,7 @@ export function AskUserQuestionFooter(props: {
             {(otherSelectedByQuestion[clampedStep] ?? false) ? (
               <textarea
                 autoCapitalize="none"
+                aria-label="Your own answer"
                 value={otherTextByQuestion[clampedStep] ?? ""}
                 onChange={e => updateOtherText(clampedStep, e.target.value)}
                 disabled={props.disabled || loading}

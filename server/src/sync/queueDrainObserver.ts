@@ -315,6 +315,8 @@ export class QueueDrainObserver {
           localId: row.id,
           sentFrom: "webapp",
           ...(row.origin ? { queuedOrigin: row.origin } : {}),
+          // #7669: `updatedAt` is the time of queuing, moved by an edit alone.
+          queuedAt: row.updatedAt,
         });
         // Issue #3124: a gate-class message hook DENIED this queued message. A
         // denial is NOT a send failure — DROP it (the row was already popped) and
@@ -355,6 +357,9 @@ export class QueueDrainObserver {
             body: row.body,
             ...(row.origin ? { origin: row.origin } : {}),
             clientGeneratedId: row.clientGeneratedId,
+            // #7669 (R3): a failed send does not make the words younger.
+            createdAt: row.createdAt,
+            updatedAt: row.updatedAt,
             reason: "requeue",
           });
           this.logDrainError(sessionId, err, { reEnqueued: true });

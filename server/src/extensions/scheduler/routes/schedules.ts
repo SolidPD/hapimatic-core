@@ -16,10 +16,11 @@
  *                                  its execution done (#2701)
  */
 
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { defineCapability } from "@hapi/protocol";
 import type { SchedulerService } from "../scheduler/schedulerService";
+import { SchedulePlanError } from "../scheduler/temporalFilter";
 import type { WebAppEnv } from "../../../web/middleware/auth";
 import type { ErrorLogger } from "../../../logging/errorLogger";
 import { cataloged } from "../../../capabilities/cataloged";
@@ -126,6 +127,47 @@ export function createSchedulesRoutes(
     return service;
   }
 
+  /**
+   * A body that the schema refuses. The page shows `error` alone (#7487), so it
+   * names each field and what is wrong with it.
+   */
+  function refuseBody(c: Context<WebAppEnv>, error: z.ZodError): Response {
+    const faults = error.issues.map(({ path, message }) =>
+      path.length ? `${path.join(".")}: ${message}` : message
+    );
+    return c.json(
+      { error: `Invalid body: ${faults.join("; ")}`, details: error.issues },
+      400
+    );
+  }
+
+  /**
+   * A save that failed and changed nothing (#7487): 400 with the reason and the
+   * field when the schedule cannot be planned, 500 for any other error.
+   */
+  function refuseSave(
+    c: Context<WebAppEnv>,
+    error: unknown,
+    action: "create" | "update" | "toggle"
+  ): Response {
+    const category = `schedules-${action}`;
+    if (!(error instanceof SchedulePlanError)) {
+      return logAndJson(c, error, 500, {
+        errorLogger,
+        category,
+        fallbackMessage: `Failed to ${action} schedule`,
+        severity: "warn",
+      });
+    }
+    // The calculation itself threw: a value no field check knows, or our fault.
+    if (error.cause instanceof Error) {
+      errorLogger?.warn(error.message, { category, stack: error.cause.stack });
+    }
+    const { field, message } = error.problem;
+    const words = message.charAt(0).toUpperCase() + message.slice(1);
+    return c.json({ error: words, field }, 400);
+  }
+
   // GET /schedules — List all scheduled tasks
   // Enriches each schedule with repoIdentity resolved from its projectDirectory
   app.get(
@@ -195,10 +237,7 @@ export function createSchedulesRoutes(
       const parsed = createScheduleSchema.safeParse(body);
 
       if (!parsed.success) {
-        return c.json(
-          { error: "Invalid body", details: parsed.error.issues },
-          400
-        );
+        return refuseBody(c, parsed.error);
       }
 
       // Validate schedule-type-specific fields
@@ -226,12 +265,7 @@ export function createSchedulesRoutes(
         const schedule = service.createTask(data, namespace);
         return c.json({ schedule }, 201);
       } catch (error) {
-        return logAndJson(c, error, 500, {
-          errorLogger,
-          category: "schedules-create",
-          fallbackMessage: "Failed to create schedule",
-          severity: "warn",
-        });
+        return refuseSave(c, error, "create");
       }
     }
   );
@@ -307,18 +341,19 @@ export function createSchedulesRoutes(
       const parsed = updateScheduleSchema.safeParse(body);
 
       if (!parsed.success) {
-        return c.json(
-          { error: "Invalid body", details: parsed.error.issues },
-          400
-        );
+        return refuseBody(c, parsed.error);
       }
 
-      const schedule = service.updateTask(id, parsed.data, namespace);
-      if (!schedule) {
-        return c.json({ error: "Schedule not found" }, 404);
-      }
+      try {
+        const schedule = service.updateTask(id, parsed.data, namespace);
+        if (!schedule) {
+          return c.json({ error: "Schedule not found" }, 404);
+        }
 
-      return c.json({ schedule });
+        return c.json({ schedule });
+      } catch (error) {
+        return refuseSave(c, error, "update");
+      }
     }
   );
 
@@ -406,12 +441,16 @@ export function createSchedulesRoutes(
       const namespace = c.get("namespace");
       const id = c.req.param("id");
 
-      const schedule = service.toggleTask(id, namespace);
-      if (!schedule) {
-        return c.json({ error: "Schedule not found" }, 404);
-      }
+      try {
+        const schedule = service.toggleTask(id, namespace);
+        if (!schedule) {
+          return c.json({ error: "Schedule not found" }, 404);
+        }
 
-      return c.json({ schedule });
+        return c.json({ schedule });
+      } catch (error) {
+        return refuseSave(c, error, "toggle");
+      }
     }
   );
 

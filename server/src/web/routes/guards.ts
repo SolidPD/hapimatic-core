@@ -2,6 +2,34 @@
 import type { Context } from "hono";
 import type { Machine, Session, SyncEngine } from "../../sync/syncEngine";
 import type { WebAppEnv } from "../middleware/auth";
+import { DEFAULT_NAMESPACE } from "../../utils/accessToken";
+
+/**
+ * Whether this is the namespace the full token signs in with (#7510 R7, #7518,
+ * #7534). Unset only where a test drives a route directly.
+ */
+export function isOwnerNamespace(namespace: string | undefined): boolean {
+  return namespace === undefined || namespace === DEFAULT_NAMESPACE;
+}
+
+/**
+ * #7534: who is answered with this node's MCP server list: the full token's
+ * namespace, or a caller who asks about the folder of a session of their own, running
+ * or ended (that session's status view).
+ */
+export function mayReadMcpList(
+  c: Context<WebAppEnv>,
+  engine: SyncEngine | null,
+  directory: string | undefined
+): boolean {
+  const namespace = c.get("namespace");
+  if (isOwnerNamespace(namespace)) return true;
+  if (!engine || !directory) return false;
+  // Plain strings only: a git-root lookup for each session is thousands of file calls.
+  return engine
+    .getSessionsByNamespace(namespace)
+    .some(session => session.metadata?.path === directory);
+}
 
 export function requireSyncEngine(
   c: Context<WebAppEnv>,

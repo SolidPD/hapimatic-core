@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { Hono } from "hono";
 import { join } from "node:path";
-import { mkdir, writeFile, readFile, stat, rm } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { lstat, readFile, stat, unlink } from "node:fs/promises";
+import { constants, existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import type { SyncEngine } from "../../sync/syncEngine";
 import type { NodeRegistry } from "../../federation/nodeRegistry";
@@ -12,6 +12,12 @@ import { proxyTransportFailure, readProxyBodyOr502 } from "./routeErrorHelper";
 import type { WebAppEnv } from "../middleware/auth";
 import { defineCapability } from "@hapi/protocol";
 import { UPLOAD_MAX_FILE_BYTES } from "@hapi/protocol/attachmentPolicy";
+import {
+  inOwnFolder,
+  NotOwnPlaceError,
+  openOwnFileHandle,
+  type OwnFolder,
+} from "@hapi/protocol/ownFolder";
 import { requireSessionFromParam, requireSyncEngine } from "./guards";
 import { cataloged } from "../../capabilities/cataloged";
 
@@ -192,6 +198,141 @@ export async function verifyWrittenFile(
     return s.size === expectedSize;
   } catch {
     return false;
+  }
+}
+
+/** The folder of a project that takes what people attach to its sessions. */
+export const UPLOADS_FOLDER = "UserFileUploads";
+
+export type StoredUpload = {
+  /** The file is on the disk with its whole size. */
+  persisted: boolean;
+  /** Something stood at its name before. */
+  existed: boolean;
+};
+
+/**
+ * Put an upload into the project's upload folder and check what is there afterwards
+ * (#1442: a write that resolves without its bytes must never read as success). A file is
+ * only ever made new: one with the right size is kept, a cut-off earlier one is removed
+ * by its name and made again. A link its owner made at the folder is followed; a link, a
+ * folder or a pipe at the file's name is left alone with one line, and the upload fails
+ * (#7627).
+ */
+export async function storeUpload(
+  cwd: string,
+  storedName: string,
+  buffer: Buffer
+): Promise<StoredUpload> {
+  try {
+    return await inOwnFolder(
+      join(cwd, UPLOADS_FOLDER),
+      [],
+      folder =>
+        inUploadTurn(uploadKey(folder, storedName), () =>
+          storeIn(folder, storedName, buffer)
+        ),
+      0o777
+    );
+  } catch (error) {
+    const { code, message } = error as NodeJS.ErrnoException;
+    if (!(error instanceof NotOwnPlaceError) && code !== "EEXIST") throw error;
+    console.warn(`[Upload] ${message}`);
+    return { persisted: false, existed: true };
+  }
+}
+
+async function storeIn(
+  folder: OwnFolder,
+  name: string,
+  buffer: Buffer
+): Promise<StoredUpload> {
+  const size = await uploadSize(folder, name);
+  const existed = size !== null;
+  if (size === buffer.length) return { persisted: true, existed };
+  if (existed) await unlink(folder.at(name));
+  const { O_WRONLY, O_CREAT, O_EXCL } = constants;
+  const flags = O_WRONLY | O_CREAT | O_EXCL;
+  const file = await openOwnFileHandle(folder, name, flags, 0o666);
+  try {
+    await file.writeFile(buffer);
+  } finally {
+    await file.close();
+  }
+  const persisted = await verifyWrittenFile(folder.at(name), buffer.length);
+  // A later upload of the same file must not take the rest for the whole.
+  if (!persisted) await unlink(folder.at(name)).catch(() => undefined);
+  return { persisted, existed };
+}
+
+/** The size of the plain file `name`; null when nothing is there. */
+async function uploadSize(
+  folder: OwnFolder,
+  name: string
+): Promise<number | null> {
+  try {
+    const file = await openOwnFileHandle(folder, name, constants.O_RDONLY);
+    try {
+      return (await file.stat()).size;
+    } finally {
+      await file.close();
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+/** The writes that go on, by the file they write. */
+const uploadTurns = new Map<string, Promise<unknown>>();
+
+/** One key for one file, however the path to its project is spelled. */
+export function uploadKey(folder: OwnFolder, storedName: string): string {
+  return `${folder.info.dev}:${folder.info.ino}/${storedName}`;
+}
+
+/**
+ * Let writes of the same file wait for each other: the second would take the half-written
+ * first one for a cut-off one. Only the write to the disk is waited for, never a request
+ * that is still coming in; one that fails frees the next, and other files go on (#7627).
+ */
+export async function inUploadTurn<T>(
+  key: string,
+  act: () => Promise<T>
+): Promise<T> {
+  const before = uploadTurns.get(key) ?? Promise.resolve();
+  const mine = before.catch(() => undefined).then(act);
+  uploadTurns.set(key, mine);
+  try {
+    return await mine;
+  } finally {
+    if (uploadTurns.get(key) === mine) uploadTurns.delete(key);
+  }
+}
+
+/**
+ * Remove one upload by its name; what a link at that name leads to stays (#7627). A
+ * missing file or folder is fine, so a delete can come twice. A folder at the name is no
+ * upload: it is left alone with one line.
+ */
+export async function removeUpload(
+  cwd: string,
+  storedName: string
+): Promise<void> {
+  const uploads = join(cwd, UPLOADS_FOLDER);
+  try {
+    // Asked for off this thread first, because the open below is not: a network drive
+    // that is away must not hold the hub. Only where something else stands at the folder
+    // does it go on to the open, which says so.
+    await lstat(join(uploads, storedName)).catch(error => {
+      if (!["ENOTDIR", "ELOOP"].includes(error.code)) throw error;
+    });
+    await inOwnFolder(uploads, [], folder => unlink(folder.at(storedName)));
+  } catch (error) {
+    const { code, message } = error as NodeJS.ErrnoException;
+    if (code === "ENOENT") return;
+    if (!(error instanceof NotOwnPlaceError) && code !== "EISDIR") throw error;
+    console.warn(`[Upload] not removed: ${message}`);
   }
 }
 
@@ -534,23 +675,11 @@ export function createUploadRoutes(
       // Generate stored filename
       const storedName = generateStoredFilename(file.name, buffer);
 
-      // Create UserFileUploads directory if needed
-      const uploadsDir = join(cwd, "UserFileUploads");
-      if (!existsSync(uploadsDir)) {
-        await mkdir(uploadsDir, { recursive: true });
-      }
-
-      // Write file to disk with post-write verification (issue #1442).
-      // The original code wrote unconditionally and returned success with only a
-      // rotated console.log — when `await writeFile()` resolved but the bytes
-      // never reached disk, the client saw success while the file was absent at
-      // parse time (the silent multi-image data-loss bug). We now stat() the
-      // persisted file and only return success when its on-disk size matches what
-      // we wrote; a divergence returns a per-file 500 so the client marks the
-      // attachment failed and excludes it from the message footer.
-      const filePath = join(uploadsDir, storedName);
-      const fileExists = existsSync(filePath);
-      const relativePath = `UserFileUploads/${storedName}`;
+      // Write the file and check it on the disk (issue #1442): success is only
+      // returned when its size there is what we wrote; a divergence is a per-file
+      // 500, so the client marks the attachment failed and leaves it out of the
+      // message footer.
+      const relativePath = `${UPLOADS_FOLDER}/${storedName}`;
       const auditBase = {
         sessionId: session.id,
         cwd,
@@ -560,56 +689,26 @@ export function createUploadRoutes(
         site: "local" as const,
       };
 
-      if (!fileExists) {
-        await writeFile(filePath, buffer);
-        const persisted = await verifyWrittenFile(filePath, buffer.length);
-        if (!persisted) {
-          // Bytes did not survive the write — clean up the phantom path so a
-          // later request doesn't dedup against a zero/partial file.
-          await rm(filePath, { force: true }).catch(() => {});
-          logUploadAudit(options?.errorLogger, {
-            ...auditBase,
-            dedupSkip: false,
-            postStatOk: false,
-          });
-          return c.json<UploadResponse>(
-            {
-              success: false,
-              error: "Upload verification failed: persisted size mismatch",
-            },
-            500
-          );
-        }
-      } else {
-        // Dedup branch: a prior upload with the same content-hash exists. Re-verify
-        // its size — a stale/partial earlier write (the very failure mode this
-        // issue targets) is overwritten and re-verified before we trust it.
-        let persisted = await verifyWrittenFile(filePath, buffer.length);
-        if (!persisted) {
-          await writeFile(filePath, buffer);
-          persisted = await verifyWrittenFile(filePath, buffer.length);
-          if (!persisted) {
-            await rm(filePath, { force: true }).catch(() => {});
-            logUploadAudit(options?.errorLogger, {
-              ...auditBase,
-              dedupSkip: true,
-              postStatOk: false,
-            });
-            return c.json<UploadResponse>(
-              {
-                success: false,
-                error: "Upload verification failed: persisted size mismatch",
-              },
-              500
-            );
-          }
-        }
+      const { persisted, existed } = await storeUpload(cwd, storedName, buffer);
+      if (!persisted) {
+        logUploadAudit(options?.errorLogger, {
+          ...auditBase,
+          dedupSkip: existed,
+          postStatOk: false,
+        });
+        return c.json<UploadResponse>(
+          {
+            success: false,
+            error: "Upload verification failed: persisted size mismatch",
+          },
+          500
+        );
       }
 
       // Verification passed — emit the durable success audit and return success.
       logUploadAudit(options?.errorLogger, {
         ...auditBase,
-        dedupSkip: fileExists,
+        dedupSkip: existed,
         postStatOk: true,
       });
 
@@ -737,10 +836,8 @@ export function createUploadRoutes(
         if (typeof filename !== "string" || !isSafeUploadFilename(filename)) {
           return c.json({ error: "Invalid filename" }, 400);
         }
-        const filePath = join(cwd, "UserFileUploads", filename);
-        // force:true makes the delete idempotent (ignores ENOENT for an already-
-        // absent file), so a double-clear or a stale filename is a no-op success.
-        await rm(filePath, { force: true });
+        // Idempotent: a double-clear or a stale filename is a no-op success.
+        await removeUpload(cwd, filename);
         deleted += 1;
       }
 

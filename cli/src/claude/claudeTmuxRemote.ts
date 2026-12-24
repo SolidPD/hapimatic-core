@@ -60,6 +60,8 @@ import { configuration } from "@/configuration";
 import { claudeCheckSession } from "./utils/claudeCheckSession";
 import { getProjectPath } from "./utils/path";
 import { appendMcpConfigArg } from "./utils/mcpConfig";
+import { appendSafeModeRetentionSettingsArg } from "./utils/generateHookSettings";
+import { transcriptLocalGcUnsetNames } from "./utils/transcriptRetention";
 import { buildSystemPrompt } from "./utils/systemPrompt";
 import { getDefaultClaudeCodePath } from "./sdk/utils";
 import {
@@ -87,6 +89,7 @@ import {
 } from "@/tmux/types";
 import type { ClaudeRawOutputCallback } from "./launcherDispatch";
 import { assertWorkingFolderSync } from "@/utils/workingFolder";
+import { reportAtWrapperExit } from "@/utils/wrapperExitReport";
 
 const EXIT_POLL_INTERVAL_MS = 1000;
 const OUTPUT_BUFFER_HIGH_WATER = 1024 * 1024; // 1 MiB ring-buffer cap
@@ -121,28 +124,37 @@ export function resolveTmuxSubmitDelayMs(): number {
 const TMUX_SUBMIT_DELAY_MS = resolveTmuxSubmitDelayMs();
 
 export interface TmuxSubmitDelivery {
-  /** Send the body now, then schedule the SEPARATE submit Enter. */
+  /**
+   * Put the message in line. It is typed now when no other message is in
+   * progress, else after the ones before it.
+   */
   deliver: (message: string) => void;
-  /** Cancel all pending submit timers (call on teardown/abort/exit). */
+  /** Drop every message not submitted yet (call on teardown/abort/exit). */
   clearPending: () => void;
+  /** Messages not submitted yet, typed or not (test introspection). */
+  pendingCount: () => number;
 }
 
 /**
- * Sequence a user message as TWO separate tmux send-keys writes:
- *   1. the body (sent literally via `-l`, no Enter) — written now;
- *   2. the submit Enter (a real `Enter` keypress) — sent after `submitDelayMs`,
- *      in its OWN send-keys call, so claude's Ink paste debounce has flushed and
+ * Sequence user messages one at a time, each as TWO separate writes:
+ *   1. the body (sent literally, no Enter);
+ *   2. the submit Enter (a real `Enter` keypress), `submitDelayMs` later, in
+ *      its OWN send-keys call, so claude's Ink paste debounce has flushed and
  *      the Enter registers as a submit rather than being absorbed into the paste.
+ * The next message waits another `submitDelayMs` after that Enter, because text
+ * right behind an Enter can pull it into a paste the same way (#1599).
  *
- * Mirrors `createPtySubmitDelivery` (claudePtyLauncher.ts) adapted for the
- * send-keys channel — the tmux submit signal is the `Enter` KEY (not a `\r`
- * byte), and no bracketed-paste wrapping is needed (the non-bracketed body
- * already reaches claude's input box; only the fused Enter was the bug — #1599).
+ * Issue #7442 (R7): before, every message had a timer of its own, so messages
+ * that waited for the terminal together were typed as body, body, Enter, Enter:
+ * one prompt. A `/compact` among them would have become `/compactm1m2`.
  *
- * `deliver` is synchronous (fire-and-forget sends) so the timing logic is
- * fake-timer testable exactly like the PTY helper; the submitDelayMs gap
- * guarantees body-before-Enter ordering despite send-keys being async (tmux
- * command latency is far below the debounce).
+ * `createPtySubmitDelivery` (claudePtyLauncher.ts) runs this same line over a
+ * PTY's writes. On the tmux channel the submit signal is the `Enter` KEY (not a
+ * `\r` byte), and no bracketed-paste wrapping is needed (the non-bracketed body
+ * already reaches claude's input box; only the fused Enter was the bug, #1599).
+ *
+ * The sends are fire-and-forget; the `submitDelayMs` gaps guarantee their order
+ * despite send-keys being async (tmux command latency is far below the debounce).
  *
  * Exported for unit testing.
  */
@@ -154,38 +166,74 @@ export function createTmuxSubmitDelivery(opts: {
   isAlive: () => boolean;
   submitDelayMs: number;
   /**
-   * Invoked when a body was sent but its submit Enter was abandoned — either
-   * because the window died before the debounce fired (isAlive() false at
-   * fire-time) or because clearPending cancelled it on teardown. Surfaces the
+   * Invoked for every message not submitted when the window is found dead,
+   * clearPending runs or the wrapper's process ends (which runs no cleanup
+   * stack, #7442 R-3): the one whose body was typed but whose Enter was
+   * abandoned, and the ones still in line. What went out before the death was
+   * noticed (the launcher's exit poll looks once a second) counts as submitted,
+   * as it always did. Surfaces the
    * dropped submit instead of swallowing it silently (the #1488-Gap3 concern,
-   * ported for tmux — #1599).
+   * ported for tmux, #1599); the queue was drained, so nothing else knows them.
    */
   onSubmitDropped?: (message: string) => void;
 }): TmuxSubmitDelivery {
-  // Map timer → the body it would submit, so a drop can report WHAT was
-  // abandoned. A submit that fires normally deletes its entry first, so only
-  // bodies caught mid-window by teardown surface a signal.
-  const pendingSubmits = new Map<ReturnType<typeof setTimeout>, string>();
+  const line: string[] = [];
+  /** The body that stands in the prompt and has no Enter yet. */
+  let typed: string | null = null;
+  /** Set while a message is in progress, the wait after its Enter included. */
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  /** Set while anything stands in line. */
+  let releaseExitReport: (() => void) | null = null;
+
+  const lineIsEmpty = (): void => {
+    releaseExitReport?.();
+    releaseExitReport = null;
+  };
+
+  const dropAll = (): void => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    lineIsEmpty();
+    const dropped =
+      typed === null ? line.splice(0) : [typed, ...line.splice(0)];
+    typed = null;
+    for (const message of dropped) opts.onSubmitDropped?.(message);
+  };
+
+  const submitTyped = (): void => {
+    if (!opts.isAlive()) {
+      dropAll();
+      return;
+    }
+    typed = null;
+    opts.sendEnter();
+    timer = setTimeout(typeNext, opts.submitDelayMs);
+  };
+
+  const typeNext = (): void => {
+    timer = null;
+    if (!opts.isAlive()) {
+      dropAll();
+      return;
+    }
+    const next = line.shift();
+    if (next === undefined) {
+      lineIsEmpty();
+      return;
+    }
+    typed = next;
+    opts.sendBody(next);
+    timer = setTimeout(submitTyped, opts.submitDelayMs);
+  };
+
   return {
     deliver: (message: string) => {
-      opts.sendBody(message);
-      const timer = setTimeout(() => {
-        pendingSubmits.delete(timer);
-        if (!opts.isAlive()) {
-          opts.onSubmitDropped?.(message);
-          return;
-        }
-        opts.sendEnter();
-      }, opts.submitDelayMs);
-      pendingSubmits.set(timer, message);
+      line.push(message);
+      releaseExitReport ??= reportAtWrapperExit(dropAll);
+      if (timer === null) typeNext();
     },
-    clearPending: () => {
-      for (const [timer, message] of pendingSubmits) {
-        clearTimeout(timer);
-        opts.onSubmitDropped?.(message);
-      }
-      pendingSubmits.clear();
-    },
+    clearPending: dropAll,
+    pendingCount: () => line.length + (typed === null ? 0 : 1),
   };
 }
 
@@ -354,6 +402,8 @@ export function buildTmuxRemoteSpawnCommand(opts: {
   args: string[];
   envFilePath: string;
   sandboxOn?: boolean;
+  /** Issue #7056 (7056-14): names the pane also unsets, after the scrub set. */
+  extraUnsetNames?: readonly string[];
 }): { fullCommand: string; envFileBody: string } {
   // Delegate the security-critical env-file skeleton (body + cd/source/rm) to
   // the shared helper so it cannot drift from the daemon→wrapper hop
@@ -375,9 +425,12 @@ export function buildTmuxRemoteSpawnCommand(opts: {
     // login dotfiles, which can export a name back. This chain runs after them,
     // so it clears the active scrub set again. With the sandbox off that set is
     // already in the list; with it on this adds SECRET_ENV_VARS.
-    extraUnsetNames: paneEnvScrubNames(
-      opts.sandboxOn ?? configuration.omniboxSandboxEnabled
-    ),
+    extraUnsetNames: [
+      ...paneEnvScrubNames(
+        opts.sandboxOn ?? configuration.omniboxSandboxEnabled
+      ),
+      ...(opts.extraUnsetNames ?? []),
+    ],
   });
   // #3748 (Sub H): this launcher hands `fullCommand` to `tmux send-keys` as a
   // single literal (no `-l`, no temp-script mitigation), so an over-long command
@@ -695,6 +748,10 @@ export async function claudeTmuxRemote(
   }
   if (!safeMode) {
     args.push("--settings", opts.hookSettingsPath);
+  } else {
+    // Issue #7056 (R9): safe mode drops the hook file; while the transcript
+    // archive holds the retention, that key alone goes inline instead.
+    appendSafeModeRetentionSettingsArg(args);
   }
 
   // R14 (#1429): per-attempt suffix varies the window name, FIFO path, AND the
@@ -757,6 +814,9 @@ export async function claudeTmuxRemote(
     cwd: opts.path,
     args,
     envFilePath,
+    // Issue #7056 (7056-14): with the retention held, an inherited copy of the
+    // vendor's live-transcript trim is unset in the pane too.
+    extraUnsetNames: transcriptLocalGcUnsetNames(),
   });
 
   logger.debug(
@@ -828,7 +888,7 @@ export async function claudeTmuxRemote(
     submitDelayMs: TMUX_SUBMIT_DELAY_MS,
     onSubmitDropped: message => {
       logger.warn(
-        "[claudeTmuxRemote] submit Enter dropped — window torn down during debounce; body left unsubmitted",
+        "[claudeTmuxRemote] message not submitted: the window was torn down before its Enter",
         { bytes: message.length }
       );
     },
@@ -867,6 +927,9 @@ export async function claudeTmuxRemote(
   };
 
   const killWindowInternal = async () => {
+    // Issue #7442: stop typing at the kill, not when the exit poll notices it;
+    // messages can still stand in line, and the poll may never notice (below).
+    submitDelivery.clearPending();
     // #5963: a chain that stopped early has not consumed the env file (a dotfile
     // making a name in its `unset` readonly, say), and the exit poll may never
     // run the cleanup stack after a kill: `display-message` on a missing window

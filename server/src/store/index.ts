@@ -543,6 +543,7 @@ export class Store {
 
   private runMigrations(): void {
     this.migrateAddColumn("sessions", "notes", "TEXT");
+    this.migrateNotesCount();
     // Issue #3286 (View Picker): server-persisted selected view. Additive/nullable
     // so existing session rows stay valid (rollback-safe, mirrors the notes column).
     this.migrateAddColumn("sessions", "persisted_view", "TEXT");
@@ -2595,6 +2596,37 @@ export class Store {
         `[Store] Migration failed: session_pins.off_links_json / session_pin_evictions (#6994):`,
         error
       );
+    }
+  }
+
+  /**
+   * Issue #7742: how often a session's notes have changed. The database itself
+   * counts, so a release before this one that opens the file raises it too.
+   * Column and trigger come together or not at all: a trigger without its column
+   * would fail every save of notes, and a column that nobody raises would hide a
+   * change. With neither, notes are saved and no count is told. NOT in
+   * createSchema: every database takes this path (the #5254 precedent).
+   */
+  private migrateNotesCount(): void {
+    const columns = this.db
+      .prepare("PRAGMA table_info(sessions)")
+      .all() as Array<{ name: string }>;
+    try {
+      this.db.transaction(() => {
+        if (!columns.some(({ name }) => name === "notes_rev"))
+          this.db.exec(
+            "ALTER TABLE sessions ADD COLUMN notes_rev INTEGER NOT NULL DEFAULT 0"
+          );
+        this.db.exec(`
+          CREATE TRIGGER IF NOT EXISTS sessions_notes_rev_au
+          AFTER UPDATE OF notes ON sessions WHEN OLD.notes IS NOT NEW.notes
+          BEGIN
+            UPDATE sessions SET notes_rev = notes_rev + 1 WHERE id = NEW.id;
+          END
+        `);
+      })();
+    } catch (error) {
+      console.error("[Store] Migration failed: sessions.notes_rev:", error);
     }
   }
 

@@ -13,8 +13,8 @@ import { queryKeys } from "@/lib/query-keys";
  *
  * `staleTime: 60_000` (#6549, XR-1 D4): the server caches each harness
  * version per binary identity (a changed binary is re-probed, an unchanged one
- * never), so a refetch is cheap; the browser keeps its snapshot for 60 s, and a
- * successful harness update or rollback invalidates it
+ * never), so a refetch is cheap; the browser keeps its snapshot for 60 s, and
+ * the end of a harness update or rollback, good or bad, invalidates it
  * (`useApplyHarnessUpdate.ts`). Focus refetch is off globally
  * (`lib/query-client.ts`), so this refetches on mount after a minute, not on
  * focus. `retry: false` plus a null-on-null-api

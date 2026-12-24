@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import path from "node:path";
+import { unlinkSync } from "node:fs";
 import type { Session } from "@hapi/protocol";
 import { SupervisedLoop, type JobRegistry } from "@hapi/protocol";
+import { replaceOwnFile } from "@hapi/protocol/ownFolder";
 import type { ErrorLogger } from "../logging/errorLogger";
-import { readJobState } from "./updateJobState";
+import {
+  inUpdateFolder,
+  readJobState,
+  readUpdateRecord,
+} from "./updateJobState";
 
 /**
  * Server-side deferred-apply for the session-aware update flow (issue #2589,
@@ -27,7 +31,6 @@ import { readJobState } from "./updateJobState";
  * `ContextWatermarkService.runPollTick`.
  */
 
-const DEFERRAL_DIR = "staged-update";
 const DEFERRAL_FILE = "deferred.json";
 
 /** Default poll cadence — the residual idle→apply race window is bounded by this. */
@@ -46,13 +49,9 @@ export interface DeferralRecord {
   projectDirectory?: string;
   /**
    * ISO 8601 — set once the R4 nudge has fired. Persisted (not in-memory) so the
-   * nudge is idempotent ACROSS a server restart: a resumed watcher never re-nudges.
+   * nudge is idempotent ACROSS a server restart: a resumed watcher never re-nudges once it is stored.
    */
   nudgedAt?: string | null;
-}
-
-function deferralPath(dataDir: string): string {
-  return path.join(dataDir, DEFERRAL_DIR, DEFERRAL_FILE);
 }
 
 /**
@@ -61,7 +60,8 @@ function deferralPath(dataDir: string): string {
  */
 export function readDeferral(dataDir: string): DeferralRecord | null {
   try {
-    const raw = readFileSync(deferralPath(dataDir), "utf8");
+    const raw = readUpdateRecord(dataDir, DEFERRAL_FILE);
+    if (raw === null) return null;
     const parsed = JSON.parse(raw) as Partial<DeferralRecord>;
     if (parsed.mode !== "when-idle" || typeof parsed.requestedAt !== "string") {
       return null;
@@ -74,15 +74,14 @@ export function readDeferral(dataDir: string): DeferralRecord | null {
 
 /** Write (or overwrite) the deferral marker. */
 export function writeDeferral(dataDir: string, rec: DeferralRecord): void {
-  const dir = path.join(dataDir, DEFERRAL_DIR);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(deferralPath(dataDir), JSON.stringify(rec, null, 2));
+  const text = JSON.stringify(rec, null, 2);
+  inUpdateFolder(dataDir, f => replaceOwnFile(f, DEFERRAL_FILE, text), true);
 }
 
 /** Remove the deferral marker. Best-effort — a missing file is the desired state. */
 export function clearDeferral(dataDir: string): void {
   try {
-    rmSync(deferralPath(dataDir), { force: true });
+    inUpdateFolder(dataDir, f => unlinkSync(f.at(DEFERRAL_FILE)), false);
   } catch {
     // best-effort: the end state is "no marker", which is already true on error
   }
@@ -173,6 +172,8 @@ export class DeferredApplyWatcher {
   private readonly now: () => number;
   private readonly nudgeAfterMs: number;
   private readonly loop: SupervisedLoop;
+  /** The request a reminder went out for in this run, whether its mark was stored or not. */
+  private remindedOf: string | null = null;
 
   constructor(deps: DeferredApplyWatcherDeps) {
     this.deps = deps;
@@ -339,9 +340,12 @@ export class DeferredApplyWatcher {
 
   private async maybeNudge(deferral: DeferralRecord): Promise<void> {
     if (deferral.nudgedAt) return; // already nudged — idempotent across restart
+    if (this.remindedOf === deferral.requestedAt) return;
     const age = this.now() - Date.parse(deferral.requestedAt);
     if (!Number.isFinite(age) || age < this.nudgeAfterMs) return;
 
+    // Before the sending, which may never end, and the store, which a full disk fails (#7627).
+    this.remindedOf = deferral.requestedAt;
     try {
       await this.deps.onNudge?.({
         requestedAt: deferral.requestedAt,

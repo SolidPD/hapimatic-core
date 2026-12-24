@@ -57,6 +57,9 @@ export type SessionBootstrapOptions = {
   /** Issue #7281: the native model and reasoning effort chosen at spawn, from
    *  the child's own arguments (`--hapi-native-model`, `--hapi-reasoning-effort`). */
   nativeSelection?: NativeSelectionStamp;
+  /** #7754: what this program says of itself when it connects
+   *  (`ApiSessionClientOptions.keepsWaitingMessages`). */
+  keepsWaitingMessages?: boolean;
 };
 
 /** Issue #7281: a native selection as the child's own arguments carry it. */
@@ -482,6 +485,7 @@ export async function bootstrapSession(
   const session = api.sessionSyncClient(sessionInfo, {
     deliveryFloorSeq,
     runnerId,
+    keepsWaitingMessages: options.keepsWaitingMessages,
   });
 
   await reportSessionStarted(sessionInfo.id, metadata);

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   isVmInventoryVerdict,
+  VM_PAGES_OWNER_ONLY,
   type JobStatusResponse,
   type VmInventoryEntry,
   type VmInventoryVerdict,
@@ -11,6 +12,7 @@ import {
   SettingsSectionHeader,
   TitleChip,
 } from "@/components/settings/SettingsSectionHeader";
+import { ApiError } from "@/api/client";
 import { useAppContext } from "@/lib/app-context";
 import { useDocumentTitle } from "@/hooks/useDocumentTitle";
 import { useEmojiFavicon } from "@/hooks/useEmojiFavicon";
@@ -32,6 +34,10 @@ import { HealthCard } from "@/components/vms/HealthCard";
 import { ReconcilePanel } from "@/components/vms/ReconcilePanel";
 import { Button } from "@/components/ui/button";
 
+/** The hub's answer to a person who is not its owner (#7561). */
+const isOwnerRefusal = (error: unknown): boolean =>
+  error instanceof ApiError && error.status === 403;
+
 /**
  * AdminVmsPage — the `/settings/vms` route (issue #2470, epic #2467 Sub C).
  *
@@ -44,6 +50,8 @@ import { Button } from "@/components/ui/button";
  * `useVmPreflight().data?.enabled === true`. On a user-VM binary the preflight
  * route 404s (the server capability guard), so the query errors and `data` stays
  * undefined — loading, error, AND 404 all fall through to the disabled state.
+ * A 403 (a person who is not the hub's owner, #7561) closes the page as well and
+ * shows why and what to do, on a page left open too.
  * This is defense-in-depth beyond the hidden nav row: even a direct URL visit on
  * a capability-closed instance shows no panel content, not a broken page.
  */
@@ -53,7 +61,8 @@ export default function AdminVmsPage() {
   const { api, token } = useAppContext();
 
   const preflight = useVmPreflight(api);
-  const enabled = preflight.data?.enabled === true;
+  const refused = isOwnerRefusal(preflight.error);
+  const enabled = preflight.data?.enabled === true && !refused;
 
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
 
@@ -63,6 +72,18 @@ export default function AdminVmsPage() {
   // #6300 PR-4: RP1's nightly fleet parity verdict (the panel at the top, and each VM's chip).
   const fleetParity = useFleetParity(api, { enabled });
   const jobs = useVmJobs(api, { enabled, refetchInterval: 5000 });
+
+  // #7561: on a page left open, another read meets the refusal first. Ask the
+  // preflight again: its answer closes the page and ends the reads.
+  const { refetch: askPreflight } = preflight;
+  const refusedReadAt = Math.max(
+    ...[inventory, parityHub, fleetParity, jobs].map(read =>
+      isOwnerRefusal(read.error) ? read.errorUpdatedAt : 0
+    )
+  );
+  useEffect(() => {
+    if (refusedReadAt > 0) void askPreflight();
+  }, [refusedReadAt, askPreflight]);
 
   if (!enabled) {
     return (
@@ -74,9 +95,13 @@ export default function AdminVmsPage() {
         <div className="mx-auto w-full max-w-content px-4 pb-6">
           <p
             className="py-6 text-sm text-[var(--app-hint)]"
-            data-testid="vms-disabled"
+            data-testid={refused ? "vms-refused" : "vms-disabled"}
           >
-            VM provisioning is not available on this instance.
+            {refused
+              ? VM_PAGES_OWNER_ONLY.error
+              : preflight.isLoading
+                ? "Loading…"
+                : "VM provisioning is not available on this instance."}
           </p>
         </div>
       </div>

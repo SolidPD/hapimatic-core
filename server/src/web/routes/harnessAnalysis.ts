@@ -9,6 +9,8 @@ import { cataloged } from "../../capabilities/cataloged";
 import { harnessRegistry } from "../../harness/registry";
 import { parseChangelogSpan } from "../../harness/changelogParser";
 import type { WebAppEnv } from "../middleware/auth";
+import { ownerOnly } from "../middleware/ownerOnly";
+import { PROGRAMS_OWNER_ONLY } from "./harness";
 import type { Store } from "../../store";
 import type { ImpactService } from "../../selfUpdate/impactService";
 
@@ -108,6 +110,7 @@ export function createHarnessAnalysisRoutes(opts: {
         availability: { scope: "operator" },
       })
     ),
+    ownerOnly(PROGRAMS_OWNER_ONLY),
     async c => {
       const service = opts.getImpactService();
       const store = opts.getStore();

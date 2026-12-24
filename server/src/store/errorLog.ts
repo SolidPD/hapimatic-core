@@ -189,12 +189,25 @@ export function deleteEntry(db: Database, id: string): boolean {
   return result.changes > 0;
 }
 
-export function deleteEntriesOlderThan(db: Database, days: number): number {
-  const cutoffMs = Date.now() - days * 24 * 60 * 60 * 1000;
-
+/**
+ * Delete at most `maxRows` entries older than `cutoffMs`, the oldest first, and
+ * return how many went (#7467). An entry of exactly `cutoffMs` stays. One
+ * statement, so it takes the write lock at its start and `busy_timeout`
+ * applies. The caller repeats it until fewer than `maxRows` went: one statement
+ * over every old row would hold the hub's only thread for as long as it takes.
+ */
+export function deleteOldestEntriesBefore(
+  db: Database,
+  cutoffMs: number,
+  maxRows: number
+): number {
   const result = db
-    .prepare("DELETE FROM error_logs WHERE timestamp < ?")
-    .run(cutoffMs);
+    .prepare(
+      `DELETE FROM error_logs WHERE rowid IN (
+         SELECT rowid FROM error_logs WHERE timestamp < ?
+         ORDER BY timestamp LIMIT ?)`
+    )
+    .run(cutoffMs, maxRows);
 
   return result.changes;
 }

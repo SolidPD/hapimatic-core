@@ -15,23 +15,38 @@
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
 import type { SyncEngine, SyncEvent } from "../../../sync/syncEngine";
+import {
+  RECORD_CHANGED_CODE,
+  WINDOW_UNCLEAR_CODE,
+  WINDOW_UNREAD_CODE,
+} from "../../../sync/respawnBase";
 import type { PushService } from "../../../push/pushService";
 import { buildSessionPushPayload } from "../../../push/sessionPushPayload";
 import { getSessionName } from "../../../notifications/sessionInfo";
 import type { NotificationHub } from "../../../notifications/notificationHub";
 import type { SystemEventQueue } from "../../../heartbeat/systemEvents";
 import { extractMessageEventType } from "../../../notifications/eventParsing";
+import { isStopHookFeedbackRecord } from "../../../sync/needsReviewContent";
 import type { SchedulerStore } from "../store/schedulerStore";
 import type { RotationConfig } from "./temporalFilter";
 import {
   buildHeartbeatPrompt,
+  endsTurn,
+  isErrorRow,
+  readHeartbeatAnswer,
   shouldSuppressResponse,
-  extractResponseText,
+  turnResult,
+  type HeartbeatAnswer,
 } from "./heartbeatIntegration";
 import { assembleScheduledPrompt } from "./promptTemplates";
 import type { ScheduledTask, TaskExecution } from "./types";
 import { MAX_CONCURRENT_RUNS, THERMAL_THRESHOLD_C } from "./types";
 import type { ErrorLogger } from "../../../logging/errorLogger";
+import {
+  deriveSessionState,
+  IDLE_SETTLE_MS,
+  type DerivedSessionState,
+} from "../../../sync/sessionStateWaiter";
 import {
   defaultPressureDeps,
   isPressureOnMachine,
@@ -46,6 +61,30 @@ const execAsync = promisify(exec);
 const SESSION_ACTIVE_TIMEOUT_MS = 30_000; // 30 seconds
 /** Polling interval when waiting for session to become active */
 const SESSION_POLL_INTERVAL_MS = 500;
+/** How long a heartbeat run holds the tick for its answer. */
+const HEARTBEAT_WAIT_MS = 4.5 * 60 * 1000;
+/** After "ready": how long a report that is still on its way is waited for. */
+const REPORT_ON_ITS_WAY_MS = 10_000;
+/** After "ready": how long a second text behind complete words is waited for. */
+const SECOND_TEXT_MS = 500;
+/** The note of a run whose words were told with work behind them. */
+const END_NOT_SEEN = "The end of the answer was not seen";
+/** The note, and behind a report the push, when no answer to a hook came in time. */
+const HOOK_NOT_SEEN = "The answer to the hook was not seen";
+/** The note of a quiet run whose answer to a hook was stopped. */
+const STOPPED = "Stopped, no report";
+const NO_ANSWER: HeartbeatAnswer = {
+  parts: [],
+  replyError: null,
+  stopped: false,
+  asked: false,
+  text: "",
+  error: null,
+  over: false,
+  complete: false,
+  closed: true,
+  lastId: null,
+};
 
 /**
  * Why a pre-spawn gate skipped a run. The executor only reports the reason;
@@ -59,6 +98,11 @@ export type SkipReason =
   | "session-busy"
   | "cap-pressure"
   | "memory";
+
+/** errorMessage prefixes of the other gates' rows, matched by `repeatsGate`. */
+const CONCURRENCY_SKIP_PREFIX = "Concurrency limit reached";
+const THERMAL_SKIP_PREFIX = "Thermal threshold exceeded";
+const NO_MACHINES_MESSAGE = "No machines online in namespace";
 
 /**
  * errorMessage prefix of a run the daemon refused because the node was low on
@@ -104,6 +148,9 @@ export type ExecutionResult = {
 };
 
 export class TaskExecutor {
+  /** Sessions whose look-up threw, each logged once (#7487). */
+  private readonly unreadableSessions = new Set<string>();
+
   constructor(
     private readonly syncEngine: SyncEngine,
     private readonly store: SchedulerStore,
@@ -113,6 +160,32 @@ export class TaskExecutor {
     private readonly errorLogger?: ErrorLogger | null,
     private readonly capPressure: { readPressure?: PressureReader } = {}
   ) {}
+
+  /**
+   * True when the session of any task's run is live. One that cannot be read
+   * counts as not live: this is asked before every start, so a throw here would
+   * keep every task from its run (#7487).
+   */
+  private isLiveRun(execution: TaskExecution): boolean {
+    const { sessionId } = execution;
+    if (!sessionId) return false;
+    try {
+      return this.syncEngine.getSession(sessionId)?.active === true;
+    } catch (error) {
+      if (!this.unreadableSessions.has(sessionId)) {
+        this.unreadableSessions.add(sessionId);
+        this.errorLogger?.warn(
+          `[Scheduler] Session ${sessionId} of run ${execution.id} cannot be read, which counts as not live`,
+          {
+            category: "scheduler-reaper",
+            stack: error instanceof Error ? error.stack : null,
+            context: { executionId: execution.id, taskId: execution.taskId },
+          }
+        );
+      }
+      return false;
+    }
+  }
 
   /**
    * Execute a scheduled task. Returns the execution result.
@@ -130,23 +203,21 @@ export class TaskExecutor {
     // 'delivered' in ~2s but sessions can run for hours (#608).
     const activeExecs = this.store.getActiveExecutions();
     const liveSessionIds = new Set(
-      activeExecs
-        .filter(
-          e => e.sessionId && this.syncEngine.getSession(e.sessionId)?.active
-        )
-        .map(e => e.sessionId)
+      activeExecs.filter(e => this.isLiveRun(e)).map(e => e.sessionId)
     );
     if (liveSessionIds.size >= MAX_CONCURRENT_RUNS) {
       const execution = this.store.createExecution(task.id, now);
       this.store.updateExecution(execution.id, {
         status: "skipped",
         completedAt: Date.now(),
-        errorMessage: `Concurrency limit reached (${liveSessionIds.size} live session(s) / max ${MAX_CONCURRENT_RUNS})`,
+        errorMessage: `${CONCURRENCY_SKIP_PREFIX} (${liveSessionIds.size} live session(s) / max ${MAX_CONCURRENT_RUNS})`,
       });
-      this.errorLogger?.info(
-        `Skipped task "${task.name}" — concurrency limit (${liveSessionIds.size} live sessions)`,
-        { category: "scheduler" }
-      );
+      if (!this.repeatsGate(execution, CONCURRENCY_SKIP_PREFIX)) {
+        this.errorLogger?.info(
+          `Skipped task "${task.name}" — concurrency limit (${liveSessionIds.size} live sessions)`,
+          { category: "scheduler" }
+        );
+      }
       return {
         success: false,
         execution: { ...execution, status: "skipped" },
@@ -192,12 +263,14 @@ export class TaskExecutor {
       this.store.updateExecution(execution.id, {
         status: "skipped",
         completedAt: Date.now(),
-        errorMessage: `Thermal threshold exceeded: ${thermal.tempC}°C > ${THERMAL_THRESHOLD_C}°C`,
+        errorMessage: `${THERMAL_SKIP_PREFIX}: ${thermal.tempC}°C > ${THERMAL_THRESHOLD_C}°C`,
       });
-      this.errorLogger?.info(
-        `Skipped task "${task.name}" — thermal ${thermal.tempC}°C`,
-        { category: "scheduler" }
-      );
+      if (!this.repeatsGate(execution, THERMAL_SKIP_PREFIX)) {
+        this.errorLogger?.info(
+          `Skipped task "${task.name}" — thermal ${thermal.tempC}°C`,
+          { category: "scheduler" }
+        );
+      }
       return {
         success: false,
         execution: { ...execution, status: "skipped" },
@@ -215,12 +288,19 @@ export class TaskExecutor {
       this.store.updateExecution(execution.id, {
         status: "failed",
         completedAt: Date.now(),
-        errorMessage: "No machines online in namespace",
+        errorMessage: NO_MACHINES_MESSAGE,
       });
-      this.errorLogger?.warn(
-        `Failed task "${task.name}" — no machines online`,
-        { category: "scheduler", namespace: task.namespace }
-      );
+      if (!this.repeatsGate(execution, NO_MACHINES_MESSAGE)) {
+        this.errorLogger?.warn(
+          `Failed task "${task.name}" — no machines online`,
+          { category: "scheduler", namespace: task.namespace }
+        );
+      }
+      // Each retry fails the same way, so only a streak's first failure pushes
+      // (#4067). A one-time run is #4036's: it gets a retry, then its push.
+      if (task.scheduleType !== "at" && task.consecutiveErrors === 0) {
+        await this.notifyFailure(task, NO_MACHINES_MESSAGE);
+      }
       return {
         success: false,
         execution: { ...execution, status: "failed" },
@@ -388,6 +468,28 @@ export class TaskExecutor {
               `Task "${task.name}" reconnected to session ${sessionId}`,
               { category: "scheduler" }
             );
+          } else if (
+            reconnect.code === RECORD_CHANGED_CODE ||
+            reconnect.code === WINDOW_UNREAD_CODE
+          ) {
+            // Issue #7463: someone is changing this session right now. Issue #7546:
+            // it may still work. A fresh one beside it would run with bypassed
+            // permissions; the next run asks again.
+            const error = `Reconnect given up: ${reconnect.message}`;
+            this.store.updateExecution(execution.id, {
+              status: "skipped",
+              completedAt: Date.now(),
+              errorMessage: error,
+            });
+            return {
+              success: false,
+              execution: { ...execution, status: "skipped" },
+              error,
+              skipReason: "session-busy",
+            };
+          } else if (reconnect.code === WINDOW_UNCLEAR_CODE) {
+            // #7546: no later run settles this one, so it fails and is told.
+            throw new Error(`Reconnect refused: ${reconnect.message}`);
           } else {
             this.errorLogger?.info(
               `Task "${task.name}" reconnect failed: ${reconnect.message} — spawning fresh`,
@@ -518,9 +620,7 @@ export class TaskExecutor {
         namespace: task.namespace,
       });
 
-      if (task.notifyOn === "error" || task.notifyOn === "both") {
-        await this.notify(task, "failed", null, message);
-      }
+      await this.notifyFailure(task, message);
 
       return {
         success: false,
@@ -531,6 +631,9 @@ export class TaskExecutor {
   }
 
   // ── Heartbeat execution path ──────────────────────────────────────
+
+  /** Runs whose answer had not come when they ended, by task (#7528). */
+  private readonly lateAnswers = new Map<string, () => Promise<void>>();
 
   /**
    * Execute a heartbeat-mode task: send prompt, wait for response,
@@ -548,25 +651,17 @@ export class TaskExecutor {
     this.notificationHub?.registerManagedSession(sessionId);
 
     try {
-      // Build heartbeat prompt (drain system events + standing orders reference)
-      const systemEvents = this.systemEventQueue?.drain() ?? [];
-      const instructionsPath = task.standingOrders
-        ? "(instructions stored in DB)"
-        : "";
-      const prompt = buildHeartbeatPrompt(systemEvents, instructionsPath);
+      // The last run's answer may have come without a sign that it was complete.
+      await this.lateAnswers
+        .get(task.id)?.()
+        .catch(error => this.lateFailed(task, sessionId, error));
 
-      // Capture current message seq for response tracking
-      const beforeMessages = this.syncEngine.getMessagesAfter(sessionId, {
-        afterSeq: 0,
-        limit: 1,
-      });
-      const beforeSeq =
-        beforeMessages.length > 0
-          ? (beforeMessages[beforeMessages.length - 1].seq ?? 0)
-          : 0;
+      // Drain the system events and add what the job's owner wrote (#7511)
+      const systemEvents = this.systemEventQueue?.drain() ?? [];
+      const prompt = buildHeartbeatPrompt(systemEvents, task);
 
       // Send the prompt
-      await this.syncEngine.sendMessage(sessionId, {
+      const sent = await this.syncEngine.sendMessage(sessionId, {
         text: prompt,
         // #3124: programmatic scheduler send, heartbeat-mode schedule (was
         // mislabeled "webapp"). The scheduler extension is the origin — the
@@ -579,50 +674,71 @@ export class TaskExecutor {
         { category: "scheduler" }
       );
 
-      // Wait for ready event (4.5 minute timeout)
-      const response = await this.waitForHeartbeatResponse(
-        sessionId,
-        beforeSeq
-      );
-
-      // Evaluate suppression
-      const isSuppressed = shouldSuppressResponse(
-        response,
-        task.ackMaxChars ?? 300
-      );
-
-      // Notify if not suppressed
-      if (!isSuppressed && response) {
-        const session = this.syncEngine.getSession(sessionId);
-        const namespace = session?.namespace ?? task.namespace;
-        // #4921: titled by the session, per-session tag, and a deep link that
-        // resolves (was `/session/<id>`, a route that does not exist).
-        await this.pushService.sendToNamespace(
-          namespace,
-          buildSessionPushPayload({
-            kind: "heartbeat",
-            type: "heartbeat",
-            sessionId,
-            sessionTitle: session ? getSessionName(session) : null,
-            sessionEmoji: session?.emoji,
-            body:
-              response.length > 200
-                ? response.substring(0, 197) + "..."
-                : response,
-          })
+      if (sent?.delivered === false) {
+        return await this.failedRun(
+          task,
+          sessionId,
+          execution,
+          `The message was refused: ${sent.reason}`
         );
       }
 
-      // Mark as delivered
+      let noAnswerAt: string | null | undefined;
+      const readAnswer = (): HeartbeatAnswer =>
+        sent
+          ? readHeartbeatAnswer(
+              (afterSeq, limit) =>
+                this.syncEngine.getMessagesAfter(sessionId, {
+                  afterSeq,
+                  limit,
+                }),
+              sent.message,
+              noAnswerAt
+            )
+          : NO_ANSWER;
+      const ended = await this.waitForTurnEnd(
+        sessionId,
+        HEARTBEAT_WAIT_MS,
+        readAnswer
+      );
+      const answer = readAnswer();
+      // A turn that ended in the last seconds of the wait is left to the listener,
+      // which gives it the same 3 s, unless somebody else has the session now. What
+      // stands in front of a hook's question is whole, whatever becomes of its answer.
+      const complete = ended || answer.closed || answer.asked;
+      const failed = complete && answer.error;
+      const answered = complete && answer.parts.length > 0 && !answer.error;
+      const keptQuiet = answered && this.isQuiet(task, answer);
+
+      if (answered) {
+        await this.tellOwner(task, sessionId, execution.id, answer);
+      }
+      if (
+        !answer.closed &&
+        (!answered || (keptQuiet && this.mayGoOn(answer)))
+      ) {
+        if (!answer.error && !answer.replyError) noAnswerAt = answer.lastId;
+        this.listenForLateAnswer(
+          task,
+          sessionId,
+          execution,
+          readAnswer,
+          !!failed,
+          keptQuiet
+        );
+      }
+      if (failed) {
+        return await this.failedRun(task, sessionId, execution, failed);
+      }
+
+      // Mark as delivered; a run without an answer says so in the history.
       this.store.updateExecution(execution.id, {
         status: "delivered",
         completedAt: Date.now(),
+        errorMessage: answered
+          ? this.noteOf(task, answer)
+          : `No answer: ${!ended ? (answer.asked ? "the answer to the hook was not seen" : "none within 4.5 minutes") : answer.text ? "the session gave no report" : "the session said nothing"}. A later one is in the conversation; it is missing here if somebody wrote there first.`,
       });
-
-      this.errorLogger?.info(
-        `Heartbeat task "${task.name}" completed (suppressed: ${isSuppressed})`,
-        { category: "scheduler" }
-      );
 
       return {
         success: true,
@@ -633,70 +749,300 @@ export class TaskExecutor {
     }
   }
 
-  /**
-   * Wait for the Claude session to emit a "ready" event (response complete).
-   * Returns the extracted response text, or null on timeout.
-   * Timeout: 4.5 minutes (under the 5-minute tick timeout).
-   */
-  private async waitForHeartbeatResponse(
+  /** What the history says of a run that was answered; null when nothing is missing. */
+  private noteOf(task: ScheduledTask, answer: HeartbeatAnswer): string | null {
+    if (answer.replyError) return answer.replyError;
+    if (answer.stopped && this.isQuiet(task, answer)) return STOPPED;
+    if (answer.asked) return HOOK_NOT_SEEN;
+    return answer.complete ? null : END_NOT_SEEN;
+  }
+
+  /** The quiet word silences a remark in front of it, but never a report. */
+  private isQuiet(task: ScheduledTask, answer: HeartbeatAnswer): boolean {
+    const limit = task.ackMaxChars ?? 300;
+    return answer.parts.every(
+      p => p.remark || shouldSuppressResponse(p.text, limit)
+    );
+  }
+
+  /** The session had more to say; an alarm may still come behind a quiet answer. */
+  private mayGoOn(answer: HeartbeatAnswer): boolean {
+    return answer.replyError !== null || answer.stopped || answer.asked;
+  }
+
+  /** Push a run's report to the job's owner; a quiet one is kept at its run instead. */
+  private async tellOwner(
+    task: ScheduledTask,
     sessionId: string,
-    afterSeq: number
-  ): Promise<string | null> {
-    return new Promise<string | null>(resolve => {
-      let resolved = false;
-      let timer: NodeJS.Timeout | null = null;
-      let unsubscribe: (() => void) | null = null;
+    executionId: string,
+    answer: HeartbeatAnswer
+  ): Promise<void> {
+    const limit = task.ackMaxChars ?? 300;
+    const quiet = this.isQuiet(task, answer);
+    this.errorLogger?.info(
+      `Heartbeat task "${task.name}" answered (suppressed: ${quiet})`,
+      { category: "scheduler" }
+    );
+    if (quiet) {
+      this.store.updateExecution(executionId, { quietReport: answer.text });
+      return;
+    }
+    this.store.updateExecution(executionId, { quietReport: null });
+    const texts = answer.parts.map(p => p.text);
+    if (answer.asked) texts.push(HOOK_NOT_SEEN);
+    // The push holds 200 characters: a quiet text stands only at its very end.
+    const words = texts
+      .filter(
+        (t, n) => n === texts.length - 1 || !shouldSuppressResponse(t, limit)
+      )
+      .join("\n");
+    const session = this.syncEngine.getSession(sessionId);
+    // #4921: titled by the session, per-session tag, and a deep link that
+    // resolves (was `/session/<id>`, a route that does not exist).
+    await this.pushService.sendToNamespace(
+      session?.namespace ?? task.namespace,
+      buildSessionPushPayload({
+        kind: "heartbeat",
+        type: "heartbeat",
+        sessionId,
+        sessionTitle: session ? getSessionName(session) : null,
+        sessionEmoji: session?.emoji,
+        body: words.length > 200 ? words.substring(0, 197) + "..." : words,
+      })
+    );
+  }
 
-      const cleanup = () => {
-        if (unsubscribe) {
-          unsubscribe();
-          unsubscribe = null;
-        }
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
-      };
-
-      unsubscribe = this.syncEngine.subscribe((event: SyncEvent) => {
-        if (resolved) return;
-
-        if (
-          event.type === "message-received" &&
-          event.sessionId === sessionId
-        ) {
-          const eventType = extractMessageEventType(event);
-          if (eventType === "ready") {
-            resolved = true;
-            cleanup();
-
-            // Read response messages
-            const messages = this.syncEngine.getMessagesAfter(sessionId, {
-              afterSeq,
-              limit: 100,
-            });
-
-            resolve(extractResponseText(messages) || null);
-          }
-        }
-      });
-
-      // Timeout: 4.5 minutes
-      timer = setTimeout(
-        () => {
-          if (!resolved) {
-            resolved = true;
-            cleanup();
-            this.errorLogger?.warn(
-              `Heartbeat response timeout for session ${sessionId}`,
-              { category: "scheduler", sessionId }
-            );
-            resolve(null);
-          }
-        },
-        4.5 * 60 * 1000
-      );
+  /**
+   * The job's message was refused, or the session's turn ended in an error. Not
+   * thrown: the caller still has to store the session's number.
+   */
+  private async failedRun(
+    task: ScheduledTask,
+    sessionId: string,
+    execution: TaskExecution,
+    message: string
+  ): Promise<ExecutionResult> {
+    this.store.updateExecution(execution.id, {
+      status: "failed",
+      completedAt: Date.now(),
+      errorMessage: message,
     });
+    this.errorLogger?.error(`Task "${task.name}" failed: ${message}`, {
+      category: "scheduler",
+      namespace: task.namespace,
+    });
+    if (task.notifyOn === "error" || task.notifyOn === "both") {
+      await this.notify(task, "failed", sessionId, message);
+    }
+    return {
+      success: false,
+      execution: { ...execution, status: "failed", sessionId },
+      error: message,
+    };
+  }
+
+  /**
+   * Go on listening after the run has ended without an answer, so that the tick is
+   * free and the answer still reaches the owner. Ends with the answer or with the
+   * job's next run, which looks once more. In memory: a hub that stops forgets it.
+   * `keptQuiet`: the run was told as quiet, and its answer to a hook broke off or
+   * was not seen. Only an alarm changes it then.
+   */
+  private listenForLateAnswer(
+    task: ScheduledTask,
+    sessionId: string,
+    execution: TaskExecution,
+    readAnswer: () => HeartbeatAnswer,
+    failureTold: boolean,
+    keptQuiet: boolean
+  ): void {
+    /** `waited`: nobody waits any longer for the end of the last turn. */
+    const tell = async (waited: boolean): Promise<void> => {
+      const answer = readAnswer();
+      // Without an end `parts` holds what the turns before this one ended with.
+      const whole = answer.parts.length > 0 && (waited || answer.closed);
+      if (!answer.over && !whole) {
+        if (answer.closed) stop();
+        return;
+      }
+      const report = answer.parts.length > 0 && !answer.error;
+      const quiet = report && this.isQuiet(task, answer);
+      if ((report && !(quiet && this.mayGoOn(answer))) || answer.closed) stop();
+      if (!report && (!answer.error || failureTold)) return;
+      if (!this.store.getTask(task.id, task.namespace)) return stop(); // deleted meanwhile
+      // A run that recovery or the reaper has closed stays closed.
+      const row = this.store.getExecutionWithTask(execution.id)?.execution;
+      const open = row && row.reapedAt == null && row.status !== "timed_out";
+      if (answer.error) {
+        failureTold = true; // and go on listening: auto-recovery may bring the report
+        if (open) {
+          await this.failedRun(task, sessionId, execution, answer.error);
+        }
+        return;
+      }
+      if (open && !(quiet && keptQuiet)) {
+        this.store.updateExecution(execution.id, {
+          status: "delivered",
+          completedAt: Date.now(),
+          errorMessage: this.noteOf(task, answer),
+        });
+      }
+      keptQuiet = quiet;
+      await this.tellOwner(task, sessionId, execution.id, answer);
+    };
+    const failed = (error: unknown): void =>
+      this.lateFailed(task, sessionId, error);
+    const stopListening = this.onTurnEnd(
+      sessionId,
+      waited => void tell(waited).catch(failed),
+      readAnswer,
+      readAnswer()
+    );
+    const stop = (): void => {
+      stopListening();
+      if (this.lateAnswers.get(task.id) === finish) {
+        this.lateAnswers.delete(task.id);
+      }
+    };
+    const finish = async (): Promise<void> => {
+      stop();
+      await tell(true);
+    };
+    // "Run now" beside the tick: the other run's listener looks once more and ends.
+    void this.lateAnswers.get(task.id)?.().catch(failed);
+    this.lateAnswers.set(task.id, finish);
+  }
+
+  private lateFailed(
+    task: ScheduledTask,
+    sessionId: string,
+    error: unknown
+  ): void {
+    this.errorLogger?.error(
+      `Late answer of "${task.name}" was not told: ${error instanceof Error ? error.message : String(error)}`,
+      { category: "scheduler", sessionId }
+    );
+  }
+
+  /** True when the session's turn ended within `ms`. */
+  private waitForTurnEnd(
+    sessionId: string,
+    ms: number,
+    readAnswer: () => HeartbeatAnswer
+  ): Promise<boolean> {
+    return new Promise<boolean>(resolve => {
+      let stop: (() => void) | null = null;
+      const done = (ended: boolean): void => {
+        clearTimeout(timer);
+        stop?.();
+        resolve(ended);
+      };
+      const timer = setTimeout(() => done(false), ms);
+      stop = this.onTurnEnd(sessionId, () => done(true), readAnswer);
+    });
+  }
+
+  /**
+   * Call `onEnd` at each end of the session's turn; returns the unsubscribe.
+   * The SDK's result row is the end, and "ready" where a launcher sends it (SDK,
+   * Codex, ACP), once the words it can overtake are there (rules 1 and 2 of the
+   * reader). The tmux and pty launchers send neither: there it is the row that ends
+   * the turn, once the session has then been idle for a moment. `stored`: what the
+   * turn has brought already; its end may be among it. A Stop hook's question puts
+   * the end off; when no answer has ended after the whole wait, `onEnd` gets true.
+   */
+  private onTurnEnd(
+    sessionId: string,
+    onEnd: (waited: boolean) => void,
+    readAnswer: () => HeartbeatAnswer,
+    stored?: HeartbeatAnswer
+  ): () => void {
+    let settle: NodeJS.Timeout | null = null;
+    let unanswered: NodeJS.Timeout | undefined;
+    let ready = false;
+    const drop = (): void => {
+      if (settle) clearTimeout(settle);
+      settle = null;
+    };
+    const check = (): void => {
+      settle = null;
+      let state: DerivedSessionState = "busy";
+      try {
+        const session = this.syncEngine.getSession(sessionId);
+        if (!session) return;
+        const queued = this.syncEngine.listQueuedMessages(
+          sessionId,
+          session.namespace
+        );
+        state = deriveSessionState(session, queued.length);
+      } catch (error) {
+        // Nobody catches a throw in a timer: it would end the hub. Asked again.
+        this.errorLogger?.warn(
+          `Could not read session ${sessionId} or its queue: ${error instanceof Error ? error.message : String(error)}`,
+          { category: "scheduler", sessionId }
+        );
+      }
+      // Only work holds the end back: a session that is gone, or stands at its
+      // limit, says no more.
+      if (state === "busy" || state === "blocked") {
+        settle = setTimeout(check, IDLE_SETTLE_MS);
+      } else onEnd(false);
+    };
+    // On tmux and pty nothing marks the session idle after an error.
+    const wait = (isError: boolean): void => {
+      settle = setTimeout(isError ? () => onEnd(false) : check, IDLE_SETTLE_MS);
+    };
+    const waitForWords = (): void => {
+      let ms = REPORT_ON_ITS_WAY_MS;
+      try {
+        const { complete, error, closed } = readAnswer();
+        if (complete || error !== null || closed) ms = SECOND_TEXT_MS;
+      } catch {
+        // The hub could not read its store: the long wait, and then it asks again.
+      }
+      settle = setTimeout(() => onEnd(false), ms);
+    };
+    /** An empty result leaves the run as it was; only the reader can tell it. */
+    const isEnd = (): boolean => {
+      try {
+        return readAnswer().over;
+      } catch {
+        return true; // `waitForWords` asks again
+      }
+    };
+    if (stored?.over) wait((stored.error ?? stored.replyError) !== null);
+    const unsubscribe = this.syncEngine.subscribe((event: SyncEvent) => {
+      if (event.type !== "message-received" || event.sessionId !== sessionId) {
+        return;
+      }
+      if (
+        extractMessageEventType(event) === "ready" ||
+        (turnResult(event.message?.content) && isEnd())
+      ) {
+        drop();
+        ready = true;
+        waitForWords();
+        return;
+      }
+      if (isStopHookFeedbackRecord(event.message?.content)) {
+        drop();
+        clearTimeout(unanswered);
+        unanswered = setTimeout(() => onEnd(true), HEARTBEAT_WAIT_MS);
+        return;
+      }
+      const ends = endsTurn(event.message?.content);
+      if (ends === null) return;
+      drop();
+      if (!ends)
+        ready = false; // the session works on
+      else if (ready && !isErrorRow(event.message?.content)) waitForWords();
+      else wait(isErrorRow(event.message?.content));
+    });
+    return () => {
+      drop();
+      clearTimeout(unanswered);
+      unsubscribe();
+    };
   }
 
   /**
@@ -728,6 +1074,22 @@ export class TaskExecutor {
    */
   private buildFullPrompt(task: ScheduledTask, executionId: string): string {
     return assembleScheduledPrompt(task, executionId);
+  }
+
+  /**
+   * True when the task's previous run was stopped by the same gate, so logging
+   * this one would only repeat that line. A deferred run meets its gate on
+   * every tick, and the repeats filled the "scheduler" category's rate limit,
+   * which then hid real failures (#4067).
+   */
+  private repeatsGate(
+    execution: Pick<TaskExecution, "id" | "taskId">,
+    messagePrefix: string
+  ): boolean {
+    const previous = this.store
+      .getExecutionHistory(execution.taskId, 2)
+      .find(row => row.id !== execution.id);
+    return previous?.errorMessage?.startsWith(messagePrefix) === true;
   }
 
   /**
@@ -764,15 +1126,12 @@ export class TaskExecutor {
     const latest = this.store.getExecutionHistory(task.id, 1)[0];
     let execution: TaskExecution;
     if (latest && isCapPressureSkip(latest)) {
+      // Coalesced into the episode's row, and not logged again (#4067).
       execution = latest;
       this.store.updateExecution(execution.id, {
         completedAt: Date.now(),
         errorMessage,
       });
-      this.errorLogger?.info(
-        `Deferred task "${task.name}" — cap pressure continues (${reading.effectiveCount}/${reading.maxConcurrent} live); coalesced into execution ${execution.id}`,
-        { category: "scheduler" }
-      );
     } else {
       execution = this.store.createExecution(task.id, now);
       this.store.updateExecution(execution.id, {
@@ -807,12 +1166,7 @@ export class TaskExecutor {
     // Like the other skips, one row per tick; but only the episode's first is a
     // warning, so a long low-memory spell cannot crowd other scheduler warnings out
     // of the category's rate limit.
-    const previous = this.store
-      .getExecutionHistory(task.id, 2)
-      .find(row => row.id !== execution.id);
-    const continuing =
-      previous?.status === "skipped" &&
-      previous.errorMessage?.startsWith(MEMORY_SKIP_PREFIX) === true;
+    const continuing = this.repeatsGate(execution, MEMORY_SKIP_PREFIX);
     this.store.updateExecution(execution.id, {
       status: "skipped",
       completedAt: Date.now(),
@@ -851,6 +1205,16 @@ export class TaskExecutor {
     } catch {
       // vcgencmd not available (not a Pi, or restricted)
       return { blocked: false, tempC: null };
+    }
+  }
+
+  /**
+   * Push "Scheduled task failed" when the task's notifyOn asks for failures.
+   * Public for the runs SchedulerService gives up on outside execute() (#4067).
+   */
+  async notifyFailure(task: ScheduledTask, message: string): Promise<void> {
+    if (task.notifyOn === "error" || task.notifyOn === "both") {
+      await this.notify(task, "failed", null, message);
     }
   }
 

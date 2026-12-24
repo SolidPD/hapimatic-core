@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { Database } from "bun:sqlite";
-import type { SessionView, UiCollapseState } from "@hapi/protocol";
+import type { NotesWrite, SessionView, UiCollapseState } from "@hapi/protocol";
 
 import type { StoredSession, VersionedUpdateResult } from "./types";
 import {
@@ -20,6 +20,7 @@ import {
   updateSessionAgentState,
   updateSessionMetadata,
   updateSessionNotes,
+  type NotesWriteOutcome,
   updateSessionView,
   updateSessionPromptDraft,
   updateSessionEmoji,
@@ -153,10 +154,11 @@ export class SessionStore {
 
   updateSessionNotes(
     id: string,
-    notes: string | null,
-    namespace: string
-  ): boolean {
-    return updateSessionNotes(this.db, id, notes, namespace);
+    write: NotesWrite,
+    namespace: string,
+    isGuarded = true
+  ): NotesWriteOutcome {
+    return updateSessionNotes(this.db, id, write, namespace, isGuarded);
   }
 
   updateSessionView(

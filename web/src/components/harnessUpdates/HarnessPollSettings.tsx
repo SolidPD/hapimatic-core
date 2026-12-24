@@ -30,7 +30,7 @@ const DEFAULT_CADENCE_MS = 24 * HOUR_MS;
  */
 export function HarnessPollSettings({ api }: { api: ApiClient | null }) {
   const { config, isLoading } = useHarnessPollConfig(api);
-  const { setPollConfig, isSavingConfig } = useHarnessActions(api);
+  const { setPollConfig, isSavingConfig, saveError } = useHarnessActions(api);
 
   // Snap the persisted cadence to a preset for the select's value. An off-grid
   // value (e.g. a hand-edit to settings.json) falls back to the 24h option so the
@@ -63,7 +63,8 @@ export function HarnessPollSettings({ api }: { api: ApiClient | null }) {
           disabled={disabled}
           onChange={e => {
             const ms = Number(e.target.value);
-            if (Number.isFinite(ms)) void setPollConfig(ms);
+            // A failure is said below; the select falls back to the stored value.
+            if (Number.isFinite(ms)) void setPollConfig(ms).catch(() => {});
           }}
         >
           {CADENCE_PRESETS.map(p => (
@@ -81,6 +82,15 @@ export function HarnessPollSettings({ api }: { api: ApiClient | null }) {
           </span>
         )}
       </div>
+      {saveError && (
+        <p
+          role="alert"
+          data-testid="harness-poll-error"
+          className="text-[length:var(--text-body-dense)] text-hot"
+        >
+          {saveError}
+        </p>
+      )}
       <p className="text-[length:var(--text-body-dense)] text-[var(--app-hint)]">
         Minimum interval is 1 hour. Changes take effect on the next poll cycle.
       </p>

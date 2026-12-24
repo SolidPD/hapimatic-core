@@ -17,6 +17,13 @@ export const RELAY_FILENAME_MAX = 255;
 export const RELAY_MIME_TYPE_MAX = 255;
 
 /**
+ * Below the 30 s the browser waits, so the hub still answers it (#7646), and
+ * above the 15 s the gateway gives the mail (#7634), so its answer wins unless
+ * our upload to it takes more than the 5 s between them.
+ */
+export const FEEDBACK_RELAY_TIMEOUT_MS = 20_000;
+
+/**
  * The category the relay accepts on the wire (issue #4371). The gateway's relay
  * schema (`gateway/src/lib/feedbackEmail.ts`) predates `support-escalation` and
  * rejects an unknown category with a 400, and the gateway deploys separately
@@ -74,6 +81,7 @@ export async function sendViaRelay(
         authorization: `Bearer ${config.relayToken}`,
         "content-type": "application/json",
       },
+      signal: AbortSignal.timeout(FEEDBACK_RELAY_TIMEOUT_MS),
       body: JSON.stringify({
         category: relayWireCategory(input.category),
         // #5744: the route scrubs after its own caps and the redaction marker can

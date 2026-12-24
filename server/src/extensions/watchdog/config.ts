@@ -7,6 +7,7 @@
  * Config is loaded fresh on each call (not cached) to support runtime updates.
  */
 
+import { z } from "zod";
 import {
   getSettingsFile,
   readSettings,
@@ -14,6 +15,20 @@ import {
   type Settings,
 } from "../../config/settings";
 import type { StallWatchdogConfig } from "./types";
+
+/** What a change of the watchdog's settings may hold (#7000): only names the loader reads. */
+export const WatchdogSettingsPatchSchema = z
+  .object({
+    enabled: z.boolean(),
+    pollIntervalMs: z.number().positive(),
+    thinkingThresholdMs: z.number().min(0),
+    confirmationWindowMs: z.number().min(0),
+    cooldownMs: z.number().min(0),
+    nudgeEnabled: z.boolean(),
+    nudgeMessage: z.string(),
+  })
+  .partial()
+  .strict();
 
 function getDefaults(): StallWatchdogConfig {
   return {

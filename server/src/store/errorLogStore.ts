@@ -7,8 +7,8 @@ import {
   countBySeverity,
   createEntry,
   type CreateErrorLogEntry,
-  deleteEntriesOlderThan,
   deleteEntry,
+  deleteOldestEntriesBefore,
   getEntries,
   getEntry,
 } from "./errorLog";
@@ -59,8 +59,9 @@ export class ErrorLogStore {
     return deleteEntry(this.db, id);
   }
 
-  deleteEntriesOlderThan(days: number): number {
-    return deleteEntriesOlderThan(this.db, days);
+  /** One step of the daily clean-up (#7467); see `errorLogCleanupLoop.ts`. */
+  deleteOldestEntriesBefore(cutoffMs: number, maxRows: number): number {
+    return deleteOldestEntriesBefore(this.db, cutoffMs, maxRows);
   }
 
   countBySeverity(): Record<string, number> {

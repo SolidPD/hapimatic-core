@@ -521,6 +521,7 @@ export function createSessionTracker(ctx: DaemonContext) {
         isTmuxPersistenceEnabled()
       ) {
         const store = createSessionStore(configuration.happyHomeDir);
+        const claudeSessionId = sessionMetadata.claudeSessionId;
         store
           .getAll()
           .then(async sessions => {
@@ -528,9 +529,11 @@ export function createSessionTracker(ctx: DaemonContext) {
               s => s.hapiSessionId === existingSession.persistedHapiSessionId
             );
             if (persisted && !persisted.claudeSessionId) {
-              persisted.claudeSessionId =
-                sessionMetadata.claudeSessionId ?? null;
-              await store.save(persisted);
+              // #4453: this one field, never the whole record as read above.
+              await store.updateClaudeSessionId(
+                persisted.hapiSessionId,
+                claudeSessionId
+              );
               logger.info(
                 `[DAEMON RUN] Updated persisted session ${existingSession.persistedHapiSessionId} with claudeSessionId`
               );

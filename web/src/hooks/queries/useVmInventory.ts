@@ -30,10 +30,11 @@ import { queryKeys } from "@/lib/query-keys";
 /**
  * The LIVE capability verdict + fleet-lock status. FAIL-CLOSED: on a
  * capability-closed instance the `/api/admin-vms/preflight` route itself 404s
- * (the capability guard), so the query errors and `data` stays undefined — the
- * caller gates on `data?.enabled === true`, which treats loading, error, AND
- * 404 as "gate closed". `retry: false` is load-bearing: a retry storm on the
- * 404 would delay that closed verdict. Note the TanStack result object has no
+ * (the capability guard), and a person who is not the hub's owner gets a 403
+ * (#7561), so the query errors and `data` stays undefined: the caller gates on
+ * `data?.enabled === true`, which treats loading, error, 403 AND 404 as "gate
+ * closed". `retry: false` is load-bearing: a retry storm on either would delay
+ * that closed verdict. Note the TanStack result object has no
  * `.enabled` field of its own — always read `data?.enabled`.
  */
 export function useVmPreflight(
@@ -46,11 +47,12 @@ export function useVmPreflight(
       if (!api) throw new Error("API unavailable");
       // #5571: the 404 of a capability-closed instance (no VM-admin capability,
       // e.g. a customer VM) is the designed "closed" answer — declare it so it is
-      // not filed as a client error report.
+      // not filed as a client error report. #7561: so is the 403 of a person who
+      // is not the hub's owner; the Settings page asks this on every visit.
       return await api.extensionRequest<PreflightResponse>(
         "/api/admin-vms/preflight",
         undefined,
-        { expectedStatuses: [404] }
+        { expectedStatuses: [403, 404] }
       );
     },
     enabled: (options?.enabled ?? true) && Boolean(api),

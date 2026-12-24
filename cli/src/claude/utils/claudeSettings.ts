@@ -36,11 +36,17 @@ function getClaudeSettingsPath(claudeDir?: string): string {
 export function readClaudeSettings(claudeDir?: string): ClaudeSettings | null {
   const settingsPath = getClaudeSettingsPath(claudeDir);
   try {
-    // A name that is no regular file counts as no file: a read of a pipe or of a
-    // link to an endless device does not come back (#7473).
-    if (!existsSync(settingsPath) || !statSync(settingsPath).isFile()) {
+    if (!existsSync(settingsPath)) {
       logger.debug(
         `[ClaudeSettings] No Claude settings file found at ${settingsPath}`
+      );
+      return null;
+    }
+    // A name that is no regular file counts as no file: a read of a pipe or of a
+    // link to an endless device does not come back (#7473).
+    if (!statSync(settingsPath).isFile()) {
+      logger.debug(
+        `[ClaudeSettings] ${settingsPath} is not a regular file, so no Claude settings are read`
       );
       return null;
     }

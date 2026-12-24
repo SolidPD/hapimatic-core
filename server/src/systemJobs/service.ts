@@ -225,8 +225,11 @@ export interface LoopCronMutateBody {
   actionText?: string;
 }
 
-/** HTTP status a loop-cron mutation can surface (subset of `ContentfulStatusCode`). */
-export type LoopCronStatus = 400 | 404 | 500 | 504;
+/**
+ * HTTP status a loop-cron mutation can surface (subset of `ContentfulStatusCode`).
+ * 403 is the refusal of a caller who may not change this loop (#7690).
+ */
+export type LoopCronStatus = 400 | 403 | 404 | 500 | 504;
 
 /** The wire result of a dispatched loop-cron mutation. */
 export type LoopCronDispatchResult =
@@ -436,6 +439,11 @@ export class SystemJobsService {
       .filter(row => row.loopCronId)
       .map(row => row.loopCronId as string);
     return this.loopCronReader.read(ids);
+  }
+
+  /** This host's loops alone: no timer and no journal is read for them (#7690). */
+  loops(): LoopCronInfo[] {
+    return this.readLoopCronInfos();
   }
 
   /** Ids of every discovered loop (crontab ∪ state) — the controller allowlist. */

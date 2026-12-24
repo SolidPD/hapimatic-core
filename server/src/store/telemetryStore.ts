@@ -92,7 +92,11 @@ export class TelemetryStore {
    */
   readonly queries: TelemetryQueries;
 
-  constructor(dbPath: string) {
+  /**
+   * `onOpen` runs once the schema is ready and before the retention prune, so the
+   * hub's boot timers name the two apart (issue #4213).
+   */
+  constructor(dbPath: string, onOpen?: () => void) {
     if (dbPath !== ":memory:" && !dbPath.startsWith("file::memory:")) {
       const dir = dirname(dbPath);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -129,6 +133,7 @@ export class TelemetryStore {
     // (issue #2154). Idempotent on fresh DBs — createSchema() already made the
     // columns, so each ALTER is guard-skipped and only the version stamp lands.
     applyTelemetryMigrations(this.db);
+    onOpen?.();
     this.pruneOldEvents(TELEMETRY_EVENT_RETENTION_DAYS);
 
     if (dbPath !== ":memory:" && !dbPath.startsWith("file::memory:")) {

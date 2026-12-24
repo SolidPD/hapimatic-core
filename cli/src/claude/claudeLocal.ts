@@ -5,11 +5,14 @@ import { restoreTerminalState } from "@/ui/terminalState";
 import { claudeCheckSession } from "./utils/claudeCheckSession";
 import { getProjectPath } from "./utils/path";
 import { appendMcpConfigArg } from "./utils/mcpConfig";
+import { appendSafeModeRetentionSettingsArg } from "./utils/generateHookSettings";
 import { buildSystemPrompt } from "./utils/systemPrompt";
 import { withBunRuntimeEnv } from "@/utils/bunRuntime";
 import { spawnWithAbort } from "@/utils/spawnWithAbort";
 import { getDefaultClaudeCodePath } from "./sdk/utils";
 import { buildSdkSpawnEnv } from "./launcherShared";
+import { planTerminalLaunch } from "./modelLaunch";
+import { processWindowRefusals } from "./windowRefusal";
 import { sessionConfigDirOverride } from "./testInstanceConfigDir";
 
 export async function claudeLocal(opts: {
@@ -51,6 +54,15 @@ export async function claudeLocal(opts: {
     startFrom = null;
   }
 
+  // Issue #7428: only the custom arguments below can name a model.
+  const planned = await planTerminalLaunch({
+    args: opts.claudeArgs ?? [],
+    childEnv: opts.claudeEnvVars,
+    cwd: opts.path,
+    refused: processWindowRefusals.read(),
+    signal: opts.abort,
+  });
+
   if (opts.abort.aborted) {
     logger.debug(
       "[ClaudeLocal] Abort already signaled before spawn; skipping launch"
@@ -90,7 +102,7 @@ export async function claudeLocal(opts: {
   // Before the MCP config: its test-instance guard throws before a file is written (#6980).
   const env = buildSdkSpawnEnv(
     { ...process.env, DISABLE_AUTOUPDATER: "1" },
-    opts.claudeEnvVars
+    planned.env
   );
 
   const cleanupMcpConfig = safeMode
@@ -104,13 +116,15 @@ export async function claudeLocal(opts: {
   }
 
   // Add custom Claude arguments
-  if (opts.claudeArgs) {
-    args.push(...opts.claudeArgs);
-  }
+  args.push(...planned.args);
 
   // Add hook settings for session tracking
   if (!safeMode) {
     args.push("--settings", opts.hookSettingsPath);
+  } else {
+    // Issue #7056 (R9): safe mode drops the hook file; while the transcript
+    // archive holds the retention, that key alone goes inline instead.
+    appendSafeModeRetentionSettingsArg(args);
   }
   logger.debug(`[ClaudeLocal] Using hook settings: ${opts.hookSettingsPath}`);
 

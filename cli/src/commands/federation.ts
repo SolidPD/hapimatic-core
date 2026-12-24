@@ -162,7 +162,14 @@ async function drainNodeCommand(nodeId: string): Promise<void> {
     }
   } catch (err) {
     if (axios.isAxiosError(err)) {
-      console.error(chalk.red(`Drain failed: ${err.message}`));
+      // The hub's own sentence when it sends one (#7566), else the status line.
+      const said = (err.response?.data as { error?: unknown } | undefined)
+        ?.error;
+      console.error(
+        chalk.red(
+          `Drain failed: ${typeof said === "string" && said ? said : err.message}`
+        )
+      );
     } else {
       console.error(
         chalk.red(`Failed: ${err instanceof Error ? err.message : String(err)}`)

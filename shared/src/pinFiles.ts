@@ -48,7 +48,7 @@ export function isPinSessionId(id: string): boolean {
 }
 
 /** FNV-1a 32-bit over the string's UTF-16 code units, as 8 lowercase hex digits. */
-function fnv1a32(text: string): string {
+export function fnv1a32(text: string): string {
   let hash = 0x811c9dc5;
   for (let i = 0; i < text.length; i++) {
     hash ^= text.charCodeAt(i);

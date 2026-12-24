@@ -25,6 +25,7 @@ import {
   useAccountLabel,
   useAccountMonogram,
 } from "@/hooks/queries/useAccountLabels";
+import { isInOwnBox } from "@/lib/ownBox";
 import type { ProjectManagerModel } from "@/lib/pins/dashboards";
 
 /**
@@ -163,7 +164,10 @@ export const ProjectManagerBlock = memo(function ProjectManagerBlock(props: {
         role="button"
         tabIndex={0}
         aria-expanded={expanded}
-        onClick={() => setExpanded(open => !open)}
+        // #7544: a finger's tap in a chip's bubble comes up here through React.
+        onClick={event => {
+          if (isInOwnBox(event)) setExpanded(open => !open);
+        }}
         onKeyDown={onKey}
         className="grid w-full cursor-pointer items-center text-left"
         style={{

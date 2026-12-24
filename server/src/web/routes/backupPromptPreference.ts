@@ -7,6 +7,7 @@ import {
 } from "@hapi/protocol/schemas";
 import { cataloged } from "../../capabilities/cataloged";
 import type { WebAppEnv } from "../middleware/auth";
+import { ownerOnly } from "../middleware/ownerOnly";
 import {
   readSettings,
   SettingsUnreadableError,
@@ -90,9 +91,9 @@ export function createBackupPromptPreferenceRoutes(
         domain: "ui",
         surface: "rest",
         description:
-          "Record that the user skipped (or un-skipped) this instance's first-run backup-key step. Never acknowledges or touches the backup key itself.",
+          "Record that the hub's owner skipped (or un-skipped) this instance's first-run backup-key step. Never acknowledges or touches the backup key itself.",
         whenToUse:
-          "When the user skips the first-run backup-key step, so it is not presented again.",
+          "When the hub's owner skips the first-run backup-key step, so it is not presented again.",
         invocation: {
           kind: "rest",
           method: "PUT",
@@ -103,6 +104,8 @@ export function createBackupPromptPreferenceRoutes(
         availability: { scope: "user" },
       })
     ),
+    // #7566: one answer for the whole hub, so the owner gives it.
+    ownerOnly("Only the owner of this hub can skip its backup key question."),
     async c => {
       let body: unknown;
       try {

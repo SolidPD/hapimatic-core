@@ -4,6 +4,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { Play, Pencil, Trash2, ExternalLink } from "lucide-react";
 import { LOCAL_NODE_ID } from "@hapi/protocol";
 import { useAppContext } from "@/lib/app-context";
+import { actionErrorText } from "@/lib/apiErrorMessage";
 import { useSessionLoopSummaries } from "@/hooks/queries/useSessionLoopSummaries";
 import { useLoopCronActions } from "@/hooks/mutations/useLoopCronActions";
 import type {
@@ -123,7 +124,7 @@ export function LoopCronModal({
     } catch (e) {
       setLoopFeedback(row.id, {
         tone: "err",
-        text: e instanceof Error ? e.message : "Run failed",
+        text: actionErrorText(e, "Run failed"),
       });
     }
   };
@@ -136,7 +137,7 @@ export function LoopCronModal({
     } catch (e) {
       setLoopFeedback(row.id, {
         tone: "err",
-        text: e instanceof Error ? e.message : "Toggle failed",
+        text: actionErrorText(e, "Toggle failed"),
       });
     }
   };
@@ -149,7 +150,14 @@ export function LoopCronModal({
 
   const handleDelete = async () => {
     if (!pendingDelete) return;
-    await actions.delete(LOCAL_NODE_ID, pendingDelete.id);
+    try {
+      await actions.delete(LOCAL_NODE_ID, pendingDelete.id);
+    } catch (e) {
+      // The dialog shows the message of what it is given (#7690).
+      throw new Error(
+        actionErrorText(e, "Operation failed. Please try again.")
+      );
+    }
     setPendingDelete(null);
   };
 

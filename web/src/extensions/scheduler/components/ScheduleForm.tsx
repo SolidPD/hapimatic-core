@@ -6,7 +6,7 @@
  * Uses ScheduleSection for schedule settings (collapsible layers, badges)
  * to match the Create New Session layout.
  */
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ApiClient } from "@/api/client";
 import type {
   ScheduledTask,
@@ -33,6 +33,7 @@ import {
   scheduledTaskToScheduleState,
   scheduleStateToUpdateRequest,
 } from "@/lib/scheduleConverters";
+import { apiErrorServerMessage } from "@/lib/apiErrorMessage";
 
 // ── Schedule Form ────────────────────────────────────────
 
@@ -85,6 +86,13 @@ export function ScheduleForm({
   );
 
   const [formError, setFormError] = useState<string | null>(null);
+  const [tries, setTries] = useState(0);
+  const errorRef = useRef<HTMLDivElement>(null);
+  // The error stands at the top and the button at the bottom, so each refused
+  // try brings it into view, also one in the same words (#7487).
+  useEffect(() => {
+    if (formError) errorRef.current?.scrollIntoView?.({ block: "center" });
+  }, [formError, tries]);
 
   const { createSchedule, updateSchedule, isPending } = useScheduleMutations(
     api,
@@ -93,6 +101,7 @@ export function ScheduleForm({
 
   const handleSubmit = async () => {
     setFormError(null);
+    setTries(count => count + 1);
 
     if (!name.trim()) {
       setFormError("Name is required");
@@ -179,7 +188,8 @@ export function ScheduleForm({
       onSaved();
     } catch (err) {
       setFormError(
-        err instanceof Error ? err.message : "Failed to save schedule"
+        apiErrorServerMessage(err) ??
+          (err instanceof Error ? err.message : "Failed to save schedule")
       );
     }
   };
@@ -217,7 +227,11 @@ export function ScheduleForm({
 
       {/* Error banner */}
       {formError && (
-        <div className="mx-3 rounded-lg bg-red-500/10 p-2 text-xs text-red-400">
+        <div
+          ref={errorRef}
+          role="alert"
+          className="mx-3 rounded-lg bg-red-500/10 p-2 text-xs text-red-400"
+        >
           {formError}
         </div>
       )}

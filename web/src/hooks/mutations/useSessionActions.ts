@@ -44,6 +44,7 @@ import {
   type SessionListSnapshots,
 } from "@/lib/sessionListOptimistic";
 import { summarizeBulkDelete } from "@/lib/bulkSessionToast";
+import { reconnectRefusalKey } from "@/lib/reconnectError";
 import {
   archiveLeavingProtected,
   protectedRefused,
@@ -346,6 +347,8 @@ export function useSessionActions(
       if (sessionId) clearActionPending(sessionId, "reconnect");
     },
     onSuccess: async newSessionId => {
+      // #7546: what an earlier press was refused for is over.
+      if (sessionId) clearToast(reconnectRefusalKey(sessionId));
       await invalidateSession();
       void queryClient.invalidateQueries({
         queryKey: queryKeys.federationAllSessions,

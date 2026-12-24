@@ -85,6 +85,7 @@ export function buildSessionRecord(input: {
     // Issue #6169: live keep-alive cache state, carried across a record rebuild.
     promptCache: existing?.promptCache,
     notes: stored.notes ?? undefined,
+    notesRev: stored.notesRev, // #7742
     // #3286: hydrate the persisted view (undefined when no row value → the
     // client falls back to DEFAULT_SESSION_VIEW).
     persistedView: stored.persistedView ?? undefined,
@@ -103,6 +104,8 @@ export function buildSessionRecord(input: {
       existing?.contextUsedTokens ?? stored.contextUsedTokens ?? undefined,
     contextPercentage:
       existing?.contextPercentage ?? stored.contextPercentage ?? undefined,
+    // Issue #7428: in memory only; a keep-alive works it out again.
+    contextWindowSource: existing?.contextWindowSource,
     needsReviewOverride: stored.needsReviewOverride ?? undefined,
     autoRecoverFromApiError: stored.autoRecoverFromApiError ?? null,
     uiCollapseState: stored.uiCollapseState ?? undefined,

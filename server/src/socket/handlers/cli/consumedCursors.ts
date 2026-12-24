@@ -17,6 +17,9 @@ import type { Store } from "../../../store";
  * - `runnerKey`: the runner key recorded at the attach (or, for a cursor built
  *   by a report, that socket's key); a report is accepted only from a socket
  *   with this same key, in every runner-identity mode.
+ * - `recorded`: set when this process was the session's recorded runner at its
+ *   attach (#7531), left out otherwise. Only such a process keeps its place
+ *   when it ends before its first report (`silentPlaceSeq`).
  *
  * Keyed by the `Store` instance like `cliConnectFloors.ts`, so the socket
  * handler and the routes share one table and each test gets its own. Never on
@@ -29,6 +32,7 @@ export type ConsumedCursor = {
   lastConsumedMessageId: string | null;
   attachFloor: { messageId: string | null; seqAtAttach: number } | null;
   runnerKey: string | null;
+  recorded?: true;
 };
 
 export type ConsumedReportOutcome =
@@ -59,14 +63,16 @@ export function getConsumedCursor(
 /**
  * Task 6: at `POST /cli/sessions`, hand back the previous process's cursor and
  * start the new process's one: not capable until it declares, its attach floor
- * the row the route returned, its runner key this attach's.
+ * the row the route returned, its runner key this attach's, and whether that
+ * key is the session's recorded one (#7531).
  */
 export function resetCursorAtAttach(
   store: Store,
   sessionId: string,
   floorMessageId: string | null,
   runnerKey: string | null,
-  seqAtAttach = 0
+  seqAtAttach = 0,
+  recorded = false
 ): ConsumedCursor | undefined {
   const cursors = table(store);
   const previous = cursors.get(sessionId);
@@ -75,6 +81,7 @@ export function resetCursorAtAttach(
     lastConsumedMessageId: null,
     attachFloor: { messageId: floorMessageId, seqAtAttach },
     runnerKey,
+    ...(recorded ? { recorded } : {}),
   });
   return previous;
 }
@@ -235,11 +242,40 @@ export function consumedFloorSeq(
         cursor.lastConsumedMessageId
       );
     }
-    const floorId = cursor.attachFloor?.messageId ?? null;
-    if (cursor.attachFloor === null) return null;
-    return floorId === null
-      ? 0
-      : store.messages.seqOfMessage(sessionId, floorId);
+    return attachPlaceSeq(store, sessionId, cursor);
+  } catch {
+    return null;
+  }
+}
+
+/** The current seq of the row a process was attached at; `null`: not known. */
+function attachPlaceSeq(
+  store: Store,
+  sessionId: string,
+  cursor: ConsumedCursor
+): number | null {
+  if (cursor.attachFloor === null) return null;
+  const { messageId } = cursor.attachFloor;
+  return messageId === null
+    ? 0
+    : store.messages.seqOfMessage(sessionId, messageId);
+}
+
+/**
+ * #7531 (R9): the place of a process that has not reported yet. It never said
+ * what it took, so nothing counts as taken and its own attach place stands,
+ * output in the chat or not (a session in local mode writes output and reports
+ * nothing). `null` when it has reported (`consumedFloorSeq` answers then), when
+ * it was not the session's recorded runner (R10: a `hapi` typed beside the
+ * living process, which goes on taking messages), or when the place is not
+ * known. Whether the process reports at all is the caller's question: a tmux or
+ * pty process looks the same here.
+ */
+export function silentPlaceSeq(store: Store, sessionId: string): number | null {
+  try {
+    const cursor = getConsumedCursor(store, sessionId);
+    if (!cursor || cursor.capable || !cursor.recorded) return null;
+    return attachPlaceSeq(store, sessionId, cursor);
   } catch {
     return null;
   }

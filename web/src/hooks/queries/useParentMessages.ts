@@ -10,7 +10,9 @@ import { queryKeys } from "@/lib/query-keys";
  * Returns all messages from the parent session so the branch UI can
  * display the conversation history up to the branch point.
  *
- * Skips the query entirely when parentSessionId is null (non-branch sessions).
+ * Skips the query entirely when parentSessionId is null. Callers pass null for
+ * a session that is not a fork (`isForkSession`): a PM-spawned peer has a parent
+ * too, but shows none of its messages (#2904).
  */
 export function useParentMessages(
   api: ApiClient | null,

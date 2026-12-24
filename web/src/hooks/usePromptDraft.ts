@@ -476,21 +476,9 @@ export function clearPromptDraftIfEquals(
 }
 
 /**
- * Prune drafts for sessions that no longer exist.
- * Call from session list when sessions are loaded/refreshed.
+ * Drop drafts untouched for STALE_DAYS; the session list calls it. #6253: never
+ * by a session's absence from the list, which is no proof that it was deleted.
  */
-export function prunePromptDrafts(validSessionIds: Set<string>): void {
-  const drafts = getStoredDrafts();
-  let changed = false;
-  const next: PromptDraftsStore = {};
-  for (const [id, draft] of Object.entries(drafts)) {
-    if (validSessionIds.has(id)) {
-      next[id] = draft;
-    } else {
-      changed = true;
-    }
-  }
-  if (changed) {
-    setStoredDrafts(next);
-  }
+export function pruneStalePromptDrafts(): void {
+  getStoredDrafts();
 }

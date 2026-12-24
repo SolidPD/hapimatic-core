@@ -22,6 +22,10 @@ import { getSessionName } from "../../notifications/sessionInfo";
 import { extractMessageEventType } from "../../notifications/eventParsing";
 import { configuration } from "../../configuration";
 import { loadHeartbeatConfig } from "../../config/heartbeatConfig";
+import {
+  HeartbeatFileRefused,
+  settleHeartbeatFile,
+} from "../../config/heartbeatFile";
 import { HeartbeatSessionManager } from "./sessionManager";
 import { SystemEventQueue } from "../../heartbeat/systemEvents";
 import type {
@@ -248,8 +252,26 @@ export class HeartbeatService {
       };
     }
 
-    // Pre-check 2: Instructions file exists
-    if (!existsSync(this.config.instructionsFile)) {
+    // Pre-check 2: the instructions file lies in its place (#7000), and exists.
+    // Settled at every run: a stored path outside is not used, and is said.
+    let instructionsFile: string;
+    try {
+      instructionsFile = await settleHeartbeatFile(
+        configuration.dataDir,
+        this.config
+      );
+    } catch (error) {
+      if (!(error instanceof HeartbeatFileRefused)) throw error;
+      this.errorLogger?.warn(error.message, { category: "heartbeat" });
+      return {
+        timestamp: start,
+        success: false,
+        skipped: true,
+        skipReason: error.message,
+        durationMs: Date.now() - start,
+      };
+    }
+    if (!existsSync(instructionsFile)) {
       return {
         timestamp: start,
         success: true,
@@ -310,7 +332,7 @@ export class HeartbeatService {
     this.notificationHub.registerManagedSession(sessionId);
 
     // Build and send prompt
-    const prompt = await this.buildPrompt();
+    const prompt = await this.buildPrompt(instructionsFile);
 
     // Get current message seq before sending (for reading response later)
     const sentSeq = await this.sendAndGetSeq(sessionId, prompt);
@@ -372,7 +394,7 @@ export class HeartbeatService {
 
   // ---------- Private: Prompt Construction ----------
 
-  private async buildPrompt(): Promise<string> {
+  private async buildPrompt(instructionsFile: string): Promise<string> {
     const parts: string[] = [];
 
     // Drain system events
@@ -384,9 +406,7 @@ export class HeartbeatService {
 
     // Add standing orders reference
     parts.push("");
-    parts.push(
-      `Read your standing orders file at ${this.config.instructionsFile}.`
-    );
+    parts.push(`Read your standing orders file at ${instructionsFile}.`);
     parts.push(
       "Follow the instructions strictly. Do not repeat old tasks from prior heartbeats."
     );

@@ -16,7 +16,7 @@
  * classify the link, refuse an unacknowledged out-of-root / dangling / looping /
  * non-regular one before any write, and write an in-root one THROUGH the link.
  */
-import { existsSync } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import {
   chmod,
   copyFile,
@@ -33,6 +33,11 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { randomUUID } from "node:crypto";
+import {
+  inOwnFolder,
+  openOwnFileHandle,
+  type OwnFolder,
+} from "@hapi/protocol/ownFolder";
 import {
   SymlinkedSettingsError,
   type SymlinkedSettingsReason,
@@ -68,8 +73,7 @@ export interface RestoreFailure {
  * #3022 (F2): the cause text for a restore failure — the errno code and the
  * syscall ("ENOSPC on copyfile"), which tells EACCES, ENOSPC and a missing
  * backup apart. Not the fs message: it repeats the destination and adds the
- * backup path, whose staging handle stays committable after a rolled-back
- * commit, to the HTTP body and Sentry. A code-less error is an internal one
+ * backup path, which names the staging handle, to the HTTP body and Sentry. A code-less error is an internal one
  * (the test seam), so its message is used. #5787: also the cause part of the
  * original failure's text ({@link commitFailureText}, after any destination)
  * and the replacement for its message in its stack
@@ -112,7 +116,7 @@ const PORTER_INTERNAL_DIRS = ["porter-backup", "porter-staging"] as const;
  * message names the path of the failed call (both paths, for a `rename`), so
  * a failed backup write names `porter-backup/<handle>/N` and a failed staged
  * read names `porter-staging/<handle>/…`, and the handle stays committable
- * after a rolled-back commit (clean or PARTIAL). The failure's path is named
+ * after a commit that was rolled back whole. The failure's path is named
  * as {@link failedDestination} resolves it. A code-less error is a
  * porter-raised Error whose text names no backup or staging path (a
  * destination, a server or key name, or a fixed reason such as #5676's
@@ -209,6 +213,16 @@ export async function isRegularFile(p: string): Promise<boolean> {
 }
 
 /**
+ * #7627: the opened folder of the backups, and a test's own way to remove a name in it. A
+ * commit always hands it in; without it (the tests of one copy) the folder of
+ * `backupPath` is opened.
+ */
+export interface BackupPlace {
+  folder: OwnFolder;
+  unlink?: typeof unlink;
+}
+
+/**
  * Back up `origPath` to `backupPath` before the commit touches it (#4146; was
  * `runCommit`'s `backupOf`). `lstat`, not `existsSync`: a dangling or looping
  * link is a present path whose link must come back on rollback, not an absent
@@ -229,7 +243,8 @@ export async function isRegularFile(p: string): Promise<boolean> {
  */
 export async function captureBackup(
   origPath: string,
-  backupPath: string
+  backupPath: string,
+  place?: BackupPlace
 ): Promise<BackupRecord> {
   const rec: BackupRecord = {
     origPath,
@@ -244,7 +259,7 @@ export async function captureBackup(
     rec.link = { target: await readlink(origPath) };
     if (await isRegularFile(origPath)) {
       const r = await readDestination(origPath);
-      if (r.kind === "file") await writeBackupCopy(backupPath, r);
+      if (r.kind === "file") await writeBackupCopy(backupPath, r, place);
     }
     return rec;
   }
@@ -260,7 +275,7 @@ export async function captureBackup(
   if (r.kind === "absent") {
     throw new Error(`${origPath} changed during the import`);
   }
-  await writeBackupCopy(backupPath, r);
+  await writeBackupCopy(backupPath, r, place);
   return rec;
 }
 
@@ -268,13 +283,36 @@ export async function captureBackup(
  * #5759: write a backup copy with the source's permission bits, as `copyFile`
  * does (Bun gives the new file the source's mode, setuid included). Created
  * owner-only first, so the bytes are never readable at the umask default.
+ *
+ * #7627: the copy is always a new file. What stands at its name, a copy an earlier
+ * commit of the same plan left or a link somebody made, goes by its name first; what
+ * comes there after that is refused, and the import is rolled back.
  */
 async function writeBackupCopy(
   backupPath: string,
-  r: { content: Buffer; mode: number }
+  r: { content: Buffer; mode: number },
+  place?: BackupPlace
 ): Promise<void> {
-  await writeFile(backupPath, r.content, { mode: 0o600 });
-  await chmod(backupPath, r.mode);
+  if (!place) {
+    await inOwnFolder(dirname(backupPath), [], folder =>
+      writeBackupCopy(backupPath, r, { folder })
+    );
+    return;
+  }
+  const { folder } = place;
+  const name = basename(backupPath);
+  await (place.unlink ?? unlink)(folder.at(name)).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  const { O_WRONLY, O_CREAT, O_EXCL } = constants;
+  const flags = O_WRONLY | O_CREAT | O_EXCL;
+  const copy = await openOwnFileHandle(folder, name, flags);
+  try {
+    await copy.writeFile(r.content);
+    await copy.chmod(r.mode);
+  } finally {
+    await copy.close();
+  }
 }
 
 /** #4146: record whether the commit wrote each of `paths` (see {@link BackupRecord.touched}). */

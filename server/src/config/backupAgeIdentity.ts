@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { readSettings, writeSettings, type Settings } from "./settings";
+import { readSettings, updateSettings } from "./settings";
 
 /**
  * Per-VM backup `age` identity — one-time authenticated reveal + consume
@@ -178,11 +178,11 @@ export async function acknowledgeBackupIdentity(
     settings.backupAgeIdentity?.recipient ??
     (await readRecipient(paths.recipientFile));
   await shredAndRemove(paths.pendingIdentityFile);
-  const next: Settings = {
-    ...settings,
+  // In the queue of the other writers (#7566), so a setting saved meanwhile stays.
+  await updateSettings(paths.settingsFile, current => ({
+    ...current,
     backupAgeIdentity: { revealed: true, ...(recipient ? { recipient } : {}) },
-  };
-  await writeSettings(paths.settingsFile, next);
+  }));
 }
 
 /**

@@ -85,15 +85,15 @@ const SANDBOX_SRCDOC =
  * Media/fetch `timeout` handed to `modern-screenshot` (ms). It must stay well
  * under the total limit: before rendering, the capture waits up to this long
  * on each kept `<img>`, and an image that never loads ends the wait only at
- * the timeout. The library also applies it to its final draw, where it yields
- * a blank image; {@link isBlankRender} catches that case instead.
+ * the timeout. It also applies to the final draw, where it yields a blank
+ * image; {@link isBlankRender} catches that case instead.
  */
 export const SCREENSHOT_MEDIA_TIMEOUT_MS = 8_000;
 
 /**
- * Most whole-picture redraws the library's WebKit and Firefox image-decode fix
- * (`fixSvgXmlDecode`) may run in one capture. Each redraw waits 100 ms or
- * more, and the library counts one per image and per CSS image value,
+ * Most whole-picture redraws the WebKit and Firefox image-decode fix (the
+ * library's `fixSvgXmlDecode`) may run in one capture. Each redraw waits 100 ms
+ * or more, and the library counts one per image and per CSS image value,
  * gradients included (issue #7244, R7).
  */
 export const SCREENSHOT_MAX_REDRAWS = 8;
@@ -203,8 +203,8 @@ export function resolveCaptureBackground(doc: Document): string | undefined {
 /**
  * True when a rendered canvas holds no picture: it has no pixels, or every
  * pixel in {@link BLANK_CHECK_ROWS} evenly spaced full-width rows is the same
- * color. The library returns such a canvas instead of failing when its final
- * draw times out or decodes to nothing; any real view of the app has a header,
+ * color. A render gives such a canvas instead of failing when its final draw
+ * times out or decodes to nothing; any real view of the app has a header,
  * borders or text crossing some of those rows. Returns false when the canvas
  * cannot be read, which leaves the decision to the encoder.
  */
@@ -245,6 +245,84 @@ function canvasToPng(canvas: HTMLCanvasElement): Promise<Blob> {
       else reject(new Error("Screenshot could not be encoded"));
     }, "image/png");
   });
+}
+
+/** Characters XML does not allow; the library drops them from its SVG too. */
+const XML_FORBIDDEN =
+  // eslint-disable-next-line no-control-regex
+  /[\u0000-\u0008\v\f\u000E-\u001F\uD800-\uDFFF\uFFFE\uFFFF]/gu;
+
+/**
+ * Renders the context's node on a canvas that the CPU draws (issue #7265).
+ *
+ * By default WebKit gives a page an accelerated canvas: a `drawImage` on it is
+ * only recorded, and the first pixel read rasterizes the picture and starts the
+ * GL pipeline, which held the page for seconds inside {@link isBlankRender}.
+ * `willReadFrequently` is WebKit's own switch to a CPU canvas
+ * (`CanvasBase::allocateImageBuffer`), which does the work in each draw; an
+ * engine that does not know the option ignores it. The library asks for its
+ * canvas without it and has no option for it, so its steps after the SVG are
+ * repeated here, in the same order (`modern-screenshot` 4.6.7, `domToCanvas`
+ * and `imageToCanvas`, `dist/index.mjs:481-546, 1533-1545`). Without the
+ * attribute this draws the same bytes as the library. Because each draw is real
+ * work here, a cancelled capture stops before the next one (`throwIfAborted`);
+ * the library, whose draws cost nothing in WebKit, does not.
+ */
+async function renderOnCpuCanvas(
+  lib: Pick<
+    typeof import("modern-screenshot"),
+    "domToForeignObjectSvg" | "loadMedia"
+  >,
+  context: Context<HTMLElement>,
+  doc: Document,
+  throwIfAborted: () => void
+): Promise<HTMLCanvasElement> {
+  // The render fills both elements; a second render needs them as they were.
+  const style = context.svgStyleElement?.cloneNode(true);
+  const defs = context.svgDefsElement?.cloneNode(true);
+  const svg = await lib.domToForeignObjectSvg(context);
+  context.svgStyleElement = style as HTMLStyleElement | undefined;
+  context.svgDefsElement = defs as SVGDefsElement | undefined;
+  context.svgStyles.clear();
+
+  const xml = new XMLSerializer()
+    .serializeToString(svg)
+    .replace(XML_FORBIDDEN, "");
+  const image = await lib.loadMedia(
+    `data:image/svg+xml;charset=utf-8,${encodeURIComponent(xml)}`,
+    { timeout: SCREENSHOT_MEDIA_TIMEOUT_MS, ownerDocument: doc }
+  );
+  throwIfAborted();
+
+  const canvas = doc.createElement("canvas");
+  canvas.width = Math.floor(context.width * context.scale);
+  canvas.height = Math.floor(context.height * context.scale);
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (ctx && context.backgroundColor) {
+    ctx.fillStyle = context.backgroundColor;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+  const draw = (): void => {
+    try {
+      ctx?.drawImage(image, 0, 0, canvas.width, canvas.height);
+    } catch {
+      // An image that did not decode: the canvas stays blank, and the blank
+      // check decides, as with the library's own draw.
+    }
+  };
+  draw();
+  // The library's image-decode fix for WebKit and Firefox (`fixSvgXmlDecode`):
+  // one more draw per counted image, capped in `onCreateForeignObjectSvg`.
+  for (let i = 0; i < context.drawImageCount; i++) {
+    await new Promise(resolve =>
+      setTimeout(resolve, i + context.drawImageInterval)
+    );
+    throwIfAborted();
+    ctx?.clearRect(0, 0, canvas.width, canvas.height);
+    draw();
+  }
+  context.drawImageCount = 0;
+  return canvas;
 }
 
 /** Displays whose box can be emptied without changing how it lays out. */
@@ -519,7 +597,8 @@ function downscaleCanvas(
   const canvas = doc.createElement("canvas");
   canvas.width = Math.max(1, Math.floor(source.width * factor));
   canvas.height = Math.max(1, Math.floor(source.height * factor));
-  const ctx = canvas.getContext("2d");
+  // A CPU canvas too, so that encoding it does not start the GL pipeline.
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) throw new Error("No canvas to scale the screenshot down");
   ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
   return canvas;
@@ -773,8 +852,8 @@ export async function captureViewportPng(
       onEmbedNode: throwIfAborted,
       onCreateForeignObjectSvg: () => {
         throwIfAborted();
-        // The library reads the count after this hook, when it redraws the
-        // picture to let WebKit and Firefox decode its images.
+        // The count is read after this hook, when the picture is redrawn to
+        // let WebKit and Firefox decode its images (renderOnCpuCanvas).
         if (context) {
           context.drawImageCount = Math.min(
             context.drawImageCount,
@@ -829,7 +908,7 @@ export async function captureViewportPng(
         let render: Promise<HTMLCanvasElement>;
         if (context) {
           context.scale = scale;
-          render = lib.domToCanvas(context);
+          render = renderOnCpuCanvas(lib, context, doc, throwIfAborted);
         } else {
           // The library copies a `sandbox` option onto the context it makes
           // (`createContext` spreads its options), so the fallback render
@@ -865,9 +944,9 @@ export async function captureViewportPng(
           ? error
           : failure(describeError(error), error);
       attempt = 2;
-      // A blank render is the library's final draw timing out, which a
-      // smaller canvas would not fix. A failed render or an empty encoding
-      // often comes from a canvas too large for the device's memory.
+      // A blank render is the final draw timing out, which a smaller canvas
+      // would not fix. A failed render or an empty encoding often comes from
+      // a canvas too large for the device's memory.
       result = await renderAndEncode(
         lastRenderBlank
           ? firstScale

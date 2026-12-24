@@ -7,6 +7,7 @@
  * scheduleStateToUpdateRequest() — serializes ScheduleSection UI state back
  *   into an UpdateScheduledTaskRequest for the API.
  */
+import { standingOrdersPath } from "@hapi/protocol/standingOrders";
 import type { ScheduledTask, UpdateScheduledTaskRequest } from "@/types/api";
 import type { ScheduleState } from "@/components/NewSession/ScheduleSection";
 import type { ExclusionEntryUI } from "@/components/NewSession/ExclusionListEditor";
@@ -15,6 +16,7 @@ import {
   DEFAULT_PRE_WORK_INSTRUCTIONS,
   DEFAULT_CLOSING_INSTRUCTIONS,
 } from "@/lib/schedulerDefaults";
+import { buttonsToHubDays, hubDaysToButtons } from "@/lib/scheduleDays";
 
 // ── Helpers ────────────────────────────────────────────────
 
@@ -51,9 +53,10 @@ export function scheduledTaskToScheduleState(
     clockOut?: string;
   }>(task.operatingSchedule, {});
 
-  // Convert activeDays from index array [0,1,4] to boolean array
-  const activeDays: boolean[] = defaultScheduleState.activeDays.map(
-    (_, i) => opSched.activeDays?.includes(i) ?? true
+  // The hub's day numbers, shown on the page's buttons. No list means every day;
+  // an empty one means none, because the hub then never runs the job.
+  const activeDays = hubDaysToButtons(
+    opSched.activeDays ?? [0, 1, 2, 3, 4, 5, 6]
   );
 
   // Parse exclusion schedule
@@ -97,10 +100,9 @@ export function scheduledTaskToScheduleState(
       )
     : null;
 
-  // Determine standing orders mode
+  // Show the standing orders as the hub sends them: as text or as a path
   const standingOrders = task.standingOrders ?? "";
-  const isFilePath =
-    standingOrders.startsWith("/") || standingOrders.startsWith("~");
+  const isFilePath = standingOrdersPath(standingOrders) !== null;
 
   return {
     prompt: task.prompt,
@@ -169,9 +171,7 @@ export function scheduleStateToUpdateRequest(
 
     operatingSchedule: JSON.stringify({
       everyNWeeks: state.everyNWeeks,
-      activeDays: state.activeDays
-        .map((enabled, i) => (enabled ? i : -1))
-        .filter(i => i >= 0),
+      activeDays: buttonsToHubDays(state.activeDays),
       clockIn: state.clockIn,
       clockOut: state.clockOut,
     }),

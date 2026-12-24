@@ -8,6 +8,7 @@ import type {
   OsCronRow,
 } from "@/types/systemJobs";
 import { useAppContext } from "@/lib/app-context";
+import { actionErrorText } from "@/lib/apiErrorMessage";
 import { useSystemJobActions } from "@/hooks/mutations/useSystemJobActions";
 import { TouchButton } from "@/components/ui/TouchButton";
 import { Button } from "@/components/ui/button";
@@ -88,7 +89,9 @@ export function SystemJobCard({
     try {
       await fn();
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : "Action failed");
+      setActionError(actionErrorText(e, "Action failed"));
+      // The error line stands inside the card, so a folded one opens (#7690).
+      setIsExpanded(true);
     }
   };
 

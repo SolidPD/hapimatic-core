@@ -25,41 +25,73 @@ interface QueueItem<T> {
   isolate?: boolean; // If true, this message must be processed alone
   control?: QueueControl;
   identity?: MessageIdentity;
+  handedBack?: true;
 }
 
 /** #4194: how many consumed messages a watermark remembers its prior for. */
 export const CONSUMED_PRIOR_CAP = 500;
 
+/** What a {@link ConsumedWatermark} holds at one moment (never mutated). */
+interface WatermarkState {
+  /** The message the watermark names. */
+  value: MessageIdentity | null;
+  /** #7442: messages taken above the value, held back by one that waits. */
+  held: readonly MessageIdentity[];
+}
+
 /**
  * Issue #4194 (Task 2): the consumed-message watermark of one wrapper process,
  * kept across launcher iterations. It names the consumed message with the
  * highest seq at receipt, so an older message consumed after a newer one (after
- * a failed backfill pass) never moves it back. Only a bounce rewind lowers it,
- * to the value held just before the first handed-back message was consumed.
+ * a failed backfill pass) never moves it back. Only a hand-back lowers it (three
+ * empty results, or #7449 the hub's interrupt before its kill), to the value held
+ * just before the first handed-back message was consumed.
+ *
+ * Issue #7442: the hub reads the value as "everything up to here was taken" and
+ * starts a new wrapper after it. A `/compact` runs ahead of older messages, so
+ * while one of those waits the value stays below it, and moves up once nothing
+ * below a taken message waits any more. After a respawn in that time the
+ * `/compact` runs once more; no message is lost.
+ *
  * Pure state; the session sends what it reads.
  */
 export class ConsumedWatermark {
-  private current: MessageIdentity | null = null;
-  private readonly priorById = new Map<string, MessageIdentity | null>();
+  private state: WatermarkState = { value: null, held: [] };
+  private readonly priorById = new Map<string, WatermarkState>();
 
   constructor(private readonly cap: number = CONSUMED_PRIOR_CAP) {}
 
   /** The watermark's message id; `null` when nothing was consumed. */
   get id(): string | null {
-    return this.current?.id ?? null;
+    return this.state.value?.id ?? null;
   }
 
-  /** Records one consumed message; returns the watermark id after it. */
-  consume(identity: MessageIdentity): string | null {
+  /**
+   * Records one consumed message; returns the watermark id after it.
+   * `waitingSeqs`: the seqs still in the queue ({@link MessageQueue2.waitingSeqs}).
+   * One at or below the value cannot be protected any more and holds nothing.
+   */
+  consume(
+    identity: MessageIdentity,
+    waitingSeqs: readonly number[] = []
+  ): string | null {
     this.priorById.delete(identity.id);
-    this.priorById.set(identity.id, this.current);
+    this.priorById.set(identity.id, this.state);
     if (this.priorById.size > this.cap) {
       const oldest = this.priorById.keys().next().value;
       if (oldest !== undefined) this.priorById.delete(oldest);
     }
-    if (this.current === null || identity.seq > this.current.seq) {
-      this.current = identity;
+
+    let { value } = this.state;
+    const floor = value?.seq ?? -Infinity;
+    const lowestWaiting = Math.min(...waitingSeqs.filter(seq => seq > floor));
+    const taken = [...this.state.held, identity];
+    for (const message of taken) {
+      if (message.seq >= lowestWaiting) continue;
+      if (value === null || message.seq > value.seq) value = message;
     }
+    const reached = value?.seq ?? -Infinity;
+    this.state = { value, held: taken.filter(m => m.seq > reached) };
     return this.id;
   }
 
@@ -68,8 +100,9 @@ export class ConsumedWatermark {
    * returns the new id; `undefined` (nothing changed) when `first` is unknown.
    */
   rewindBefore(first: MessageIdentity): string | null | undefined {
-    if (!this.priorById.has(first.id)) return undefined;
-    this.current = this.priorById.get(first.id) ?? null;
+    const prior = this.priorById.get(first.id);
+    if (!prior) return undefined;
+    this.state = prior;
     return this.id;
   }
 }
@@ -91,6 +124,12 @@ export interface QueuedMessage<T> {
   control?: QueueControl;
   /** Present only on an item that came from a stored message (#4194). */
   identity?: MessageIdentity;
+  /**
+   * Issue #7449: present only on a message that got no answer in an earlier
+   * conversation and was put back. It is put back once; without an answer the
+   * second time the chat names it, so handing back always ends.
+   */
+  handedBack?: true;
 }
 
 /**
@@ -201,65 +240,26 @@ export class MessageQueue2<T> {
   }
 
   /**
-   * Push a message that must be processed in complete isolation.
-   * Clears any pending messages and ensures this message is never batched with others.
-   * Used for special commands that require dedicated processing.
-   */
-  pushIsolateAndClear(
-    message: string,
-    mode: T,
-    opts: { identity?: MessageIdentity } = {}
-  ): void {
-    if (this.closed) {
-      throw new Error("Cannot push to closed queue");
-    }
-
-    const modeHash = this.modeHasher(mode);
-    logger.debug(
-      `[MessageQueue2] pushIsolateAndClear() called with mode hash: ${modeHash} - clearing ${this.queue.length} pending messages`
-    );
-
-    // Clear any pending messages to ensure this message is processed in complete isolation.
-    // Issue #6559: an item with a control (a reset and its text) stays, ahead of
-    // this one, so a typed /clear or /compact never discards the resume text.
-    // Issue #4194: a cleared item's identity goes with it (never consumed).
-    this.queue = this.queue.filter(item => item.control !== undefined);
-
-    this.queue.push({
-      message,
-      mode,
-      modeHash,
-      isolate: true,
-      ...identityField(opts.identity),
-    });
-
-    // Trigger message handler if set
-    if (this.onMessageHandler) {
-      this.onMessageHandler(message, mode);
-    }
-
-    // Notify waiter if any
-    if (this.waiter) {
-      logger.debug(`[MessageQueue2] Notifying waiter for isolated message`);
-      const waiter = this.waiter;
-      this.waiter = null;
-      waiter(true);
-    }
-
-    logger.debug(
-      `[MessageQueue2] pushIsolateAndClear() completed. Queue size: ${this.queue.length}`
-    );
-  }
-
-  /**
-   * Issue #6559 (Task 2): push one isolated item WITHOUT clearing the queue, so
-   * the messages queued before it keep their place. With `control: "reset"` the
-   * launcher ends the conversation and starts a fresh one with this text.
+   * Push one isolated item (it is processed alone, never batched). The queue is
+   * never cleared (#6559, #7442): the messages queued before it keep their
+   * order. With `control: "reset"` the launcher ends the conversation and
+   * starts a fresh one with this text.
+   *
+   * Issue #7442: with `ahead` the item goes in front of the waiting messages,
+   * for a command that keeps the conversation (`/compact`). While another item
+   * that runs alone waits (a `/clear`, a reset, an earlier `/compact`), it goes
+   * to the end instead, so it never moves across a point where the
+   * conversation changes. {@link ConsumedWatermark} is the other half: without
+   * it a respawn would lose the messages the item went ahead of.
    */
   pushIsolate(
     message: string,
     mode: T,
-    opts: { control?: QueueControl; identity?: MessageIdentity } = {}
+    opts: {
+      control?: QueueControl;
+      identity?: MessageIdentity;
+      ahead?: boolean;
+    } = {}
   ): void {
     if (this.closed) {
       throw new Error("Cannot push to closed queue");
@@ -267,17 +267,25 @@ export class MessageQueue2<T> {
 
     const modeHash = this.modeHasher(mode);
     logger.debug(
-      `[MessageQueue2] pushIsolate() called with mode hash: ${modeHash}, control: ${opts.control ?? "none"}`
+      `[MessageQueue2] pushIsolate() called with mode hash: ${modeHash}, control: ${opts.control ?? "none"}, ahead: ${opts.ahead ?? false}, waiting: ${this.queue.length}`
     );
 
-    this.queue.push({
+    const item: QueueItem<T> = {
       message,
       mode,
       modeHash,
       isolate: true,
       ...(opts.control ? { control: opts.control } : {}),
       ...identityField(opts.identity),
-    });
+    };
+    const goesFirst =
+      opts.ahead === true &&
+      !this.queue.some(i => i.isolate || i.control !== undefined);
+    if (goesFirst) {
+      this.queue.unshift(item);
+    } else {
+      this.queue.push(item);
+    }
 
     if (this.onMessageHandler) {
       this.onMessageHandler(message, mode);
@@ -303,6 +311,7 @@ export class MessageQueue2<T> {
    * Issue #6559: `opts.control` goes back with the item, so a reset handed back
    * to the queue still resets. Issue #4194: `opts.identity` goes back with the
    * item too, so a handed-back message is reported consumed when it is pushed.
+   * Issue #7449: so does `opts.handedBack` ({@link QueuedMessage.handedBack}).
    */
   unshift(
     message: string,
@@ -311,6 +320,7 @@ export class MessageQueue2<T> {
       isolate?: boolean;
       control?: QueueControl;
       identity?: MessageIdentity;
+      handedBack?: true;
     }
   ): void {
     if (this.closed) {
@@ -329,6 +339,7 @@ export class MessageQueue2<T> {
       isolate: opts?.isolate ?? false,
       ...(opts?.control ? { control: opts.control } : {}),
       ...identityField(opts?.identity),
+      ...(opts?.handedBack ? { handedBack: opts.handedBack } : {}),
     });
 
     // Trigger message handler if set
@@ -394,6 +405,17 @@ export class MessageQueue2<T> {
    */
   size(): number {
     return this.queue.length;
+  }
+
+  /**
+   * Issue #7442: the seqs of the stored messages that wait here. The consumed
+   * report stays below the lowest one above its value
+   * ({@link ConsumedWatermark.consume}).
+   */
+  waitingSeqs(): number[] {
+    return this.queue.flatMap(item =>
+      item.identity ? [item.identity.seq] : []
+    );
   }
 
   /**
@@ -499,6 +521,7 @@ export class MessageQueue2<T> {
       isolate: item.isolate ?? false,
       ...(item.control ? { control: item.control } : {}),
       ...identityField(item.identity),
+      ...(item.handedBack ? { handedBack: item.handedBack } : {}),
     };
   }
 

@@ -28,11 +28,15 @@ import {
   existsSync,
   mkdirSync,
   readdirSync,
-  readFileSync,
   renameSync,
-  rmSync,
 } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { basename, join, resolve, sep } from "node:path";
+import {
+  inOwnFolder,
+  NotOwnPlaceError,
+  readOwnFile,
+  removeOwnEntry,
+} from "@hapi/protocol/ownFolder";
 import {
   correspondingSourceHref,
   formatDocsStamp,
@@ -47,7 +51,7 @@ import { SUPPORT_DOCS, type SupportDoc } from "./docsBundle.generated";
 import {
   isPlainRelativePath,
   PRIVATE_DIR_MODE,
-  writePrivate,
+  writePrivatePage,
 } from "./supportWorkspace";
 import type { ErrorLogger } from "../logging/errorLogger";
 
@@ -164,13 +168,18 @@ export function nodeDocsStamp(
   return formatDocsStamp(version, hash.digest("hex").slice(0, 12));
 }
 
-/** Remove a folder; a failure is logged and left for a later write to retry. */
-function removeQuietly(path: string): void {
+/**
+ * Remove the entry `name` of the data folder: a folder with what it holds, a link
+ * alone (#7627). A failure is logged and left for a later write to retry.
+ */
+function removeQuietly(dataRoot: string, name: string): void {
   try {
-    rmSync(path, { recursive: true, force: true });
+    inOwnFolder(dataRoot, [], root => removeOwnEntry(root, name));
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    console.warn(`[node-docs] could not remove ${path}: ${message}`);
+    console.warn(
+      `[node-docs] could not remove ${join(dataRoot, name)}: ${message}`
+    );
   }
 }
 
@@ -183,7 +192,7 @@ function removeLeftovers(dataRoot: string): void {
     return;
   }
   for (const name of names) {
-    if (LEFTOVER_RE.test(name)) removeQuietly(join(dataRoot, name));
+    if (LEFTOVER_RE.test(name)) removeQuietly(dataRoot, name);
   }
 }
 
@@ -197,7 +206,9 @@ function removeLeftovers(dataRoot: string): void {
 export function materializeNodeDocs(
   dataDir: string,
   version: string,
-  docs: ReadonlyArray<SupportDoc> = SUPPORT_DOCS
+  docs: ReadonlyArray<SupportDoc> = SUPPORT_DOCS,
+  /** Tests only: what happens once the fresh temporary folder stands (#7627). */
+  seam: { afterTmpMade?: (path: string) => void } = {}
 ): NodeDocsResult {
   const dataRoot = resolve(dataDir);
   const dir = nodeDocsPath(dataDir);
@@ -226,12 +237,19 @@ export function materializeNodeDocs(
   const stampPath = join(dir, NODE_DOCS_VERSION_FILE);
   if (existsSync(stampPath)) {
     try {
-      const current = parseDocsStamp(readFileSync(stampPath, "utf8"));
+      // Only a plain file is read: a pipe there would hold the start (#7627).
+      const text = inOwnFolder(dir, [], folder =>
+        readOwnFile(folder, NODE_DOCS_VERSION_FILE)
+      );
+      const current = parseDocsStamp(text);
       if (current && formatDocsStamp(current.version, current.hash) === stamp) {
         return { path: dir, written: false, stamp };
       }
-    } catch {
+    } catch (err) {
       // Unreadable stamp: rewrite the folder.
+      if (err instanceof NotOwnPlaceError) {
+        console.warn(`[node-docs] ${err.message}; the folder is made again`);
+      }
     }
   } else if (existsSync(dir)) {
     throw new Error(
@@ -242,16 +260,24 @@ export function materializeNodeDocs(
   mkdirSync(dataRoot, { recursive: true });
   removeLeftovers(dataRoot);
   const suffix = `${process.pid}-${randomBytes(4).toString("hex")}`;
-  const tmp = join(dataRoot, `.docs-tmp-${suffix}`);
+  const tmpName = `.docs-tmp-${suffix}`;
+  const tmp = join(dataRoot, tmpName);
   const old = join(dataRoot, `.docs-old-${suffix}`);
   let swappedOut = false;
   try {
     mkdirSync(tmp, { mode: PRIVATE_DIR_MODE });
-    chmodSync(tmp, PRIVATE_DIR_MODE);
-    for (const page of pages) writePrivate(join(tmp, page.rel), page.body);
-    writePrivate(join(tmp, NODE_DOCS_INDEX_FILE), index);
+    inOwnFolder(dataRoot, [tmpName], fresh =>
+      chmodSync(fresh.inside, PRIVATE_DIR_MODE)
+    );
+    seam.afterTmpMade?.(tmp);
+    // Through the opened folders (#7627): one that is exchanged for a link while
+    // the pages are written ends the write.
+    const write = (path: string, text: string): void =>
+      writePrivatePage(dataRoot, [tmpName], path, text);
+    for (const page of pages) write(page.rel, page.body);
+    write(NODE_DOCS_INDEX_FILE, index);
     // The stamp goes last: a tree without it is never taken as current.
-    writePrivate(join(tmp, NODE_DOCS_VERSION_FILE), `${stamp}\n`);
+    write(NODE_DOCS_VERSION_FILE, `${stamp}\n`);
     if (existsSync(dir)) {
       renameSync(dir, old);
       swappedOut = true;
@@ -266,7 +292,7 @@ export function materializeNodeDocs(
         restored = false;
       }
     }
-    removeQuietly(tmp);
+    removeQuietly(dataRoot, tmpName);
     if (!restored) {
       // The previous folder sits at `old` until the next write, which removes
       // it as a leftover: say so instead of claiming it was kept in place.
@@ -279,7 +305,7 @@ export function materializeNodeDocs(
     throw err;
   }
   // The new folder is live; failing to remove the old one is not a failed write.
-  removeQuietly(old);
+  removeQuietly(dataRoot, basename(old));
   return { path: dir, written: true, stamp };
 }
 

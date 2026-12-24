@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { ApiClient } from "@/api/client";
+import { apiErrorMessage } from "@/lib/apiErrorMessage";
 import { queryKeys } from "@/lib/query-keys";
 
 /**
@@ -22,6 +23,9 @@ export function useHarnessActions(api: ApiClient | null): {
   isSavingConfig: boolean;
   isChecking: boolean;
   checkCoalesced: boolean;
+  /** Why the last save or check failed, for the page to show (#7566). */
+  saveError: string | null;
+  checkError: string | null;
 } {
   const queryClient = useQueryClient();
 
@@ -57,5 +61,11 @@ export function useHarnessActions(api: ApiClient | null): {
     isSavingConfig: setPollConfigMutation.isPending,
     isChecking: checkNowMutation.isPending,
     checkCoalesced: checkNowMutation.data?.coalesced ?? false,
+    saveError: setPollConfigMutation.error
+      ? apiErrorMessage(setPollConfigMutation.error)
+      : null,
+    checkError: checkNowMutation.error
+      ? apiErrorMessage(checkNowMutation.error)
+      : null,
   };
 }

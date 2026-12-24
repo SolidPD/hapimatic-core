@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { useToast } from "@/components/Toast";
 import { summarizeBulkDelete } from "@/lib/bulkSessionToast";
+import { isInOwnBox } from "@/lib/ownBox";
 import {
   archiveLeavingProtected,
   protectedRefused,
@@ -358,10 +359,14 @@ export function ProjectHeader(props: {
           role="button"
           tabIndex={0}
           onClick={e => {
+            // #7544: a tap in the badge's Node Health dialog comes up here
+            // through React; it is not the bar's.
+            if (!isInOwnBox(e)) return;
             if (isInteractiveTarget(e.target)) return;
             onToggle();
           }}
           onKeyDown={e => {
+            if (!isInOwnBox(e)) return;
             // #3273: same guard as onClick — a keypress on a focusable child (pencil,
             // GitHub link, name-edit input) must not toggle collapse.
             if (isInteractiveTarget(e.target)) return;

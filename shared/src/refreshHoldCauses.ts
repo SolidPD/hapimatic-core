@@ -34,6 +34,11 @@ export const REMOTE_SESSION_HOLD_PREFIX = "remote-session:";
 export const DEGRADED_HOLD_PREFIX = "degraded:";
 /** This node's own copy cannot be read (the simple assessor's skip). */
 export const LOCAL_UNREADABLE_HOLD = "local-unreadable";
+/**
+ * A rotation could not take the account's login lock (#7554): Claude Code, Hapimatic
+ * itself or a folder without permission is in the way.
+ */
+export const LOGIN_LOCK_HOLD = "login-lock";
 /** Another instance's session on this machine holds the account. */
 export const SIBLING_INSTANCE_HOLD = "sibling-instance";
 /** Rotate-anyway is off and a local session holds the account. */
@@ -91,12 +96,14 @@ export function degradedHoldCause(axes: readonly string[]): string {
 
 /**
  * The kind of a hold cause. A fault is any `degraded:` cause, the bare
- * `local-unreadable`, or a remote-session sub-cause the record marks fault;
+ * `local-unreadable` or `login-lock`, or a remote-session sub-cause the record marks fault;
  * everything else, an unknown string included, is deliberate.
  */
 export function holdCauseKind(cause: string): HoldKind {
   if (cause.startsWith(DEGRADED_HOLD_PREFIX)) return "fault";
-  if (cause === LOCAL_UNREADABLE_HOLD) return "fault";
+  if (cause === LOCAL_UNREADABLE_HOLD || cause === LOGIN_LOCK_HOLD) {
+    return "fault";
+  }
   if (cause.startsWith(REMOTE_SESSION_HOLD_PREFIX)) {
     const sub = cause.slice(REMOTE_SESSION_HOLD_PREFIX.length);
     // Object.hasOwn, so "remote-session:constructor" cannot hit the prototype.
@@ -154,6 +161,7 @@ export const KNOWN_HOLD_CAUSE_SAMPLES: readonly string[] = [
   LOCAL_SESSION_HOLD,
   LEASE_HELD_HOLD,
   LOCAL_UNREADABLE_HOLD,
+  LOGIN_LOCK_HOLD,
   ...DEGRADED_HOLD_AXES.map(axis => degradedHoldCause([axis])),
   degradedHoldCause(DEGRADED_HOLD_AXES),
 ];

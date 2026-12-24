@@ -315,7 +315,7 @@ function readMcpUsage(data: Record<string, unknown>): {
   };
 }
 
-/** The five fields every caller relies on, with #1469's fallbacks. */
+/** The fields every caller relies on, with #1469's fallbacks. */
 function normalizeContextUsage(
   data: Record<string, unknown> & { model: string; maxTokens: number }
 ): ContextUsagePayload {
@@ -328,6 +328,9 @@ function normalizeContextUsage(
         : data.maxTokens,
     totalTokens: typeof data.totalTokens === "number" ? data.totalTokens : 0,
     percentage: typeof data.percentage === "number" ? data.percentage : 0,
+    ...(typeof data.autocompactSource === "string"
+      ? { autocompactSource: data.autocompactSource }
+      : {}),
   };
 }
 

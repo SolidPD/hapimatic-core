@@ -41,6 +41,7 @@ import type {
   SpawnSessionOptions,
 } from "./syncEngine";
 import type { SessionCache } from "./sessionCache";
+import { OWN_RESTART } from "./ownPlace";
 import { inheritedSessionPins } from "./respawnBase";
 import type { RpcGateway } from "./rpcGateway";
 import {
@@ -1378,8 +1379,7 @@ export class SessionLifecycleOps {
     }
 
     // Clean kill (keeps the tmux window for same-tag respawn, #1581/#1585).
-    // #2453 (Task 7): a respawn — must NOT auto-pause the session's loops (it
-    // respawns under the same uuid and never reaches reconnectSession).
+    // #2453 (Task 7): a respawn (same uuid) must NOT auto-pause its loops.
     await this.archiveSession(sessionId, { isRespawn: true });
 
     const respawnBase = {
@@ -1433,6 +1433,7 @@ export class SessionLifecycleOps {
       rawModel: session.metadata?.rawModel,
       // Issue #1555: return on child-start, not full cold-MCP boot.
       awaitWebhook: false,
+      [OWN_RESTART]: true as const, // #7444, as buildRespawnBase
     };
 
     // Issue #2456: compute the respawn's model axis + effort, applying the

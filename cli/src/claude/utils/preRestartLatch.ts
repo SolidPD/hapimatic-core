@@ -10,10 +10,15 @@
  * fetch. It has its own field because the launcher's `requestedStop` is reset
  * at every iteration start. It is never armed by a user Stop or by the #1883
  * session-fatal auto-abort (that one kills nothing, so the latch would never
- * release). It releases when the launcher is exiting (the kill) or after the
- * bound with one warning line; the loop then goes on as before (Fallback
- * Preservation Rule). It lives here, not in the launcher, so the launcher stays
- * under the 1,500-line limit (Lead PM ruling D1).
+ * release). It lets a launcher go that is exiting, and releases after the bound
+ * with one warning line; the loop then goes on as before (Fallback Preservation
+ * Rule). It lives here, not in the launcher, so the launcher stays under the
+ * 1,500-line limit (Lead PM ruling D1).
+ *
+ * Issue #7449: the session holds the latch (`Session.restartLatch`), not one
+ * launcher, and the local launcher arms it too: an interrupt that lands in local
+ * mode, or between the two modes, still holds the SDK launcher that comes next,
+ * and so does one that a switch to local mode follows before the kill.
  */
 import { isPreRestartOrigin } from "@hapi/protocol";
 import { logger } from "@/ui/logger";
@@ -80,8 +85,9 @@ export class PreRestartLatch {
 
   /**
    * At the launcher's loop top: while armed, waits until the launcher is
-   * exiting or the bound passes, then disarms. Returns whether the launcher is
-   * exiting (the caller then ends its loop). Never throws.
+   * exiting (it stays armed for the next launcher) or the bound passes (it
+   * disarms). Returns whether the launcher is exiting (the caller then ends its
+   * loop). Never throws.
    */
   async hold(exiting: () => unknown): Promise<boolean> {
     this.fetched = this.firstRefused = false; // the next iteration's record
@@ -89,8 +95,8 @@ export class PreRestartLatch {
     while (!exiting() && this.now() < this.until) {
       await this.sleep(PRE_RESTART_LATCH_POLL_MS);
     }
+    if (exiting()) return true; // still armed: a mode switch is not the kill (#7449)
     this.until = null;
-    if (exiting()) return true;
     logger.warn(
       `[remote]: the pre-restart latch ran ${this.boundMs} ms with no kill; taking messages again (#4194)`
     );

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync } from "node:fs";
+import { basename, dirname } from "node:path";
+import { inOwnFolder, replaceOwnFile } from "@hapi/protocol/ownFolder";
 
 /**
  * Per-account nickname store (epic #1855 follow-up).
@@ -53,9 +54,12 @@ export class NicknameStore {
     const trimmed = nickname.trim();
     if (trimmed === "") delete map[uuid];
     else map[uuid] = trimmed;
-    mkdirSync(dirname(this.path), { recursive: true });
-    const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(map, null, 2));
-    renameSync(tmp, this.path);
+    const text = JSON.stringify(map, null, 2);
+    inOwnFolder(
+      dirname(this.path),
+      [],
+      folder => replaceOwnFile(folder, basename(this.path), text),
+      0o777
+    );
   }
 }

@@ -3,7 +3,9 @@ import { useCallback, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as Sentry from "@sentry/react";
 import { useAppContext } from "@/lib/app-context";
+import { ApiError } from "@/api/client";
 import { errorReporter } from "@/lib/error-reporter";
+import { queryRetry } from "@/lib/nodeAvailability";
 import { queryKeys } from "@/lib/query-keys";
 import { useToast } from "@/components/Toast";
 import type {
@@ -46,6 +48,14 @@ export type UseMcpStatusReturn = {
   clearServerError: (serverName: string) => void;
 };
 
+/**
+ * #7534: the server answers the list only to who may read it, so a 403 is an
+ * expected answer: no report, no notice and no second ask.
+ */
+function isRefusal(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 403;
+}
+
 export function useMcpStatus(projectDir?: string | null): UseMcpStatusReturn {
   const { api } = useAppContext();
   const queryClient = useQueryClient();
@@ -56,6 +66,8 @@ export function useMcpStatus(projectDir?: string | null): UseMcpStatusReturn {
     queryFn: () => api.getMcpStatus(projectDir ?? undefined),
     refetchInterval: 5 * 60 * 1000, // 5 minutes fallback
     staleTime: 60 * 1000, // 1 minute
+    retry: (failureCount, err) =>
+      !isRefusal(err) && queryRetry(failureCount, err),
   });
 
   const refreshMutation = useMutation({
@@ -66,6 +78,7 @@ export function useMcpStatus(projectDir?: string | null): UseMcpStatusReturn {
       });
     },
     onError: err => {
+      if (isRefusal(err)) return;
       // R3: user-clicked refresh that fails was previously silent — the click
       // appeared to do nothing. Surface to all three channels: server error
       // log, Sentry, and a user-visible Toast.
@@ -127,19 +140,21 @@ export function useMcpStatus(projectDir?: string | null): UseMcpStatusReturn {
           // a console.warn. Toggle itself succeeded; only the optimistic
           // re-fetch failed and SSE will reconcile, so no Toast (would be
           // noise). Reporting goes to error_logs only.
-          errorReporter.report({
-            message:
-              err instanceof Error
-                ? err.message
-                : "Unknown post-toggle refresh failure",
-            stack: err instanceof Error ? (err.stack ?? null) : null,
-            category: "mcp-post-toggle-refresh-failure",
-            severity: "warn",
-            context: JSON.stringify({
-              projectDir: projectDir ?? null,
-              serverName: args.serverName,
-            }),
-          });
+          if (!isRefusal(err)) {
+            errorReporter.report({
+              message:
+                err instanceof Error
+                  ? err.message
+                  : "Unknown post-toggle refresh failure",
+              stack: err instanceof Error ? (err.stack ?? null) : null,
+              category: "mcp-post-toggle-refresh-failure",
+              severity: "warn",
+              context: JSON.stringify({
+                projectDir: projectDir ?? null,
+                serverName: args.serverName,
+              }),
+            });
+          }
         }
         void queryClient.invalidateQueries({
           queryKey: queryKeys.mcpStatus(projectDir ?? undefined),

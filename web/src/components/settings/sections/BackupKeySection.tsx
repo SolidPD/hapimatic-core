@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useState } from "react";
 import { KeyRound, ShieldAlert } from "lucide-react";
+import { ownerRefusal } from "@/lib/apiErrorMessage";
 import { useAppContext } from "@/lib/app-context";
 import { useBackupIdentityStatus } from "@/hooks/queries/useBackupIdentityStatus";
 import { useRevealBackupIdentity } from "@/hooks/mutations/useRevealBackupIdentity";
@@ -166,8 +167,8 @@ export function BackupKeySection() {
                   className="text-[length:var(--text-body)]"
                   style={{ color: "var(--status-hot)" }}
                 >
-                  Could not confirm that the VM deleted its copy. Keep your
-                  saved copy, then try again.
+                  {ownerRefusal(acknowledge.error) ??
+                    "Could not confirm that the VM deleted its copy. Keep your saved copy, then try again."}
                 </p>
               )}
             </div>
@@ -194,8 +195,8 @@ export function BackupKeySection() {
                   style={{ color: "var(--status-hot)" }}
                   data-testid="backup-key-reveal-error"
                 >
-                  Could not reveal the key — it may already have been revealed.
-                  Reload this page to refresh its status.
+                  {ownerRefusal(reveal.error) ??
+                    "Could not reveal the key — it may already have been revealed. Reload this page to refresh its status."}
                 </p>
               )}
             </div>

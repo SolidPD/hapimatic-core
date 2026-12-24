@@ -6,10 +6,8 @@ import {
 } from "@hapi/protocol";
 
 import { Store } from "../store";
-import {
-  RecordVetoError,
-  type SendMessageResult,
-} from "../sync/messageService";
+import { MessageService, type SendMessageResult } from "../sync/messageService";
+import { PinFollow } from "../sync/pinFollow";
 import { PinService } from "../sync/pinService";
 import {
   managedPeerCheck,
@@ -53,13 +51,30 @@ export function pinContent(
 export function makePinWorld(dbPath = ":memory:") {
   const store = new Store(dbPath);
   const events: SyncEvent[] = [];
+  let following = false;
   const pins = new PinService(
     store.pins,
-    { emit: event => events.push(event) },
+    {
+      emit: event => {
+        events.push(event);
+        if (following) pinFollow.onEvent(event);
+      },
+    },
     id => store.messages.getMaxSeq(id),
     store.pinUnsentMarks
   );
   const sessions: Session[] = [];
+  // #7198: the real follow service over this world's store, because the withdraw
+  // route reads it. It hears no event until `followPins()`: a dozen test files and
+  // the pin-order search share this world, and it would close pins under them.
+  const pinFollow: PinFollow = new PinFollow({
+    pins,
+    getSessionNamespace: id =>
+      sessions.find(s => s.id === id)?.namespace ?? null,
+    isFolderMissing: id =>
+      sessions.find(s => s.id === id)?.workingFolderMissing != null,
+    pinsEnabled: true,
+  });
   const addSession = (tag: string, namespace: string): Session => {
     const row = store.sessions.getOrCreateSession(
       tag,
@@ -78,6 +93,7 @@ export function makePinWorld(dbPath = ":memory:") {
   };
   const engine = {
     pins,
+    pinFollow,
     // #6455: the real turn check over this world's store.
     pinTurns: new PinTurnCheck({
       pins,
@@ -120,8 +136,18 @@ export function makePinWorld(dbPath = ":memory:") {
     getSessionTotals: (id: string) => store.turns.getSessionTotals(id),
     hasMessageLocalId: (id: string, localId: string) =>
       store.messages.hasLocalId(id, localId),
+    // #7440: the text an earlier attempt of a Submit stored.
+    messageTextByLocalId: (id: string, localId: string) =>
+      store.messages.textByLocalId(id, localId),
+    // #7754: this world's sessions run a program that keeps a message that
+    // waits. A test of the other programs sets it to false.
+    keepsWaitingMessages: () => true,
   } as unknown as SyncEngine;
-  return { store, events, pins, engine, addSession };
+  /** #7198: from now on a pin's close reaches the copies of it, as on a node. */
+  const followPins = (): void => {
+    following = true;
+  };
+  return { store, events, pins, engine, addSession, followPins };
 }
 
 export type PinWorld = ReturnType<typeof makePinWorld>;
@@ -165,12 +191,32 @@ export type SentMessage = {
   kind?: "pin-answers";
 };
 
+type SendPayload = Parameters<MessageService["sendMessage"]>[1];
+
+/** The real message service over a world's store, telling nobody. */
+function quietMessageService(world: PinWorld): MessageService {
+  return new MessageService(
+    world.store,
+    {
+      of: () => ({ to: () => ({ emit: () => {} }) }),
+    } as unknown as ConstructorParameters<typeof MessageService>[1],
+    { emit: () => {} } as unknown as ConstructorParameters<
+      typeof MessageService
+    >[2]
+  );
+}
+
 /**
- * Give the world's engine a `sendMessage` that persists through the real message
- * store, so `localId` de-duplication is the store's own (#6450). `deny` makes the
- * next sends answer as a gate-class message hook would.
+ * Give the world's engine a `sendMessage` that is the real message service's,
+ * so the transaction, the record step and `localId` de-duplication are the
+ * hub's own (#6450, #6452, #7440). `sent` holds what was asked for, and the
+ * message that follows it once both are stored. `deny` makes the next sends
+ * answer as a gate-class message hook would.
  */
-export function attachSendMessage(world: PinWorld): {
+export function attachSendMessage(
+  world: PinWorld,
+  service = quietMessageService(world)
+): {
   sent: SentMessage[];
   deny: (result: SendMessageResult | null) => void;
 } {
@@ -178,48 +224,17 @@ export function attachSendMessage(world: PinWorld): {
   let denial: SendMessageResult | null = null;
   const sendMessage = async (
     sessionId: string,
-    payload: Omit<SentMessage, "sessionId"> & { record?: () => boolean }
+    payload: SendPayload
   ): Promise<SendMessageResult> => {
-    const { record, ...shown } = payload;
+    const { record: _record, followedBy, ...shown } = payload;
     sent.push({ sessionId, ...shown });
     if (denial) return denial;
-    const insert = () =>
-      world.store.messages.addMessage(
-        sessionId,
-        {
-          role: "user",
-          content: { type: "text", text: payload.text },
-          ...(payload.sentFrom ? { meta: { sentFrom: payload.sentFrom } } : {}),
-        },
-        payload.localId ?? undefined
-      );
-    // #6452: the record step and the insert in one transaction, as
-    // MessageService.persistWithRecord does, including its #6453 replay rule:
-    // a stored `localId` means the record step does not run again.
-    let replayed = false;
-    const msg = record
-      ? world.store
-          .getRawDb()
-          .transaction(() => {
-            const localId = payload.localId ?? undefined;
-            replayed =
-              localId !== undefined &&
-              world.store.messages.hasLocalId(sessionId, localId);
-            if (!replayed && !record()) throw new RecordVetoError();
-            return insert();
-          })
-          .immediate()
-      : insert();
-    return {
-      delivered: true,
-      message: {
-        id: msg.id,
-        seq: msg.seq,
-        createdAt: msg.createdAt,
-        localId: msg.localId,
-      },
-      ...(replayed ? { replayed: true as const } : {}),
-    };
+    const result = await service.sendMessage(sessionId, payload);
+    if (followedBy && result.delivered && !result.replayed) {
+      const { lastLook: _look, ...next } = followedBy;
+      sent.push({ sessionId, sentFrom: "webapp", ...next });
+    }
+    return result;
   };
   (world.engine as unknown as { sendMessage: typeof sendMessage }).sendMessage =
     sendMessage;

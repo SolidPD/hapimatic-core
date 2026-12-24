@@ -80,7 +80,7 @@ import { accountStore } from "@/accounts/accountStore";
 import { resolveUnpinnedSpawnAccount } from "@/accounts/selectHealthyAccount";
 import { generateSessionId } from "@/utils/id";
 import { TmuxManager } from "@/tmux";
-import { globalEnvNamesOrNull } from "@/tmux/TmuxManager";
+import { TMUX_READ_TIMEOUT_MS, globalEnvNamesOrNull } from "@/tmux/TmuxManager";
 import { buildSdkSpawnEnv } from "@/claude/launcherShared";
 import {
   API_KEY_AGENT_UNSUPPORTED_MESSAGE,
@@ -101,6 +101,7 @@ import {
   EFFORT_LEVELS,
   checkSpawnArgValues,
   encodeMcpSetLaunchArg,
+  isPlainSessionTag,
   isYoloEquivalentMode,
   nativeSelectionPresent,
   resolveSpawnPosture,
@@ -121,10 +122,18 @@ import {
   INSUFFICIENT_MEMORY_CODE,
   checkSpawnMemoryAdmission,
   createSpawnReservations,
+  evaluateMemoryAdmission,
   formatInsufficientMemoryMessage,
+  readMemoryAdmissionInputs,
 } from "./memoryAdmission";
 import { getSpawnPaused } from "./spawnPauseState";
 import { testInstanceHostLoginRefusal } from "./testInstanceHostLogin";
+import {
+  NO_BINDING,
+  bindingOf,
+  createStartsUnderWay,
+  type StartHandle,
+} from "./startsUnderWay";
 
 /**
  * #2852: bounded wait for the backgrounded worktree `bun install` to settle
@@ -136,6 +145,41 @@ import { testInstanceHostLoginRefusal } from "./testInstanceHostLogin";
  * webhook-timeout) find the install already settled and return immediately.
  */
 const DEPS_TEARDOWN_SETTLE_MS = 30_000;
+
+/** Issue #7678: how long a start without a process number waits for its reason. */
+const START_ERROR_WAIT_MS = 1_000;
+
+/**
+ * Issue #7678: what the person reads when the session's process did not start.
+ * Built from the error's code alone, because the error's own text names the
+ * program's path. `folderOpens`: may this daemon enter the folder? The runtime
+ * reports EACCES for a folder and for a program, and the sentence must be true.
+ */
+function startFailureMessage(
+  code: string | undefined,
+  folder: string,
+  folderOpens: boolean
+): string {
+  switch (code) {
+    case undefined:
+      return "Failed to spawn HAPI process - no PID returned";
+    case "EACCES":
+      return folderOpens
+        ? "Hapimatic may not run its own program on this machine (EACCES)."
+        : `Hapimatic may not open this folder: ${folder}. Allow it to enter the folder, or choose another one.`;
+    case "ENOENT":
+      return `The folder ${folder} or the Hapimatic program is no longer there.`;
+    case "ENOTDIR":
+      return `This is not a folder: ${folder}. Choose another one.`;
+    case "EAGAIN":
+    case "ENOMEM":
+    case "EMFILE":
+    case "ENFILE":
+      return `There is no room to start another process right now (${code}). End a session, or try again later.`;
+    default:
+      return `The session process could not be started (${code}).`;
+  }
+}
 
 type GitRepoProbeFailure = Exclude<GitRepoProbe, { state: "repo" }>;
 
@@ -290,6 +334,48 @@ export function decideStartupCleanup(input: {
   return "cleanup";
 }
 
+/**
+ * Issue #7444: the hub's marks a start passes the session limit with, and what the
+ * Error Log row says for each. A Map, so no other value on the wire can match.
+ */
+const OWN_PLACE_REASONS: ReadonlyMap<unknown, string> = new Map<
+  NonNullable<SpawnSessionOptions["ownPlace"]>,
+  string
+>([
+  ["seat", "a protected session came back"],
+  ["restart", "restart of a running session"],
+]);
+
+/**
+ * Issue #7444 (D2): one warning row on the Error Log page for a start that passes
+ * at or over the session limit by its mark. `count` is what the gate compared: the
+ * sessions that run beside it. It never stops or delays the start.
+ */
+function reportStartOverLimit(start: {
+  name: string;
+  count: number;
+  max: number;
+  reason: string;
+  recentAccepted: number;
+}): void {
+  try {
+    const { availableBytes } = evaluateMemoryAdmission(
+      readMemoryAdmissionInputs(),
+      { headroomBytes: 0, recentAccepted: start.recentAccepted }
+    );
+    const free =
+      availableBytes === null
+        ? "unknown"
+        : `${Math.max(0, Math.floor(availableBytes / (1024 * 1024)))} MiB`;
+    logger.reportCaught(
+      `"${start.name}" passed the session limit (${start.count}/${start.max}): ${start.reason}. Free memory: ${free}.`,
+      { category: "session-over-limit", severity: "warn" }
+    );
+  } catch {
+    // The start matters more than its row.
+  }
+}
+
 /** Issue #7392: one tmux startup attempt's bookkeeping (spawner memory only). */
 interface StartupAttempt {
   readonly id: number;
@@ -323,6 +409,8 @@ export function createSessionSpawner(
   // #6156 (S4): fresh spawns this daemon admitted in the last 60 s, each holding a
   // one-session memory reservation until the new session has grown.
   const spawnReservations = createSpawnReservations();
+  // Issue #7463: one start per session. A Reconnect joins the start under way.
+  const startsUnderWay = createStartsUnderWay();
 
   // Issue #7392: overlapping tmux startup attempts of one tag (two payment
   // switches, or a switch and its rollback respawn) can read one shell PID.
@@ -498,6 +586,7 @@ export function createSessionSpawner(
       const tmux = new TmuxManager({
         sessionName: configuration.tmuxSessionName,
         socketName: configuration.tmuxSessionName,
+        readTimeoutMs: TMUX_READ_TIMEOUT_MS,
       });
       const panePids: number[] = [];
       for (const row of await tmux.listWindowsWithIdentity()) {
@@ -600,42 +689,89 @@ export function createSessionSpawner(
   // #6156 (S4): the body also records its memory reservation in `reservation`, and
   // a spawn that does not succeed gives it back, so a spawn refused by a later
   // guard (rate limit, blocked cwd, worktree, webhook) holds no memory it never used.
+  // #7463: a Reconnect (only it sets `killLivePane`) that finds a start of its
+  // session under way, with the same payer and posture, starts and ends nothing
+  // and answers with that start's own result; every other start that names a tag
+  // opens an entry of its own. No `await` may stand between the look and `begin`,
+  // or two presses could both replace a dead start.
   const spawnSession = async (
     requested: SpawnSessionOptions
   ): Promise<SpawnSessionResult> => {
+    const tag = requested.hapiSessionId;
+    if (tag && typeof requested.killLivePane === "boolean") {
+      const running = startsUnderWay.joinable(tag, requested);
+      if (running) {
+        logger.info(
+          `[DAEMON RUN] #7463: Reconnect of ${tag} joined the start under way since ${Math.round(running.ageMs / 1000)} s`
+        );
+        return running.answer;
+      }
+    }
+    // While a start is under way the hub is told "uncertain" and orders no end
+    // (`killLivePane: false`), so the adapter would re-attach a start that has
+    // reported meanwhile. That is right only for the same payer and posture.
+    let request = requested;
+    if (
+      tag &&
+      requested.killLivePane === false &&
+      startsUnderWay.mustReplace(tag, requested)
+    ) {
+      logger.info(
+        `[DAEMON RUN] #7463: Reconnect of ${tag} ends its newest start: the hub was unsure, and that start has another payer or permission posture`
+      );
+      request = { ...requested, killLivePane: true };
+    }
     const downgrade: { value?: SessionTypeDowngrade } = {};
     const reservation: { release?: () => void } = {};
     // Issue #7392: the tmux arm records its startup attempt here; every exit
     // ends it after its guard decided, except the fire-and-forget return, whose
-    // background chain ends it.
-    const startup: { attempt?: StartupAttempt } = {};
+    // background chain ends it. Its #7463 entry ends at the same places.
+    const startup: {
+      attempt?: StartupAttempt;
+      underWay?: StartHandle;
+      releaseUnread?: () => void;
+    } = {
+      underWay: tag ? startsUnderWay.begin(tag, requested) : undefined,
+    };
     let result: SpawnSessionResult;
     try {
-      result = await spawnSessionBody(
-        requested,
-        downgrade,
-        reservation,
-        startup
-      );
+      result = await spawnSessionBody(request, downgrade, reservation, startup);
     } catch (err) {
       reservation.release?.();
       endStartupAttempt(startup.attempt, true);
+      startup.underWay?.end({
+        type: "error",
+        errorMessage: `Failed to spawn session: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      startup.releaseUnread?.();
       throw err;
+    }
+    // #7546: a new process runs for it (or its own was found), so what the
+    // daemon's start could not read is no longer of interest.
+    if (result.type === "success" && requested.hapiSessionId) {
+      ctx.unread?.drop(requested.hapiSessionId);
+    }
+    startup.releaseUnread?.();
+    if (result.type !== "success") reservation.release?.();
+    if (result.type === "success" && downgrade.value) {
+      result = { ...result, sessionTypeDowngrade: downgrade.value };
     }
     if (!startup.attempt?.handedToBackground) {
       endStartupAttempt(startup.attempt);
+      startup.underWay?.end(result);
     }
-    if (result.type !== "success") reservation.release?.();
-    return result.type === "success" && downgrade.value
-      ? { ...result, sessionTypeDowngrade: downgrade.value }
-      : result;
+    return result;
   };
 
   const spawnSessionBody = async (
     requested: SpawnSessionOptions,
     downgrade: { value?: SessionTypeDowngrade },
     reservation: { release?: () => void },
-    startup: { attempt?: StartupAttempt }
+    startup: {
+      attempt?: StartupAttempt;
+      underWay?: StartHandle;
+      releaseUnread?: () => void;
+    }
   ): Promise<SpawnSessionResult> => {
     logger.debugLargeJson("[DAEMON RUN] Spawning session", requested);
     // Issue #4349 (R3): a TENANT VM never injects CLAUDE_CODE_OAUTH_TOKEN into a Claude session —
@@ -697,10 +833,73 @@ export function createSessionSpawner(
       // `POST /spawn-session` bypass carries no RPC payload, so this is undefined
       // there and that path retains today's #3023 behavior (deliberate scope-out).
       autoSelectOptimalAccount,
+      // Issue #7444: the hub's word that this start may pass the session limit.
+      ownPlace: requestedOwnPlace,
     } = options;
+
+    // Issue #7627: a tag names folders (a Codex home, a worktree), so one that was handed
+    // in is a plain name, or nothing is started or made. This is the one way in.
+    if (
+      providedHapiSessionId != null &&
+      !isPlainSessionTag(providedHapiSessionId)
+    ) {
+      const errorMessage =
+        "This session's tag is not a plain name, so it was not started (#7627).";
+      logger.warn(`[DAEMON RUN] Session spawn refused: ${errorMessage}`);
+      return { type: "error", errorMessage };
+    }
 
     // Generate hapiSessionId early — needed by ALL paths (tmux, worktree, generic)
     const hapiSessionId = providedHapiSessionId ?? generateSessionId();
+
+    // Issue #7546: a Reconnect (only it sets `killLivePane`) of a session that
+    // the daemon's start could not read looks at its window before anything else.
+    // It runs: nothing is started. It has ended: on as always. No proof of either:
+    // refused, with a code that keeps a schedule from starting a fresh one.
+    const refuseUnclear = (
+      window = "unknown",
+      another = false
+    ): SpawnSessionResult => ({
+      type: "error",
+      code: "window_unclear",
+      errorMessage: another
+        ? `Another session runs in this session's tmux window "${window}". Nothing was ended. End that session first if you no longer need it, then reconnect.`
+        : `Something runs in the tmux window "${window}" and Hapimatic cannot tell whether it is this session. Nothing was ended. End it in the terminal, then reconnect.`,
+    });
+    if (typeof killLivePane === "boolean" && ctx.unread?.has(hapiSessionId)) {
+      const look = await ctx.unread.read(hapiSessionId);
+      if (look.outcome === "running") {
+        logger.info(
+          `[DAEMON RUN] #7546: Reconnect of ${hapiSessionId} found it running; nothing was started`
+        );
+        startup.underWay?.reattached();
+        return { type: "success", sessionId: hapiSessionId };
+      }
+      if (look.outcome !== "ended") {
+        logger.warn(
+          `[DAEMON RUN] #7546: Reconnect of ${hapiSessionId} refused (${look.outcome}): ${look.why}`
+        );
+        return look.outcome === "unclear"
+          ? refuseUnclear(look.windowName, look.another)
+          : {
+              type: "error",
+              code: "window_unread",
+              errorMessage:
+                "Could not read this session's tmux window, so no window was opened or ended. Try again in a moment.",
+            };
+      }
+    } else if (typeof killLivePane === "boolean" && providedHapiSessionId) {
+      // Every other session: its window can hold ANOTHER session by now, which a
+      // person started in the shell this one left. That one is never ended.
+      const window = await ctx.unread?.windowOfAnother(hapiSessionId);
+      if (window) {
+        logger.warn(
+          `[DAEMON RUN] #7546: Reconnect of ${hapiSessionId} refused: another session runs in its window "${window}"`
+        );
+        return refuseUnclear(window, true);
+      }
+    }
+    startup.releaseUnread = ctx.unread?.hold(hapiSessionId);
 
     // #3808 (epic #3345): the spawn's agent + provider, hoisted ABOVE the un-pinned
     // Anthropic veto so it can be gated per-provider. `spawnProvider` is "openai" for
@@ -1116,6 +1315,10 @@ export function createSessionSpawner(
       noBindableAccount =
         unpinnedResolution.decision === "no-account" && !isSuccessorHandoff;
     } // end Anthropic-only veto (#3808)
+    // Issue #7463: who pays is settled; a Reconnect that names it fits this start.
+    startup.underWay?.setResolvedBinding(
+      bindingOf({ apiKeyId: apiKeyBinding?.id, accountUuid }) ?? NO_BINDING
+    );
 
     // #3808: load the bound account's full record (provider-aware) so the codex
     // per-account CODEX_HOME binding can be resolved below. `getAny` is Anthropic-safe
@@ -1189,13 +1392,15 @@ export function createSessionSpawner(
 
     // Issue #6940 (S3, N2): on a test instance, a codex spawn that would run on a
     // home it did not make, and every gemini, opencode or other non-claude spawn, is
-    // refused here, before the pause check and every side effect.
+    // refused here, before the pause check and every side effect. So is a clone for any
+    // agent (#7031), which would run on the node's own GitHub login.
     const hostLoginRefusal = testInstanceHostLoginRefusal({
       agent,
       kind: ctx.instanceKind?.kind,
       boundCodexHome: providerBinding.codexHome,
       token: options.token,
       model: options.model,
+      cloneRepo: options.cloneRepo,
       host: os.hostname(),
     });
     if (hostLoginRefusal) {
@@ -1272,7 +1477,23 @@ export function createSessionSpawner(
       max: maxConcurrent,
       credited: ownSlotCredited,
     } = await computeEffectiveCount(providedHapiSessionId);
-    if (effectiveCount >= maxConcurrent) {
+    // Issue #7444: a start the hub marks is never refused for the limit, whatever
+    // the count is. The own-slot credit above cannot carry that alone: it is read
+    // again here, after the hub's kill, and on a node at or over its limit the
+    // freed place can be gone by then. Only an exact value beside a tag counts, so
+    // an older hub, or an unknown word, leaves the limit in force.
+    const ownPlace = providedHapiSessionId
+      ? OWN_PLACE_REASONS.get(requestedOwnPlace)
+      : undefined;
+    if (ownPlace !== undefined && effectiveCount >= maxConcurrent) {
+      reportStartOverLimit({
+        name: name || hapiSessionId,
+        count: effectiveCount,
+        max: maxConcurrent,
+        reason: ownPlace,
+        recentAccepted: spawnReservations.count(),
+      });
+    } else if (effectiveCount >= maxConcurrent) {
       logger.warn(
         `[DAEMON RUN] Session spawn rejected: ${effectiveCount} active sessions ` +
           `(map: ${activeSessionCount}, tmux-active: ${tmuxWindowCount}, max: ${maxConcurrent})`
@@ -1293,8 +1514,10 @@ export function createSessionSpawner(
     // burst of spawns cannot pass on a node already at its limit. A resume, or a
     // respawn whose own slot the capacity gate just credited (its tracked PID, or its
     // still-active window after the PID left the map), replaces a session's own
-    // process and is never refused here.
-    const isOwnRespawn = !!resumeSessionId || ownSlotCredited;
+    // process and is never refused here; nor is a start the hub marks (#7444), also
+    // when it has no conversation to resume.
+    const isOwnRespawn =
+      !!resumeSessionId || ownSlotCredited || ownPlace !== undefined;
     if (!isOwnRespawn) {
       const refusal = checkSpawnMemoryAdmission({
         recentAccepted: spawnReservations.count(),
@@ -1718,6 +1941,8 @@ export function createSessionSpawner(
     let spawnDirectory = directory;
     let worktreeInfo: WorktreeInfo | null = null;
     let happyProcess: ReturnType<typeof spawnHappyCLI> | null = null;
+    // Issue #7678: true while the start itself runs, for the `catch` below.
+    let startingProcess = false;
 
     if (sessionType === "simple") {
       // Guard: reject reconnect/branch if CWD no longer exists on disk.
@@ -2549,6 +2774,7 @@ export function createSessionSpawner(
       // preserved. The session is already tracked + relaying via its live
       // wrapper FIFO, so success is immediate.
       if (tmuxResult.type === "success" && tmuxResult.reattached) {
+        startup.underWay?.reattached();
         logger.info(
           `[DAEMON RUN] Reconnect re-attached to live session ${hapiSessionId} (no respawn) — skipping child-detect/webhook (#1661)`
         );
@@ -2580,6 +2806,9 @@ export function createSessionSpawner(
           type: "error",
           errorMessage:
             tmuxResult.errorMessage || "Failed to spawn tmux session",
+          // #4453: `window_unread` says that this session may still run, so the
+          // hub starts no fresh one for it.
+          ...(tmuxResult.code ? { code: tmuxResult.code } : {}),
         };
       }
 
@@ -2681,6 +2910,8 @@ export function createSessionSpawner(
           errorMessage: "Failed to get shell PID from tmux window",
         };
       }
+      // Issue #7463: from here on a Reconnect can see whether the launch is over.
+      startup.underWay?.setShellPid(shellPid);
 
       logger.debug(
         `[DAEMON RUN] Tmux shell PID: ${shellPid}, waiting for child processes...`
@@ -2897,8 +3128,15 @@ export function createSessionSpawner(
         // Issue #7392: the attempt stays pending until its background chain
         // ends, so an older attempt of the tag still defers to it (D1).
         startupAttempt.handedToBackground = true;
+        // Issue #7463: a Reconnect that joined this start gets THIS outcome, not
+        // the early success returned below.
+        let outcome: SpawnSessionResult = {
+          type: "error",
+          errorMessage: "The start's report was not awaited",
+        };
         void webhookPromise
           .then(async r => {
+            outcome = r;
             if (r.type !== "success") {
               await cleanupTmuxStartupFailure(
                 "webhook-timeout",
@@ -2916,7 +3154,10 @@ export function createSessionSpawner(
               severity: "warn",
             });
           })
-          .finally(() => endStartupAttempt(startupAttempt));
+          .finally(() => {
+            endStartupAttempt(startupAttempt);
+            startup.underWay?.end(outcome);
+          });
         return { type: "success", sessionId: hapiSessionId };
       }
 
@@ -3656,25 +3897,58 @@ export function createSessionSpawner(
       // never "0" → rp1-home client DEFERS (fail-closed).
       Object.assign(childEnv, buildMessageHooksEnv(messageHooksEnabled));
 
+      startingProcess = true;
       happyProcess = spawnHappyCLI(args, {
         cwd: spawnDirectory,
         detached: true, // Sessions stay alive when daemon stops
         stdio: ["ignore", "pipe", "pipe"], // Capture stdout/stderr for debugging
         env: childEnv,
       });
+      startingProcess = false;
 
       happyProcess.stderr?.on("data", data => {
         stderrTail = appendTail(stderrTail, data);
       });
 
       if (!happyProcess.pid) {
+        // Issue #7678: the start has failed, and the runtime gives the reason in
+        // an `error` event that is still to come. Unheard, that event is an
+        // uncaught exception and ends the daemon (run.ts), so the listener stands
+        // before the first `await`. A start that got a number keeps its one
+        // listener, below.
+        const failedProcess = happyProcess;
+        const startError = new Promise<string>(resolve => {
+          failedProcess.on("error", (error: NodeJS.ErrnoException) => {
+            const code = error.code ?? "no error code";
+            logger.warn(
+              `[DAEMON RUN] #7678: ${hapiSessionId}: the session process could not be started (${code})`
+            );
+            resolve(code);
+          });
+        });
         logger.debug("[DAEMON RUN] Failed to spawn process - no PID returned");
+        // Asked before the clean-up, which removes a new worktree.
+        const folderOpens = await fs
+          .access(spawnDirectory, fs.constants.X_OK)
+          .then(
+            () => true,
+            () => false
+          );
         await maybeCleanupWorktree("no-pid");
         cleanupCodexHome();
         cleanupProjectionHome(); // #3122
+        // The event may not have come yet: without this wait the reason is lost.
+        let limit: ReturnType<typeof setTimeout> | undefined;
+        const code = await Promise.race([
+          startError,
+          new Promise<undefined>(resolve => {
+            limit = setTimeout(() => resolve(undefined), START_ERROR_WAIT_MS);
+          }),
+        ]);
+        clearTimeout(limit);
         return {
           type: "error",
-          errorMessage: "Failed to spawn HAPI process - no PID returned",
+          errorMessage: startFailureMessage(code, spawnDirectory, folderOpens),
         };
       }
 
@@ -3692,6 +3966,8 @@ export function createSessionSpawner(
       };
 
       pidToTrackedSession.set(pid, trackedSession);
+      // Issue #7463: ends the wait below when the child is over before it reported.
+      let endWait: ((how: string) => void) | undefined;
 
       happyProcess.on("exit", (code, signal) => {
         logger.debug(
@@ -3704,6 +3980,7 @@ export function createSessionSpawner(
         cleanupCodexHome();
         cleanupProjectionHome(); // #3122: remove the per-session projection home
         onChildExited(pid);
+        endWait?.(signal ? `signal ${signal}` : `exit code ${code}`);
       });
 
       happyProcess.on("error", error => {
@@ -3711,6 +3988,7 @@ export function createSessionSpawner(
         cleanupCodexHome();
         cleanupProjectionHome(); // #3122
         onChildExited(pid);
+        endWait?.(error.message);
       });
 
       // Wait for webhook to populate session with happySessionId
@@ -3719,6 +3997,8 @@ export function createSessionSpawner(
       const spawnResult = await new Promise<SpawnSessionResult>(resolve => {
         // Set timeout for webhook
         const timeout = setTimeout(() => {
+          // #7463: the child may still report late; its end is no news then.
+          endWait = undefined;
           pidToAwaiter.delete(pid);
           logger.debug(`[DAEMON RUN] Session webhook timeout for PID ${pid}`);
           logStderrTail();
@@ -3731,8 +4011,20 @@ export function createSessionSpawner(
           // session was still created successfully a few seconds later.)
         }, 60_000);
 
+        // Issue #7463: without this the first press waited 60 s for a report that
+        // can no longer come, and every press after it joined that wait.
+        endWait = how => {
+          endWait = undefined;
+          clearTimeout(timeout);
+          pidToAwaiter.delete(pid);
+          const errorMessage = `The session process ended before it reported (PID ${pid}, ${how})`;
+          logger.warn(`[DAEMON RUN] #7463: ${hapiSessionId}: ${errorMessage}`);
+          resolve({ type: "error", errorMessage });
+        };
+
         // Register awaiter
         pidToAwaiter.set(pid, completedSession => {
+          endWait = undefined;
           clearTimeout(timeout);
           logger.debug(
             `[DAEMON RUN] Session ${completedSession.happySessionId} fully spawned with webhook`
@@ -3760,6 +4052,16 @@ export function createSessionSpawner(
       await maybeCleanupWorktree("exception");
       cleanupCodexHome();
       cleanupProjectionHome(); // #3122
+      if (startingProcess) {
+        // Issue #7678: some reasons are thrown by the start, not sent as an event
+        // (a file chosen as the folder), and their text names the program's path.
+        // spawnHappyCLI's own throws have no code: the program is not there.
+        const code = (error as NodeJS.ErrnoException).code ?? "ENOENT";
+        return {
+          type: "error",
+          errorMessage: startFailureMessage(code, spawnDirectory, true),
+        };
+      }
       return {
         type: "error",
         errorMessage: `Failed to spawn session: ${errorMessage}`,
@@ -3767,7 +4069,7 @@ export function createSessionSpawner(
     }
   };
 
-  return { spawnSession };
+  return { spawnSession, isStarting: startsUnderWay.isStarting };
 }
 
 export type SessionSpawner = ReturnType<typeof createSessionSpawner>;

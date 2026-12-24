@@ -37,6 +37,7 @@ import {
   CLI_VERSION_TIMESTAMP,
   describeDaemonBuildSkew,
 } from "@/version";
+import { recordedDaemonBuild } from "@hapi/protocol";
 
 /**
  * Get relevant environment information for debugging
@@ -603,6 +604,24 @@ export function redactForDisplay(
 }
 
 /**
+ * The spawn-capacity figures of `hapi daemon status`: the count the spawn gate
+ * uses, the limit, and what is free. A node may run over its limit (issue #7444:
+ * a start the hub marks is not refused there), so the free slots stop at 0 and
+ * the line says how far over it is.
+ */
+export function describeCapacity(
+  effectiveCount: number,
+  max: number,
+  memInputSource?: string
+): string {
+  const free = Math.max(0, max - effectiveCount);
+  const over =
+    effectiveCount > max ? `, ${effectiveCount - max} over the limit` : "";
+  const memInput = memInputSource ? `; memory input: ${memInputSource}` : "";
+  return `${effectiveCount}/${max} live sessions (${free} slot${free === 1 ? "" : "s"} free${over}${memInput})`;
+}
+
+/**
  * Run doctor command specifically for daemon diagnostics
  */
 export async function runDoctorDaemon(): Promise<void> {
@@ -758,10 +777,11 @@ export async function runDoctorCommand(
       console.log(chalk.green("✓ Daemon is running"));
       console.log(`  PID: ${state.pid}`);
       console.log(`  Started: ${new Date(state.startTime).toLocaleString()}`);
-      console.log(`  CLI Version: ${state.startedWithCliVersion}`);
+      const build = recordedDaemonBuild(state);
+      console.log(`  CLI Version: ${build ?? "unknown"}`);
       // #4594 (D-4594-1 A): a build difference is reported here, never acted on.
       // Judged from the record read above, so this probe stays read-only (R12).
-      const buildSkew = describeDaemonBuildSkew(state.startedWithCliVersion);
+      const buildSkew = describeDaemonBuildSkew(build);
       if (buildSkew) {
         console.log(chalk.yellow(`  ⚠️  Build skew: ${buildSkew}`));
       }
@@ -777,15 +797,14 @@ export async function runDoctorCommand(
         typeof cap.effectiveCount === "number" &&
         typeof cap.max === "number"
       ) {
-        const headroom = cap.max - cap.effectiveCount;
         // #5202 (U3): name the memory input, so a cap set from the wrong
         // figure (e.g. an unreadable slice limit) is visible here.
         const memInput =
           typeof cap.memInputSource === "string"
-            ? `; memory input: ${cap.memInputSource}`
-            : "";
+            ? cap.memInputSource
+            : undefined;
         console.log(
-          `  Capacity: ${cap.effectiveCount}/${cap.max} live sessions (${headroom} slot${headroom === 1 ? "" : "s"} free${memInput})`
+          `  Capacity: ${describeCapacity(cap.effectiveCount, cap.max, memInput)}`
         );
         console.log(
           `    tracked PIDs: ${cap.trackedPids}, active tmux windows: ${cap.activeTmuxWindows}`
@@ -837,11 +856,11 @@ export async function runDoctorCommand(
       console.log(chalk.blue(`Location: ${configuration.daemonStateFile}`));
       // Issue #4155 (R1): allowlist — the controlToken (and any field this binary
       // does not know) prints as "<redacted>".
-      console.log(
-        chalk.gray(
-          JSON.stringify(redactForDisplay(state, DAEMON_STATE_DISPLAY), null, 2)
-        )
-      );
+      const shown = redactForDisplay(state, DAEMON_STATE_DISPLAY);
+      // #7602: beside a `buildVersion` the old field holds a fixed 0.6.0 for old
+      // programs. It is no build, so nobody is shown it.
+      if ("buildVersion" in shown) delete shown.startedWithCliVersion;
+      console.log(chalk.gray(JSON.stringify(shown, null, 2)));
     }
 
     // All hapi processes. #5526: a fleet binary is named per instance

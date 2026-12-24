@@ -11,6 +11,7 @@ import {
   IntervalPicker,
   formatInterval,
 } from "@/components/NewSession/IntervalPicker";
+import { failureSentence } from "@/lib/apiErrorMessage";
 import { FormField, Tooltip } from "@/components/NewSession/FormField";
 import { TimezoneSelect } from "@/components/NewSession/TimezoneSelect";
 import { InstructionsEditorModal } from "@/extensions/heartbeat/InstructionsEditorModal";
@@ -73,7 +74,7 @@ export function HeartbeatSettings(props: {
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 2000);
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : "Failed to save");
+      setSaveError(failureSentence(err, "Failed to save"));
     }
   }, [
     enabled,

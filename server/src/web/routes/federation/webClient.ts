@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { isQualifiedApiKeyRef } from "@hapi/protocol/apiKeyRef";
 import { createAuthMiddleware, type WebAppEnv } from "../../middleware/auth";
+import { ownerOnly } from "../../middleware/ownerOnly";
 import { resolveLocalNodeIdentity } from "../../../config/nodeLabel";
 import type { FederationDeps } from "./shared";
 import type { TrackingReceiverDeps } from "./billableTrackingReceivers";
@@ -50,6 +51,10 @@ import {
   dismissPendingSpawn,
   listFederationForNamespace,
 } from "../../../sync/pendingSpawns";
+
+/** Said to anybody but the hub's owner by the two routes that change the mesh (#7566).
+ *  The gate stands after `jwtAuth`: before it no namespace is set, and it would pass. */
+const NODES_OWNER_ONLY = "Only the owner of this hub can change its nodes.";
 
 /** #5127: the statuses a key-bound remote spawn's refusal keeps. */
 const PASSED_REFUSAL_STATUSES = new Set([400, 403, 404, 409, 503]);
@@ -1153,6 +1158,7 @@ export function createWebClientRoutes(
       })
     ),
     jwtAuth,
+    ownerOnly(NODES_OWNER_ONLY),
     async c => {
       const registry = deps.getNodeRegistry();
       if (!registry) {
@@ -1193,6 +1199,7 @@ export function createWebClientRoutes(
       })
     ),
     jwtAuth,
+    ownerOnly(NODES_OWNER_ONLY),
     async c => {
       const registry = deps.getNodeRegistry();
       if (!registry) {

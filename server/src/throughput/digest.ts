@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { readdirSync, unlinkSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { Cron } from "croner";
 import {
   SupervisedLoop,
@@ -13,6 +13,12 @@ import {
   type ThroughputTestsPage,
   type ThroughputWindow,
 } from "@hapi/protocol";
+import {
+  inOwnFolder,
+  NotOwnPlaceError,
+  type OwnFolder,
+  replaceOwnFile,
+} from "@hapi/protocol/ownFolder";
 import type { Notifier } from "../notifications/notifier";
 import type { ThroughputDigestStore } from "../store/throughput/digestStore";
 import type { ThroughputRollupStore } from "../store/throughput/rollupStore";
@@ -445,15 +451,18 @@ export class ThroughputDigest {
     };
     const markdown = renderDigest(inputs);
     const headline = digestHeadline(inputs);
-    let reportPath: string | null = join(
-      this.opts.reportsDir,
-      `${REPORT_PREFIX}${id}.md`
-    );
+    const reportName = `${REPORT_PREFIX}${id}.md`;
+    let reportPath: string | null = join(this.opts.reportsDir, reportName);
     try {
-      mkdirSync(this.opts.reportsDir, { recursive: true });
-      writeFileSync(reportPath, markdown, { mode: 0o600 });
-    } catch {
+      this.inReports(
+        folder => replaceOwnFile(folder, reportName, markdown, { mode: 0o600 }),
+        0o777
+      );
+    } catch (error) {
       reportPath = null; // the row still carries the markdown
+      if (error instanceof NotOwnPlaceError) {
+        console.warn(`[throughput] ${error.message}`);
+      }
     }
     digests.insert({
       id,
@@ -502,19 +511,28 @@ export class ThroughputDigest {
     return pricer.cardIds();
   }
 
+  /** Acts in the reports folder, opened with the folder above it (#7627). */
+  private inReports(act: (folder: OwnFolder) => void, make?: number): void {
+    const above = dirname(this.opts.reportsDir);
+    const names = [basename(above), basename(this.opts.reportsDir)];
+    inOwnFolder(dirname(above), names, act, make);
+  }
+
   private prune(): void {
     const now = this.now();
     this.opts.digests.pruneBefore(now - ROW_RETENTION_WEEKS * WEEK_MS);
     const cutoff = utcDayOf(now - FILE_RETENTION_WEEKS * WEEK_MS);
     try {
-      for (const name of readdirSync(this.opts.reportsDir)) {
-        if (!name.startsWith(REPORT_PREFIX) || !name.endsWith(".md")) continue;
-        const day = name.slice(REPORT_PREFIX.length, -".md".length);
-        if (day < cutoff)
-          rmSync(join(this.opts.reportsDir, name), { force: true });
-      }
+      this.inReports(folder => {
+        for (const name of readdirSync(folder.inside)) {
+          if (!name.startsWith(REPORT_PREFIX) || !name.endsWith(".md"))
+            continue;
+          const day = name.slice(REPORT_PREFIX.length, -".md".length);
+          if (day < cutoff) unlinkSync(folder.at(name));
+        }
+      });
     } catch {
-      // no reports directory yet
+      // No reports directory yet, or not Hapimatic's own: the write has said so.
     }
   }
 }

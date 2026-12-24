@@ -10,7 +10,7 @@
 import fs from "fs/promises";
 import { realpathSync } from "fs";
 import os from "os";
-import { join, resolve as resolvePath, sep, dirname } from "path";
+import { join, resolve as resolvePath, sep, dirname, isAbsolute } from "path";
 
 import { configuration } from "@/configuration";
 import { TmuxManager } from "@/tmux";
@@ -30,11 +30,14 @@ import type {
   OwnedWindowTarget,
   OwnershipResult,
 } from "@/tmux/windowOwnership";
+import { readWindowState } from "@/tmux/ownWindowState";
+import { sessionRunsBelowTmux } from "@/tmux/sessionProcess";
 import { createSessionStore } from "@/sessionPersistence";
 import type { PersistedSession } from "@/sessionPersistence";
 import { generateSessionId, generateShortId } from "@/utils/id";
 import { shellEscape } from "@/utils/shellEscape";
 import { logger } from "@/ui/logger";
+import { isProcessAlive } from "@/utils/process";
 import { killProcessTree } from "@/utils/processTree";
 import { getProjectPath } from "@/claude/utils/path";
 import { buildSystemPrompt } from "@/claude/utils/systemPrompt";
@@ -42,10 +45,17 @@ import { getDefaultClaudeCodePath } from "@/claude/sdk/utils";
 import { MAX_RETRY_BUDGET } from "@/claude/claudeTmuxRemoteLauncher";
 import {
   buildTmuxEnvFileCommand,
+  isInheritedOwnWindow,
   UNKNOWN_MODEL_WINDOW_BACKSTOP_ENV,
   UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV,
 } from "@/claude/launcherShared";
-import { buildPaneEnvFilter } from "@/tmux/TmuxManager";
+import {
+  TMUX_READ_TIMEOUT_MS,
+  buildPaneEnvFilter,
+  describeTmuxFailure,
+  isAbsentTmuxSessionError,
+  type PaneState,
+} from "@/tmux/TmuxManager";
 import {
   buildSessionScopeSnippet,
   probeSliceProvisionedCached,
@@ -61,11 +71,22 @@ import {
 import { getActiveEgressBrokerPort } from "@/sandbox/egressBroker";
 import { buildCodexCommand } from "@/extensions/agent-codex/codex/codexTmuxLauncher";
 import {
+  CLAUDE_AUTO_COMPACT_WINDOW_ENV,
+  CLAUDE_DISABLE_1M_CONTEXT_ENV,
+  HAPI_MODEL_WINDOW_PLAN_ENV,
   resolveHarnessManifest,
   resolveHostJailAxis,
   type AgentFlavor,
 } from "@hapi/protocol";
+import { SIGN_IN_MARKER_FILE } from "@hapi/protocol/accounts";
 import { HAPI_INSTANCE_KIND_ENV } from "@hapi/protocol/instanceKind";
+import {
+  NotOwnPlaceError,
+  openOwnFolder,
+  removeOwnEntryInTurns,
+} from "@hapi/protocol/ownFolder";
+import { PENDING_WRITE_BACK_FILE } from "@/accounts/accountConfigDir";
+import { nodeAccountFoldersOffLimits } from "@/utils/testInstanceProcess";
 
 // K1 (#4218): `windowOwnedBy` is DEFINED in windowOwnership.ts (one definition)
 // and re-exported here so #4038 / #4080 keep the pinned import path.
@@ -226,6 +247,12 @@ export interface TmuxSpawnResult {
    */
   createdWindow?: boolean;
   errorMessage?: string;
+  /**
+   * Which refusal an error is: for a caller that shows its text (#7522), and so
+   * that the hub does not take {@link WindowUnreadError} for a failed session
+   * (#4453).
+   */
+  code?: string;
 }
 
 /**
@@ -452,11 +479,36 @@ export function buildUnknownModelWindowEnv(
 }
 
 /**
+ * Issue #7428: forward the window plan's switch, the operator's own compaction
+ * window and `CLAUDE_CODE_DISABLE_1M_CONTEXT` into the tmux-persisted worker, on
+ * the channel and for the reasons {@link buildUnknownModelWindowEnv} gives. The
+ * switch ALWAYS carries a value. The other two are forwarded verbatim, only when
+ * the daemon's own environment holds them; the pane unsets both names first
+ * (`paneEnvUnsetNames`, {@link buildSpawnExtraUnsetNames}). A window that is
+ * Hapimatic's (a daemon started from inside a session) stays behind.
+ */
+export function buildModelWindowEnv(
+  env: NodeJS.ProcessEnv = process.env
+): Record<string, string> {
+  const out: Record<string, string> = {
+    [HAPI_MODEL_WINDOW_PLAN_ENV]: env[HAPI_MODEL_WINDOW_PLAN_ENV] ?? "1",
+  };
+  const own = env[CLAUDE_AUTO_COMPACT_WINDOW_ENV];
+  if (own !== undefined && !isInheritedOwnWindow(env)) {
+    out[CLAUDE_AUTO_COMPACT_WINDOW_ENV] = own;
+  }
+  const disabled = env[CLAUDE_DISABLE_1M_CONTEXT_ENV];
+  if (disabled !== undefined) out[CLAUDE_DISABLE_1M_CONTEXT_ENV] = disabled;
+  return out;
+}
+
+/**
  * The names the daemon-to-wrapper pane unsets before it sources the spawn env
  * file (the `extraUnsetNames` of `buildTmuxEnvFileCommand`).
  *
  * {@link UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV} is always unset (#6547 R4); the
- * env file re-exports the daemon's own value when it has one.
+ * env file re-exports the daemon's own value when it has one. So is
+ * `CLAUDE_CODE_DISABLE_1M_CONTEXT` (#7428).
  *
  * Issue #7251 (R10, ruling XR-7251-A2): `HAPI_ACCOUNT_CONFIG_SHARED` is unset
  * when the daemon's own env lacks it. {@link buildAccountConfigIsolationEnv}
@@ -470,7 +522,10 @@ export function buildUnknownModelWindowEnv(
 export function buildSpawnExtraUnsetNames(
   env: NodeJS.ProcessEnv = process.env
 ): string[] {
-  const names = [UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV];
+  const names = [
+    UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV,
+    CLAUDE_DISABLE_1M_CONTEXT_ENV,
+  ];
   if (env.HAPI_ACCOUNT_CONFIG_SHARED === undefined) {
     names.push("HAPI_ACCOUNT_CONFIG_SHARED");
   }
@@ -613,6 +668,235 @@ export async function resolveCwdCoversHomeMask(
   );
 }
 
+/** The options {@link jailWritablePaths} reads. */
+export interface JailPathOptions {
+  cwd: string;
+  homeDir: string;
+  hapiHome: string;
+  accountConfigsDir: string;
+  /** #7030: mount the account folders read-only (a test instance: they are the node's logins). */
+  accountConfigsReadOnly?: boolean;
+  // Issue #3179: precomputed at the call site (realpaths both sides). When
+  // omitted, the list recomputes lexically via `cwdCoversHomeMask`.
+  cwdCoversMask?: boolean;
+  // Issue #3813 — per-flavor host-jail re-exposes (all narrow, never widen):
+  //  - `reexposeHomeDirs`: home-relative dirs RW-bound over the $HOME mask, IN
+  //    ADDITION to the always-bound `~/.claude` (codex → `[".codex"]`). Deduped
+  //    against `.claude` so claude's declared `[".claude"]` is a no-op.
+  //  - `codexHome`: the session's OWN CODEX_HOME to RW-bind (K-CODEX-HOME forward
+  //    contract for #3808's per-account dir); bind ONLY this dir, never a broader
+  //    tree.
+  reexposeHomeDirs?: readonly string[];
+  codexHome?: string;
+}
+
+/**
+ * Every path the jail mounts read-write, in the order it mounts them. The builder
+ * mounts this list and {@link guardAccountFolders} checks it (#7522), so a path added
+ * here is under both.
+ */
+export function jailWritablePaths(opts: JailPathOptions): string[] {
+  return [
+    // Session worktree/cwd — RW (the agent edits code). Issue #3179: when the
+    // cwd covers the $HOME mask ($HOME in any spelling, an ancestor of it,
+    // ~/.config, ~/.config/hapimatic) the bind would re-mount the real dir over
+    // the builder's tmpfs mask and re-expose ~/.config/hapimatic/env (V8 /
+    // ADR-0004) — so skip it; the session then runs on the ephemeral tmpfs.
+    ...(opts.cwdCoversMask || cwdCoversHomeMask(opts.cwd, opts.homeDir)
+      ? []
+      : [opts.cwd]),
+    // HAPI_HOME state dir — RW (worker logs/state; also covers a per-instance
+    // <HAPI_HOME>/account-configs/<uuid> when the shared-dir kill-switch is set).
+    opts.hapiHome,
+    // Default ~/.claude — RW. Holds Claude Code's own config/projects AND (on
+    // rp1-home) the absolute-path hooks/skills every in-session hook invokes, so
+    // masking it would break hook execution. Re-exposes the host-credential
+    // set (the identity an unbound session reads, per R1). #3813: `~/.claude` is ALWAYS
+    // bound (every tmux-path session — claude AND codex — runs hooks); the flavor's
+    // `reexposeHomeDirs` ADD its own home(s) (codex → `~/.codex`). Deduped via a Set
+    // so claude's declared `[".claude"]` is a no-op — the claude argv stays
+    // byte-identical (the #3179/Task 0 golden), and codex gains exactly `.codex`.
+    ...[...new Set([".claude", ...(opts.reexposeHomeDirs ?? [])])].map(d =>
+      join(opts.homeDir, d)
+    ),
+    // #3813 (K-CODEX-HOME): the session's OWN CODEX_HOME. Placed AFTER both tmpfs
+    // masks (/tmp and $HOME) so it re-exposes correctly whether the dir is
+    // under $HOME or /tmp; bind ONLY this dir — never a broader tree. The whole
+    // HAPI_HOME + account-configs are already RW-bound (the pre-existing
+    // NEW-3813-16 exposure) — narrow, never widen.
+    ...(opts.codexHome ? [opts.codexHome] : []),
+    // Shared account-config dirs — RW so the worker's per-account
+    // CLAUDE_CONFIG_DIR resolution + rotated-token persistence works. The
+    // credential FILE (~/.config/hapimatic/env) is a SIBLING of account-configs/
+    // and stays masked. Phase-2 tightening: this re-exposes ALL account config
+    // dirs on the node; narrowing to the session's own <uuid> requires the daemon
+    // to resolve/pre-create it pre-wrap (deferred — see runbook §8).
+    // #7030: not in this list on a test instance, where the builder mounts them read-only.
+    ...(opts.accountConfigsReadOnly ? [] : [opts.accountConfigsDir]),
+  ];
+}
+
+/** One mount of the jail: the host path it shows, and where the jail shows it. */
+export interface JailMount {
+  source: string;
+  dest: string;
+}
+
+/** Issue #7522: what {@link guardAccountFolders} adds to the jail: read-only mounts of account data. */
+export interface AccountGuard {
+  readOnly: JailMount[];
+}
+
+/** The sign-in files of an account folder, by their names in it. */
+const SIGN_IN_FILES = [
+  ".credentials.json",
+  PENDING_WRITE_BACK_FILE,
+  ".claude.json",
+  SIGN_IN_MARKER_FILE,
+  join("codex", "auth.json"),
+];
+
+/** Whether `path` is `folder` or lies in it, by name. Both are absolute and normalised. */
+function isAtOrBelow(path: string, folder: string): boolean {
+  return (
+    path === folder ||
+    path.startsWith(folder.endsWith(sep) ? folder : `${folder}${sep}`)
+  );
+}
+
+/** What a read of the file system gives, or null when nothing is there. Any other error stays one. */
+async function ifThere<T>(read: Promise<T>): Promise<T | null> {
+  try {
+    return await read;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+/** Where a name leads on the host, read with names, links and file status only. */
+interface NameWalk {
+  /** The real place of everything on the way, in order: each folder and link, then the file or the missing name. */
+  passed: string[];
+  /** The real folder it ends in, if it ends in one. */
+  folder?: string;
+  /** The real file it ends at, when that file has a second name. */
+  secondName?: string;
+}
+
+/** As many links as Linux follows in one path. */
+const MAX_LINKS = 40;
+
+/** Follow `name` part by part from the top. */
+async function walkName(name: string): Promise<NameWalk> {
+  const passed: string[] = [];
+  let parts = name.split(sep);
+  let links = 0;
+  let at: string = sep;
+  while (parts.length > 0) {
+    const [part, ...rest] = parts;
+    parts = rest;
+    // `at` is a real folder, so a link's `..` is its parent.
+    const here = join(at, part);
+    if (part === "" || part === "." || part === "..") {
+      at = here;
+      continue;
+    }
+    passed.push(here);
+    const stats = await ifThere(fs.lstat(here));
+    if (stats?.isDirectory()) {
+      at = here;
+      continue;
+    }
+    if (!stats?.isSymbolicLink()) {
+      return parts.length === 0 && stats?.isFile() && stats.nlink > 1
+        ? { passed, secondName: here }
+        : { passed };
+    }
+    links += 1;
+    if (links > MAX_LINKS) {
+      throw new Error(`Too many links on the way to ${name}`);
+    }
+    const target = await fs.readlink(here);
+    if (isAbsolute(target)) at = sep;
+    parts = [...target.split(sep), ...parts];
+  }
+  return { passed, folder: at };
+}
+
+/**
+ * Issue #7522: keep the account folders under `root` read-only at every path the jail
+ * shows them, not only at their own. Called only when the root is mounted read-only.
+ *
+ * A writable place that is account data itself is shown read-only. A writable place that
+ * has account data anywhere below it, by name or by a link on the way, is a refusal, in
+ * words for the person who started the session, and so is a sign-in file with a second
+ * name. With the ordinary layout the list is empty and the jail's command is unchanged.
+ *
+ * It opens no file. An error other than a missing name is thrown, so the spawn fails.
+ */
+export async function guardAccountFolders(
+  writable: readonly string[],
+  root: string
+): Promise<AccountGuard | { refusal: string }> {
+  const rootPath = resolvePath(root);
+  const accounts = ((await ifThere(fs.readdir(rootPath))) ?? []).map(name =>
+    join(rootPath, name)
+  );
+  const folderWalks = await Promise.all(
+    [
+      rootPath,
+      ...accounts,
+      ...accounts.map(account => join(account, "codex")),
+    ].map(walkName)
+  );
+  const fileWalks = await Promise.all(
+    accounts
+      .flatMap(account => SIGN_IN_FILES.map(file => join(account, file)))
+      .map(walkName)
+  );
+  const twice = fileWalks.find(walk => walk.secondName !== undefined);
+  if (twice) {
+    return {
+      refusal: `Session cannot start with the sandbox on: ${twice.secondName} has a second name on this machine, so it could not be kept read-only. Replace it with a copy of its own (#7522).`,
+    };
+  }
+
+  // The mounts the jail ends up showing: those that exist and that no later mount covers.
+  // The root's own mount is the last one.
+  const existing: JailMount[] = [];
+  for (const path of writable) {
+    const source = await ifThere(fs.realpath(path));
+    if (source !== null) existing.push({ source, dest: resolvePath(path) });
+  }
+  const shown = existing.filter(
+    ({ dest }, index) =>
+      ![...existing.slice(index + 1).map(later => later.dest), rootPath].some(
+        later => isAtOrBelow(dest, later)
+      )
+  );
+
+  const accountData = folderWalks.flatMap(walk => walk.folder ?? []);
+  const readOnly: JailMount[] = [];
+  for (const mount of shown) {
+    if (accountData.some(folder => isAtOrBelow(mount.source, folder))) {
+      readOnly.push(mount);
+      continue;
+    }
+    for (const { passed } of [...folderWalks, ...fileWalks]) {
+      const kept = passed
+        .filter(place => isAtOrBelow(place, mount.source))
+        .at(-1);
+      if (kept !== undefined) {
+        return {
+          refusal: `Session cannot start with the sandbox on: this node's account folders could not be kept read-only, because ${kept} lies in a folder the session can write. Start the session in another folder, or move that path out of it (#7522).`,
+        };
+      }
+    }
+  }
+  return { readOnly };
+}
+
 /**
  * Issue #2646 (OmniBox Phase-1): wrap the inner agent-launch command in a
  * bubblewrap (`bwrap`) filesystem + PID-namespace jail, closing the two at-rest
@@ -629,9 +913,11 @@ export async function resolveCwdCoversHomeMask(
  * 🔴 R8 (liveness invariant — load-bearing): this wraps ONLY the inner
  * `spawnCommand` (the `hapi claude` launch). The CALLER keeps the env-file
  * `cd`/source/`rm -f` prelude AND the trailing `; exec bash` (`initialProcessCmd`)
- * OUTSIDE the jail. That placement preserves the `hasActiveChildren(panePid)`
- * host-tree signal that `decideWrapperAlive`, `computeEffectiveCount`, and the
- * #2683 `reconcileOrphanWindows` / `reapDeadPaneWindow` reapers all key off:
+ * OUTSIDE the jail. That placement keeps the pane's host-side process tree
+ * readable: `decideWrapperAlive`, `computeEffectiveCount` and the heartbeat's
+ * idle check ask it for children (`hasActiveChildren(panePid)`), and the #2683
+ * reaper `reconcileOrphanWindows` for a known shell at its prompt with none
+ * (`readWindowState`, #4453):
  * while the jailed agent runs, `bwrap` is a live host-side child of the pane
  * shell (children present → alive); when the agent exits, `bwrap` exits (its
  * `--unshare-pid` child is PID 1 in the ns), the pane shell runs `; exec bash`
@@ -656,27 +942,13 @@ export async function resolveCwdCoversHomeMask(
  */
 export function buildBwrapJailCommand(
   innerCommand: string,
-  opts: {
-    cwd: string;
-    homeDir: string;
-    hapiHome: string;
-    accountConfigsDir: string;
+  opts: JailPathOptions & {
+    /** #7522: with the account folders read-only, the mounts that keep them so. */
+    accountGuard?: AccountGuard;
     claudePath?: string;
     execPath: string;
-    // Issue #3179: precomputed at the call site (realpaths both sides). When
-    // omitted, the builder recomputes lexically via `cwdCoversHomeMask`.
-    cwdCoversMask?: boolean;
-    // Issue #3813 — per-flavor host-jail re-exposes (all narrow, never widen):
-    //  - `reexposeHomeDirs`: home-relative dirs RW-bound over the $HOME mask, IN
-    //    ADDITION to the always-bound `~/.claude` (codex → `[".codex"]`). Deduped
-    //    against `.claude` so claude's declared `[".claude"]` is a no-op.
-    //  - `codexHome`: the session's OWN CODEX_HOME to RW-bind (K-CODEX-HOME forward
-    //    contract for #3808's per-account dir); bind ONLY this dir, never a broader
-    //    tree.
-    //  - `harnessBinPrefix`: an install prefix (nvm node version dir) RO-bound so a
-    //    non-self-contained flavor binary (codex + its `node`) resolves in the jail.
-    reexposeHomeDirs?: readonly string[];
-    codexHome?: string;
+    // Issue #3813: an install prefix (nvm node version dir) RO-bound so a
+    // non-self-contained flavor binary (codex + its `node`) resolves in the jail.
     harnessBinPrefix?: string;
   }
 ): string {
@@ -703,41 +975,17 @@ export function buildBwrapJailCommand(
     // session's legitimate $HOME paths. Order matters — the tmpfs mask must
     // precede the re-expose binds so the later binds win.
     `--tmpfs ${q(opts.homeDir)}`,
-    // Session worktree/cwd — RW (the agent edits code). Issue #3179: when the
-    // cwd covers the $HOME mask ($HOME in any spelling, an ancestor of it,
-    // ~/.config, ~/.config/hapimatic) the bind would re-mount the real dir over
-    // the tmpfs mask above and re-expose ~/.config/hapimatic/env (V8 /
-    // ADR-0004) — so skip it; the session then runs on the ephemeral tmpfs.
-    ...(opts.cwdCoversMask || cwdCoversHomeMask(opts.cwd, opts.homeDir)
-      ? []
-      : [rwBind(opts.cwd)]),
-    // HAPI_HOME state dir — RW (worker logs/state; also covers a per-instance
-    // <HAPI_HOME>/account-configs/<uuid> when the shared-dir kill-switch is set).
-    rwBind(opts.hapiHome),
-    // Default ~/.claude — RW. Holds Claude Code's own config/projects AND (on
-    // rp1-home) the absolute-path hooks/skills every in-session hook invokes, so
-    // masking it would break hook execution. Re-exposes the host-credential
-    // set (the identity an unbound session reads, per R1). #3813: `~/.claude` is ALWAYS
-    // bound (every tmux-path session — claude AND codex — runs hooks); the flavor's
-    // `reexposeHomeDirs` ADD its own home(s) (codex → `~/.codex`). Deduped via a Set
-    // so claude's declared `[".claude"]` is a no-op — the claude argv stays
-    // byte-identical (the #3179/Task 0 golden), and codex gains exactly `.codex`.
-    ...[...new Set([".claude", ...(opts.reexposeHomeDirs ?? [])])].map(d =>
-      rwBind(join(opts.homeDir, d))
+    // The paths the session writes: each one's reason stands in `jailWritablePaths`.
+    ...jailWritablePaths(opts).map(rwBind),
+    // #7522: after every writable mount, because a later mount covers an earlier one below
+    // it. Not `-try`: when a source is gone by now, bwrap stops and the session does not start.
+    ...(opts.accountGuard?.readOnly ?? []).map(
+      mount => `--ro-bind ${q(mount.source)} ${q(mount.dest)}`
     ),
-    // #3813 (K-CODEX-HOME): the session's OWN CODEX_HOME. Placed AFTER both tmpfs
-    // masks (/tmp above, $HOME above) so it re-exposes correctly whether the dir is
-    // under $HOME or /tmp; bind ONLY this dir — never a broader tree. The whole
-    // HAPI_HOME + account-configs are already RW-bound above (the pre-existing
-    // NEW-3813-16 exposure) — narrow, never widen.
-    ...(opts.codexHome ? [rwBind(opts.codexHome)] : []),
-    // Shared account-config dirs — RW so the worker's per-account
-    // CLAUDE_CONFIG_DIR resolution + rotated-token persistence works. The
-    // credential FILE (~/.config/hapimatic/env) is a SIBLING of account-configs/
-    // and stays masked. Phase-2 tightening: this re-exposes ALL account config
-    // dirs on the node; narrowing to the session's own <uuid> requires the daemon
-    // to resolve/pre-create it pre-wrap (deferred — see runbook §8).
-    rwBind(opts.accountConfigsDir),
+    // #7030: read-only on a test instance, where they are the node's logins and a session
+    // writes nothing in them. Not masked: the wrapper runs in here and compares its record
+    // with the folder's login.
+    ...(opts.accountConfigsReadOnly ? [roBind(opts.accountConfigsDir)] : []),
     // Git identity — RO.
     roBind(join(opts.homeDir, ".gitconfig")),
     roBind(join(opts.homeDir, ".ssh")),
@@ -941,24 +1189,83 @@ export function decideWrapperAlive(
  *      only when that window carries this session's identity (or, for an
  *      identity-less window, its pane tree's `HAPI_SESSION_ID`).
  *
- * A tmux fault in any tier reads as "no owned window" here, so the caller
- * creates a fresh window next to the session's own (the pre-existing fallback).
+ * #4453: a tmux fault in a tier does not end the search, but null means that
+ * every tier answered: a fresh window would open a second Claude beside the
+ * session's own, or replace it. So when no tier found one and a tier faulted, the
+ * tiers run once more after 2 s (unless the first round took 10 s or longer), and
+ * then this THROWS a {@link WindowUnreadError}: the spawn answers an error with its
+ * code, and no window is opened or ended. The same when every tier answered "none"
+ * and the session runs all the same ({@link runsUnseen}).
  * The returned `target` is the owned window's `@N`, minted for the reused
  * branch's mutators; it lives only for this spawn.
  */
 export async function resolveReusableWindow(
   tmux: TmuxManager,
   existingSession: Pick<PersistedSession, "tmuxWindowId" | "tmuxWindow"> | null,
-  hapiSessionId: string
+  hapiSessionId: string,
+  { retryDelayMs = 2_000 }: { retryDelayMs?: number } = {}
 ): Promise<{ name: string; id: string; target: OwnedWindowTarget } | null> {
   if (!existingSession) return null;
+  const startedAt = performance.now();
+  let round = await findReusableWindow(tmux, existingSession, hapiSessionId);
+  if (
+    round.fault !== null &&
+    performance.now() - startedAt < TMUX_READ_TIMEOUT_MS
+  ) {
+    await sleep(retryDelayMs);
+    round = await findReusableWindow(tmux, existingSession, hapiSessionId);
+  }
+  if (round.fault === null) return round.window;
+  logger.warn(
+    `[TmuxSpawnAdapter] #4453: reconnect of ${hapiSessionId} refused, its window (${existingSession.tmuxWindowId ?? "no stored id"}, "${existingSession.tmuxWindow}") could not be read: ${round.fault}`
+  );
+  throw new WindowUnreadError();
+}
+
+/**
+ * Issue #4453: a Reconnect refused because tmux did not answer, or showed no window
+ * of a session that runs all the same. The session may still run in its window, so
+ * its `code` travels to the hub with the refusal: a caller that takes it for a
+ * session that failed starts a fresh one beside it.
+ */
+class WindowUnreadError extends Error {
+  readonly code = "window_unread";
+  constructor() {
+    super(
+      "Could not read this session's tmux window, so no window was opened or ended. Try again in a moment."
+    );
+  }
+}
+
+type ReusableWindow = NonNullable<
+  Awaited<ReturnType<typeof resolveReusableWindow>>
+>;
+
+/**
+ * One round of {@link resolveReusableWindow}'s tiers. `fault` is set only when no
+ * tier found the session's window, and either one of them got no answer or the
+ * session still runs.
+ */
+async function findReusableWindow(
+  tmux: TmuxManager,
+  existingSession: Pick<PersistedSession, "tmuxWindowId" | "tmuxWindow">,
+  hapiSessionId: string
+): Promise<
+  | { window: ReusableWindow | null; fault: null }
+  | { window: null; fault: string }
+> {
+  let fault: string | null = null;
   const accept = (
     result: OwnershipResult,
     name: string
-  ): { name: string; id: string; target: OwnedWindowTarget } | null =>
-    result.kind === "owned"
-      ? { name, id: String(result.target), target: result.target }
-      : null;
+  ): { window: ReusableWindow; fault: null } | null => {
+    if (result.kind === "owned") {
+      const target = result.target;
+      return { window: { name, id: String(target), target }, fault: null };
+    }
+    fault ??= windowReadFault(result);
+    return null;
+  };
 
   // (1) persisted @N fast path — exists AND owned
   if (existingSession.tmuxWindowId) {
@@ -979,14 +1286,18 @@ export async function resolveReusableWindow(
     }
   }
   // (2) @hapi_identity dedicated-query fallback (legacy record / stale id)
-  const rows = await tmux.listWindowIdentities();
-  const match = rows.find(r => r.identity === hapiSessionId && r.id);
-  if (match?.id) {
-    const hit = accept(
-      await resolveOwnedWindow(tmux, match.id, hapiSessionId),
-      existingSession.tmuxWindow || match.id
-    );
-    if (hit) return hit;
+  try {
+    const rows = await tmux.listWindowsWithIdentity();
+    const match = rows.find(r => r.identity === hapiSessionId);
+    if (match) {
+      const hit = accept(
+        await resolveOwnedWindow(tmux, match.id, hapiSessionId),
+        existingSession.tmuxWindow || match.id
+      );
+      if (hit) return hit;
+    }
+  } catch (error) {
+    fault ??= describeOwnershipFailure({ kind: "fault", error });
   }
   // (3) legacy NAME tier — only a window this session owns, resolved to its @N
   if (existingSession.tmuxWindow) {
@@ -996,7 +1307,57 @@ export async function resolveReusableWindow(
     );
     if (hit) return hit;
   }
-  return null;
+  fault ??= runsUnseen(hapiSessionId);
+  return { window: null, fault };
+}
+
+/**
+ * Issue #4453: why a session may still run although tmux shows no window of it, or
+ * null when it does not. "No window" is not "ended": a tmux server whose socket
+ * file is lost runs on and answers nobody (#4204), and a tmux that ends in the
+ * middle of an answer says nothing, with exit code 0. The session's processes are
+ * there in both cases, so /proc is asked (`sessionRunsBelowTmux`, #7546).
+ */
+function runsUnseen(tag: string): string | null {
+  try {
+    const names = {
+      daemon: configuration.tmuxSessionName,
+      launcher: configuration.tmuxRemoteSessionName,
+    };
+    return sessionRunsBelowTmux(tag, names)
+      ? "it runs below a tmux server, and tmux shows no window of it"
+      : null;
+  } catch (error) {
+    return `/proc does not say: ${error instanceof Error ? error.message : String(error)}`;
+  }
+}
+
+/**
+ * Issue #4453: why an ownership read says nothing about the window, or null when
+ * it does. Two errors are answers. An absent tmux server or session has no window.
+ * And {@link isUnreadableProcess}: nothing proves that the window is the session's.
+ */
+function windowReadFault(result: OwnershipResult): string | null {
+  return result.kind === "fault" &&
+    !isAbsentTmuxSessionError(result.error) &&
+    !isUnreadableProcess(result.error)
+    ? describeOwnershipFailure(result)
+    : null;
+}
+
+/**
+ * Issue #4453: no permission to read a process under /proc. tmux did answer, and
+ * the window carries no identity (only then is a process read at all). It stays so
+ * for as long as that process runs, a person's `sudo` in a window that got the
+ * session's old `@N`: read as a fault, it would put a delete off at every try.
+ */
+function isUnreadableProcess(error: unknown): boolean {
+  const { code, path } = (error ?? {}) as { code?: unknown; path?: unknown };
+  return (
+    (code === "EACCES" || code === "EPERM") &&
+    typeof path === "string" &&
+    path.startsWith("/proc/")
+  );
 }
 
 /**
@@ -1122,6 +1483,7 @@ export async function spawnSessionInTmux(
     sessionName: configuration.tmuxSessionName,
     socketName: configuration.tmuxSessionName,
     defaultCwd: directory,
+    readTimeoutMs: TMUX_READ_TIMEOUT_MS,
   });
 
   const store = createSessionStore(configuration.happyHomeDir);
@@ -1386,6 +1748,9 @@ export async function spawnSessionInTmux(
     // extraEnv merge for the same reason as the narrowing switch above.
     Object.assign(envVars, buildUnknownModelWindowEnv());
 
+    // Issue #7428: the window plan's switch and the operator's own window.
+    Object.assign(envVars, buildModelWindowEnv());
+
     // #1734 (OmniBox Phase 0a — in-path security fix, UNGATED): deliver the
     // spawn env — including CLI_API_TOKEN and CLAUDE_CODE_OAUTH_TOKEN —
     // OUT-OF-BAND via a 0600 env file that the launch shell sources + `rm -f`s
@@ -1414,21 +1779,45 @@ export async function spawnSessionInTmux(
       // Issue #3813: thread the spawned flavor's host-jail axis into the builder.
       // The tmux path admits only claude + codex (guarded above), both `native`.
       const hostJail = resolveHostJailAxis(resolveHarnessManifest(agent));
-      spawnCommand = buildBwrapJailCommand(spawnCommand, {
+      const jailPaths: JailPathOptions = {
         cwd: directory,
         homeDir: os.homedir(),
         hapiHome: configuration.happyHomeDir,
         accountConfigsDir: configuration.accountConfigsDir,
-        claudePath: envVars.HAPI_CLAUDE_PATH,
-        execPath: process.execPath,
+        // Issue #7030: by the daemon's own reading of the kind, as for the project dir above.
+        accountConfigsReadOnly: nodeAccountFoldersOffLimits(
+          extraEnv?.[HAPI_INSTANCE_KIND_ENV] === "test"
+        ),
         // Issue #3179: reuse the call-site predicate (realpaths both sides)
         // rather than the builder's lexical fallback.
         cwdCoversMask: jailCwdCoversMask,
         // Issue #3813: per-flavor re-exposes (claude → `.claude` no-op; codex →
-        // `.codex`), the session's own CODEX_HOME (set only for codex, :829), and
-        // the nvm install prefix so `codex`/`node` resolve inside the jail.
+        // `.codex`) and the session's own CODEX_HOME (set only for codex, :829).
         reexposeHomeDirs: hostJail.reexposeHomeDirs,
         codexHome: envVars.CODEX_HOME,
+      };
+      // Issue #7522: the root's read-only mount holds at its own path; this keeps the
+      // account folders read-only at every other path the jail shows them, or refuses.
+      const accountGuard = jailPaths.accountConfigsReadOnly
+        ? await guardAccountFolders(
+            jailWritablePaths(jailPaths),
+            jailPaths.accountConfigsDir
+          )
+        : undefined;
+      if (accountGuard && "refusal" in accountGuard) {
+        logger.warn(`[OMNIBOX] ${accountGuard.refusal}`);
+        return {
+          type: "error",
+          code: "account_folders_not_kept",
+          errorMessage: accountGuard.refusal,
+        };
+      }
+      spawnCommand = buildBwrapJailCommand(spawnCommand, {
+        ...jailPaths,
+        accountGuard,
+        claudePath: envVars.HAPI_CLAUDE_PATH,
+        execPath: process.execPath,
+        // Issue #3813: the nvm install prefix, so `codex`/`node` resolve inside the jail.
         harnessBinPrefix: resolveHarnessBinPrefix(agent, os.homedir()),
       });
     }
@@ -1800,6 +2189,9 @@ export async function spawnSessionInTmux(
     if (writtenEnvFile !== null) {
       await fs.unlink(writtenEnvFile).catch(() => {});
     }
+    if (error instanceof WindowUnreadError) {
+      return { type: "error", errorMessage, code: error.code };
+    }
     return {
       type: "error",
       errorMessage: `Failed to spawn tmux session: ${errorMessage}`,
@@ -1943,6 +2335,7 @@ export async function reapRemoteLauncherWindows(
     if (serverSessionId) {
       try {
         for (const name of buildRemoteWindowCandidateNames(serverSessionId)) {
+          // Null for a dead pane too (#4453): then only the window is ended.
           const panePid = await remoteTmux.getWindowPidByExactName(name);
           if (panePid) {
             try {
@@ -1995,8 +2388,9 @@ export async function reapRemoteLauncherWindows(
       if (!shouldReapRemoteWindow(window.name, windowTag, hapiSessionId))
         continue;
 
-      // Kill the pane process tree (real claude + MCP children) BEFORE the window.
-      const panePid = await remoteTmux.getWindowPid(window.index);
+      // Kill the pane process tree (real claude + MCP children) BEFORE the
+      // window. Never a dead pane's pid (#4453): it may be another process now.
+      const panePid = await remoteTmux.getLivePanePid(window.index);
       if (panePid) {
         try {
           const result = await killProcessTree(panePid);
@@ -2056,10 +2450,12 @@ export async function reapRemoteLauncherWindows(
  * deliberately leaves window A as an idle `; exec bash` shell (`pane_dead=0`),
  * which is the idle-shell branch — never this one.
  *
- * Best-effort: `TmuxManager.killWindow` is already idempotent (returns `false`
- * on a missing window) and self-catching, but the try/catch here is
- * defense-in-depth so a future `killWindow` exception-contract change can never
- * abort the daemon's 60s heartbeat loop.
+ * The tmux server tests the pane again in the same command that ends the window
+ * (#4453), so a session that respawned into it after the caller's read is kept.
+ *
+ * Best-effort: `TmuxManager.killWindowIf` never throws, but the try/catch here is
+ * defense-in-depth so a change of that contract can never abort the daemon's 60s
+ * heartbeat loop.
  *
  * Scope boundary (R4): this only reaps the per-instance daemon tmux window
  * inventory — it does NOT change the record-based count surfaces
@@ -2074,7 +2470,7 @@ export async function reapDeadPaneWindow(
   windowTarget: OwnedWindowTarget
 ): Promise<boolean> {
   try {
-    return await tmux.killWindow(windowTarget);
+    return (await tmux.killWindowIf(windowTarget, "pane-dead")) === "killed";
   } catch (error) {
     logger.debug(
       `[TmuxSpawnAdapter] #1731: reapDeadPaneWindow("${windowTarget}") error:`,
@@ -2158,9 +2554,24 @@ export const HAPI_SPAWN_PANE_SIGNATURE = "hapi-spawn-";
  * Issue #2683: consecutive maintenance-loop ticks (~60s each) a window must be
  * observed as a death-orphan before it is reaped. The debounce gives a just-
  * archived window time for its `@hapi_archive` tag write to land and absorbs a
- * transient `hasActiveChildren` proc-read fault.
+ * window that is idle for a moment only.
  */
 export const ORPHAN_REAP_DEBOUNCE_TICKS = 2;
+
+/**
+ * Issue #4453: the kinds of doubt {@link reconcileOrphanWindows} has logged for
+ * a window it keeps, by `@N`. The loop runs once a minute and a session can sit
+ * in such a window for days, so each kind is logged once. A kind is the window's
+ * session and the doubt without its numbers: one that names a process can meet a
+ * new one on every look, and a new tmux server gives the same `@N` to another
+ * session's window. Emptied of the windows that are gone.
+ */
+const loggedOrphanDoubts = new Map<string, Set<string>>();
+
+/** Test-only: forget which doubts were logged. */
+export function resetOrphanDoubtLogForTest(): void {
+  loggedOrphanDoubts.clear();
+}
 
 /**
  * Issue #2683: the LEAK FIX. Reconcile the FULL daemon tmux inventory against the
@@ -2172,19 +2583,25 @@ export const ORPHAN_REAP_DEBOUNCE_TICKS = 2;
  * SAFETY (load-bearing — this runs on prod):
  *  - Only touches windows POSITIVELY identified as leaked session panes via the
  *    `hapi-spawn-` `pane_start_command` signature — NEVER the placeholder window.
- *  - NEVER touches a live-child window: the idle-shell gate (`!hasActiveChildren`)
- *    means Claude has already exited (`exec bash` → childless pane PID). Worst
- *    case a mis-reap kills only an idle bash shell; the reconnect path respawns
- *    fresh via `--resume` (session context preserved). It can NOT kill a live
- *    Claude — the fundamental invariant, same signal as #633/#1682.
+ *  - Ends a window only when it is PROVEN that nothing runs in it (#4453):
+ *    `readWindowState`, the same reading a daemon start uses, on the window's
+ *    `@N`. "No child" alone is no proof: a session typed as `exec hapi claude`
+ *    takes the shell's place and has no child until Claude starts. A process
+ *    that carries a session's tag, something nothing names, a fault, half an
+ *    answer or another process than the one `windows` names keeps the window,
+ *    and each kind of doubt is logged once.
+ *  - Ends a DEAD pane only when its window carries no session's identity, tested
+ *    by tmux in the command that ends it (#4453, D-4453-3 A).
+ *  - Never ends a window with more than one pane (#4453): somebody split it, and
+ *    only its active pane was read. tmux tests that in the command that ends it.
  *  - Preserves deliberate archive-for-reconnect windows via `@hapi_archive`.
  *  - Preserves active sessions via `activeWindowIndexes` (by INDEX, not name —
  *    #3734 Task 2(d): a same-named leaked duplicate has a different index, so
- *    name-keying would spare it; and it kills by index, never a name first-match).
+ *    name-keying would spare it; and it kills by `@N`, never a name first-match).
  *  - Requires ORPHAN_REAP_DEBOUNCE_TICKS consecutive observations before reaping.
  *  - Does NOT touch `decideWrapperAlive` / the `!paneDead` predicate.
  *
- * #2646 CONTRACT (semantic hasActiveChildren invariant): this reaper — like
+ * #2646 CONTRACT (childless-shell invariant): this reaper — like
  * `decideWrapperAlive` and `computeEffectiveCount` — depends on the pane running
  * `bash <script> ; … ; exec … bash` (`buildPaneInitialCommand`) so a dead Claude
  * leaves a childless pane PID. #2646's bwrap jail MUST wrap only the launch inside
@@ -2193,20 +2610,28 @@ export const ORPHAN_REAP_DEBOUNCE_TICKS = 2;
  * matches. #2683's churn test MUST run with HAPI_OMNIBOX_SANDBOX=1 to guard it.
  *
  * Returns the names of reaped windows. Mutates `debounce` in place. Best-effort:
- * a `killWindow` failure never throws (mirrors reapDeadPaneWindow #1731).
+ * a failed end never throws (mirrors reapDeadPaneWindow #1731).
  */
 export async function reconcileOrphanWindows(
-  tmux: Pick<TmuxManager, "hasActiveChildren" | "killWindow">,
+  tmux: Pick<
+    TmuxManager,
+    | "listWindowIdentities"
+    | "probePaneState"
+    | "isWindowAlive"
+    | "getWindowHapiSessionId"
+    | "windowIsIdleShell"
+    | "killWindowIf"
+  >,
   windows: TmuxWindow[],
   activeWindowIndexes: Set<number>,
   debounce: Map<number, number>
 ): Promise<string[]> {
   const reaped: string[] = [];
   const candidatesThisTick = new Set<number>();
+  // `windows` has no `@N`. A failed listing reads as [], so it ends nothing.
+  let identities: TmuxWindow[] | null = null;
 
   for (const w of windows) {
-    // Dead panes are owned by the #1731 paneDead reaper — never here.
-    if (w.paneDead) continue;
     // Positive session-window identification (excludes placeholder / control).
     if (!w.paneStartCommand?.includes(HAPI_SPAWN_PANE_SIGNATURE)) continue;
     // #3734 Task 2(d): preserve the active tracked windows by INDEX, not name.
@@ -2216,11 +2641,31 @@ export async function reconcileOrphanWindows(
     if (activeWindowIndexes.has(w.index)) continue;
     // Deliberate archive-for-reconnect — positively tagged, preserve.
     if (w.archiveTag) continue;
-    // Idle-shell gate (mirrors the #633/#1682 predicate): a falsy pane PID is a
-    // tmux fault → preserve; a live child means Claude is running → NEVER reap.
-    if (!w.panePid) continue;
-    if (await tmux.hasActiveChildren(w.panePid)) {
-      debounce.delete(w.index);
+    // A falsy pane PID is a tmux fault → preserve.
+    if (!w.panePid && !w.paneDead) continue;
+    identities ??= await tmux.listWindowIdentities();
+    const row = identities.find(r => r.index === w.index);
+    if (!row?.id) continue;
+    // #4453: a dead pane whose window carries no identity belongs to no session
+    // that could end it, so it is ended here. One with an identity waits for its
+    // delete or the next daemon start, which end it by ownership.
+    if (w.paneDead && row.identity) continue;
+    // #4453: the proof is made on the `@N` the kill below names, and only while
+    // that window holds the process `w` names: the checks above were made on `w`,
+    // and its index can lead to another window by now.
+    try {
+      const state = await readWindowState(tmux, row.id, w.panePid);
+      if (state !== (w.paneDead ? "dead" : "idle")) continue;
+    } catch (error) {
+      const doubt = error instanceof Error ? error.message : String(error);
+      const kind = `${row.identity} ${doubt.replace(/\d+/g, "#")}`;
+      const logged = loggedOrphanDoubts.get(row.id) ?? new Set<string>();
+      if (!logged.has(kind)) {
+        loggedOrphanDoubts.set(row.id, logged.add(kind));
+        logger.info(
+          `[TmuxSpawnAdapter] #4453 keeping window ${row.id} "${w.name}" (session ${row.identity ?? "unknown"}, not tracked): ${doubt}`
+        );
+      }
       continue;
     }
     // Death-orphan candidate. Require sustained observation before reaping.
@@ -2232,21 +2677,26 @@ export async function reconcileOrphanWindows(
     }
     debounce.delete(w.index);
     try {
-      // #3734 Task 2(d): kill by the specific window INDEX, not the name.
-      // killWindow(w.name) resolves by first-match, which could target a
-      // DIFFERENT same-named window than the orphan `w` the reaper identified —
-      // including a live one. The index addresses exactly `w`.
-      const killed = await tmux.killWindow(reaperWindowTarget(w));
-      if (killed) {
+      // #3734 Task 2(d): never by name, which resolves by first-match and could
+      // name a DIFFERENT same-named window. The `@N` is the window just proven,
+      // and the server tests it once more as it ends it (#4453): a pane that was
+      // respawned since the listing has another pid, and is kept.
+      const end = await tmux.killWindowIf(
+        reaperWindowTarget({ index: w.index, id: row.id }),
+        w.paneDead
+          ? "dead-unowned"
+          : { panePid: w.panePid as number, onlyPane: true }
+      );
+      if (end === "killed") {
         reaped.push(w.name);
         logger.info(
-          `[TmuxSpawnAdapter] #2683 reaped orphan idle-shell window "${w.name}" (index ${w.index}, untagged, no active session, ${ORPHAN_REAP_DEBOUNCE_TICKS} ticks)`
+          `[TmuxSpawnAdapter] #2683 reaped orphan ${w.paneDead ? "dead-pane" : "idle-shell"} window "${w.name}" (${row.id}, index ${w.index}, untagged, no active session, ${ORPHAN_REAP_DEBOUNCE_TICKS} ticks)`
         );
       }
     } catch (error) {
       // Best-effort — a reap failure must never abort the maintenance loop.
       logger.debug(
-        `[TmuxSpawnAdapter] #2683 reconcileOrphanWindows killWindow(index ${w.index}) error:`,
+        `[TmuxSpawnAdapter] #2683 reconcileOrphanWindows killWindowIf(${row.id}) error:`,
         error
       );
     }
@@ -2256,6 +2706,12 @@ export async function reconcileOrphanWindows(
   // vanished, or gained children) so a reused index starts fresh next time.
   for (const idx of Array.from(debounce.keys())) {
     if (!candidatesThisTick.has(idx)) debounce.delete(idx);
+  }
+  if (identities && identities.length > 0) {
+    const listed = new Set(identities.map(r => r.id));
+    for (const id of Array.from(loggedOrphanDoubts.keys())) {
+      if (!listed.has(id)) loggedOrphanDoubts.delete(id);
+    }
   }
 
   return reaped;
@@ -2267,7 +2723,9 @@ export type DeleteRefusalReason =
   | "window-gone"
   | `foreign-identity:${string}`
   | "ambiguous"
-  | "unverifiable";
+  | "unverifiable"
+  /** #4453: tmux or /proc did not answer, so the session's own window may run. */
+  | "fault";
 
 /**
  * Issue #4218 (pure, CI): the NAME tier of the delete resolver — reached only
@@ -2299,8 +2757,11 @@ function refusalFromResult(
   result: Exclude<OwnershipResult, { kind: "owned" }>,
   hadId: boolean
 ): DeleteRefusalReason {
-  if (result.kind === "fault") return "unverifiable";
-  if (result.reason === "window-gone") {
+  if (windowReadFault(result)) return "fault";
+  if (result.kind === "fault" && isUnreadableProcess(result.error)) {
+    return "unverifiable";
+  }
+  if (result.kind === "fault" || result.reason === "window-gone") {
     return hadId ? "window-gone-with-id" : "window-gone";
   }
   if (result.reason === "foreign-identity") {
@@ -2328,59 +2789,63 @@ function refusalFromResult(
  * identity-less window is provable only while Claude (or bwrap) still runs
  * under the pane — an idle `exec bash` pane has no `HAPI_SESSION_ID`, so the
  * common legacy delete REFUSES and `reconcileOrphanWindows` reclaims the window
- * after its debounce. Never kills, never mutates; a tmux fault refuses
- * (`unverifiable`).
+ * after its debounce. Never kills, never mutates. A tmux or /proc fault in any
+ * tier refuses as `fault`, never as one of the other reasons, because those
+ * remove the record (#4453).
  */
 export async function resolveOwnedWindowForDelete(
   tmux: TmuxManager,
   session: Pick<PersistedSession, "tmuxWindowId" | "tmuxWindow">,
   tag: string
 ): Promise<{ id: OwnedWindowTarget } | { refuse: DeleteRefusalReason }> {
+  const refuseFault = (why: string): { refuse: DeleteRefusalReason } => {
+    logger.warn(
+      `[TmuxSpawnAdapter] #4453: looking for ${tag}'s window (${session.tmuxWindowId ?? "no stored id"}, "${session.tmuxWindow}") failed, not killing: ${why}`
+    );
+    return { refuse: "fault" };
+  };
   let idTierRefusal: DeleteRefusalReason | null = null;
   if (session.tmuxWindowId) {
     const byId = await resolveOwnedWindow(tmux, session.tmuxWindowId, tag);
     if (byId.kind === "owned") return { id: byId.target };
-    if (byId.kind === "fault") {
-      logger.warn(
-        `[TmuxSpawnAdapter] #4218: ownership read for ${session.tmuxWindowId} (session ${tag}) failed — not killing: ${byId.error}`
-      );
-      return { refuse: "unverifiable" };
-    }
+    const why = windowReadFault(byId);
+    if (why) return refuseFault(why);
     idTierRefusal = refusalFromResult(byId, true);
-    if (byId.reason !== "window-gone") {
+    if (idTierRefusal !== "window-gone-with-id") {
       logger.warn(
         `[TmuxSpawnAdapter] #4218: persisted window id ${session.tmuxWindowId} for ${tag} is not this session's window (${idTierRefusal}) — stale id from an earlier tmux-server lifetime?`
       );
     }
   }
 
-  const rows = await tmux.listWindowIdentities();
-  const own = rows.find(r => r.identity === tag && r.id);
-  if (own?.id) {
-    const byIdentity = await resolveOwnedWindow(tmux, own.id, tag);
-    if (byIdentity.kind === "owned") return { id: byIdentity.target };
-  }
-
-  if (idTierRefusal) return { refuse: idTierRefusal };
-  if (!session.tmuxWindow) return { refuse: "window-gone" };
-
-  let matches: Array<{ id: string; identity: string | null }>;
+  // One listing serves the identity tier and the name tier.
+  let decision: ReturnType<typeof decideNameKillOwnership>;
   try {
-    matches = (await tmux.listWindowsWithIdentity()).filter(
-      w => w.name === session.tmuxWindow
-    );
+    const rows = await tmux.listWindowsWithIdentity();
+    const own = rows.find(r => r.identity === tag);
+    if (own) {
+      const byIdentity = await resolveOwnedWindow(tmux, own.id, tag);
+      if (byIdentity.kind === "owned") return { id: byIdentity.target };
+      const why = windowReadFault(byIdentity);
+      if (why) return refuseFault(why);
+    }
+
+    if (idTierRefusal) return { refuse: idTierRefusal };
+    if (!session.tmuxWindow) return { refuse: "window-gone" };
+
+    const matches = rows.filter(w => w.name === session.tmuxWindow);
+    const single = matches.length === 1 ? matches[0] : undefined;
+    const procTag =
+      single && !single.identity
+        ? await tmux.probeWindowHapiSessionId(single.id).catch(error => {
+            if (isUnreadableProcess(error)) return null;
+            throw error;
+          })
+        : null;
+    decision = decideNameKillOwnership({ matches, tag, procTag });
   } catch (error) {
-    logger.warn(
-      `[TmuxSpawnAdapter] #4218: name lookup for "${session.tmuxWindow}" (session ${tag}) failed — not killing: ${error}`
-    );
-    return { refuse: "unverifiable" };
+    return refuseFault(describeOwnershipFailure({ kind: "fault", error }));
   }
-  const single = matches.length === 1 ? matches[0] : undefined;
-  const procTag =
-    single && !single.identity
-      ? await tmux.getWindowHapiSessionId(single.id)
-      : null;
-  const decision = decideNameKillOwnership({ matches, tag, procTag });
   if ("refuse" in decision) return decision;
   const byName = await resolveOwnedWindow(tmux, decision.accept, tag);
   if (byName.kind === "owned") return { id: byName.target };
@@ -2396,18 +2861,31 @@ export async function resolveOwnedWindowForDelete(
  * but `owned` refuses; a tmux fault is logged as a fault, never as a stale id
  * (the refusal is the same, the diagnosis is not). killProcessTree runs
  * BEFORE kill-window because kill-window only SIGHUPs the pane's foreground
- * process — MCP servers in other process groups survive (#849). Returns true
- * only after a real kill. Best-effort throughout (never throws).
+ * process — MCP servers in other process groups survive (#849).
+ *
+ * #4453: the pane is read before anything is ended. A read that fails is a
+ * `fault` and ends nothing, so a retry still finds the whole process tree. A dead
+ * pane's pid is never tree-killed: any process can have it by now. tmux ends the
+ * window only while it still holds that pane, so this end keeps a respawn that
+ * landed meanwhile, which is a `fault` too. The identity reap of the same stop or
+ * first delete can still end that respawn, as before. `killed` says that the
+ * window was ended or that tmux shows none, which an empty answer says too.
+ * Best-effort throughout (never throws).
+ *
+ * `onlyIts`, for a delete that was put off (#4453): the window may be another
+ * session's by now, so it is asked right before anything is ended
+ * ({@link whyNotOnlyIts}), and a window with a second pane is never ended.
  *
  * DAEMON socket only — never call it for a `hapimatic-remote` window, where
  * `@hapi_identity` is a display name (`reapRemoteLauncherWindows` matches those
  * by `HAPI_SESSION_ID` instead).
  */
-export async function killWindowWithTree(
+export async function killWindowWithTreeOutcome(
   tmux: TmuxManager,
   target: OwnedWindowTarget,
-  tag: string
-): Promise<boolean> {
+  tag: string,
+  onlyIts = false
+): Promise<"killed" | "not-owned" | "fault" | { left: string }> {
   const owned =
     typeof target === "string"
       ? await resolveOwnedWindow(tmux, target, tag)
@@ -2427,14 +2905,38 @@ export async function killWindowWithTree(
     logger.warn(
       `[TmuxSpawnAdapter] #4218: window ${target} is not provably ${tag}'s (${why}) — not killing`
     );
-    return false;
+    return owned && windowReadFault(owned) ? "fault" : "not-owned";
   }
   // Act on the window that was CHECKED: the verified `@N`, never the original
   // target (a name would re-resolve to the FIRST same-named window, which can
   // be a sibling's).
   const verified = owned.target;
-  const panePid = await tmux.getWindowPid(verified);
-  if (panePid) {
+  let pane: PaneState;
+  try {
+    pane = await tmux.probePaneState(verified);
+  } catch (error) {
+    if (isAbsentTmuxSessionError(error)) return "killed";
+    logger.warn(
+      `[TmuxSpawnAdapter] #4453: the pane of ${tag}'s window ${verified} could not be read, ending nothing: ${error instanceof Error ? error.message : String(error)}`
+    );
+    return "fault";
+  }
+  if (!pane.exists) return "killed";
+  const panePid = pane.panePid;
+  if (panePid === null) {
+    logger.warn(
+      `[TmuxSpawnAdapter] #4453: tmux gave no pid for the pane of ${tag}'s window ${verified}, ending nothing`
+    );
+    return "fault";
+  }
+  if (!pane.paneDead) {
+    const left = onlyIts ? await whyNotOnlyIts(tmux, verified, tag) : null;
+    if (left) {
+      logger.warn(
+        `[TmuxSpawnAdapter] #4453: ${tag}'s window ${verified} is left as it is: ${left}`
+      );
+      return { left };
+    }
     try {
       const result = await killProcessTree(panePid);
       if (result.killed.length > 0) {
@@ -2456,7 +2958,52 @@ export async function killWindowWithTree(
   }
   await tmux.resetWindowTerminal(verified);
   await sleep(100);
-  return tmux.killWindow(verified);
+  const end = await tmux.killWindowIf(
+    verified,
+    onlyIts ? { panePid, onlyPane: true } : { panePid }
+  );
+  if (end === "kept") {
+    logger.warn(
+      `[TmuxSpawnAdapter] #4453: ${tag}'s window ${verified} has another pane than the one that was ended, leaving it`
+    );
+    if (onlyIts) return { left: "it has another pane" };
+  }
+  return end === "killed" || end === "gone" ? "killed" : "fault";
+}
+
+/**
+ * Issue #4453: why the living pane of `id` is not shown to hold only the session
+ * `tag`, or null when it does: nothing but its own processes, or an empty shell. A
+ * window keeps the identity of the session that ended in it, and a person can begin
+ * another one in the shell it left, or beside it. A read that fails is a reason too.
+ * Without a /proc there is nothing to ask, and what tmux says stands, as in
+ * `sessionRunsBelowTmux`.
+ */
+async function whyNotOnlyIts(
+  tmux: TmuxManager,
+  id: OwnedWindowTarget,
+  tag: string
+): Promise<string | null> {
+  if (process.platform !== "linux") return null;
+  try {
+    const other = await tmux.othersInWindow(String(id), tag);
+    if (other === null || (await tmux.windowIsIdleShell(String(id))))
+      return null;
+    return other
+      ? `session ${other} runs in it`
+      : "something runs in it, and nothing shows whose it is";
+  } catch (error) {
+    return `what runs in it could not be read (${describeTmuxFailure(error)})`;
+  }
+}
+
+/** {@link killWindowWithTreeOutcome} as a boolean: true when the window is gone. */
+export async function killWindowWithTree(
+  tmux: TmuxManager,
+  target: OwnedWindowTarget,
+  tag: string
+): Promise<boolean> {
+  return (await killWindowWithTreeOutcome(tmux, target, tag)) === "killed";
 }
 
 /** Issue #7392 (R9): what `endOwnStartupWindow` did. */
@@ -2471,11 +3018,11 @@ export type OwnStartupWindowOutcome =
  * its own window and skipped the tag cleanup ends exactly that window, by its
  * own `@N` and never by the tag, and only while the pane is still the shell the
  * attempt launched (`expectedPanePid`): a newer attempt that respawned into
- * the window has replaced it, and then nothing is killed. Never touches the
- * store record, another window, the tag's identity duplicates or the remote
- * socket. DAEMON socket only. Best-effort: never throws. Known limit: tmux has
- * no compare-and-kill, so a respawn landing between the last pane read and the
- * kill (about 100 ms) is not excluded.
+ * the window has replaced it, and then nothing is killed. The tmux server makes
+ * that last test in the command that ends the window (#4453), so a respawn that
+ * lands after the process tree was ended is kept. A dead pane's pid is never
+ * tree-killed. Never touches the store record, another window, the tag's identity
+ * duplicates or the remote socket. DAEMON socket only. Best-effort: never throws.
  */
 export async function endOwnStartupWindow(
   windowId: string,
@@ -2484,31 +3031,35 @@ export async function endOwnStartupWindow(
   deps: {
     tmux?: TmuxManager;
     killTree?: (pid: number) => Promise<unknown>;
+    isAlive?: (pid: number) => boolean;
   } = {}
 ): Promise<OwnStartupWindowOutcome> {
+  // #4453: "no such window" can be an empty answer of tmux, so the attempt's own
+  // shell is asked. Not `runsUnseen`: a newer attempt of the tag may well run.
+  const saidGone = (): OwnStartupWindowOutcome =>
+    (deps.isAlive ?? isProcessAlive)(expectedPanePid) ? "fault" : "ended";
   try {
     const tmux =
       deps.tmux ??
       new TmuxManager({
         sessionName: configuration.tmuxSessionName,
         socketName: configuration.tmuxSessionName,
+        readTimeoutMs: TMUX_READ_TIMEOUT_MS,
       });
     const owned = await resolveOwnedWindow(tmux, windowId, tag);
     if (owned.kind === "fault") return "fault";
     if (owned.kind !== "owned") return "not-owned";
     const verified = owned.target;
-    const paneBefore = await tmux.getWindowPid(verified);
-    if (paneBefore === null) return "fault";
-    if (paneBefore !== expectedPanePid) return "pane-replaced";
-    await (deps.killTree ?? killProcessTree)(expectedPanePid);
-    const paneAfter = await tmux.getWindowPid(verified);
-    if (paneAfter !== null && paneAfter !== expectedPanePid) {
-      return "pane-replaced";
+    const pane = await tmux.probePaneState(verified);
+    if (!pane.exists) return saidGone();
+    if (pane.panePid !== expectedPanePid) return "pane-replaced";
+    if (!pane.paneDead) {
+      await (deps.killTree ?? killProcessTree)(expectedPanePid);
     }
-    if (paneAfter === expectedPanePid && !(await tmux.killWindow(verified))) {
-      return "fault";
-    }
-    return "ended";
+    const end = await tmux.killWindowIf(verified, { panePid: expectedPanePid });
+    if (end === "kept") return "pane-replaced";
+    if (end === "gone") return saidGone();
+    return end === "killed" ? "ended" : "fault";
   } catch (error) {
     logger.warn(
       `[TmuxSpawnAdapter] #7392: ending ${tag}'s own startup window ${windowId} failed: ${error instanceof Error ? error.message : String(error)}`
@@ -2522,44 +3073,174 @@ export async function endOwnStartupWindow(
  * (leaked duplicates whose kill RPC missed — the ms1 6-window case), EXCEPT the
  * window already handled (`exceptId`). Exact-TAG equality only — never touches
  * another session's window. Each target is minted by `resolveOwnedWindow` and
- * killed via {@link killWindowWithTree} (which re-checks ownership). Returns
- * the count actually reaped.
+ * killed via {@link killWindowWithTreeOutcome} (which re-checks ownership).
+ *
+ * `found`: how many windows of the session the listing had. `reaped`: the `@N` of
+ * each one ended. `fault` (#4453): why a window of the session can still be there,
+ * or null when the listing and every row were answered. `onlyIts`: as for
+ * {@link killWindowWithTreeOutcome}.
  */
 async function reapWindowsByIdentity(
   tmux: TmuxManager,
   hapiSessionId: string,
-  exceptId: string | null
-): Promise<number> {
-  let reaped = 0;
-  const rows = await tmux.listWindowIdentities();
+  exceptId: string | null,
+  onlyIts: boolean
+): Promise<{ found: number; reaped: string[]; fault: string | null }> {
+  const reaped: string[] = [];
+  let found = 0;
+  let fault: string | null = null;
+  let rows: Array<{ id: string; identity: string | null }>;
+  try {
+    rows = await tmux.listWindowsWithIdentity();
+  } catch (error) {
+    const why = describeOwnershipFailure({ kind: "fault", error });
+    logger.warn(
+      `[TmuxSpawnAdapter] #4453: the windows of ${hapiSessionId} could not be listed (${why})`
+    );
+    return { found, reaped, fault: `listing its windows failed (${why})` };
+  }
   for (const row of rows) {
-    if (row.identity !== hapiSessionId) continue;
-    if (!row.id || row.id === exceptId) continue;
+    if (row.identity !== hapiSessionId || row.id === exceptId) continue;
+    found++;
     const owned = await resolveOwnedWindow(tmux, row.id, hapiSessionId);
     if (owned.kind !== "owned") {
+      const why = describeOwnershipFailure(owned);
       logger.warn(
-        `[TmuxSpawnAdapter] #4218: identity reap skipped window ${row.id} for ${hapiSessionId} (${describeOwnershipFailure(owned)})`
+        `[TmuxSpawnAdapter] #4218: identity reap skipped window ${row.id} for ${hapiSessionId} (${why})`
       );
+      if (windowReadFault(owned)) {
+        fault ??= `reading window ${row.id} failed (${why})`;
+      }
       continue;
     }
     logger.info(
       `[TmuxSpawnAdapter] #3732 delete-dedupe: reaping leaked duplicate window ${row.id} for session ${hapiSessionId}`
     );
-    if (await killWindowWithTree(tmux, owned.target, hapiSessionId)) reaped++;
+    const end = await killWindowWithTreeOutcome(
+      tmux,
+      owned.target,
+      hapiSessionId,
+      onlyIts
+    );
+    if (end === "killed") reaped.push(row.id);
+    fault ??= whyStillThere(row.id, end);
   }
-  return reaped;
+  return { found, reaped, fault };
+}
+
+/** Issue #4453: why a window can still be there after a try to end it, or null. */
+function whyStillThere(
+  id: string,
+  end: Awaited<ReturnType<typeof killWindowWithTreeOutcome>>
+): string | null {
+  if (typeof end === "object") return `window ${id} is left: ${end.left}`;
+  return end === "fault" ? `ending window ${id} failed` : null;
+}
+
+/** Issue #4453: what a delete did. `reason` says why a kill was deferred. */
+export interface StopTmuxSessionResult {
+  outcome: "removed" | "not-found" | "kill-deferred";
+  reason?: string;
 }
 
 /**
- * Stop a tmux-backed session
+ * Remove the session's own Codex home, `<HAPI_HOME>/codex-homes/<hapiSessionId>`, as
+ * part of its delete. Never throws.
+ *
+ * Issue #7606: `recorded`, the path in the session's record, is never what is removed,
+ * because the record lies in a folder that sandboxed sessions write. Every spawn records
+ * the session's own home, so any other path there is left alone, with one line.
+ */
+async function removeSessionCodexHome(
+  hapiSessionId: string,
+  recorded: unknown
+): Promise<void> {
+  const own = resolvePath(
+    configuration.happyHomeDir,
+    "codex-homes",
+    hapiSessionId
+  );
+  if (typeof recorded !== "string" || resolvePath(recorded) !== own) {
+    logger.warn(
+      `[TmuxSpawnAdapter] #7606: the record of session ${hapiSessionId} names a Codex home other than ${own}; that place is left alone`
+    );
+  }
+  try {
+    const codexHomes = openOwnFolder(configuration.happyHomeDir, [
+      "codex-homes",
+    ]);
+    try {
+      await removeOwnEntryInTurns(codexHomes, hapiSessionId);
+    } finally {
+      codexHomes.close();
+    }
+  } catch (err) {
+    if (err instanceof NotOwnPlaceError) {
+      logger.warn(
+        `[TmuxSpawnAdapter] #7606: the Codex home of session ${hapiSessionId} was not removed: ${err.message}`
+      );
+    } else if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      logger.debug(
+        `[TmuxSpawnAdapter] Failed to remove codexHome ${own}: ${err}`
+      );
+    }
+  }
+}
+
+/**
+ * What `cleanup-tmux-session` tells the hub for each outcome (#4453). The hub drops
+ * its row whatever it hears, and logs one error row when it is not "removed"; after
+ * "kill-deferred" this daemon keeps its own record and tries again.
+ */
+export const STOP_TEXTS: Record<StopTmuxSessionResult["outcome"], string> = {
+  removed: "Tmux session cleaned up",
+  "not-found": "Session not found in tmux store (may already be cleaned up)",
+  "kill-deferred": "tmux fault: window kill deferred; daemon retries",
+};
+
+/**
+ * Stop a tmux-backed session: false only when no record of it was found. A window
+ * end that a tmux fault stopped reads as true here, and the record is still there
+ * ({@link stopTmuxSessionWithOutcome} tells the two apart).
  */
 export async function stopTmuxSession(
   hapiSessionId: string,
   serverSessionId?: string
 ): Promise<boolean> {
+  const { outcome } = await stopTmuxSessionWithOutcome(
+    hapiSessionId,
+    serverSessionId
+  );
+  return outcome !== "not-found";
+}
+
+/**
+ * End a session's windows and remove its record.
+ *
+ * `kill-deferred` (#4453): tmux did not answer for a window of this session, or
+ * did not end it, or shows none while the session runs on ({@link runsUnseen}), so
+ * its Claude may still run. The record and its codex home then stay, because
+ * without them nothing finds that window again. Not covered: a fault inside
+ * `reapRemoteLauncherWindows`, which reads as nothing to reap.
+ *
+ * `mode`: a `"delete"`, which the hub asked for, also marks such a record
+ * (`pendingKill`), and the daemon's minute loop then tries again. A `"stop"` (a
+ * stop, or the clean-up of a failed startup) does not: the hub can still hold that
+ * session, so a later try could end one that somebody uses. `"retry"` is that
+ * later try: it acts only on a record that is still marked, and leaves the remote
+ * socket, whose reads have no bound, to the delete that came first. The mark
+ * belongs to one session: whatever `mode`, a window of a marked record is ended
+ * only when nothing but that session is shown to run in it.
+ */
+export async function stopTmuxSessionWithOutcome(
+  hapiSessionId: string,
+  serverSessionId?: string,
+  mode: "stop" | "delete" | "retry" = "stop"
+): Promise<StopTmuxSessionResult> {
   const tmux = new TmuxManager({
     sessionName: configuration.tmuxSessionName,
     socketName: configuration.tmuxSessionName,
+    readTimeoutMs: TMUX_READ_TIMEOUT_MS,
   });
   const store = createSessionStore(configuration.happyHomeDir);
 
@@ -2570,12 +3251,14 @@ export async function stopTmuxSession(
   // is the only DELETE-path reaper for it. Running it before the `!session`
   // guard guarantees the remote window is reaped even when the window-A store
   // record is already gone (e.g. a prior partial cleanup).
-  await reapRemoteLauncherWindows(hapiSessionId, serverSessionId);
+  if (mode !== "retry") {
+    await reapRemoteLauncherWindows(hapiSessionId, serverSessionId);
+  }
 
   const session = await store.get(hapiSessionId);
-  if (!session) {
+  if (!session || (mode === "retry" && !session.pendingKill)) {
     logger.debug(`[TmuxSpawnAdapter] Session not found: ${hapiSessionId}`);
-    return false;
+    return { outcome: "not-found" };
   }
 
   // #3734/#3732/#4218: kill only a window this session OWNS — never one found
@@ -2585,43 +3268,87 @@ export async function stopTmuxSession(
   // MCP servers in other process groups survive, #849), then reap EVERY leaked
   // duplicate carrying this session's @hapi_identity (#3732 Task 4a).
   //
-  // Refuse-path contract (#4218 R1): a refusal skips ONLY the kill. The
-  // identity reap below, the codexHome cleanup and the store removal still
-  // run, and the call still returns true — a record left behind with a
-  // recycled `@N` used to hand the rename detector another wrong kill (that kill
-  // is gone since #7373). No early return here.
+  // Refuse-path contract (#4218 R1): a GENUINE refusal (the window is gone, or it
+  // is another session's) skips ONLY the kill. The identity reap below, the
+  // codexHome cleanup and the store removal still run. A refusal for a tmux fault
+  // is no answer about the window, so it defers (#4453). No early return here:
+  // the identity reap runs either way.
   const resolved = await resolveOwnedWindowForDelete(
     tmux,
     session,
     hapiSessionId
   );
-  // Set only after a REAL kill: a kill that did not happen (a transient fault
-  // on the choke point's re-check) leaves the window for the identity reap.
+  // Set when the window was ended or tmux shows none (an empty answer says that
+  // too, so /proc is asked below). After any other answer the identity reap looks.
   let handledId: string | null = null;
+  let endFault: string | null = null;
+  const onlyIts = Boolean(session.pendingKill);
   if ("id" in resolved) {
-    const killed = await killWindowWithTree(tmux, resolved.id, hapiSessionId);
-    if (killed) handledId = String(resolved.id);
-    logger.debug(
-      `[TmuxSpawnAdapter] ${killed ? "Reset and killed" : "Could not kill"} tmux window ${resolved.id} (session ${hapiSessionId})`
+    const end = await killWindowWithTreeOutcome(
+      tmux,
+      resolved.id,
+      hapiSessionId,
+      onlyIts
     );
-  } else {
+    if (end === "killed") handledId = String(resolved.id);
+    endFault = whyStillThere(String(resolved.id), end);
+    logger.debug(
+      `[TmuxSpawnAdapter] ${end === "killed" ? "Reset and killed" : "Could not kill"} tmux window ${resolved.id} (session ${hapiSessionId})`
+    );
+  } else if (resolved.refuse !== "fault") {
     logger.warn(
-      `[TmuxSpawnAdapter] #4218: delete of ${hapiSessionId} refused to kill a window (${resolved.refuse}) — removing the record; the refused window is not killed by this delete (if a tmux fault hid this session's own window, it keeps running — #4453)`
+      `[TmuxSpawnAdapter] #4218: delete of ${hapiSessionId} refused to kill a window (${resolved.refuse}) — the refused window is not killed by this delete`
     );
   }
 
   // #3732 Task 4a: reap any REMAINING windows carrying this session's identity
   // (leaked duplicates whose kill RPC missed). Skips the window already handled
   // above (handledId). Exact-TAG equality — never another session's window.
-  const dupsReaped = await reapWindowsByIdentity(
+  const reap = await reapWindowsByIdentity(
     tmux,
     hapiSessionId,
-    handledId
+    handledId,
+    onlyIts
   );
-  if (dupsReaped > 0) {
+  if (reap.reaped.length > 0) {
     logger.info(
-      `[TmuxSpawnAdapter] #3732 delete-dedupe: reaped ${dupsReaped} leaked duplicate window(s) for session ${hapiSessionId}`
+      `[TmuxSpawnAdapter] #3732 delete-dedupe: reaped ${reap.reaped.length} leaked duplicate window(s) for session ${hapiSessionId}`
     );
+  }
+
+  // #4453: what is still open after the reap, which is the second try.
+  let pending = reap.fault;
+  if ("id" in resolved) {
+    if (!reap.reaped.includes(String(resolved.id))) pending ??= endFault;
+  } else if (resolved.refuse === "fault" && reap.found === 0) {
+    pending ??= "its window could not be read";
+  }
+  // Last, right before the record goes: every "gone" above is tmux's word. Twice,
+  // because a process that was just ended can still be on its way out.
+  if (pending === null && runsUnseen(hapiSessionId) !== null) {
+    await sleep(1_000);
+    pending = runsUnseen(hapiSessionId);
+  }
+  if (pending !== null) {
+    const window = session.tmuxWindowId ?? `"${session.tmuxWindow}"`;
+    logger.warn(
+      `[TmuxSpawnAdapter] #4453: ${hapiSessionId} is not removed: its window ${window} may still run (${pending})`
+    );
+    const reason = `window ${window}: ${pending}`;
+    if (mode === "delete") {
+      const marked = await store
+        .markPendingKill(hapiSessionId, reason)
+        .catch((error: unknown) => {
+          logger.debug(`[TmuxSpawnAdapter] #4453: marking failed: ${error}`);
+          return false;
+        });
+      if (!marked) {
+        logger.warn(
+          `[TmuxSpawnAdapter] #4453: ${hapiSessionId} could not be marked, so its window is not tried again`
+        );
+      }
+    }
+    return { outcome: "kill-deferred", reason };
   }
 
   // Issue #1082 (ruling D4): remove the durable per-session CODEX_HOME on
@@ -2630,13 +3357,7 @@ export async function stopTmuxSession(
   // tmux the dir is SESSION-lifetime, so it's reclaimed here (and orphan-GC'd
   // by recovery for crash cases). Best-effort — must not block teardown.
   if (session.codexHome) {
-    await fs
-      .rm(session.codexHome, { recursive: true, force: true })
-      .catch(err => {
-        logger.debug(
-          `[TmuxSpawnAdapter] Failed to remove codexHome ${session.codexHome}: ${err}`
-        );
-      });
+    await removeSessionCodexHome(hapiSessionId, session.codexHome);
   }
 
   // Remove from store
@@ -2645,7 +3366,7 @@ export async function stopTmuxSession(
     `[TmuxSpawnAdapter] Session stopped and removed: ${hapiSessionId}`
   );
 
-  return true;
+  return { outcome: "removed" };
 }
 
 // ==================== Window ownership routing (issue #4038) ====================
@@ -2958,7 +3679,9 @@ export async function renameTmuxWindow(
     // when the persisted one was stale).
     session.tmuxWindow = newName;
     if (adoptId) session.tmuxWindowId = adoptId;
-    await store.save(session);
+    // #4453: the record was read before the tmux calls above, so it may have been
+    // removed or marked since: never put it back, never drop the mark.
+    await store.updateExisting([session]);
 
     // Record this rename to prevent bi-directional sync loop
     // Phase 2: When polling detects this change, it will skip syncing it back
@@ -3143,7 +3866,8 @@ export async function detectTmuxNameChanges(
           continue;
         }
 
-        if (!tagOnServer) {
+        // #4453: the minute loop ends the window of a marked record and removes it.
+        if (!tagOnServer && !session.pendingKill) {
           // #7373: mark the record only. A missing tag is not proof that the
           // session was deleted, so its window is never ended here.
           logger.info(

@@ -50,6 +50,13 @@ type SystemJobsSearch = {
   kind?: SystemJobKind;
 };
 
+/** The kinds that are the machine's own, so the hub owner's alone (#7690). */
+const OWNER_KINDS: ReadonlySet<SystemJobsFilters["kind"]> = new Set([
+  "systemd-timer",
+  "in-process-loop",
+  "os-cron",
+] as const);
+
 /** Reachability dot color for a node group header (R2). */
 function statusDotClass(status: string): string {
   if (status === "online") return "bg-emerald-400";
@@ -72,7 +79,13 @@ export default function AdminSystemJobsPage() {
   useDocumentTitle("System Jobs - Hapimatic");
   useEmojiFavicon(null);
   const { api } = useAppContext();
-  const { nodes, isLoading, error } = useSystemJobs(api);
+  const { nodes: allNodes, isLoading, error, ownerOnly } = useSystemJobs(api);
+  // #7690: somebody who is not the hub's owner gets this machine alone, with the
+  // loops of their own sessions; without one the hub's sentence says enough.
+  const nodes = useMemo(
+    () => (ownerOnly ? allNodes.filter(n => n.jobs?.length) : allNodes),
+    [allNodes, ownerOnly]
+  );
   // #2453: deep-link search params (string form avoids a circular import).
   const search = useSearch({
     from: "/settings/system-jobs",
@@ -87,10 +100,18 @@ export default function AdminSystemJobsPage() {
   // way `?session=`/`?highlight=` already override at read time. The toolbar
   // stays bound to `prefs.filters` (the persisted, user-owned state), so the
   // saved filter is unchanged after the deep link.
+  // #7690: they are given loops of one machine, so a machine or a kind saved in
+  // the filter before must not hide them.
   const effectiveFilters: SystemJobsFilters = useMemo(
-    () =>
-      search.kind ? { ...prefs.filters, kind: search.kind } : prefs.filters,
-    [search.kind, prefs.filters]
+    () => ({
+      ...prefs.filters,
+      ...(search.kind ? { kind: search.kind } : {}),
+      ...(ownerOnly ? { node: "all" } : {}),
+      ...(ownerOnly && !search.kind && OWNER_KINDS.has(prefs.filters.kind)
+        ? { kind: "all" as const }
+        : {}),
+    }),
+    [search.kind, prefs.filters, ownerOnly]
   );
   // #2599: dynamic Node filter options, built from the loaded nodes (like the
   // session bar's `nodeOptions`).
@@ -164,13 +185,23 @@ export default function AdminSystemJobsPage() {
           </p>
         ) : (
           <>
-            {nodes.length === 0 ? (
+            {ownerOnly && (
               <p
-                data-testid="system-jobs-empty-state"
-                className="px-4 py-8 text-center text-[length:var(--text-body)] text-[var(--app-hint)]"
+                data-testid="system-jobs-owner-only"
+                className="px-4 pt-3 text-[length:var(--text-body-dense)] text-[var(--app-hint)]"
               >
-                No federation nodes are currently reporting system jobs.
+                {ownerOnly}
               </p>
+            )}
+            {nodes.length === 0 ? (
+              ownerOnly ? null : (
+                <p
+                  data-testid="system-jobs-empty-state"
+                  className="px-4 py-8 text-center text-[length:var(--text-body)] text-[var(--app-hint)]"
+                >
+                  No federation nodes are currently reporting system jobs.
+                </p>
+              )
             ) : (
               <div className="flex flex-col gap-4 px-4 py-3">
                 {nodes.map(node => (

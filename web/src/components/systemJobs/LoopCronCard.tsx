@@ -8,6 +8,7 @@ import type {
   LoopCronVerdict,
 } from "@/types/systemJobs";
 import { useAppContext } from "@/lib/app-context";
+import { actionErrorText } from "@/lib/apiErrorMessage";
 import { useLoopCronActions } from "@/hooks/mutations/useLoopCronActions";
 import { StatusDot, type StatusDotVariant } from "@/components/ui/StatusDot";
 import { KVGrid } from "@/components/ui/KVGrid";
@@ -158,7 +159,7 @@ export function LoopCronCard({
     try {
       return await fn();
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : "Action failed");
+      setActionError(actionErrorText(e, "Action failed"));
       return undefined;
     }
   };
@@ -472,7 +473,7 @@ export function LoopCronCard({
           {actionError && (
             <p
               data-testid={`loop-cron-error-${loop.id}`}
-              className="break-all text-[length:var(--text-body-dense)] text-[var(--app-badge-error-text)]"
+              className="break-words text-[length:var(--text-body-dense)] text-[var(--app-badge-error-text)]"
             >
               {actionError}
             </p>

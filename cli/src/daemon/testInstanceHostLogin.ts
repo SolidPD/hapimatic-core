@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * The test-instance host-login gate (issue #6940: S3, N2; epic #6799).
+ * The test-instance host-login gate (issue #6940: S3, N2; #7031; epic #6799).
  *
  * A test (worktree) instance uses no login of the node it runs on (#6756). Claude
  * has its own gates for that (`no_bindable_account`, `inherited_store`, #6980's
@@ -15,7 +15,11 @@
  * - opencode inherits the node's HOME and loads `~/.local/share/opencode/auth.json`,
  *   whose sign-in replaces the instance's key and is refreshed in place (D5-1).
  *
- * On a test kind this gate is an ALLOW-LIST (R8): claude goes on to its own gates,
+ * Before #7031 a spawn of ANY agent, claude included, that asked for a clone ran
+ * `gh repo clone` on the node's own GitHub login. A test kind refuses it first, before
+ * the per-agent rules, also when the folder already holds files: this gate reads none.
+ *
+ * On a test kind the rest is an ALLOW-LIST (R8): claude goes on to its own gates,
  * codex runs only on a home the spawn makes for itself (an explicit token or an
  * OpenRouter model, and no bound account folder), and every other agent is refused,
  * gemini, opencode and any harness added to `HARNESS_MANIFESTS` later included. A
@@ -52,6 +56,8 @@ export interface TestInstanceHostLoginInput {
   token: string | undefined;
   /** The spawn's model (`options.model`): codex's OpenRouter signal on both arms. */
   model: string | undefined;
+  /** The repository the spawn asks to clone (`options.cloneRepo`), never echoed. */
+  cloneRepo: string | undefined;
   /** The node's hostname, named in the message. */
   host: string;
 }
@@ -82,20 +88,27 @@ function opencodeMessage(host: string): string {
   return `An OpenCode session on this test instance would read ${host}'s own OpenCode sign-in and settings (~/.local/share/opencode, ~/.config/opencode), and a test instance uses no login of the node (#6940): run OpenCode on ${host}'s real instance`;
 }
 
+/** Short on purpose: a local start shows it in a toast that closes after 5 seconds. */
+function cloneMessage(host: string): string {
+  return `This test instance cannot clone: it uses no GitHub login of ${host} (#7031). Open a folder that holds the repository.`;
+}
+
 function otherAgentMessage(agent: string, host: string): string {
   return `A ${agent} session on this test instance may read ${host}'s own login, and a test instance runs only the harnesses it can keep off the node's logins (#6940): run it on ${host}'s real instance`;
 }
 
 /**
  * The refusal for a spawn on a test instance that would use a login of the node, or
- * null when the spawn may go on (any other kind, claude, or a codex spawn on a home
- * it makes for itself).
+ * null when the spawn may go on (any other kind; or, with no clone asked for, claude or a
+ * codex spawn on a home it makes for itself).
  */
 export function testInstanceHostLoginRefusal(
   input: TestInstanceHostLoginInput
 ): TestInstanceHostLoginRefusal | null {
   if (input.kind !== "test") return null;
   const { agent, host } = input;
+  // Truthiness, as at the spawner's own clone step, so no value it would clone gets by.
+  if (input.cloneRepo) return refuse(cloneMessage(host));
   if (agent === "claude") return null;
   if (agent === "codex") {
     // Any value the spawner would bind as CODEX_HOME is refused (D3): the tmux arm

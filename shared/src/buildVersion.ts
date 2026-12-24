@@ -35,6 +35,49 @@ export function compareBuildVersions(a: string, b: string): number | null {
 }
 
 /**
+ * Issue #7602: what a daemon's record (`daemon.state.json`) says in its old
+ * field `startedWithCliVersion`. This value may NEVER change. Every program
+ * built from 2026-01-05 to 2026-10-13 calls itself 0.6.0 and ends a running
+ * daemon whose record names another version, then takes its place. Those files
+ * lie on machines and cannot be changed any more; a record that says 0.6.0 makes
+ * them take the daemon for their own and leave it alone. The daemon's real build
+ * is in `buildVersion`: read it with {@link recordedDaemonBuild}.
+ */
+export const LEGACY_RECORD_CLI_VERSION = "0.6.0";
+
+/** The version fields of a daemon's record. Never read one of them alone. */
+export interface DaemonRecordVersionFields {
+  /** {@link LEGACY_RECORD_CLI_VERSION} in every record since #7602; the real
+   *  build in an older one. */
+  startedWithCliVersion: string;
+  /** The daemon's real build. Absent in a record from before #7602. */
+  buildVersion?: string;
+  /** Only in records from before #7602. No writer may add it again: the oldest
+   *  programs compare it first, and end a daemon that did not start from their
+   *  own file. */
+  startedWithCliMtimeMs?: number;
+}
+
+/**
+ * Issue #7602: the build that a daemon's record names, or null when it names
+ * none. The one reader of the record's two version fields.
+ *
+ * When the key `buildVersion` is there, it alone counts: a damaged value reads
+ * as null (unknown), never as the 0.6.0 beside it. A sibling whose build is
+ * unknown still counts as older ({@link isOlderSiblingVersion}, the safe side).
+ * Without the key it is a record from before #7602, and the old field is true.
+ */
+export function recordedDaemonBuild(record: unknown): string | null {
+  if (typeof record !== "object" || record === null) return null;
+  const { buildVersion, startedWithCliVersion } = record as Record<
+    string,
+    unknown
+  >;
+  const build = "buildVersion" in record ? buildVersion : startedWithCliVersion;
+  return typeof build === "string" && build !== "" ? build : null;
+}
+
+/**
  * Issue #6161 (DEC-3): the first build whose daemon runs no CredentialsWatcher,
  * so it can no longer copy the `~/.claude` login chain over a sign-in. #6800's
  * squash (`f84a9b32a`) still carries 1.2.6; the next commit (`527762b44`) is the

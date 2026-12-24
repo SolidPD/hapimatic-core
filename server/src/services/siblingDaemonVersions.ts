@@ -16,7 +16,7 @@
  * `isOlderSiblingVersion` (`shared/src/buildVersion.ts`), which since #6161
  * (DEC-3) means older than 1.2.7, the first build without the watcher, for any
  * own build at or above it (or a missing or unparsable version). Only `pid`,
- * `lastHeartbeatAt` and `startedWithCliVersion` are parsed out of each
+ * `lastHeartbeatAt` and the build (`recordedDaemonBuild`) are parsed out of each
  * `daemon.state.json`: the file also holds the daemon's control token, which
  * never leaves this module. Never throws.
  */
@@ -24,7 +24,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { isOlderSiblingVersion } from "@hapi/protocol";
+import { isOlderSiblingVersion, recordedDaemonBuild } from "@hapi/protocol";
 import { resolveDataPaths } from "../configuration";
 import { VERSION } from "../version.generated";
 
@@ -83,7 +83,6 @@ export async function listOlderLiveSiblingDaemons(
       }
       const pid = parsed.pid;
       const heartbeat = parsed.lastHeartbeatAt;
-      const version = parsed.startedWithCliVersion;
       if (typeof pid !== "number" || !Number.isInteger(pid)) continue;
       // No heartbeat field: live while its pid is (it may still run the watcher).
       if (
@@ -93,12 +92,7 @@ export async function listOlderLiveSiblingDaemons(
         continue;
       }
       if (!isPidAlive(pid)) continue;
-      if (
-        !isOlderSiblingVersion(
-          typeof version === "string" ? version : null,
-          ownVersion
-        )
-      ) {
+      if (!isOlderSiblingVersion(recordedDaemonBuild(parsed), ownVersion)) {
         continue;
       }
       names.push(entry.name.slice(1));

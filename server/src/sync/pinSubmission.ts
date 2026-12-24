@@ -31,13 +31,9 @@ import type {
   PinBatchAnswer,
   PinBatchOutcome,
 } from "../store/pinStore";
-import { RecordVetoError } from "./messageService";
+import { RecordVetoError, type FollowingMessage } from "./messageService";
 import { composeAnswers } from "./pinAnswersCompose";
-import {
-  messageDelivered,
-  messageWithRelayRefusal,
-  tooLargeHint,
-} from "./pinOperatorMessage";
+import { messageWithRelayRefusal, tooLargeHint } from "./pinOperatorMessage";
 import { isPromptPinLive } from "./pinPromptMirror";
 import { PROMPT_PIN_PREFIX } from "./pinService";
 import { DETECTED_PIN_PREFIX } from "./pinTurnCheck";
@@ -45,6 +41,7 @@ import { cleanPinText } from "./pinText";
 import {
   anyMarked,
   markedUntil,
+  marksHold,
   namesBothIds,
   wordsHoldOf,
   type PinsSubmitter,
@@ -87,6 +84,8 @@ export type PinSubmissionContext = {
    */
   timeZone: string;
   now?: number;
+  /** #7440: his own message, stored with the answers (`pinOwnMessage.ts`). */
+  ownMessage?: Omit<FollowingMessage, "lastLook">;
 } & PinsSubmitter; // #6994 (PR-C): the submitter's ids, from headers, never the body.
 
 export type PinSubmissionRefusal = {
@@ -97,6 +96,8 @@ export type PinSubmissionRefusal = {
     | "pin_submission_empty"
     | "pin_submission_too_large"
     | "pin_message_with_relay"
+    | "pin_message_command"
+    | "pin_message_approval_code"
     | "session_inactive"
     | "cwd_missing"
     | "session_active"
@@ -607,7 +608,9 @@ const MESSAGE_LIMIT = PIN_ANSWERS_MESSAGE_MAX_CHARS.toLocaleString("en-US");
  * session's chat or the named PM's makes the request a replay, so an id goes to
  * one chat only, whichever target a retry names.
  *
- * `message`, the operator's own words: see `pinOperatorMessage.ts`.
+ * #7440: the operator's own message (`pinOwnMessage.ts`) is stored in that same
+ * transaction. With it, what can stop the Submit is read again right before.
+ * `message` on the request goes inside the answers (`pinOperatorMessage.ts`).
  *
  * Idempotent on `submissionId`: the message's `localId` is `pins-<id>`, so a
  * resend returns the stored message instead of a second one, and a pin that
@@ -620,6 +623,7 @@ export async function submitPinAnswers(
   context: PinSubmissionContext
 ): Promise<PinSubmissionOutcome> {
   const { submissionId } = request;
+  const his = context.ownMessage;
   const live = new Map<string, Pin | undefined>();
   for (const { key } of request.entries) {
     if (!live.has(key)) live.set(key, engine.pins.get(session.id, key)?.pin);
@@ -802,14 +806,6 @@ export async function submitPinAnswers(
         text: "",
         delivered: request.dryRun !== true,
         ...(request.dryRun ? {} : { replayed: true }),
-        // No message goes out now. The words are in the chat only when this
-        // id's message already went (a retry whose reply was lost).
-        ...(request.dryRun
-          ? {}
-          : messageDelivered(
-              request,
-              engine.hasMessageLocalId(session.id, `pins-${submissionId}`)
-            )),
         entries: [...alreadyReported, ...dropped],
         openPinCount: engine.pins.countOpen(session.id),
       },
@@ -920,6 +916,7 @@ export async function submitPinAnswers(
       ],
     },
     deliveredTo === undefined ? undefined : relayLine(session),
+    his !== undefined,
     request.message
   );
   if (!message.ok) {
@@ -977,9 +974,9 @@ export async function submitPinAnswers(
       },
     };
   }
-  if (recipient.active !== true) {
-    return refuse(409, "session_inactive", "Resume the session to send");
-  }
+  const notRunning = () =>
+    refuse(409, "session_inactive", "Resume the session to send");
+  if (recipient.active !== true) return notRunning();
 
   // Claim before the first await; the claim and the release bracket the send.
   const claimed: string[] = [];
@@ -988,9 +985,10 @@ export async function submitPinAnswers(
       claimed.push(pin.key);
     }
   }
-  let batch: PinBatchOutcome[] = [];
-  let replayedSend = false;
-  try {
+  // What stops the Submit right before the send, or (#7440) the transaction.
+  let stopped: PinSubmissionOutcome | undefined;
+  let marked = false;
+  const readFolder = async (): Promise<void> => {
     // #7083 (R3a, ruling D7): a pin answer is a committed record, so a session
     // whose working folder is gone refuses it with the folder sentence before
     // anything is sent or committed (the dialog shows a refusal's text). Read
@@ -998,7 +996,7 @@ export async function submitPinAnswers(
     // finally releases the claims.
     const folder = await engine.checkWorkingFolderForSend?.(recipient.id);
     if (folder?.missing) {
-      return refuse(
+      stopped = refuse(
         409,
         "cwd_missing",
         resolveDenialOutcome(SESSION_FOLDER_GATE_ID, "cwd_missing", {
@@ -1006,22 +1004,22 @@ export async function submitPinAnswers(
         }).title
       );
     }
+  };
+  const settling = kept.map(({ entry }) => entry).filter(resolves);
+  const markLanded = (): boolean =>
+    marksHold(engine.pins, session.id, live.keys(), settling, context);
+  let batch: PinBatchOutcome[] = [];
+  let replayedSend = false;
+  try {
+    await readFolder();
+    if (stopped) return stopped;
     // #6994 (PR-C, the Submit window): a mark can land while the read above is
     // awaited, and the hold was read before the claim. Read it again before
     // the send: if it now holds a pin or refuses the Submit, the Submit is
     // built again from the start, so a held pin's answer is not sent (its
     // pending save rides, as for a hold read before the claim) and the answer
     // is the one a Submit begun after the mark lands gives.
-    const at = context.now ?? Date.now();
-    if (
-      (!namesBothIds(context) &&
-        anyMarked(engine.pins, session.id, live.keys(), at)) ||
-      kept.some(
-        ({ entry }) =>
-          resolves(entry) &&
-          wordsHoldOf(engine.pins, session.id, entry, at, context)
-      )
-    ) {
+    if (markLanded()) {
       for (const key of claimed.splice(0)) engine.pins.release(session.id, key);
       return submitPinAnswers(engine, session, request, context);
     }
@@ -1033,11 +1031,19 @@ export async function submitPinAnswers(
       // #6715 (R7): the token gate is a no-op on this server-composed message,
       // defence in depth: the composer already neutralizes every code.
       kind: "pin-answers",
+      followedBy: his && { ...his, lastLook: readFolder },
       // #6452: recorded in the message's own transaction. The answers stay on
       // the submitting session's pins; a relay (#6454) stamps each with where it
       // was delivered, and marks the reports it carries, as the session's own
       // message would (Pins PM ruling, 2026-11-08).
       record: () => {
+        if (his) {
+          const { id, namespace } = session;
+          const live = engine.getSessionByNamespace(id, namespace);
+          if (live?.active !== true) stopped ??= notRunning();
+          marked = markLanded();
+          if (stopped || marked) return false;
+        }
         batch = engine.pins.recordBatch(
           session,
           submissionId,
@@ -1092,6 +1098,10 @@ export async function submitPinAnswers(
         },
       };
     }
+  } catch (error) {
+    if (!stopped && !marked) throw error;
+    for (const key of claimed.splice(0)) engine.pins.release(session.id, key);
+    return stopped ?? submitPinAnswers(engine, session, request, context);
   } finally {
     for (const key of claimed) engine.pins.release(session.id, key);
   }
@@ -1144,7 +1154,6 @@ export async function submitPinAnswers(
       submissionId,
       text,
       delivered: true,
-      ...messageDelivered(request, true),
       entries: [...entries, ...saveResults, ...alreadyReported, ...dropped],
       openPinCount,
       ...relayed,
@@ -1435,7 +1444,6 @@ function replay(
     text: "",
     delivered: true,
     replayed: true,
-    ...messageDelivered(request, true),
     entries,
     openPinCount: engine.pins.countOpen(session.id),
   };

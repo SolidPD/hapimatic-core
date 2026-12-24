@@ -105,10 +105,24 @@ export const DaemonStateSchema = z
     // no/off. The daemon's env decides the folder its sessions read, so the hub
     // reads this to write a sign-in into that one folder.
     accountConfigsShared: z.boolean().optional(),
+    // Issue #7554 (LK6): how many leftover login locks this machine's daemon
+    // has removed since the first one, over restarts, and when it last did. A
+    // bad stored value reads as none: it must not cost the rest of the state.
+    leftoverLoginLocks: z
+      .object({ removed: z.number(), lastAt: z.number() })
+      .optional()
+      .catch(undefined),
   })
   .passthrough();
 
 export type DaemonState = z.infer<typeof DaemonStateSchema>;
+
+type LockCount = DaemonState["leftoverLoginLocks"];
+
+/** Issue #7554: the higher of two counts, so a repeated send adds nothing. */
+export function higherCount(a: LockCount, b: LockCount): LockCount {
+  return a && b ? (b.removed > a.removed ? b : a) : (a ?? b);
+}
 
 export type Machine = {
   id: string;
@@ -345,6 +359,10 @@ export interface ClientToServerEvents {
     contextWindowTokens?: number;
     contextUsedTokens?: number;
     contextPercentage?: number;
+    // Issue #7428: the window is Claude Code's (or the wrapper's) assumption,
+    // and the session compacts at the setting. Absent: the wrapper cannot tell.
+    contextWindowGuessed?: boolean;
+    compactsAtSetting?: boolean;
     // Issue #4383: background-agents snapshot (K11 — T | null on the wire; the
     // server normalises null to absent). The event type already omits
     // blockedOnTuiPrompt/rateLimited (they flow untyped); backgroundAgents is

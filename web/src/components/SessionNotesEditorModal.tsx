@@ -14,6 +14,8 @@ import {
   NotesEditorToolbar,
   NotesEditorBody,
 } from "@/components/NotesEditorBody";
+import type { KeptWords } from "@/hooks/notesKeeper";
+import type { NotesTyping } from "@/hooks/useSessionNotesAutosave";
 import { type Attachment } from "@/lib/attachment-store";
 
 type SessionNotesEditorModalProps = {
@@ -23,6 +25,10 @@ type SessionNotesEditorModalProps = {
   onChange: (value: string) => void;
   maxLength: number;
   disabled?: boolean;
+  /** #3636: from `useSessionNotesAutosave`, as `notes` and `onChange` are. */
+  typing?: NotesTyping;
+  error?: string | null;
+  kept?: KeptWords[];
   /**
    * Notes attachments (issue #1075) — shown as read/removable chips in the
    * fullscreen editor. Files can also be ADDED here when the parent wires it
@@ -94,6 +100,9 @@ export function SessionNotesEditorModal(props: SessionNotesEditorModalProps) {
     onChange,
     maxLength,
     disabled = false,
+    typing,
+    error,
+    kept,
     attachments,
     onRemoveAttachment,
     onPaste,
@@ -116,6 +125,7 @@ export function SessionNotesEditorModal(props: SessionNotesEditorModalProps) {
     maxLength,
     disabled,
     onRequestClose: onClose,
+    typing,
   });
 
   return (
@@ -141,7 +151,7 @@ export function SessionNotesEditorModal(props: SessionNotesEditorModalProps) {
                 </DialogTitle>
                 <EditorSessionName name={sessionName} />
                 <span className="shrink-0 text-xs text-[var(--app-hint)]">
-                  ({editor.localNotes.length}/{maxLength})
+                  ({notes.length}/{maxLength})
                 </span>
               </div>
               <DialogDescription className="sr-only">
@@ -183,6 +193,8 @@ export function SessionNotesEditorModal(props: SessionNotesEditorModalProps) {
 
         <NotesEditorBody
           controller={editor}
+          error={error}
+          kept={kept}
           attachments={attachments}
           onRemoveAttachment={onRemoveAttachment}
           onPaste={onPaste}

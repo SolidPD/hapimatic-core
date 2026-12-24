@@ -26,6 +26,7 @@ import {
   acquireServerInstanceLock,
   instanceLockLine,
 } from "./serverInstanceLock";
+import { BootTimings } from "./bootTimings";
 import { Store } from "./store";
 import { TelemetryStore } from "./store/telemetryStore";
 import { createTelemetryExecutorFromEnv } from "./telemetry/executor";
@@ -244,6 +245,7 @@ import { JobRegistry, SupervisedLoop } from "@hapi/protocol";
 import { isTenantVm } from "@hapi/protocol/tenantMode";
 import { getSettingsFile, readSettingsOrThrow } from "./config/settings";
 import * as transcriptIndexer from "./services/transcriptIndexer";
+import * as transcriptArchive from "./services/transcriptArchive/archiver";
 import * as throughput from "./throughput";
 import * as recordKeeper from "./recordKeeper";
 import * as cacheKeepalive from "./cacheKeepalive";
@@ -406,6 +408,9 @@ let notificationService: NotificationService | null = null;
 
 async function main() {
   console.log("HAPI Server starting...");
+  // Issue #4213: names every step of the start; `boot.line()` is logged once the
+  // port is open. A mark ends the step that began at the mark before it.
+  const boot = new BootTimings();
 
   // The server instance lock (issue #6651, Task G), before anything opens the
   // database or writes settings: a second server process on the same database
@@ -417,6 +422,7 @@ async function main() {
     version: VERSION,
     onWaiting: line => console.log(line),
   });
+  boot.mark("instanceLock");
   console.log(instanceLockLine(instanceLock));
   if (instanceLock.kind === "refused") process.exit(75);
 
@@ -465,7 +471,9 @@ async function main() {
     console.log(`[Server] Telegram: enabled (${tokenSource})`);
   }
 
+  boot.mark("configuration");
   const store = new Store(config.dbPath);
+  boot.mark("store");
   // Issue #6778 PR-A (plan 3.4 step 4): the rows billable tracking writes at
   // start-up, once, before the gate is resolved (the Store's migrations write
   // no row). The step catches its own failure; this `try` only keeps a throw
@@ -495,9 +503,12 @@ async function main() {
   });
   console.log(describeBillableSwitchGate(billableSwitchGateState));
   setProcessBillableSwitchGate(billableSwitchGateState);
+  boot.mark("billableTracking");
   const telemetryStore = new TelemetryStore(
-    join(config.dataDir, "telemetry.db")
+    join(config.dataDir, "telemetry.db"),
+    () => boot.mark("telemetryOpen")
   );
+  boot.mark("telemetryPrune");
   // Issue #3742: wire the cataloged() middleware's capability-invocation tap to
   // the TelemetryStore. Registered here (NOT web/server.ts, which is at its
   // max-lines ceiling — KD-6). With no sink the tap is a silent no-op, so a
@@ -518,6 +529,7 @@ async function main() {
   } catch (err) {
     console.error("[TelemetryStore] Aggregation backfill failed:", err);
   }
+  boot.mark("telemetryBackfill");
   // Issue #3128: the Harness Scorecard store (its own scorecard.db, mirroring the
   // telemetry wiring). Rebuild the rollup snapshot from any events persisted
   // across the last restart.
@@ -531,6 +543,7 @@ async function main() {
   } catch (err) {
     console.error("[ScorecardStore] Rollup rebuild failed:", err);
   }
+  boot.mark("scorecard");
   const errorLogger = new ErrorLogger(store.errorLogs);
   // Issue #6516: the Analytics reads run in a query worker so a scan of
   // telemetry.db never blocks this thread. Built after `store` (its migrations
@@ -777,6 +790,8 @@ async function main() {
   runnerIdentity.startSnapshotTimer(() => writeRunnerIdentityDaily(false));
   runnerIdentityMs += performance.now() - runnerIdentityDailyStartedAt;
 
+  boot.mark("services");
+
   // Issue #5819 (D5 = B): stamp the cross-node placement marker on sessions
   // another node placed here before the fix. Runs once per database, after this
   // node's own federation id is known (jobNodeId) and BEFORE the SyncEngine
@@ -872,6 +887,8 @@ async function main() {
       }
     );
   }
+  boot.mark("billableIntervals");
+
   // Issue #6647 (Task 0, R16): the silent step runs from the
   // `[Server] billable intervals` line to the `[ext:loader] Loaded` line, and
   // includes extension scanning and loading. `syncEngine` times only the
@@ -893,6 +910,7 @@ async function main() {
     }
   );
   const syncEngineMs = performance.now() - syncEngineStartedAt;
+  boot.mark("syncEngine");
   // Issue #6646: never inside the constructor call (#6586 extends it).
   syncEngine.setBillableSwitchGate(billableSwitchGateState);
 
@@ -1061,6 +1079,8 @@ async function main() {
     },
     [...builtinServerExtensions, ...fsServerEntries]
   );
+
+  boot.mark("extensions");
 
   // Issue #6647 (Task 0, R16): one line per start that splits the silent step's
   // time. runnerIdentity is the runner identity registry's build and hand-over
@@ -1316,6 +1336,7 @@ async function main() {
     jobRegistry,
   });
   usageSampler.start();
+  boot.mark("usage");
 
   // Epic #1662, Sub B (#1664): construct the turn-lifecycle orchestrator now
   // that the federation nodeId is resolved (turns are stamped with node_id for
@@ -1457,6 +1478,7 @@ async function main() {
       }
     );
     engine.setTurnLifecycle(turnLifecycle);
+    boot.mark("turnSweep");
 
     // Issue #1905: seed the engine's cached ceiling-guard config (read
     // synchronously by the finalize step; refreshed at runtime by
@@ -1780,6 +1802,8 @@ async function main() {
     )
   );
 
+  boot.mark("federation");
+
   // Issue #6646 (Task 5): the billable switch's service, constructed after the
   // engine exists (never inside the `new SyncEngine(` call) and after the
   // federation block, so its late-bound registry is the one the hub polls with.
@@ -1919,6 +1943,8 @@ async function main() {
     outputStyleSyncService.start();
   }
 
+  boot.mark("billableSwitch");
+
   // #3873: self-heal the on-node self-knowledge doc at boot. Every binary update
   // restarts the server, so (re)generating ~/.claude/agent-self-knowledge.md here
   // — from the compiled catalog + embedded preamble + running VERSION — keeps it
@@ -1928,6 +1954,7 @@ async function main() {
   // user-vs-operator. Fail-soft by construction (never throws), and `await`-ed so
   // the single small write completes before `listen`, off the request hot path.
   await writeBootSelfKnowledge({ errorLogger });
+  boot.mark("selfKnowledge");
 
   // #6219: write the docs of the running version to <HAPI_HOME>/docs/, so every
   // session on this node can read them from disk (the cli names the folder in
@@ -2037,6 +2064,8 @@ async function main() {
   // Issue #6546: what a server that died in the middle of a model probe left.
   void sweepDeadProbeFolders(modelProbeParent(config.dataDir));
 
+  boot.mark("backgroundServices");
+
   // Start HTTP server for Telegram Mini App
   webServer = await startWebServer({
     // #1294: filesystem runtime-web-extension serving (mirrors the server-side
@@ -2107,6 +2136,7 @@ async function main() {
     getScorecardStore: () => scorecardStore,
     getWebhookGapDetector: () => webhookGapDetector,
   });
+  boot.mark("webServer");
 
   // #1271: the Telegram bot's start() moved into the extension's
   // `host.lifecycle.onStartup` hook, drained by the loader below.
@@ -2347,6 +2377,14 @@ async function main() {
       log: console,
     });
   }
+  // Issue #7056: the transcript archive, switched on only by HAPI_TRANSCRIPT_ARCHIVE=1.
+  transcriptArchive.start({
+    config,
+    jobNodeId,
+    jobRegistry,
+    syncEngine,
+    errorLogger,
+  });
   // Issue #6164 (A1): throughput telemetry loops + the routes' summary service.
   throughput.start({
     config,
@@ -2487,6 +2525,8 @@ async function main() {
   });
   deferredApplyWatcher.start();
 
+  boot.mark("afterListen");
+  console.log(boot.line());
   console.log("\nHAPI Server is ready!");
 
   // Handle shutdown
@@ -2508,6 +2548,7 @@ async function main() {
     apiKeyOrganizationPass?.stop();
     transcriptIndexer.stop();
     workflowLabelFill?.stop(); // #7485: the next start begins the copy again
+    const archiveStopped = transcriptArchive.stop(); // issue #7056
     throughput.stop(); // issue #6164
     recordKeeper.stop(); // issue #5975
     telemetryExecutor.stop(); // issue #6516: never waits for the worker's close
@@ -2571,6 +2612,7 @@ async function main() {
     } catch (err) {
       console.warn("[shutdown] PRAGMA optimize failed:", err);
     }
+    await archiveStopped; // #7056: the archive root's lock, 2 s at most
     process.exit(0);
   };
 

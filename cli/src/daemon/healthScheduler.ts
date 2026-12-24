@@ -19,7 +19,7 @@
  */
 import { logger } from "@/ui/logger";
 import { configuration } from "@/configuration";
-import { CLI_VERSION } from "@/version";
+import { daemonRecordVersionFields } from "@/version";
 import { type DaemonLocallyPersistedState } from "@/persistence";
 import { SupervisedLoop } from "@hapi/protocol";
 import { isProcessAlive } from "@/utils/process";
@@ -45,11 +45,13 @@ import { sweepStaleEnvFiles } from "./staleEnvFileSweep";
 import { isTmuxPersistenceEnabled } from "./recoveryIntegration";
 import {
   detectTmuxNameChanges,
+  stopTmuxSessionWithOutcome,
   reapDeadPaneWindow,
   reconcileOrphanWindows,
 } from "./tmuxSpawnAdapter";
 import { rotationLeaseManager } from "@/accounts/rotationLeaseManager";
 import { createSessionStore } from "@/sessionPersistence";
+import { isPendingKillStale } from "@/sessionPersistence/types";
 import { prunedSideFilePath } from "@/sessionPersistence/sessionStore";
 import {
   formatPruneSummary,
@@ -57,6 +59,7 @@ import {
   runPrunePass,
 } from "@/sessionPersistence/prunePolicy";
 import { TmuxManager } from "@/tmux";
+import { TMUX_READ_TIMEOUT_MS } from "@/tmux/TmuxManager";
 import {
   describeOwnershipFailure,
   resolveOwnedWindow,
@@ -88,7 +91,6 @@ export function createHealthScheduler(
     daemonJobNode,
     daemonJobRegistry,
     controlPort,
-    startedWithCliMtimeMs,
     fileState,
     isShutdownRequested,
     ownStateWriter,
@@ -189,6 +191,85 @@ export function createHealthScheduler(
       });
     }
   };
+  // Issue #4453: how often this daemon has tried to end the window of each marked
+  // session, and the one that failed last. In memory, so that each daemon start
+  // gives a session its tries again. All marked sessions share one failed try a
+  // tick: about 10 minutes for one of them, longer for each when there are more.
+  const PENDING_KILL_MAX_TRIES = 10;
+  const pendingKillTries = new Map<string, number>();
+  let lastFailedPendingKill: string | null = null;
+
+  /**
+   * Issue #4453: finish the deletes that a tmux fault stopped, from the Phase-2
+   * block's own `/cli/sessions` answer. The mark says that the hub ASKED for the
+   * delete; only a list that is not empty and lacks the session says that it went
+   * through, so a listed session is never ended here. One failed try ends the
+   * pass, because the next record would meet the same tmux; the next tick begins
+   * with the record after it. After the last try the record stays, one error goes
+   * to the hub's log, and the next daemon start tries again.
+   * Never throws.
+   */
+  const retryPendingKills = async (
+    serverSessionTags: Set<string>
+  ): Promise<void> => {
+    if (serverSessionTags.size === 0) return;
+    try {
+      const store = createSessionStore(configuration.happyHomeDir);
+      const records = await store.getAll();
+      const from =
+        records.findIndex(r => r.hapiSessionId === lastFailedPendingKill) + 1;
+      for (const record of [
+        ...records.slice(from),
+        ...records.slice(0, from),
+      ]) {
+        const { hapiSessionId: tag, pendingKill } = record;
+        if (!pendingKill) {
+          pendingKillTries.delete(tag);
+          continue;
+        }
+        if (serverSessionTags.has(tag)) {
+          if (isPendingKillStale(pendingKill))
+            await store.clearPendingKill(tag);
+          continue;
+        }
+        const tries = (pendingKillTries.get(tag) ?? 0) + 1;
+        if (tries > PENDING_KILL_MAX_TRIES) continue;
+        const { outcome, reason } = await stopTmuxSessionWithOutcome(
+          tag,
+          undefined,
+          "retry"
+        );
+        if (outcome !== "kill-deferred") {
+          pendingKillTries.delete(tag);
+          logger.info(
+            `[DAEMON RUN] #4453: the delete of ${tag}, stopped by a tmux fault at ${pendingKill.since}, is finished (${outcome})`
+          );
+          continue;
+        }
+        pendingKillTries.set(tag, tries);
+        lastFailedPendingKill = tag;
+        logger.warn(
+          `[DAEMON RUN] #4453: try ${tries} of ${PENDING_KILL_MAX_TRIES} to end the window of deleted session ${tag} failed, first try ${pendingKill.since}: ${reason}`
+        );
+        if (tries === PENDING_KILL_MAX_TRIES) {
+          logger.reportError({
+            message: `The window of deleted session ${tag} (${record.tmuxWindowId ?? record.tmuxWindow}) could not be ended in ${tries} tries, so its Claude may still run. The next daemon start tries again.`,
+            category: "daemon-pending-kill",
+            severity: "error",
+            context: JSON.stringify({ since: pendingKill.since, reason }),
+          });
+        }
+        return;
+      }
+    } catch (error) {
+      logger.debug("[DAEMON RUN] #4453: the pending-kill pass failed", error);
+      logger.reportCaught(error, {
+        category: "daemon-pending-kill",
+        severity: "warn",
+      });
+    }
+  };
+
   // #1964 (Sub-D): the daemon-maintenance loop runs under a SupervisedLoop —
   // its generation guard replaces the former heartbeatRunning reentrancy flag,
   // and it self-heals + reports status into the daemon job registry (visible in
@@ -292,7 +373,9 @@ export function createHealthScheduler(
       // the tmux-socket sweep and the heartbeat must not act on it.
       // Issue #4196 (R1): an UNREADABLE record (any error but ENOENT, or not
       // JSON) is "unknown": the tick skips all of its maintenance (never a
-      // write, never a shutdown), and a streak of them is escalated once.
+      // write, never a shutdown), and a streak of them is escalated once. Where
+      // no file stands at all, a folder or a pipe, the daemon that holds the
+      // lock stays the owner and the tick goes on (#7627).
       if (isShutdownRequested()) return;
       const ownership = ownStateWriter.stillOwner();
       if (ownership !== "owner") {
@@ -331,10 +414,23 @@ export function createHealthScheduler(
 
       // Prune orphaned and disconnected tmux sessions (Issue #603 + #633)
       if (isTmuxPersistenceEnabled()) {
+        // #7546: first, so that what is read now is watched by this same tick.
+        try {
+          await ctx.unread?.readAll();
+        } catch (error) {
+          logger.reportCaught(error, {
+            category: "daemon-unread-sessions",
+            severity: "warn",
+          });
+        }
         try {
           const tmux = new TmuxManager({
             sessionName: configuration.tmuxSessionName,
             socketName: configuration.tmuxSessionName,
+            // #4453: a strict read that tmux does not answer is a fault, never
+            // "no window", and every fault below keeps the window. The plain
+            // listings and `isPaneDead` have no bound.
+            readTimeoutMs: TMUX_READ_TIMEOUT_MS,
           });
           const windows = await tmux.listWindows();
           const windowNames = new Set(windows.map(w => w.name));
@@ -455,10 +551,11 @@ export function createHealthScheduler(
                 // branch below). #4218 R13: a persisted `@N` can name ANOTHER
                 // session's window after a tmux-server restart, so reap only a
                 // window this session owns. A dead pane has no process to carry
-                // HAPI_SESSION_ID, so an identity-less dead window (or one whose
-                // read faulted) is NOT reaped here — and no other reaper takes it
-                // (reconcileOrphanWindows skips dead panes): tmux clutter only,
-                // dead panes are not counted by effectiveCount (#4453).
+                // HAPI_SESSION_ID, so an identity-less dead window is NOT reaped
+                // here: reconcileOrphanWindows below takes it after its two
+                // ticks (#4453). One whose read faulted waits for the next daemon
+                // start, which ends it by ownership: tmux clutter only, dead
+                // panes are not counted by effectiveCount.
                 // reapDeadPaneWindow never throws.
                 pidToTrackedSession.delete(pid);
                 const owned = tag
@@ -496,9 +593,9 @@ export function createHealthScheduler(
           // window whose session was already untracked by the idle-shell branch
           // WITHOUT being reaped, or leaked by a failed cleanup-tmux-session
           // delete — exactly the accumulating death-orphans (#2683 findings 1/6).
-          // reconcileOrphanWindows reaps them; its safety contract
-          // (idle-shell-only, hapi-spawn-scoped, tag-aware, debounced, and the
-          // #2646 hasActiveChildren invariant) is documented at its definition.
+          // reconcileOrphanWindows reaps them; its safety contract (proven
+          // idle, hapi-spawn-scoped, tag-aware, debounced, and the #2646
+          // childless-shell invariant) is documented at its definition.
           // #3734 Task 2(d): key the preserve-set by INDEX, not name. A leaked
           // duplicate that shares a tracked session's name has a different
           // index, so name-keying would wrongly spare it. `tmuxWindowIndex` is
@@ -522,7 +619,7 @@ export function createHealthScheduler(
           );
           if (reapedOrphans.length > 0) {
             logger.info(
-              `[DAEMON RUN] #2683 orphan reconciliation reaped ${reapedOrphans.length} leaked idle-shell window(s): ${reapedOrphans.join(", ")}`
+              `[DAEMON RUN] #2683 orphan reconciliation reaped ${reapedOrphans.length} leaked window(s): ${reapedOrphans.join(", ")}`
             );
           }
         } catch (error) {
@@ -652,7 +749,7 @@ export function createHealthScheduler(
       // binary. The deploy flow restarts its unit (prod deploy script, closer dev
       // deploy — rp1-home#813, worktree-build.sh --restart, deploy-node.sh).
       // `daemon start`, `daemon start-sync` and `hapi doctor` only report a
-      // build skew from the recorded startedWithCliVersion; `hapi claude` leaves
+      // build skew from the build in the record; `hapi claude` leaves
       // a live daemon of any build running (#4594).
 
       // Heartbeat
@@ -671,8 +768,7 @@ export function createHealthScheduler(
           pid: process.pid,
           httpPort: controlPort,
           controlToken,
-          startedWithCliVersion: CLI_VERSION,
-          startedWithCliMtimeMs,
+          ...daemonRecordVersionFields(), // #7602
           lastHeartbeat: new Date().toLocaleString(),
           lastHeartbeatAt: Date.now(),
         };
@@ -740,6 +836,8 @@ export function createHealthScheduler(
 
             // Detect changes (this also cleans up stale local sessions)
             const changes = await detectTmuxNameChanges(serverSessionTags);
+
+            await retryPendingKills(serverSessionTags);
 
             for (const change of changes) {
               logger.info(
@@ -945,6 +1043,23 @@ export function createHealthScheduler(
         logger.warn(
           `[DAEMON RUN] shared-chain detector failed: ${err instanceof Error ? err.message : String(err)}`
         );
+      }
+
+      // Issue #7554 (LK15): remove leftover login lock folders that hold a file,
+      // on the machine's rotator only, so one daemon on a machine does it. After
+      // the detector and before the write-back, so a parked pair is saved in the
+      // tick in which its folder goes. It adds its watch to a tick (about 10 s, 40 s
+      // at worst), and only while such a folder is due; a claim of its own that cannot
+      // be removed stays due, so it costs that on every tick. A tick that removes a
+      // lock takes 2 s more. Never throws.
+      if (ctx.machineRotator) {
+        try {
+          await tokenRefreshService.removeLeftoverLoginLocks();
+        } catch (err) {
+          logger.warn(
+            `[DAEMON RUN] leftover login lock pass failed: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
       }
 
       // Issue #5058 (R5): write parked pairs back after the detector (a

@@ -1,13 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type RefObject,
+} from "react";
+import {
+  parseNotes,
   serializeNotes,
+  notesStamp,
   MAX_NOTES_TEXT_LENGTH,
   type NotesContent,
   type NotesAttachment,
 } from "@hapi/protocol";
 import type { ApiClient } from "@/api/client";
+import { NotesKeeper, type HubCopy, type KeptWords } from "@/hooks/notesKeeper";
 import { useUpdateSessionNotes } from "@/hooks/mutations/useUpdateSessionNotes";
+import { dropKeptNotes, keepNotes, newKeptId } from "@/lib/notesKept";
 
 /**
  * Notes text cap. Re-exported from the #1075 content model so there is a SINGLE
@@ -16,66 +29,171 @@ import { useUpdateSessionNotes } from "@/hooks/mutations/useUpdateSessionNotes";
  */
 export const MAX_NOTES_LENGTH = MAX_NOTES_TEXT_LENGTH;
 
-/** Autosave debounce window (ms). */
-export const DEBOUNCE_MS = 500;
+/** #3636: the limit stops new words; it never cuts notes that are longer. */
+export const notesLimit = (notes: string): number =>
+  Math.max(MAX_NOTES_LENGTH, notes.length);
 
-/**
- * #7310 (fix round 1): no envelope sent at a page hide since the last edit.
- * Distinct from null, which is what empty notes serialize to.
- */
-const NOTHING_SENT: unique symbol = Symbol("nothing-sent");
+export { DEBOUNCE_MS } from "@/hooks/notesKeeper";
+
+/** What a textarea of the notes tells: the person is in it, or composes. */
+export type NotesTyping = {
+  onFocus: () => void;
+  /** Saves, and ends the stay unless he has come back meanwhile. */
+  onBlur: () => Promise<void>;
+  onCompositionStart: () => void;
+  onCompositionEnd: () => void;
+};
 
 export interface UseSessionNotesAutosave {
   /** Current notes text (the hook owns this state). */
   notes: string;
-  /** Set the text (+ notify parent + clear error). Caps at MAX_NOTES_LENGTH. */
+  /** Set the text (+ notify parent). Takes no more than `notesLimit`. */
   handleChange: (value: string) => void;
   /**
    * Persist a SPECIFIC envelope immediately (cancels any pending debounce).
-   * Dedups internally against the last-saved value. Used by clear / move-to-
-   * composer, which save an explicit envelope rather than the current state.
+   * Used by clear / move-to-composer, which save an explicit envelope rather
+   * than the current state. An envelope the server already holds sends nothing.
    */
   saveEnvelope: (content: NotesContent) => Promise<void>;
   /** Cancel the debounce and immediately save the CURRENT envelope (blur/close). */
   flush: () => Promise<void>;
   isSaving: boolean;
   error: string | null;
-  /** Suppress server→local sync while the user is actively editing. */
+  /** #3636: unsaved words a newer text has held back; one box each. */
+  kept: KeptWords[];
+  /** #3636: words for which the notes have no room; the rest goes in the box. */
+  addWords: (text: string) => void;
+  /**
+   * #3636: for every textarea in which these notes are written. While the person
+   * is in it, his words stay under his hands and a newer text waits.
+   */
+  typing: NotesTyping;
+  /** As `typing.onFocus`, and as leaving without a save. */
   markEditing: () => void;
   endEditing: () => void;
 }
 
 /**
- * Shared notes autosave machinery (issue #1617, R3).
+ * #3636: a text that is taken over under the cursor leaves the caret at the end.
+ * This puts it back where it stood in the words around it.
+ */
+export function useNotesCaret(
+  textareaRef: RefObject<HTMLTextAreaElement | null>,
+  notes: string
+): void {
+  // Read before the new text is written. The person's own keys are there by now.
+  const field = textareaRef.current;
+  const isTaken =
+    field !== null &&
+    field.value !== notes &&
+    field.ownerDocument.activeElement === field;
+  const before = isTaken
+    ? ([field.value, field.selectionStart, field.selectionEnd] as const)
+    : null;
+  useLayoutEffect(() => {
+    if (!before || !textareaRef.current) return;
+    const [old, start, end] = before;
+    let head = 0;
+    while (head < old.length && old[head] === notes[head]) head++;
+    let tail = 0;
+    const most = Math.min(old.length, notes.length) - head;
+    while (tail < most && old.at(-1 - tail) === notes.at(-1 - tail)) tail++;
+    const moved = (at: number) =>
+      at <= head
+        ? at
+        : at >= old.length - tail
+          ? at + notes.length - old.length
+          : notes.length - tail;
+    textareaRef.current.setSelectionRange(moved(start), moved(end));
+    // Only for the render that brought another text.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [notes]);
+}
+
+/**
+ * A move into the notes of a session that no notes field takes (#2766): it goes
+ * to the hub at once, and stands on the device until the hub has it (#3636). The
+ * next notes field of the session finds it there.
+ */
+export async function saveWithoutField(
+  api: ApiClient,
+  {
+    id,
+    notes,
+    notesRev,
+  }: { id: string; notes?: string | null; notesRev?: number },
+  text: string
+): Promise<void> {
+  const { attachments } = parseNotes(notes);
+  const content: NotesContent = { text, attachments };
+  const stamp = notesStamp(notes);
+  const entry = { id: newKeptId(), content, stamp, rev: notesRev };
+  keepNotes(id, { ...entry, at: Date.now() });
+  try {
+    await api.updateSessionNotes(id, content, { seen: [entry.stamp] });
+    dropKeptNotes(id, entry.id);
+  } catch (e) {
+    console.error("Failed to save session notes:", e);
+  }
+}
+
+/**
+ * #3636, the rule "one notes field per session". The chat page stays mounted
+ * from one session to the next; a notes field that is not built anew takes its
+ * text, its waiting save and its files along into the next session.
  *
- * Extracted from SessionNotes.tsx so BOTH the in-session notes field and the
- * new session-list editable modal consume ONE debounce / flush / dedup /
- * editing-guard implementation — no duplicated save logic.
+ * Returns the notes text the page lifts, which is the new session's from its
+ * first render on, and the key that builds the field anew for each session.
+ */
+export function useOneNotesFieldPerSession(
+  sessionId: string,
+  storedText: string
+): {
+  notesText: string;
+  setNotesText: (text: string) => void;
+  notesFieldKey: string;
+} {
+  const [notesText, setNotesText] = useState(storedText);
+  const [notesFor, setNotesFor] = useState(sessionId);
+  if (notesFor !== sessionId) {
+    // During render, so that no child is drawn with the previous session's text.
+    setNotesFor(sessionId);
+    setNotesText(storedText);
+  }
+  return { notesText, setNotesText, notesFieldKey: `notes:${sessionId}` };
+}
+
+/**
+ * Shared notes autosave machinery (issue #1617, R3): the in-session notes field
+ * and the session-list notes window are both this hook over one `NotesKeeper`.
  *
- * 🔴 R9 (envelope preservation): the hook's save unit is always a
- * `NotesContent` envelope (`{ text, attachments }`), never `string | null`. The
- * consumer supplies `getAttachments`; the hook composes the envelope on every
- * save so no save path can drop the session's attachments. Normal saves route
- * through the optimistic `useUpdateSessionNotes` mutation (R4); the unmount
- * flush uses `api.updateSessionNotes` directly to avoid setState on an
- * unmounting component (#2766).
+ * #3636: the text, its files, the debounce, the page-hide copy (#7310) and the
+ * order of the saves live in the keeper, once per session, so that two fields of
+ * one session never hold two texts. This hook only binds a field to it: it shows
+ * what the keeper holds, reports what a person changes, passes on what the
+ * server says, and opens and closes.
+ *
+ * 🔴 R9 (envelope preservation): the unit is always a `NotesContent` envelope
+ * (`{ text, attachments }`), never `string | null`, so no save path can drop the
+ * session's attachments.
  */
 export function useSessionNotesAutosave(opts: {
   api: ApiClient | null;
   sessionId: string | null;
   initialNotes?: string;
-  /** Persisted attachment baseline (drives the save envelope + server sync). */
+  /** Persisted attachment baseline (drives the server sync). */
   initialAttachments?: NotesAttachment[];
   /**
-   * Live attachment set — read on every render so a change to text OR the
-   * attachment set schedules exactly one debounced save (#1075 unified trigger).
+   * Live attachment set, read on every render: a change of it is a person's
+   * change like a change of the text (#1075), unless it is `initialAttachments`
+   * itself, which the list window hands through.
    */
   getAttachments: () => NotesAttachment[];
   /** Lift text changes to a parent (SessionChat's move-to-composer state). */
   onNotesChange?: (text: string) => void;
   /**
-   * Fired when the hook hydrates from a server value (session switch / mount /
-   * cross-device push). The consumer uses it to hydrate its own attachment
+   * Fired when the keeper's files are to be shown: at mount and when a server
+   * value was taken over. The consumer uses it to hydrate its own attachment
    * store and any derived UI (e.g. expand state).
    */
   onHydrate?: (attachments: NotesAttachment[]) => void;
@@ -90,248 +208,180 @@ export function useSessionNotesAutosave(opts: {
     onHydrate,
   } = opts;
 
-  const { updateNotes } = useUpdateSessionNotes(api, sessionId);
+  const {
+    updateNotes,
+    keeper: shared,
+    copies,
+  } = useUpdateSessionNotes(api, sessionId);
+  // Without a session there is nothing to share.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const own = useMemo(() => new NotesKeeper(), [sessionId]);
+  const keeper = shared ?? own;
 
-  const [notes, setNotes] = useState(initialNotes);
-  const [isSaving, setIsSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // #1075: lastSavedRef holds the last SERIALIZED envelope written to the
-  // server, so a change to EITHER the text or the attachment set triggers a
-  // single debounced save.
-  const lastSavedRef = useRef<string | null>(
-    serializeNotes({
-      text: initialNotes,
-      attachments: initialAttachments ?? [],
-    })
-  );
-  // #2766 + #1075: the NotesContent scheduled for a debounced save (null =
-  // nothing pending). Read by the unmount / session-change flush so navigating
-  // away inside the 500 ms debounce window doesn't drop it.
-  const pendingContentRef = useRef<NotesContent | null>(null);
-  // #1075: count of saves currently in flight. While non-zero the local
-  // envelope is strictly NEWER than the server's, so the sync effect must not
-  // re-hydrate from a stale server snapshot.
-  const saveInFlightRef = useRef(0);
-  // Distinguishes mount / a genuine session switch (unconditional re-sync) from
-  // a same-session props echo. Starts null so the FIRST run always hydrates.
-  const prevSessionIdRef = useRef<string | null>(null);
-  // Live mirror of the notes text, read by the blur/flush/unmount paths.
-  const notesRef = useRef(initialNotes);
-  const isEditingRef = useRef(false);
-  // Live mirror of getAttachments so blur/flush/unmount read the latest set
-  // without re-creating callbacks per keystroke.
-  const getAttachmentsRef = useRef(getAttachments);
-  getAttachmentsRef.current = getAttachments;
-  // #7310 (fix round 1): the session this hook is on now, read when a
-  // keepalive PUT answers, and the envelope last sent at a page hide
-  // (NOTHING_SENT after any edit and on a session change).
-  const sessionIdRef = useRef(sessionId);
-  sessionIdRef.current = sessionId;
-  const keepaliveSentRef = useRef<string | null | typeof NOTHING_SENT>(
-    NOTHING_SENT
-  );
-
-  notesRef.current = notes;
-
-  const markEditing = useCallback(() => {
-    isEditingRef.current = true;
-  }, []);
-  const endEditing = useCallback(() => {
-    isEditingRef.current = false;
-  }, []);
-
-  const handleChange = useCallback(
-    (value: string) => {
-      const capped = value.slice(0, MAX_NOTES_LENGTH);
-      setNotes(capped);
-      onNotesChange?.(capped);
-      setError(null);
-    },
-    [onNotesChange]
-  );
-
-  const saveEnvelope = useCallback(
-    async (content: NotesContent) => {
-      if (saveTimeoutRef.current) {
-        clearTimeout(saveTimeoutRef.current);
-        saveTimeoutRef.current = null;
-      }
-      if (!api || !sessionId) return;
-      const serialized = serializeNotes(content);
-      if (serialized === lastSavedRef.current) return;
-
-      // Committed to persisting this content — clear the pending marker so a
-      // concurrent unmount flush (the list modal's close→flush→unmount path)
-      // doesn't redundantly re-save the same envelope via the direct-api path.
-      // The blur/debounce paths in SessionNotes await their save, so this is a
-      // no-op there; it only matters for the fire-and-unmount list path.
-      pendingContentRef.current = null;
-      saveInFlightRef.current += 1;
-      setIsSaving(true);
-      setError(null);
-      try {
-        // Route through the optimistic mutation (R4): updates the 3 caches +
-        // federation override so the list preview reflects the edit at once.
-        await updateNotes(content);
-        lastSavedRef.current = serialized;
-      } catch (e) {
-        setError("Failed to save notes");
-        console.error("Failed to save session notes:", e);
-      } finally {
-        saveInFlightRef.current -= 1;
-        setIsSaving(false);
-      }
-    },
-    [api, sessionId, updateNotes]
-  );
-
-  const flush = useCallback(async () => {
-    await saveEnvelope({
-      text: notesRef.current,
-      attachments: getAttachmentsRef.current(),
-    });
-  }, [saveEnvelope]);
-
-  // Unified debounce: the serialized envelope is the SINGLE save trigger — a
-  // change to text OR the attachment set schedules one debounced save (#1075,
-  // eliminates the two-writer race).
-  const currentSerialized = serializeNotes({
-    text: notes,
-    attachments: getAttachments(),
+  const stored: NotesContent = {
+    text: initialNotes,
+    attachments: initialAttachments ?? [],
+  };
+  // With the hub's mark and stamp, when this very text stands in the caches.
+  const storedKey = serializeNotes(stored);
+  const copyOfStored = (): HubCopy => ({
+    ...copies?.().find(c => serializeNotes(c.content) === storedKey),
+    content: stored,
   });
-  useEffect(() => {
-    // #7310 (fix round 1): an edit makes the next page hide send again.
-    keepaliveSentRef.current = NOTHING_SENT;
-    if (currentSerialized === lastSavedRef.current) return;
-    pendingContentRef.current = {
-      text: notesRef.current,
-      attachments: getAttachmentsRef.current(),
-    };
-    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-    saveTimeoutRef.current = setTimeout(() => {
-      if (pendingContentRef.current) {
-        void saveEnvelope(pendingContentRef.current);
-      }
-    }, DEBOUNCE_MS);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentSerialized]);
+  // Before the first draw, so that a field is never drawn without its text.
+  const preparedRef = useRef<NotesKeeper | null>(null);
+  if (preparedRef.current !== keeper) {
+    preparedRef.current = keeper;
+    keeper.prepare(copyOfStored());
+  }
+  const view = useSyncExternalStore(keeper.subscribe, keeper.getView);
+  const [field] = useState(() => ({}));
 
-  // Sync local state from the server-persisted value (session switch, mount,
-  // cross-device push). Skip while editing to prevent character drops (#2766).
-  // Hydrates BOTH text and attachments (via onHydrate) and resets the baseline.
-  //
-  // 🔴 Echo/staleness guards (#1075 data-loss fix): this effect ALSO fires when
-  // a local mutation lifts text via onNotesChange (SessionChat feeds it back as
-  // initialNotes) and when the session object refreshes after our own save.
-  // Outside a session switch, sync ONLY when the incoming envelope is a genuine
-  // external change: no save in flight, no unsaved pending debounce, and not the
-  // echo of our own last save.
-  const persistedAttachKey = (initialAttachments ?? [])
-    .map(a => a.id)
-    .join(",");
-  useEffect(() => {
-    const sessionChanged = prevSessionIdRef.current !== sessionId;
-    prevSessionIdRef.current = sessionId;
-    if (sessionChanged) keepaliveSentRef.current = NOTHING_SENT;
-    if (!sessionChanged) {
-      if (isEditingRef.current) return;
-      const pendingUnsaved =
-        pendingContentRef.current !== null &&
-        serializeNotes(pendingContentRef.current) !== lastSavedRef.current;
-      if (saveInFlightRef.current > 0 || pendingUnsaved) return;
-      const incoming = serializeNotes({
-        text: initialNotes,
-        attachments: initialAttachments ?? [],
-      });
-      if (incoming === lastSavedRef.current) return;
-    }
-
-    setNotes(initialNotes);
-    onHydrate?.(initialAttachments ?? []);
-    lastSavedRef.current = serializeNotes({
-      text: initialNotes,
-      attachments: initialAttachments ?? [],
-    });
-    // A session switch supersedes any pending flush from the prior session.
-    pendingContentRef.current = null;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialNotes, sessionId, persistedAttachKey]);
-
-  // #7310 Task 8 (R6, Q3, FX-15): a page reload never unmounts, so the flush
-  // below never runs for it. At `pagehide`, and when the page becomes hidden,
-  // an envelope that differs from the last saved one (a debounced save
-  // pending, or a save in flight that the reload would cancel) is sent with
-  // keepalive. The notes have no local copy. The pending marker is left as it
-  // is (FX-16), so a failed keepalive PUT is retried by the next save or the
-  // unmount flush; a PUT that answers moves `lastSavedRef`, so neither sends
-  // it twice. Fix round 1: a PUT that answers after a switch to another
-  // session leaves that session's `lastSavedRef` alone.
+  // First of the effects, so that the others find a way to send. The last one
+  // stays when the field goes: what is owed then still has to go out.
   useEffect(() => {
     if (!api || !sessionId) return;
-    const flushAtPageHide = () => {
-      const envelope: NotesContent = {
-        text: notesRef.current,
-        attachments: getAttachmentsRef.current(),
-      };
-      const serialized = serializeNotes(envelope);
-      if (serialized === lastSavedRef.current) return;
-      if (serialized === keepaliveSentRef.current) return;
-      keepaliveSentRef.current = serialized;
-      api
-        .updateSessionNotes(sessionId, envelope, { keepalive: true })
-        .then(() => {
-          if (sessionIdRef.current === sessionId) {
-            lastSavedRef.current = serialized;
-          }
-        })
-        .catch(() => {
-          keepaliveSentRef.current = NOTHING_SENT;
-        });
-    };
-    const onVisibility = () => {
-      if (document.visibilityState === "hidden") flushAtPageHide();
-    };
-    window.addEventListener("pagehide", flushAtPageHide);
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      window.removeEventListener("pagehide", flushAtPageHide);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [api, sessionId]);
+    keeper.use({
+      save: updateNotes,
+      copy: (content, copyOpts) =>
+        copyOpts
+          ? api.updateSessionNotes(sessionId, content, copyOpts)
+          : api.updateSessionNotes(sessionId, content),
+      // Its own request, never one that was already on its way, nor the copy the
+      // service worker keeps for a read that fails: it may be older than a Clear.
+      read: async () => {
+        const session = (await api.getSession(sessionId, { live: true }))
+          ?.session;
+        if (!session) return null;
+        return {
+          content: parseNotes(session.notes),
+          mark: session.seq,
+          stamp: notesStamp(session.notes),
+          rev: session.notesRev,
+        };
+      },
+      copies,
+    });
+  }, [api, sessionId, keeper, updateNotes, copies]);
 
-  // Flush a pending debounced save on unmount / session change (#2766). An iOS
-  // swipe-back / in-app navigation can unmount without firing blur, dropping a
-  // save scheduled inside the 500 ms window. Flush via api.updateSessionNotes
-  // DIRECTLY (not the mutation, which would setState on an unmounting
-  // component). Envelope-shaped (R9). Deps [api, sessionId] so a session switch
-  // flushes the outgoing session's pending value before the sync effect resets.
+  // A field opens and closes with its mount and with its session (#2766).
   useEffect(() => {
-    return () => {
-      if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-      const pending = pendingContentRef.current;
-      if (
-        api &&
-        sessionId &&
-        pending !== null &&
-        serializeNotes(pending) !== lastSavedRef.current
-      ) {
-        void api.updateSessionNotes(sessionId, pending).catch(() => {
-          // Best-effort flush during teardown; nothing to recover to.
-        });
-      }
-    };
-  }, [api, sessionId]);
+    keeper.open(field, copyOfStored());
+    return () => keeper.close(field);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [keeper, field]);
+
+  // The server's value: a refetch, another device, our own save coming back.
+  const storedFiles = (initialAttachments ?? []).map(a => a.id).join(",");
+  useEffect(() => {
+    keeper.take(copyOfStored());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [keeper, initialNotes, storedFiles]);
+
+  // The page's own copy decides how much room a pushed prompt has. It hears the
+  // text at mount too: words that are not saved yet are in no cache (#3636).
+  const { text: shown } = view.now;
+  useEffect(() => {
+    onNotesChange?.(shown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [keeper, shown]);
+
+  // The keeper's files go into the field's own list: at mount, and with every
+  // server value that was taken over.
+  useEffect(() => {
+    onHydrate?.(keeper.getView().now.attachments);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [keeper, view.taken]);
+
+  // A change of the files is a person's change. Not at mount: the list is only
+  // about to be filled from the keeper then.
+  const attachments = getAttachments();
+  const filesKey = serializeNotes({ text: "", attachments });
+  const filesOfRef = useRef<NotesKeeper | null>(null);
+  useEffect(() => {
+    if (filesOfRef.current !== keeper) {
+      filesOfRef.current = keeper;
+      return;
+    }
+    const { now } = keeper.getView();
+    if (attachments === initialAttachments) return;
+    if (filesKey === serializeNotes({ ...now, text: "" })) return;
+    keeper.edit({ text: now.text, attachments });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [keeper, filesKey]);
+
+  // The browser holds keys and pastes to the limit, but not a composition: a
+  // cut would push the end of full notes out, letter by letter.
+  const composes = useRef(false);
+  const handleChange = useCallback(
+    (value: string) => {
+      const { now } = keeper.getView();
+      const text = composes.current
+        ? value
+        : value.slice(0, notesLimit(now.text));
+      keeper.edit({ text, attachments: now.attachments });
+      onNotesChange?.(text);
+    },
+    [keeper, onNotesChange]
+  );
+  const saveEnvelope = useCallback(
+    async (content: NotesContent) => {
+      keeper.edit(content);
+      await keeper.ask();
+    },
+    [keeper]
+  );
+  const flush = useCallback(() => keeper.ask(), [keeper]);
+  const addWords = useCallback(
+    (text: string) => {
+      keeper.addWords(text);
+      onNotesChange?.(keeper.getView().now.text);
+    },
+    [keeper, onNotesChange]
+  );
+  // Counted, so that a save that ends late does not end a later stay.
+  const stays = useRef(0);
+  const markEditing = useCallback(() => {
+    stays.current += 1;
+    keeper.setEditing(field, true);
+  }, [keeper, field]);
+  const endEditing = useCallback(
+    () => keeper.setEditing(field, false),
+    [keeper, field]
+  );
+  const typing = useMemo<NotesTyping>(
+    () => ({
+      onFocus: markEditing,
+      onBlur: async () => {
+        const stay = stays.current;
+        await keeper.ask();
+        if (stay !== stays.current) return;
+        composes.current = false;
+        endEditing();
+      },
+      onCompositionStart: () => {
+        composes.current = true;
+        keeper.setComposing(field, true);
+      },
+      onCompositionEnd: () => {
+        composes.current = false;
+        keeper.setComposing(field, false);
+      },
+    }),
+    [keeper, field, markEditing, endEditing]
+  );
 
   return {
-    notes,
+    notes: view.now.text,
     handleChange,
     saveEnvelope,
     flush,
-    isSaving,
-    error,
+    isSaving: view.isSaving,
+    error: view.error,
+    kept: view.kept,
+    addWords,
     markEditing,
     endEditing,
+    typing,
   };
 }

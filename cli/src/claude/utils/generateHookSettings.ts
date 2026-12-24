@@ -22,6 +22,7 @@ import { logger } from "@/ui/logger";
 import { getHappyCliCommand } from "@/utils/spawnHappyCLI";
 import { readClaudeSettings } from "./claudeSettings";
 import type { SessionMcpPolicy } from "./mcpSessionPolicy";
+import { resolveTranscriptRetentionDays } from "./transcriptRetention";
 
 function shellQuote(value: string): string {
   if (value.length === 0) {
@@ -220,8 +221,9 @@ export function buildNodeDocsReadRules(
 export interface HookSettingsOptions {
   /**
    * Issue #7473: the folder whose `settings.json` is the user's own for this
-   * session. Left out or `null` (it cannot be told): no file is read, and
-   * `disableAllHooks` stands as `false`.
+   * session. Left out or `null` (it cannot be told): no file is read,
+   * `disableAllHooks` stands as `false`, and `disableSkillShellExecution` is
+   * left out (#7469).
    */
   userConfigDir?: string | null;
   /** Issue #2155: the role profile's `@`-include exclusions. */
@@ -309,7 +311,9 @@ export function generateHookSettingsFile(
     deniedMcpServers?: Array<{ serverName: string }>;
     disableClaudeAiConnectors?: boolean;
     disableAllHooks?: false;
+    disableSkillShellExecution?: true;
     env?: Record<string, string>;
+    cleanupPeriodDays?: number;
   } = {
     hooks: {
       SessionStart: hookEntry,
@@ -337,10 +341,17 @@ export function generateHookSettingsFile(
   const userSettings = userConfigDir ? readClaudeSettings(userConfigDir) : null;
   if (userConfigDir && userSettings?.disableAllHooks === true) {
     logger.debug(
-      `[WARN] [generateHookSettings] ${join(userConfigDir, "settings.json")} sets disableAllHooks to true: all hooks are off in this session, Hapimatic's own included`
+      `[WARN] [generateHookSettings] ${join(userConfigDir, "settings.json")} sets disableAllHooks to true: this session's settings file leaves the key out, so all hooks, Hapimatic's own included, are off unless the project's settings say false`
     );
   } else {
     settings.disableAllHooks = false;
+  }
+
+  // Issue #7469: the user's own `true` for this key of Claude Code rides the file
+  // too, from the one read above, because `--settings` stands above a project's
+  // files. Anything else leaves the key out and the file as it was.
+  if (userSettings?.disableSkillShellExecution === true) {
+    settings.disableSkillShellExecution = true;
   }
 
   // Issue #2155: merge the role profile's `@`-include exclusions (ruling D3).
@@ -405,6 +416,15 @@ export function generateHookSettingsFile(
     settings.env = { ...env };
   }
 
+  // Issue #7056 (R9): while the transcript archive holds the retention, the
+  // session keeps its transcript past the host's sweep period. Written LAST
+  // and only when defined, so a file without the hold is byte-identical to
+  // the pre-#7056 one. Decided here, once per file (7056-8).
+  const retentionDays = resolveTranscriptRetentionDays();
+  if (retentionDays !== undefined) {
+    settings.cleanupPeriodDays = retentionDays;
+  }
+
   writeFileSync(filepath, JSON.stringify(settings, null, 4));
   logger.debug(
     `[generateHookSettings] Created hook settings file: ${filepath} (${docsReadRules.length} docs read rule(s))`
@@ -429,12 +449,18 @@ export function generateApiKeyHelperSettingsFile(
   const hooksDir = join(configuration.happyHomeDir, "tmp", "hooks");
   mkdirSync(hooksDir, { recursive: true });
   const filepath = join(hooksDir, `api-key-helper-${process.pid}.json`);
+  // Issue #7056 (R9): the retention hold rides this file too, last and only
+  // when defined.
+  const retentionDays = resolveTranscriptRetentionDays();
   writeFileSync(
     filepath,
     JSON.stringify(
       {
         apiKeyHelper: buildApiKeyHelperCommand(binding),
         promptCacheTtl: API_KEY_SESSION_PROMPT_CACHE_TTL,
+        ...(retentionDays !== undefined
+          ? { cleanupPeriodDays: retentionDays }
+          : {}),
       },
       null,
       4
@@ -444,6 +470,37 @@ export function generateApiKeyHelperSettingsFile(
     `[generateHookSettings] Created API-key helper settings file: ${filepath}`
   );
   return filepath;
+}
+
+/**
+ * Issue #7056 (R9): the inline `--settings` JSON a keyless SAFE-MODE spawn gets
+ * while the transcript archive holds the retention: `cleanupPeriodDays` alone,
+ * a plain number and never a secret, so it may sit on the command line. Safe
+ * mode drops the hook settings file (#1633), so without it a safe-mode session
+ * would sweep at the host value. Inline and never a file (Claude Code reads
+ * `--settings` as a path or a JSON string), so a full disk cannot stop a
+ * session from starting. `undefined` when there is no hold (no `--settings`,
+ * as before #7056). Whether `--safe-mode` honours the key is G1 (c).
+ */
+export function retentionSettingsJson(): string | undefined {
+  const cleanupPeriodDays = resolveTranscriptRetentionDays();
+  return cleanupPeriodDays === undefined
+    ? undefined
+    : JSON.stringify({ cleanupPeriodDays });
+}
+
+/**
+ * Issue #7056 (R9): for a safe-mode spawn of the pty, tmux and local
+ * launchers, appends {@link retentionSettingsJson} to the arguments built so
+ * far. Appends nothing without one, or when those arguments, the user's own
+ * among them, already hold a `--settings`: a later one would override it.
+ */
+export function appendSafeModeRetentionSettingsArg(args: string[]): void {
+  if (args.some(arg => arg === "--settings" || arg.startsWith("--settings="))) {
+    return;
+  }
+  const settings = retentionSettingsJson();
+  if (settings) args.push("--settings", settings);
 }
 
 /**

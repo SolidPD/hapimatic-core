@@ -304,6 +304,11 @@ interface PhaseInputs {
    * memory. It outranks every other phase: it is the one thing to act on.
    */
   heldForPins?: boolean;
+  /**
+   * #7566: false for a person the hub does not let update it. The rows that ask
+   * for an update are then left out, and a row behind them is not hidden by them.
+   */
+  mayUpdate?: boolean;
 }
 
 /** Whether the durable job record is for the version the server offers now. */
@@ -326,6 +331,7 @@ export function derivePhase({
   failureDismissed,
   mismatch = false,
   heldForPins = false,
+  mayUpdate = true,
 }: PhaseInputs): BarPhase {
   if (heldForPins) return "held-for-pins";
   const jobPhase = data?.job?.phase;
@@ -333,7 +339,7 @@ export function derivePhase({
   const jobIsForLatest = isJobForLatest(data);
   // #3491: a waiting worker on a mismatched bundle says so; same-version is sw-only.
   const waitingPhase: BarPhase = mismatch ? "mismatch" : "sw-only";
-  if (data?.deferred?.pending === true) return "pending";
+  if (mayUpdate && data?.deferred?.pending === true) return "pending";
   // #3737 defect #4: guard `applying` the same way the `failed` branch below is guarded
   // (`jobIsForLatest || !available`) so a stale/foreign-target applying job never masks a
   // genuinely-newer available update. During a real apply `target === latest`, so
@@ -345,15 +351,17 @@ export function derivePhase({
   // page reloads onto the same old worker with `reloaded-for` already set.
   if (jobPhase === "succeeded" && jobIsForLatest)
     return reloadInFlight ? "reloading" : swPending ? waitingPhase : null;
-  if (
-    jobPhase === "failed" &&
-    !failureDismissed &&
-    (jobIsForLatest || !available)
-  )
-    return "failed";
-  if (jobPhase === "staging" && jobIsForLatest) return "staging";
-  if (available && jobPhase === "ready" && jobIsForLatest) return "ready";
-  if (available) return "available";
+  if (mayUpdate) {
+    if (
+      jobPhase === "failed" &&
+      !failureDismissed &&
+      (jobIsForLatest || !available)
+    )
+      return "failed";
+    if (jobPhase === "staging" && jobIsForLatest) return "staging";
+    if (available && jobPhase === "ready" && jobIsForLatest) return "ready";
+    if (available) return "available";
+  }
   if (reloadInFlight) return "reloading";
   if (swPending) return waitingPhase;
   return null;
@@ -392,6 +400,9 @@ function useUpdatePhase(data: UpdateStatus | undefined): BarPhase {
   const swPending = useSwPending();
   const uiState = useUpdateUiState();
   const heldForPins = useReloadHeldForPins();
+  // Only a plain "no" from the hub takes the rows away: no answer, no sign-in yet
+  // or an older hub leaves them, and the hub itself refuses what it must (#7566).
+  const mayUpdate = useOptionalAppContext()?.user?.owner !== false;
   return derivePhase({
     data,
     swPending,
@@ -399,6 +410,7 @@ function useUpdatePhase(data: UpdateStatus | undefined): BarPhase {
     failureDismissed: uiState.failureDismissed,
     mismatch: isMismatchAutoArmed(uiState),
     heldForPins,
+    mayUpdate,
   });
 }
 
@@ -1114,6 +1126,20 @@ export function UpdateDrawerBanner(): ReactElement | null {
         )}
         <span>{label}</span>
       </BareButton>
+
+      {/* #7566: the first tap opens no dialog, so its failure is said here, until the
+          update goes on from this device or another. */}
+      {flow.error &&
+        !flow.dialogOpen &&
+        (phase === "available" || phase === "failed") && (
+          <p
+            role="alert"
+            data-testid="update-banner-error"
+            className="px-3 pt-1 text-[length:var(--text-body-dense)] text-hot"
+          >
+            {flow.error}
+          </p>
+        )}
 
       <HapimaticUpdateDialog flow={flow} />
     </>

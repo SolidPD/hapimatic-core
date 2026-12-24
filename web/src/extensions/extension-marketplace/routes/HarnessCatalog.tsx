@@ -16,6 +16,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
+import { apiErrorMessage } from "@/lib/apiErrorMessage";
 import { useAppContext } from "@/lib/app-context";
 import { ScanVerdict } from "@/components/settings/ScanVerdict";
 import {
@@ -88,7 +89,7 @@ export function HarnessCatalog() {
     onError: (err: Error, vars) =>
       setResults(prev => ({
         ...prev,
-        [vars.id]: { ok: false, error: err.message },
+        [vars.id]: { ok: false, error: apiErrorMessage(err) },
       })),
   });
 
@@ -105,7 +106,7 @@ export function HarnessCatalog() {
     onError: (err: Error, id) =>
       setResults(prev => ({
         ...prev,
-        [id]: { ok: false, error: err.message },
+        [id]: { ok: false, error: apiErrorMessage(err) },
       })),
   });
 

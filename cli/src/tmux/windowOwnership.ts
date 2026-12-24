@@ -274,13 +274,19 @@ export function remoteLauncherWindowTarget(
 /**
  * A row from a FRESH listing in a reaper that decides by its own window-level
  * heuristic — NOT an `@hapi_identity` proof. `reconcileOrphanWindows`:
- * `hapi-spawn-` signature, childless, untagged by `@hapi_archive`, not an
- * active tracked index, debounced. `cleanupGhostWindows` (daemon start): not
- * claimed by any persisted session (by index, or legacy name) and no live
- * process carrying a KNOWN session id — it does not read `@hapi_identity`, and
- * its env read treats a fault as "no session". Addresses exactly that row's
- * index.
+ * `hapi-spawn-` signature, untagged by `@hapi_archive`, not an active tracked
+ * index, debounced, and either proven idle (`readWindowState`, #4453) or a dead
+ * pane in a window with no identity, which tmux tests again in the command that
+ * ends it (`killWindowIf`, `"dead-unowned"`).
+ * `cleanupGhostWindows` (daemon start): not claimed by any persisted session (by
+ * index, or legacy name) and no live process carrying a KNOWN session id — it
+ * does not read `@hapi_identity`, and its env read treats a fault as "no
+ * session". Addresses exactly that row: by its `@N` when the caller has it, else
+ * by its index, which tmux hands to the next window once this one is gone.
  */
-export function reaperWindowTarget(row: { index: number }): OwnedWindowTarget {
-  return row.index as OwnedWindowTarget;
+export function reaperWindowTarget(row: {
+  index: number;
+  id?: string;
+}): OwnedWindowTarget {
+  return (row.id ?? row.index) as OwnedWindowTarget;
 }

@@ -25,6 +25,7 @@ import {
   BACKUP_PROMPT_OPEN_EVENT,
   ONBOARDING_OPEN_EVENT,
 } from "@/hooks/useOnboardingState";
+import { ownerRefusal } from "@/lib/apiErrorMessage";
 import { useAppContext } from "@/lib/app-context";
 import { queryKeys } from "@/lib/query-keys";
 import type { BackupIdentityStatus } from "@/types/backupIdentity";
@@ -124,9 +125,10 @@ export function useRecordBackupSkip(api: ApiClient | null) {
         { skipped: true }
       );
     },
-    onError: () => {
+    onError: error => {
       showToast(
-        "Couldn't record that you skipped this step; it may appear again next time.",
+        ownerRefusal(error) ??
+          "Couldn't record that you skipped this step; it may appear again next time.",
         { type: "error" }
       );
     },
@@ -134,7 +136,9 @@ export function useRecordBackupSkip(api: ApiClient | null) {
 }
 
 export function BackupFirstRunPrompt() {
-  const { api } = useAppContext();
+  const { api, user } = useAppContext();
+  // #7566: the key and its "Skip for now" are the hub owner's.
+  const notTheOwner = user?.owner === false;
   const { showToast } = useToast();
   const pathname = useLocation({ select: location => location.pathname });
   const hasDrawerParam = useLocation({
@@ -229,13 +233,13 @@ export function BackupFirstRunPrompt() {
   const tourClear = onboarding.isSuccess && gateClear && !heldByTour;
 
   useEffect(() => {
-    if (openRef.current || presentedThisLoad) return;
+    if (openRef.current || presentedThisLoad || notTheOwner) return;
     if (!onSessions || hasDrawerParam || !tourClear || !variant) return;
     presentedThisLoad = true;
     openRef.current = variant;
     setOpen(variant);
     window.dispatchEvent(new CustomEvent(BACKUP_PROMPT_OPEN_EVENT));
-  }, [onSessions, hasDrawerParam, tourClear, variant]);
+  }, [onSessions, hasDrawerParam, tourClear, variant, notTheOwner]);
 
   const recordSkip = useRecordBackupSkip(api);
 
@@ -569,8 +573,8 @@ function BackupKeyDialog({
                         style={{ color: "var(--status-hot)" }}
                         data-testid="backup-prompt-ack-error"
                       >
-                        Could not confirm that this instance deleted its copy.
-                        Keep your saved copy, then try again.
+                        {ownerRefusal(acknowledge.error) ??
+                          "Could not confirm that this instance deleted its copy. Keep your saved copy, then try again."}
                       </p>
                     )}
                   </div>
@@ -593,8 +597,8 @@ function BackupKeyDialog({
                         style={{ color: "var(--status-hot)" }}
                         data-testid="backup-prompt-reveal-error"
                       >
-                        Could not reveal the key. It may already have been saved
-                        in Settings; reload to refresh.
+                        {ownerRefusal(reveal.error) ??
+                          "Could not reveal the key. It may already have been saved in Settings; reload to refresh."}
                       </p>
                     )}
                   </div>

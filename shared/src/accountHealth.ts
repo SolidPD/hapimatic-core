@@ -189,6 +189,16 @@ export type NodeAccountHealthReason = z.infer<
 >;
 
 /**
+ * Issue #7554 (LK6): how many leftover login locks a machine's daemon has
+ * removed since the first one, over restarts, and when it last did (epoch ms).
+ */
+export const LeftoverLoginLocksSchema = z.object({
+  removed: z.number().int().nonnegative(),
+  lastAt: z.number(),
+});
+export type LeftoverLoginLocks = z.infer<typeof LeftoverLoginLocksSchema>;
+
+/**
  * One node's row. `nodeId` / `nodeLabel` are the HUB's canonical identity for a
  * peer, never the peer's self-report. `fetchedAt` is `null` when the row was not
  * read (`offline` / `unreachable` / `unsupported`).
@@ -214,6 +224,12 @@ export const NodeAccountHealthSchema = z.object({
    * know. Absent when none were dropped.
    */
   rejectedEntries: z.number().int().positive().optional(),
+  /**
+   * Issue #7554 (LK9): absent before the node's first removal and from an older
+   * node; an older hub strips it. A value this build cannot read counts as
+   * absent, so it never costs the node's row (the #5420 rule).
+   */
+  leftoverLoginLocks: LeftoverLoginLocksSchema.optional().catch(undefined),
 });
 export type NodeAccountHealth = z.infer<typeof NodeAccountHealthSchema>;
 
@@ -267,6 +283,8 @@ export type AccountHealthEnvelope = z.infer<typeof AccountHealthEnvelopeSchema>;
 export type NodeAccountHealthFacts = {
   accounts: AccountHealthEntry[];
   fetchedAt: number;
+  /** Issue #7554: from the node's own daemon; none before the first removal. */
+  leftoverLoginLocks?: LeftoverLoginLocks;
 };
 
 /**

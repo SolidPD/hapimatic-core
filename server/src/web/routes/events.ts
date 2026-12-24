@@ -14,6 +14,7 @@ import {
 import { resolvePinsEnabled } from "../../config/pinsConfig";
 import type { WebAppEnv } from "../middleware/auth";
 import { cataloged } from "../../capabilities/cataloged";
+import { isOwnerNamespace } from "./guards";
 import {
   resolveLocalNodeIdentity,
   stampAccountUnrefreshable,
@@ -134,11 +135,15 @@ export function createEventsRoutes(
           // Issue #4461 (R7): an account-unrefreshable event that carries no node
           // is this node's own (a peer's arrives already stamped by the hub's
           // bridge), so name this node — the browser never guesses which node
-          // refused. Every other event is written unchanged.
+          // refused. Every other event is written unchanged, but for the list that
+          // `mcpEventFor` holds back (#7534).
           send: event =>
             stream.writeSSE({
               data: JSON.stringify(
-                stampAccountUnrefreshable(event, getLocalNode())
+                stampAccountUnrefreshable(
+                  mcpEventFor(namespace, event),
+                  getLocalNode()
+                )
               ),
             }),
           sendHeartbeat: async () => {
@@ -160,6 +165,19 @@ export function createEventsRoutes(
   return app;
 }
 
+/**
+ * #7534: the MCP server list is for the full token's namespace. Any other page
+ * learns only that something changed.
+ */
+function mcpEventFor(
+  namespace: string | undefined,
+  event: SyncEvent
+): SyncEvent {
+  return event.type === "mcp-status-updated" && !isOwnerNamespace(namespace)
+    ? { type: "mcp-status-updated" }
+    : event;
+}
+
 /** Substring first, because only the rare match pays for the parse. */
 function isPinChangedFrame(data: string): boolean {
   if (!data.includes('"pin-changed"')) return false;
@@ -172,7 +190,10 @@ function isPinChangedFrame(data: string): boolean {
 
 // #7011: this stream copies peer frames, so the bridge's mcp-status-updated
 // rebuild never sees them; rebuild here, and an unreadable one gets no data.
-function fieldMcpStatusFrame(data: string): string {
+function fieldMcpStatusFrame(
+  data: string,
+  namespace: string | undefined
+): string {
   if (!data.includes('"mcp-status-updated"')) return data;
   let parsed: unknown;
   try {
@@ -187,7 +208,9 @@ function fieldMcpStatusFrame(data: string): string {
   ) {
     return data;
   }
-  return JSON.stringify(fieldBridgedMcpStatusEvent(parsed as SyncEvent));
+  return JSON.stringify(
+    mcpEventFor(namespace, fieldBridgedMcpStatusEvent(parsed as SyncEvent))
+  );
 }
 
 /**
@@ -255,7 +278,9 @@ function streamRemoteSSE(
             // stream copies frames, so the bridge's filter never sees them.
             if (!resolvePinsEnabled() && isPinChangedFrame(data)) continue;
             // Re-emit the data line as an SSE event
-            await stream.writeSSE({ data: fieldMcpStatusFrame(data) });
+            await stream.writeSSE({
+              data: fieldMcpStatusFrame(data, c.get("namespace")),
+            });
           } else if (line.startsWith(": heartbeat")) {
             // Forward heartbeat comments
             await stream.write(": heartbeat\n\n");

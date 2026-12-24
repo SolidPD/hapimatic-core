@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync } from "node:fs";
+import { basename, dirname } from "node:path";
+import { inOwnFolder, replaceOwnFile } from "@hapi/protocol/ownFolder";
 import type { AccountMonogram } from "@hapi/protocol";
 import { isAccountMonoColorId } from "@hapi/protocol";
 
@@ -78,9 +79,12 @@ export class MonogramStore {
     const cleaned = this.clean(monogram);
     if (!cleaned) delete map[uuid];
     else map[uuid] = cleaned;
-    mkdirSync(dirname(this.path), { recursive: true });
-    const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(map, null, 2));
-    renameSync(tmp, this.path);
+    const text = JSON.stringify(map, null, 2);
+    inOwnFolder(
+      dirname(this.path),
+      [],
+      folder => replaceOwnFile(folder, basename(this.path), text),
+      0o777
+    );
   }
 }

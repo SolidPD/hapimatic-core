@@ -6,7 +6,7 @@
  * Environment files should be loaded using Node's --env-file flag
  */
 
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { accountConfigsSharedFromEnvValue } from "@hapi/protocol/accountConfigLayout";
@@ -425,9 +425,7 @@ class Configuration {
       mkdirSync(this.happyHomeDir, { recursive: true });
     }
     // Ensure directories exist
-    if (!existsSync(this.logsDir)) {
-      mkdirSync(this.logsDir, { recursive: true });
-    }
+    makeLogsFolder(this.logsDir);
   }
 
   get cliApiToken(): string {
@@ -436,6 +434,25 @@ class Configuration {
 
   _setCliApiToken(token: string): void {
     this._cliApiToken = token;
+  }
+}
+
+/**
+ * Make the logs folder. Something else at its place, a link that leads nowhere or a file,
+ * ends no start (#7627): it is left alone and named once, and this run writes no log file.
+ * A missing right or a full disk is thrown, as ever.
+ */
+function makeLogsFolder(path: string): void {
+  try {
+    mkdirSync(path, { recursive: true });
+  } catch (error) {
+    const there = lstatSync(path, { throwIfNoEntry: false });
+    const { code } = error as NodeJS.ErrnoException;
+    if (there === undefined && code !== "EEXIST") throw error;
+    if (there?.isDirectory()) return;
+    console.error(
+      `[CONFIG] ${path} is no folder, or a link that leads to none; left alone. This run writes no log file.`
+    );
   }
 }
 

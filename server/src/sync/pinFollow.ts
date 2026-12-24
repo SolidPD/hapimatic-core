@@ -5,10 +5,18 @@
  *
  * Two rules close a pin as superseded, never as answered:
  *
- * - **A copy follows its original (R5).** An open pin that names, in `repeats`,
- *   a pin of ANOTHER session in the same namespace closes when that pin closes
- *   by any route but a replacement (R9): at once when both are on this node,
- *   and within one loop pass (five minutes) when the original is on another node.
+ * - **A copy follows its original's decision (R5; #7198).** An open pin that
+ *   names, in `repeats`, a pin of ANOTHER session in the same namespace closes
+ *   when that pin is decided: answered, picked automatically, dismissed, resolved
+ *   by its agent, ruled on, retired, or closed by following a decided original of
+ *   its own.
+ *   At once when both are on this node, and within one loop pass (five minutes)
+ *   when the original is on another node. A withdrawal decides nothing, its
+ *   agent's or Hapimatic's, so the copy stays open: closing it would take an ask
+ *   off the operator's list that he may not have seen (`PinSettlement.decided`).
+ *   Except where the working folder of the copy's session is gone: that session
+ *   cannot be resumed until the folder is back, and he could answer or dismiss the
+ *   copy only while its Project Manager runs, so it closes too, as before #7198.
  *   A copy of a replaced original follows the pin that replaced it. One direction
  *   only: a copy never closes an original, because nothing would deliver the
  *   answer to the original's agent; and a pin never follows a pin of its own
@@ -23,7 +31,12 @@
  *   the operator's act or a PM's ruling, so a session cannot retire its own
  *   Detected pin by posting a pin that names it and withdrawing that pin. And a
  *   Detected pin the operator starred or wrote on is left open unless every
- *   settlement is the operator's or a PM's ruling.
+ *   settlement is the operator's or a PM's ruling. This rule does not read
+ *   `decided`: a withdrawn link settles its Detected pin (#6456, R4).
+ *
+ * The copy's session is not told of either (#7198): a copy that stays open is still
+ * on the operator's list, and the withdraw's answer names it to the agent that
+ * withdrew the original (`pinRepeatedBy.ts`).
  *
  * Why an event listener and not a hook in `PinService.answer`: every close
  * publishes `pin-changed` after its commit, including the two that bypass
@@ -83,8 +96,25 @@ export type PinSettledBy =
   | "dismissed"
   | "server";
 
-/** How a closed pin was settled, and the words a closure's reason uses. */
-export type PinSettlement = { by: PinSettledBy; words: string };
+/**
+ * How a closed pin was settled, and the words a closure's reason uses. `decided`
+ * is false when nobody settled its ask (#7198): it was only withdrawn, or an agent
+ * closed a pin linked to it. A decided original closes its copies; an undecided one
+ * closes only a copy whose session has no working folder (`closesCopyOf`).
+ */
+export type PinSettlement = {
+  by: PinSettledBy;
+  words: string;
+  decided: boolean;
+};
+
+/**
+ * The words of a withdrawal. Older builds closed a copy on one, and wrote these
+ * sentences into the closure's `reason`, so {@link settlementOf} reads them back
+ * (#7198, R7198-2): changing one makes those rows read as decided again.
+ */
+export const WITHDRAWN_BY_AGENT = "was withdrawn by its agent";
+export const WITHDRAWN_BY_SERVER = "was withdrawn by Hapimatic";
 
 const SETTLED_BY: ReadonlySet<string> = new Set([
   "operator",
@@ -104,18 +134,26 @@ export function settlementOf(pin: Pin): PinSettlement | null {
     case "answered": {
       const answer = settlingAnswer(pin.answers);
       if (answer?.via === "pm") {
-        return { by: "pm", words: "was ruled on by the Project Manager" };
+        return {
+          by: "pm",
+          words: "was ruled on by the Project Manager",
+          decided: true,
+        };
       }
       if (answer?.by === "operator") {
-        return { by: "operator", words: "was answered" };
+        return { by: "operator", words: "was answered", decided: true };
       }
       if (answer?.by === "agent") {
-        return { by: "agent", words: "was resolved by its agent" };
+        return {
+          by: "agent",
+          words: "was resolved by its agent",
+          decided: true,
+        };
       }
-      return { by: "server", words: "was answered" };
+      return { by: "server", words: "was answered", decided: true };
     }
     case "auto-answered":
-      return { by: "auto", words: "was picked automatically" };
+      return { by: "auto", words: "was picked automatically", decided: true };
     case "dismissed": {
       // Only a Submit's dismissal leaves an entry; the dismiss route leaves none,
       // and it refuses only the pin's own session, so a bare dismissal is not
@@ -127,6 +165,7 @@ export function settlementOf(pin: Pin): PinSettlement | null {
       return {
         by: byOperator ? "operator" : "dismissed",
         words: "was dismissed",
+        decided: true,
       };
     }
     case "withdrawn": {
@@ -139,24 +178,53 @@ export function settlementOf(pin: Pin): PinSettlement | null {
           words: closure.ref
             ? `closed with ${closure.ref}, which it repeats`
             : "closed with the pin it repeats",
+          // R7198-2: a build before #7198 closed every copy on a withdrawal, and
+          // this one closes a copy whose session's folder is gone.
+          decided: !endsInWithdrawal(closure.reason),
         };
       }
-      if (closure) return { by: "server", words: "was closed as superseded" };
+      // R7198-1: a Detected pin an agent closed, by withdrawing or resolving a pin
+      // linked to it, or the pin which that one repeats. Nobody answered it, so its
+      // copies stay open.
+      if (closure?.rule === "linked" && closure.by === "agent") {
+        return {
+          by: "server",
+          words:
+            "was closed because an agent, not the operator, closed a pin linked to it",
+          decided: false,
+        };
+      }
+      if (closure) {
+        return {
+          by: "server",
+          words: "was closed as superseded",
+          decided: true,
+        };
+      }
       // A Submit's dismissal of a `prompt:` pin closes it withdrawn (#6458 round
       // 6): the operator's dismissal, as the web's ledger reads it.
       if (dismissedByOperator(pin)) {
-        return { by: "operator", words: "was dismissed" };
+        return { by: "operator", words: "was dismissed", decided: true };
       }
       // Only an agent withdraws its own key; a Detected or `prompt:` pin is
       // withdrawn by the server (a cap, a prompt that went away), never by it.
       if (isReservedPinKey(pin.key)) {
-        return { by: "server", words: "was withdrawn by Hapimatic" };
+        return { by: "server", words: WITHDRAWN_BY_SERVER, decided: false };
       }
-      return { by: "agent", words: "was withdrawn by its agent" };
+      return { by: "agent", words: WITHDRAWN_BY_AGENT, decided: false };
     }
     default:
       return null;
   }
+}
+
+/** Whether a closure's reason says its original was only withdrawn (R7198-2). */
+function endsInWithdrawal(reason: string | undefined): boolean {
+  return (
+    reason !== undefined &&
+    (reason.endsWith(WITHDRAWN_BY_AGENT) ||
+      reason.endsWith(WITHDRAWN_BY_SERVER))
+  );
 }
 
 /** An ISO time in epoch ms; one that does not parse reads as the far future. */
@@ -210,6 +278,9 @@ function errorText(error: unknown): string {
 /** Where a failure happened, for its log line. */
 type FailedAt = { sessionId: string; key: string };
 
+/** An open copy of a pin, and the session that owns it (#7198). */
+export type PinOpenCopy = { session: PinSessionRef; copy: Pin };
+
 export type PinFollowOptions = {
   pins: Pick<
     PinService,
@@ -225,6 +296,12 @@ export type PinFollowOptions = {
   >;
   /** A local session's namespace, or null when this node holds no such session. */
   getSessionNamespace(sessionId: string): string | null;
+  /**
+   * #7198: whether a session's working folder was read as missing (#7083), so it
+   * cannot be resumed until the folder is back. Not read yet, or no reader given:
+   * not missing.
+   */
+  isFolderMissing?(sessionId: string): boolean;
   pinsEnabled: boolean;
   errorLogger?: Pick<ErrorLogger, "warn"> | null;
   /** Runs one drain step later; `setImmediate` by default. */
@@ -363,7 +440,13 @@ export class PinFollow {
       return;
     }
     if (pin.status === "live") return;
-    this.closeCopiesOf(session, pin);
+    const settlement = settlementOf(pin);
+    if (settlement) {
+      for (const { session: owner, copy } of this.openCopiesOf(session, pin)) {
+        if (!this.closesCopyOf(owner.id, settlement)) continue;
+        this.closeCopy(owner, copy.key, pin, settlement);
+      }
+    }
     if (!isReservedPinKey(pin.key)) this.settleDetected(session);
   }
 
@@ -433,29 +516,52 @@ export class PinFollow {
   }
 
   /**
-   * (i) A closed pin closes the open copies of it on this node, in other
-   * sessions of its namespace; also copies that name a pin it replaced. A pin
-   * closed only because it was replaced closes no copy.
+   * (i) The open copies of a pin on this node, in other sessions of its
+   * namespace; also copies that name a pin it replaced.
    */
-  private closeCopiesOf(session: PinSessionRef, pin: Pin): void {
-    if (!pin.pinId) return;
-    const settlement = settlementOf(pin);
-    if (!settlement) return;
+  private openCopiesOf(session: PinSessionRef, pin: Pin): PinOpenCopy[] {
+    if (!pin.pinId) return [];
     const named = this.replacedAncestry(session.id, pin.pinId);
-    const copies = this.options.pins.listOpenCopiesNaming(named, session.id);
-    for (const copy of copies) {
+    const out: PinOpenCopy[] = [];
+    for (const row of this.options.pins.listOpenCopiesNaming(
+      named,
+      session.id
+    )) {
       if (
-        this.options.getSessionNamespace(copy.sessionId) !== session.namespace
+        this.options.getSessionNamespace(row.sessionId) !== session.namespace
       ) {
         continue;
       }
-      this.closeCopy(
-        { id: copy.sessionId, namespace: session.namespace },
-        copy.key,
-        pin,
-        settlement
-      );
+      const copy = this.options.pins.get(row.sessionId, row.key)?.pin;
+      if (!copy) continue;
+      out.push({
+        session: { id: row.sessionId, namespace: session.namespace },
+        copy,
+      });
     }
+    return out;
+  }
+
+  /**
+   * #7198: the open copies that a withdrawn pin leaves open, which the withdraw
+   * route names in its answer (`pinRepeatedBy.ts`). A copy the operator reopened is
+   * one of them whatever its folder, because the store never closes it again.
+   */
+  copiesLeftOpenBy(session: PinSessionRef, pin: Pin): PinOpenCopy[] {
+    const settlement = settlementOf(pin);
+    return this.openCopiesOf(session, pin).filter(
+      ({ session: owner, copy }) =>
+        !settlement ||
+        Boolean(copy.reopenedAt) ||
+        !this.closesCopyOf(owner.id, settlement)
+    );
+  }
+
+  /** Whether an original settled this way closes a copy that `sessionId` owns. */
+  private closesCopyOf(sessionId: string, settlement: PinSettlement): boolean {
+    return (
+      settlement.decided || this.options.isFolderMissing?.(sessionId) === true
+    );
   }
 
   /** `pinId` and the pins it replaced, at most `PIN_FOLLOW_MAX_STEPS` back. */
@@ -482,9 +588,10 @@ export class PinFollow {
   }
 
   /**
-   * (ii) An open copy is checked against the originals it names: any one that
-   * is found, closed and not replaced closes it. A named pin of the copy's own
-   * session is never followed.
+   * (ii) An open copy is checked against the originals it names: the first one
+   * that is found and decided closes it, past any that was only withdrawn; a
+   * withdrawn one does too when the folder of the copy's session is gone. A named
+   * pin of the copy's own session is never followed.
    */
   private async followOriginals(
     session: PinSessionRef,
@@ -504,7 +611,7 @@ export class PinFollow {
       }
       if (!original || original.sessionId === copy.sessionId) continue;
       const settlement = settlementOf(original);
-      if (!settlement) continue;
+      if (!settlement || !this.closesCopyOf(session.id, settlement)) continue;
       this.closeCopy(session, copy.key, original, settlement);
       return;
     }

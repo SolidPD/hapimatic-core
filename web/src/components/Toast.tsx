@@ -6,7 +6,9 @@ import {
   useCallback,
   useEffect,
   useRef,
+  type MouseEvent,
   type ReactNode,
+  type SyntheticEvent,
 } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
@@ -20,6 +22,7 @@ interface ToastOptions {
   duration?: number;
   // Issue #3516: an optional inline action button (e.g. a back-link to the
   // session a failed delete rolled back). Clicking it runs onClick then dismisses.
+  // It leads to another page, and an open dialog closes under it (#7671).
   action?: { label: string; onClick: () => void };
   // Issue #4921: an optional first line in a stronger weight — the session a
   // notification is about. No title renders exactly as before.
@@ -83,6 +86,36 @@ export function useToast() {
 }
 
 // ── Single Toast Component ─────────────────────────────────────────────
+
+/**
+ * #7671: a press on a toast ends at the toast. Outside it, an open dialog, editor or menu
+ * takes the press as one beside itself and closes, with what was typed in it. `click` ends
+ * here too: after a finger dragged on the dark area, a dialog still waits for the next one.
+ */
+const endAtToast = (event: SyntheticEvent): void => event.stopPropagation();
+
+/**
+ * The toast's buttons do not take the focus: an open dialog would hand it back with the
+ * whole field marked, and the next key would replace what was typed.
+ */
+const endAtToastKeepingFocus = (event: MouseEvent): void => {
+  event.stopPropagation();
+  if ((event.target as Element).closest("button")) event.preventDefault();
+};
+
+/**
+ * The toast's own button (`action`) leads to another page. A dialog of the page it leaves
+ * would stand over the next session and act on that one, so the button closes what lies open
+ * as a press beside it does. Not left to the finger's own press: a browser may take that one
+ * on the toast's ground and still give the click to the button.
+ */
+const pressBeside = (): void => {
+  for (const type of ["pointerdown", "mousedown", "mouseup", "click"]) {
+    document.body.dispatchEvent(
+      new window.MouseEvent(type, { bubbles: true, cancelable: true })
+    );
+  }
+};
 
 interface SingleToastProps {
   toast: ToastItem;
@@ -183,6 +216,7 @@ function SingleToast({ toast, index, onDismiss }: SingleToastProps) {
             <Button
               variant="ghostStatic"
               onClick={() => {
+                pressBeside();
                 toast.action?.onClick();
                 onDismiss(toast.id);
               }}
@@ -384,12 +418,20 @@ export function ToastProvider({ children }: ToastProviderProps) {
           >
             <div className="w-full max-w-sm px-4 pointer-events-auto">
               {toasts.map((toast, i) => (
-                <SingleToast
+                // The size of the toast and still: a toast that slides out takes no
+                // press (.toast-exit), and a second tap on it has to end here too.
+                <div
                   key={toast.id}
-                  toast={toast}
-                  index={i}
-                  onDismiss={dismissToast}
-                />
+                  onPointerDown={endAtToast}
+                  onMouseDown={endAtToastKeepingFocus}
+                  onClick={endAtToast}
+                >
+                  <SingleToast
+                    toast={toast}
+                    index={i}
+                    onDismiss={dismissToast}
+                  />
+                </div>
               ))}
             </div>
           </div>,

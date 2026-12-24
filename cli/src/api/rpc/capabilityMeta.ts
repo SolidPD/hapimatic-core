@@ -37,14 +37,15 @@ const mcpToggleInput = z.object({
  * remote launchers interrupt the current turn (the SDK launcher's `abort()`
  * only aborts the query's controller; the queue it flushes is the outgoing
  * message queue, not the session's), while the local launcher's `doAbort`
- * aborts the local process, clears the queue and switches the session to
- * remote (#4193, finding 4193-2). `mutating` (NOT `readonly`): it changes
+ * aborts the local process and switches the session to remote (#4193, finding
+ * 4193-2); it clears the queue only for the hub's interrupt before it replaces
+ * the wrapper (#7449). `mutating` (NOT `readonly`): it changes
  * session state, so the readonly-only generic invoke path in #2419 must NOT
  * pick it up.
  */
 export const ABORT_META: CapabilityMeta = {
   description:
-    "Remote: interrupts the current turn. Local: aborts the local process, clears the queue and switches the session to remote.",
+    "Remote: interrupts the current turn. Local: aborts the local process and switches the session to remote, which then runs the messages that wait.",
   inputSchema: z.toJSONSchema(abortInput),
   riskTier: "mutating",
   since: "2026-07-27",
@@ -788,6 +789,7 @@ export const SET_ARCHIVE_TAG_META: CapabilityMeta = {
 
 const capacityProbeInput = z.object({
   creditHapiSessionId: z.string().optional(),
+  ownRestart: z.boolean().optional(), // #7444: the hub marks this respawn
 });
 /**
  * `capacity-probe` — read the daemon's live spawn capacity (effectiveCount).

@@ -179,7 +179,9 @@ export async function acquireServerInstanceLock(options: {
   };
   const temp = `${path}.holder.${process.pid}.tmp`;
   try {
-    writeFileSync(temp, JSON.stringify(holder), { mode: 0o600 });
+    // Only ever a new file: a link at that name is not written through (#7627).
+    const text = JSON.stringify(holder);
+    writeFileSync(temp, text, { mode: 0o600, flag: "wx" });
     renameSync(temp, `${path}.holder`);
   } catch (error) {
     // The lock is held, but the holder file was not written. An earlier

@@ -16,7 +16,16 @@ import type {
   LoopCronMutateBody,
 } from "../../systemJobs/service";
 import { dispatchLoopCronMutate } from "../../systemJobs/service";
+import {
+  JOBS_SENTENCE,
+  LOOP_SENTENCE,
+  mayChangeLoop,
+  ownsSession,
+} from "../../systemJobs/callerLoops";
+import type { SyncEngine } from "../../sync/syncEngine";
+import { OWNER_ONLY_CODE, ownerOnly } from "../middleware/ownerOnly";
 import { STATUS_BY_CODE, dispatchMutate } from "./federation/systemJobs";
+import { isOwnerNamespace } from "./guards";
 import { createRateLimiter } from "../middleware/rateLimit";
 
 /**
@@ -42,7 +51,18 @@ import { createRateLimiter } from "../middleware/rateLimit";
  * set + the error-code→status map come from the SAME single sources the receiver
  * uses (`SYSTEM_JOB_VERBS`, `STATUS_BY_CODE`, `dispatchMutate`) so the local and
  * remote paths cannot drift apart.
+ *
+ * Who is answered (#7690): the machine's own jobs are the hub owner's, shown and
+ * changed. A loop is also shown to, and changed by, the person whose session it
+ * belongs to, on this machine; another machine is asked for the owner alone.
  */
+
+/** What somebody who is not the owner reads where another machine is meant. */
+const OTHER_MACHINE_SENTENCE =
+  "Only the owner of this hub can see and change the jobs of another machine.";
+/** What the page shows them above their own loops. */
+const PAGE_SENTENCE =
+  "Only the owner of this hub can see all system jobs. The loops of your own sessions on this machine are listed here.";
 
 const rescheduleSchema = z.object({ schedule: z.string() }).strict();
 const renameSchema = z.object({ newName: z.string() }).strict();
@@ -55,6 +75,8 @@ export function createSystemJobsRoutes(opts: {
   getSystemJobsService: () => SystemJobsService | null;
   getLocalNodeId?: () => string | null;
   getNodeRegistry?: () => NodeRegistry | null;
+  /** The sessions that say whose loop it is (#7690). */
+  getSyncEngine: () => SyncEngine | null;
 }): Hono<WebAppEnv> {
   const app = new Hono<WebAppEnv>();
 
@@ -82,6 +104,31 @@ export function createSystemJobsRoutes(opts: {
   const isLocalRequest = (nodeId: string): boolean =>
     nodeId === LOCAL_NODE_ID || !isRemoteNode(nodeId);
 
+  /** In front of the limiter, so a refusal is never counted (#7690). */
+  const ownerOnlyJobs = ownerOnly(JOBS_SENTENCE);
+
+  /** A refusal in this file's own form of answer (#7690). */
+  const refuse = (c: Context<WebAppEnv>, sentence: string) =>
+    c.json({ ok: false, error: sentence, code: OWNER_ONLY_CODE }, 403);
+
+  /** The loops of the caller's own sessions on this machine, as rows (#7690). */
+  const ownLoopRows = (
+    c: Context<WebAppEnv>,
+    service: SystemJobsService
+  ): SystemJobView[] => {
+    const owns = ownsSession(c.get("namespace"), opts.getSyncEngine());
+    return service
+      .loops()
+      .filter(loop => owns(loop.sessionUuid))
+      .map(loop => ({ kind: "loop-cron" as const, loop }));
+  };
+
+  /** This machine's loop marks for the caller's own sessions (#7690). */
+  const ownSummaries = (c: Context<WebAppEnv>, service: SystemJobsService) => {
+    const owns = ownsSession(c.get("namespace"), opts.getSyncEngine());
+    return service.sessionLoopSummary().filter(s => owns(s.sessionId));
+  };
+
   /** Local-or-proxy dispatch for ONE mutate verb; returns the route Response. */
   const handleMutate = async (
     c: Context<WebAppEnv>,
@@ -100,7 +147,11 @@ export function createSystemJobsRoutes(opts: {
           503
         );
       }
-      const result = await registry.mutateSystemJobOnNode(nodeId, body);
+      const result = await registry.mutateSystemJobOnNode(
+        nodeId,
+        body,
+        c.get("namespace")
+      );
       if ("type" in result) {
         return c.json(
           {
@@ -187,7 +238,12 @@ export function createSystemJobsRoutes(opts: {
     // proxied to a peer named "local" and got 502 "Node is offline"
     // (federation_proxy_error), while System Jobs (real hub nodeId) worked and a
     // non-federated dev instance (every request local) never reproduced it.
+    const namespace = c.get("namespace");
     if (!isLocalRequest(nodeId)) {
+      // #7690: whose session a loop on another machine belongs to is not known here.
+      if (!isOwnerNamespace(namespace)) {
+        return refuse(c, OTHER_MACHINE_SENTENCE);
+      }
       const registry = opts.getNodeRegistry?.() ?? null;
       if (!registry) {
         return c.json(
@@ -199,7 +255,11 @@ export function createSystemJobsRoutes(opts: {
           503
         );
       }
-      const result = await registry.loopCronMutateOnNode(nodeId, body);
+      const result = await registry.loopCronMutateOnNode(
+        nodeId,
+        body,
+        namespace
+      );
       if ("type" in result) {
         return c.json(
           { ok: false, error: result.message, code: "federation_proxy_error" },
@@ -220,6 +280,9 @@ export function createSystemJobsRoutes(opts: {
         },
         503
       );
+    }
+    if (!mayChangeLoop(service, body.id, namespace, opts.getSyncEngine())) {
+      return refuse(c, LOOP_SENTENCE);
     }
     const result = await dispatchLoopCronMutate(service, body);
     if (result.ok) return c.json(result, 200);
@@ -251,7 +314,9 @@ export function createSystemJobsRoutes(opts: {
     ),
     async c => {
       const nodeId = c.req.param("nodeId");
+      const isOwner = isOwnerNamespace(c.get("namespace"));
       if (!isLocalRequest(nodeId)) {
+        if (!isOwner) return refuse(c, OTHER_MACHINE_SENTENCE);
         const registry = opts.getNodeRegistry?.() ?? null;
         if (!registry) {
           return c.json(
@@ -263,7 +328,10 @@ export function createSystemJobsRoutes(opts: {
             503
           );
         }
-        const result = await registry.listSystemJobsOnNode(nodeId);
+        const result = await registry.listSystemJobsOnNode(
+          nodeId,
+          c.get("namespace")
+        );
         if ("type" in result) {
           return c.json(
             {
@@ -287,6 +355,7 @@ export function createSystemJobsRoutes(opts: {
           503
         );
       }
+      if (!isOwner) return c.json({ ok: true, jobs: ownLoopRows(c, service) });
       const result = service.listJobs();
       return c.json(result, result.ok ? 200 : STATUS_BY_CODE[result.code]);
     }
@@ -313,6 +382,7 @@ export function createSystemJobsRoutes(opts: {
         availability: { scope: "user" },
       })
     ),
+    ownerOnlyJobs,
     mutateLimiter,
     async c => {
       const nodeId = c.req.param("nodeId");
@@ -345,6 +415,7 @@ export function createSystemJobsRoutes(opts: {
         availability: { scope: "user" },
       })
     ),
+    ownerOnlyJobs,
     mutateLimiter,
     async c => {
       const nodeId = c.req.param("nodeId");
@@ -376,6 +447,7 @@ export function createSystemJobsRoutes(opts: {
         availability: { scope: "user" },
       })
     ),
+    ownerOnlyJobs,
     mutateLimiter,
     async c => {
       const nodeId = c.req.param("nodeId");
@@ -409,6 +481,7 @@ export function createSystemJobsRoutes(opts: {
         example: '{"schedule":"*-*-* 09:00:00"}',
       })
     ),
+    ownerOnlyJobs,
     mutateLimiter,
     async c => {
       const nodeId = c.req.param("nodeId");
@@ -455,6 +528,7 @@ export function createSystemJobsRoutes(opts: {
         example: '{"newName":"nightly-digest"}',
       })
     ),
+    ownerOnlyJobs,
     mutateLimiter,
     async c => {
       const nodeId = c.req.param("nodeId");
@@ -500,6 +574,7 @@ export function createSystemJobsRoutes(opts: {
         example: '{"description":"Nightly summary of commits and open PRs"}',
       })
     ),
+    ownerOnlyJobs,
     mutateLimiter,
     async c => {
       const nodeId = c.req.param("nodeId");
@@ -770,7 +845,7 @@ export function createSystemJobsRoutes(opts: {
           503
         );
       }
-      return c.json({ ok: true, summaries: service.sessionLoopSummary() });
+      return c.json({ ok: true, summaries: ownSummaries(c, service) });
     }
   );
 
@@ -815,7 +890,7 @@ export function createSystemJobsRoutes(opts: {
           nodeId: localLabel,
           nodeLabel: localLabel,
           status: "online",
-          summaries: service.sessionLoopSummary(),
+          summaries: ownSummaries(c, service),
         });
       }
       return c.json({ ok: true, nodes });
@@ -862,6 +937,19 @@ export function createSystemJobsRoutes(opts: {
       const localLabel = localNodeId ?? LOCAL_NODE_ID;
 
       const service = opts.getSystemJobsService();
+      if (!isOwnerNamespace(c.get("namespace"))) {
+        // #7690: his own loops, read without the machine's timers and journals;
+        // no other machine is asked for him.
+        if (service) {
+          nodes.push({
+            nodeId: localLabel,
+            nodeLabel: localLabel,
+            status: "online",
+            jobs: ownLoopRows(c, service),
+          });
+        }
+        return c.json({ ok: true, nodes, ownerOnly: PAGE_SENTENCE });
+      }
       if (service) {
         const result = service.listJobs();
         if (result.ok) {
@@ -886,7 +974,9 @@ export function createSystemJobsRoutes(opts: {
       if (registry) {
         const summaries = registry.getNodeSummaries();
         const results = await Promise.allSettled(
-          summaries.map(s => registry.listSystemJobsOnNode(s.nodeId))
+          summaries.map(s =>
+            registry.listSystemJobsOnNode(s.nodeId, c.get("namespace"))
+          )
         );
         summaries.forEach((s, i) => {
           const settled = results[i];

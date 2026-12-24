@@ -49,6 +49,11 @@ import {
 } from "../services/stateBinding";
 import { runGhWithBunSpawn, type GhRunner } from "../utils/githubCli";
 import {
+  HOST_GITHUB_OFF_REASON,
+  hostGitHubOff,
+  logHostGitHubOff,
+} from "../utils/hostGitHub";
+import {
   classifyRestStatus,
   resolveGitHubToken,
   type FetchImpl,
@@ -65,7 +70,7 @@ export const approvalTokenHookConfig: MessageHookConfig = {
   // "all" — a gate must run on EVERY harness (a native-hooks harness must not
   // dedup this away; the gate has no native equivalent that would double-cover).
   harnessScope: "all",
-  timeoutMs: 5000,
+  timeoutMs: 9000,
   // Belt-and-suspenders; gateClass already forces deny-on-timeout regardless.
   failPolicy: "closed",
   gateClass: true,
@@ -212,7 +217,7 @@ export function createApprovalTokenHook(
         // #3653: post a durable APPROVAL_PROVENANCE comment on the granted issue
         // so rp1-home's close gate (validate-label-transition.py) finds the
         // provenance artifact a token-driven close otherwise lacks
-        // (close_without_provenance). DETACHED — never awaited inside the 5s
+        // (close_without_provenance). DETACHED — never awaited inside the 9s
         // fail-closed race: executeHook (messageHooks.ts) denies on timeout
         // REGARDLESS of policy, and mintGrant has ALREADY consumed the challenge
         // by this point, so a timeout-deny here would strand the grant and wedge
@@ -464,6 +469,9 @@ export interface DefaultPostCommentDeps {
  * which never run on a cloud VM). The arm used is logged on every post for
  * forensics (NEW-3653-15). Impure by design — lives in the hook module, never in
  * the pure `approvalTokens.ts`.
+ *
+ * #7031: a test instance posts nothing, by either arm: the comment would be signed by this
+ * node's own GitHub user.
  */
 export function createDefaultPostComment(
   deps: DefaultPostCommentDeps = {}
@@ -474,6 +482,14 @@ export function createDefaultPostComment(
   const log = deps.log;
 
   return async (slug, issue, body) => {
+    if (hostGitHubOff()) {
+      logHostGitHubOff();
+      log?.(
+        `approval-token gate: no provenance comment for ${slug}#${issue}: ${HOST_GITHUB_OFF_REASON}`,
+        { hookId: APPROVAL_TOKEN_HOOK_ID }
+      );
+      return false;
+    }
     // Transport 1: `gh` CLI (tried first — owner identity on RP1/peers). A
     // missing binary THROWS (cloud VM); a non-zero exit falls through to REST.
     try {

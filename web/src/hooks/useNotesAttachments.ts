@@ -28,8 +28,9 @@ import {
  * Beyond the composer's upload surface it adds:
  * - {@link UseNotesAttachmentsReturn.getStateForPersist} — the persist-shape
  *   (`NotesAttachment[]`, uploaded-only) written into the notes envelope.
- * - {@link UseNotesAttachmentsReturn.hydrateFromPersisted} — seed the store from
- *   a persisted set (no in-memory File; render from metadata).
+ * - {@link UseNotesAttachmentsReturn.hydrateFromPersisted} — take a persisted set
+ *   into the store (no in-memory File; render from metadata), beside the files
+ *   that are not in any envelope yet (#3636).
  * - {@link UseNotesAttachmentsReturn.absorbAttachments} — accept attachments
  *   moved IN from the composer (composer → notes), preserving error state (R13),
  *   capped at {@link MAX_NOTES_ATTACHMENTS}.
@@ -37,7 +38,8 @@ import {
  *   for moving notes → composer.
  *
  * The 10-attachment cap (R8) is enforced on every entry point that grows the
- * list (`addFiles`, `addAndUpload`, `absorbAttachments`) with a user toast.
+ * list (`addFiles`, `addAndUpload`, `absorbAttachments`, `hydrateFromPersisted`)
+ * with a user toast.
  */
 
 export interface UseNotesAttachmentsReturn {
@@ -350,8 +352,8 @@ export function useNotesAttachments(
         storedName: a.storedName!,
         path: a.path!,
         name: a.name,
-        size: a.file?.size,
-        mimeType: a.file?.type,
+        size: a.file?.size ?? a.size,
+        mimeType: a.file?.type ?? a.mimeType,
         status: "uploaded" as const,
         error: a.error,
       }));
@@ -359,8 +361,8 @@ export function useNotesAttachments(
 
   const hydrateFromPersisted = useCallback(
     (persisted: NotesAttachment[]) => {
-      updateSessionAttachments(key, () =>
-        persisted.map(na => ({
+      updateSessionAttachments(key, prev => {
+        const taken: Attachment[] = persisted.map(na => ({
           id: na.id,
           // No in-memory File — hydrated from server metadata. Chips render from
           // name/status; preview features degrade to a file-type icon.
@@ -370,10 +372,22 @@ export function useNotesAttachments(
           path: na.path,
           status: na.status as AttachmentStatus,
           error: na.error,
-        }))
-      );
+          size: na.size,
+          mimeType: na.mimeType,
+        }));
+        // #3636: a file that is not in any envelope yet (waiting, uploading,
+        // failed) stays in the field. The limit holds here too: an envelope
+        // with more files does not parse, and the field would show raw JSON.
+        const mine = prev.filter(
+          a => a.status !== "uploaded" && !persisted.some(na => na.id === a.id)
+        );
+        const room = Math.max(0, MAX_NOTES_ATTACHMENTS - taken.length);
+        const kept = mine.slice(0, room);
+        warnCapped(mine.length - kept.length);
+        return [...taken, ...kept];
+      });
     },
-    [key]
+    [key, warnCapped]
   );
 
   const absorbAttachments = useCallback(

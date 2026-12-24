@@ -373,14 +373,16 @@ export const PinContentObjectSchema = z.strictObject({
    * it names: an open pin of this session is replaced by this one when this one is
    * created; an open Detected pin of this session is linked, and closes when every
    * pin linked to it is settled; another session's pin is followed, so this one
-   * closes when that one does. Optional with no default (above).
+   * closes when that one is decided and stays open when it is only withdrawn,
+   * unless this session's working folder is gone (#7198). Optional with no default
+   * (above).
    */
   repeats: z
     .array(PinIdSchema)
     .max(PIN_REPEATS_MAX)
     .optional()
     .describe(
-      "Pin IDs this pin repeats: an open pin of your own session that this one replaces, an open Detected pin of your session that this one answers, or another session's pin whose ask this one copies."
+      "Pin IDs this pin repeats: an open pin of your own session that this one replaces, an open Detected pin of your session that this one answers, or another session's pin whose ask this one copies: this pin closes when that one is decided (answered, picked automatically, dismissed, resolved, ruled on, or retired) and stays open when it is only withdrawn, unless your session's working folder is gone."
     ),
   /** Required on every pin, for any surface that cannot render it. */
   plainText: z

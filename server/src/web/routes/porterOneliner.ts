@@ -26,6 +26,7 @@ import {
   createPorterStagingSweeper,
   type PorterStagingSweeper,
 } from "../../porter/porterStagingSweeper";
+import { ownerOnly } from "../middleware/ownerOnly";
 import { createRateLimiter } from "../middleware/rateLimit";
 import { clientAddrKey } from "../clientAddress";
 import { limitRequestBody } from "../../utils/limitRequestBody";
@@ -125,9 +126,10 @@ export function createPorterOnelinerApiRoutes(opts: {
 }): Hono<WebAppEnv> {
   const app = new Hono<WebAppEnv>();
 
-  // POST /api/porter/token — mint. JWT-gated by mount position; rate-limited on
-  // the namespace key (the authenticated default). Binds the token to the
-  // caller's namespace/user so the upload broadcast passes the SSE namespace gate.
+  // POST /api/porter/token: mint, for the hub's owner (#7566). JWT-gated by mount
+  // position, then rate-limited on the namespace key (the authenticated default).
+  // Binds the token to the caller's namespace/user so the upload broadcast passes
+  // the SSE namespace gate.
   app.post(
     "/porter/token",
     cataloged(
@@ -137,7 +139,7 @@ export function createPorterOnelinerApiRoutes(opts: {
         surface: "rest",
         description:
           "Mint a one-time namespace-bound token backing a copy-paste config-export one-liner; rate-limited per namespace.",
-        whenToUse: "When the user starts a one-liner config export.",
+        whenToUse: "When the hub's owner starts a one-liner config export.",
         invocation: { kind: "rest", method: "POST", path: "/api/porter/token" },
         auth: "jwt",
         riskTier: "mutating",
@@ -145,6 +147,7 @@ export function createPorterOnelinerApiRoutes(opts: {
         probe: "skip",
       })
     ),
+    ownerOnly("Only the owner of this hub can make an import link."),
     createRateLimiter({ name: "porter-token-mint" }),
     async c => {
       const namespace = c.get("namespace");

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { isOwnerOnlyAnswer } from "@/api/client";
 import { queryKeys } from "@/lib/query-keys";
 
 /**
@@ -224,6 +225,21 @@ export interface TriggerUpdateResult {
   deferred?: boolean;
 }
 
+/**
+ * The hub's sentence when it refuses anybody but its owner (#7566), else null. Only
+ * for that answer: these routes also put code words such as `not_staged` into `error`.
+ */
+async function readOwnerRefusal(res: Response): Promise<string | null> {
+  const body = (await res.json().catch(() => null)) as {
+    error?: unknown;
+    code?: unknown;
+  } | null;
+  return isOwnerOnlyAnswer(res.status, body?.code) &&
+    typeof body?.error === "string"
+    ? body.error
+    : null;
+}
+
 export function useTriggerUpdate() {
   const queryClient = useQueryClient();
   return useMutation<TriggerUpdateResult, Error, { mode: UpdateMode }>({
@@ -243,10 +259,12 @@ export function useTriggerUpdate() {
       });
       if (!res.ok) {
         // The request WAS authenticated (mintUpdateJwt succeeded above), so a
-        // non-ok here is a server/launch failure — distinct from the credential
-        // failure mintUpdateJwt() reports with its own actionable copy.
+        // non-ok here is the owner's refusal (#7566) or a server/launch failure,
+        // distinct from the credential failure mintUpdateJwt() reports with its
+        // own actionable copy.
         throw new Error(
-          `The update was authenticated but the server couldn't start it (HTTP ${res.status}). Please try again.`
+          (await readOwnerRefusal(res)) ??
+            `The update was authenticated but the server couldn't start it (HTTP ${res.status}). Please try again.`
         );
       }
       return (await res.json()) as TriggerUpdateResult;
@@ -288,10 +306,12 @@ export function useStageUpdate() {
         headers: { authorization: `Bearer ${jwt}` },
       });
       if (!res.ok) {
-        // Authenticated (mintUpdateJwt succeeded) — a non-ok here is a server/launch
-        // failure, distinct from the credential failure mintUpdateJwt() reports.
+        // Authenticated (mintUpdateJwt succeeded): a non-ok here is the owner's
+        // refusal (#7566) or a server/launch failure, distinct from the credential
+        // failure mintUpdateJwt() reports.
         throw new Error(
-          `The update was authenticated but the server couldn't start staging it (HTTP ${res.status}). Please try again.`
+          (await readOwnerRefusal(res)) ??
+            `The update was authenticated but the server couldn't start staging it (HTTP ${res.status}). Please try again.`
         );
       }
       return (await res.json()) as StageUpdateResult;
@@ -358,7 +378,8 @@ export function useCancelDeferral() {
       });
       if (!res.ok) {
         throw new Error(
-          `Couldn't cancel the deferred update (HTTP ${res.status}). Please try again.`
+          (await readOwnerRefusal(res)) ??
+            `Couldn't cancel the deferred update (HTTP ${res.status}). Please try again.`
         );
       }
       return (await res.json()) as { cancelled: boolean };

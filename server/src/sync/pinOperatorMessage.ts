@@ -5,17 +5,12 @@ import {
 } from "@hapi/protocol";
 
 /**
- * #7266: the operator's own message on a pins Submit. `message` is what the
- * operator typed in the prompt field: it is delivered in the same user message,
- * after the answers block, so the agent reads both in one turn. It is recorded
- * on no pin, goes only when at least one entry does (an all-dropped Submit
- * refuses as before and the words stay with the operator), and never with a
- * relay. The message keeps `kind: "pin-answers"`, so nothing in it, the
- * operator's words included, is read as an approval.
- *
- * Kept apart from `pinSubmission.ts`, which is at its line cap, as
- * `pinWordsHold.ts` is. `composeAnswers` (`pinAnswersCompose.ts`) calls
- * `withOperatorMessage`, which is where the words join the answers block.
+ * #7266, #7754: the operator's words inside the answers message, after the
+ * block, so the agent has them once it has taken the answers. The answers
+ * message keeps `kind: "pin-answers"`, so nothing in it, his words included,
+ * is read as an approval. They are recorded on no pin, go only when at least
+ * one entry does, and never with a relay. Which sessions get this form is
+ * decided in `pinOwnMessage.ts`; to all others his words go apart (#7440).
  */
 type WithMessage = Pick<PinSubmissionRequest, "message">;
 
@@ -57,18 +52,4 @@ export function tooLargeHint(request: WithMessage): string {
   return request.message === undefined
     ? "Send fewer answers at once."
     : "Shorten your message, or send fewer answers at once.";
-}
-
-/**
- * `messageDelivered` for a response, present only when the request carried the
- * operator's words. True when the message in the chat holds them: the one just
- * sent, or on a replay the one already there, because one id belongs to one
- * request, so that message was composed from this one. False when the Submit
- * succeeded and no message went out.
- */
-export function messageDelivered(
-  request: WithMessage,
-  delivered: boolean
-): { messageDelivered?: boolean } {
-  return request.message === undefined ? {} : { messageDelivered: delivered };
 }

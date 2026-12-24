@@ -68,6 +68,7 @@ export function createFederationAccountHealthRoutes(
         status: "ok",
         fetchedAt: facts.fetchedAt,
         accounts: facts.accounts,
+        leftoverLoginLocks: facts.leftoverLoginLocks,
         // #4462: this node always stores a login for itself.
         loginSupported: { anthropic: true },
       });

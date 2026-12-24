@@ -17,7 +17,7 @@ import type {
   Update,
   UpdateMachineBody,
 } from "./types";
-import { DaemonStateSchema, MachineMetadataSchema } from "./types";
+import { DaemonStateSchema, MachineMetadataSchema, higherCount } from "./types";
 import { backoff } from "@/utils/time";
 import { RpcHandlerManager } from "./rpc/RpcHandlerManager";
 import { registerCommonHandlers } from "../modules/common/registerCommonHandlers";
@@ -27,8 +27,10 @@ import type {
 } from "../modules/common/rpcTypes";
 import { applyVersionedAck } from "./versionedUpdate";
 import { withAccountConfigsLayout } from "@/accounts/refreshHold";
+import { onLeftoverLockRemoved } from "@/accounts/leftoverLoginLocks";
 import {
-  stopTmuxSession,
+  STOP_TEXTS,
+  stopTmuxSessionWithOutcome,
   renameTmuxWindow,
   reapRemoteLauncherWindows,
   setArchiveTag,
@@ -47,6 +49,7 @@ import {
   validateCreateDirectoryTarget,
 } from "../modules/common/pathSecurity";
 import { testInstanceConfigDir } from "@/claude/testInstanceConfigDir";
+import { nodeAccountFoldersOffLimits } from "@/utils/testInstanceProcess";
 import { getProjectPath } from "@/claude/utils/path";
 import {
   PATH_EXISTS_META,
@@ -148,8 +151,13 @@ type MachineRpcHandlers = {
    * provides it as a closure here. Returns `{ effectiveCount, maxConcurrent,
    * wouldAdmit }` for a would-be reused-window respawn of `creditHapiSessionId`
    * WITHOUT spawning. `creditHapiSessionId` undefined = uncredited capacity.
+   * `ownRestart` (#7444): the hub will mark that respawn as a running session's own
+   * restart, which the gate lets pass over the limit.
    */
-  capacityProbe: (creditHapiSessionId?: string) => Promise<{
+  capacityProbe: (
+    creditHapiSessionId?: string,
+    ownRestart?: boolean
+  ) => Promise<{
     effectiveCount: number;
     maxConcurrent: number;
     wouldAdmit: boolean;
@@ -230,10 +238,25 @@ interface CleanupWorktreeParams {
  * session bound to an account folder, whose `projects` links there). A `stat` each.
  * A `stat` that fails for any reason but a missing path throws (#7443): the hub reads the
  * RPC error as "uncertain" and keeps the conversation, where `false` starts an empty one.
+ *
+ * `fork` is a branch's question (#7030). A branch runs on the instance's own folder where
+ * the node's account folders are off limits, so there only that folder counts: one the
+ * host's folder holds would start empty, and on `false` the hub refuses the branch. Every
+ * other caller takes `false` as "start fresh", so its answer is not narrowed.
  */
-function hasClaudeConversation(cwd: string, claudeSessionId: string): boolean {
+function hasClaudeConversation(
+  cwd: string,
+  claudeSessionId: string,
+  fork: boolean
+): boolean {
   const own = testInstanceConfigDir();
-  return (own === null ? [undefined] : [own, undefined]).some(configDir => {
+  const folders =
+    own === null
+      ? [undefined]
+      : fork && nodeAccountFoldersOffLimits()
+        ? [own]
+        : [own, undefined];
+  return folders.some(configDir => {
     try {
       statSync(
         join(getProjectPath(cwd, configDir), `${claudeSessionId}.jsonl`)
@@ -286,6 +309,9 @@ export class ApiMachineClient {
     DaemonState,
     "machineRotator" | "accountConfigsShared"
   >;
+  /** Issue #7554: the last total this daemon sent, which the hub may not have yet. */
+  private leftoverLockCount: DaemonState["leftoverLoginLocks"];
+  private readonly stopLeftoverLockCount: () => void;
 
   constructor(
     private readonly token: string,
@@ -299,6 +325,9 @@ export class ApiMachineClient {
       shared: configuration.accountConfigsShared,
     }).daemonState;
     this.ownDaemonFacts = ownDaemonFacts(this.machine.daemonState);
+    this.stopLeftoverLockCount = onLeftoverLockRemoved(({ removed, at }) =>
+      this.countLeftoverLocks(removed, at)
+    );
     this.rpcHandlerManager = new RpcHandlerManager({
       scopePrefix: this.machine.id,
       logger: (msg, data) => logger.debug(msg, data),
@@ -576,6 +605,9 @@ export class ApiMachineClient {
           // `claudePath` (#933). rpcGateway sends it and the daemon's tmux path
           // exports it as HAPI_CLAUDE_PATH, but this hop dropped it (#1262 trap).
           claudePath,
+          // Issue #7444: destructure the hub's mark (#1262 trap: un-listed here,
+          // the daemon refuses a session's own restart on a full node).
+          ownPlace,
         } = params || {};
 
         if (!directory) {
@@ -688,6 +720,9 @@ export class ApiMachineClient {
           // Issue #6028 (PM-2): forward the federation `claudePath` (#933), which
           // this hop silently dropped. Guarded by apiMachine.spawnEffort.test.ts.
           claudePath,
+          // Issue #7444: forward the hub's mark (#1262 trap). Guarded by
+          // apiMachine.spawnOwnPlace.test.ts.
+          ownPlace,
         });
 
         switch (result.type) {
@@ -760,14 +795,12 @@ export class ApiMachineClient {
         logger.debug(
           `[API MACHINE] cleanup-tmux-session called for session: ${sessionId}`
         );
-        const success = await stopTmuxSession(sessionId, serverSessionId);
-
-        return {
-          success,
-          message: success
-            ? "Tmux session cleaned up"
-            : "Session not found in tmux store (may already be cleaned up)",
-        };
+        const { outcome } = await stopTmuxSessionWithOutcome(
+          sessionId,
+          serverSessionId,
+          "delete"
+        );
+        return { success: outcome === "removed", message: STOP_TEXTS[outcome] };
       },
       CLEANUP_TMUX_SESSION_META
     );
@@ -957,8 +990,12 @@ export class ApiMachineClient {
     // dot in `.worktrees` must also be encoded.
     this.rpcHandlerManager.registerHandler(
       "has-claude-conversation",
-      async (params: { cwd?: string; claudeSessionId?: string }) => {
-        const { cwd, claudeSessionId } = params || {};
+      async (params: {
+        cwd?: string;
+        claudeSessionId?: string;
+        fork?: boolean;
+      }) => {
+        const { cwd, claudeSessionId, fork } = params || {};
         if (!cwd || typeof cwd !== "string") {
           throw new Error("cwd is required");
         }
@@ -966,7 +1003,9 @@ export class ApiMachineClient {
           throw new Error("claudeSessionId is required");
         }
 
-        return { exists: hasClaudeConversation(cwd, claudeSessionId) };
+        return {
+          exists: hasClaudeConversation(cwd, claudeSessionId, fork === true),
+        };
       },
       HAS_CLAUDE_CONVERSATION_META
     );
@@ -1009,9 +1048,12 @@ export class ApiMachineClient {
     // pre-kill capacity pre-check.
     this.rpcHandlerManager.registerHandler(
       "capacity-probe",
-      async (params: { creditHapiSessionId?: string }) => {
-        const { creditHapiSessionId } = params || {};
-        return await capacityProbe(creditHapiSessionId);
+      async (params: {
+        creditHapiSessionId?: string;
+        ownRestart?: boolean;
+      }) => {
+        const { creditHapiSessionId, ownRestart } = params || {};
+        return await capacityProbe(creditHapiSessionId, ownRestart);
       },
       CAPACITY_PROBE_META
     );
@@ -1091,6 +1133,23 @@ export class ApiMachineClient {
         versionMismatchMessage: "Daemon state version mismatch",
       });
     });
+  }
+
+  /**
+   * Issue #7554 (LK6): the total is computed once, here, and each try sends the
+   * higher of it and the hub's own, so a retry never counts one removal twice.
+   * Not awaited: `backoff` tries until the hub accepts, and never rejects. An
+   * error answer of the hub is tried again like a lost one, with no log line.
+   */
+  private countLeftoverLocks(removed: number, lastAt: number): void {
+    const stored = this.machine.daemonState?.leftoverLoginLocks;
+    const known = higherCount(stored, this.leftoverLockCount);
+    const total = { removed: (known?.removed ?? 0) + removed, lastAt };
+    this.leftoverLockCount = total;
+    void this.updateDaemonState(state => ({
+      ...(state ?? { status: "running" }),
+      leftoverLoginLocks: higherCount(state?.leftoverLoginLocks, total),
+    }));
   }
 
   connect(): void {
@@ -1315,6 +1374,7 @@ export class ApiMachineClient {
 
   shutdown(): void {
     this.isShuttingDown = true;
+    this.stopLeftoverLockCount();
     this.stopKeepAlive();
     this.stopWatchdog();
     if (this.socket) {

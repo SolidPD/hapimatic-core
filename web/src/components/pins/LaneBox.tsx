@@ -37,6 +37,7 @@ import {
   useAccountMonogram,
 } from "@/hooks/queries/useAccountLabels";
 import { useMarkPinSeen, usePins, useStarPin } from "@/hooks/queries/usePins";
+import { isInOwnBox } from "@/lib/ownBox";
 import {
   formatCost,
   formatRuntime,
@@ -503,7 +504,10 @@ export const LaneBox = memo(function LaneBox(props: {
         role="button"
         tabIndex={0}
         aria-expanded={open}
-        onClick={toggle}
+        // #7544: a finger's tap in a chip's bubble comes up here through React.
+        onClick={event => {
+          if (isInOwnBox(event)) toggle();
+        }}
         onKeyDown={onKey}
         className={`pins-lane-row cursor-pointer ${open ? "border-b border-[var(--app-divider)]" : ""}`}
       >

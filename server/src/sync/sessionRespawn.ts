@@ -31,7 +31,11 @@ import {
   type BillableSwitchBranchClaim,
 } from "@hapi/protocol";
 import type { SpawnSessionOptions } from "./syncEngine";
-import { inheritedSessionPins } from "./respawnBase";
+import {
+  RECORD_CHANGED_CODE,
+  inheritedSessionPins,
+  respawnRecordText,
+} from "./respawnBase";
 import type { SessionCache } from "./sessionCache";
 import {
   ARCHIVE_REASON_CWD_GONE,
@@ -358,7 +362,9 @@ export class SessionRespawn {
     // Issue #2301 (Task 4, R3): the route's abort signal (`c.req.raw.signal`), so a
     // client disconnect cancels the bounded wait-for-slot poll. Optional — a
     // federated / signal-less caller degrades to the deadline-only bound.
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    // Issue #7463: this press is already taken for the second time.
+    takenAgain = false
   ): Promise<
     | { type: "success"; newSessionId: string }
     | { type: "error"; message: string; code?: string }
@@ -564,6 +570,24 @@ export class SessionRespawn {
       // exists === true → proceed silently (no log noise on the happy path)
     }
 
+    // Issue #7463: an order leaves the hub only with what the record says in that
+    // moment, and none leaves for a record that is gone. The hub repeats an order,
+    // and he may save another mode or payer, clear the conversation, or delete the
+    // session, meanwhile.
+    const carried = (record: Session): string =>
+      respawnRecordText(record, { machineId, directory: cwd, sessionTag });
+    const refuseSend = () => {
+      const now = this.sessionCache.getSession(sessionId);
+      if (now && carried(now) === carried(session)) return null;
+      return {
+        type: "error" as const,
+        code: now ? RECORD_CHANGED_CODE : "record_gone",
+        message: now
+          ? "The session was changed again while it was being reconnected, so it was not started."
+          : "The session was deleted, so it was not started again.",
+      };
+    };
+
     // Spawn a session that reuses the existing HAPI session.
     // If claudeSessionId is available, uses --resume for conversation continuity.
     // If not (e.g. session was disconnected before first message), starts fresh.
@@ -650,6 +674,7 @@ export class SessionRespawn {
           // pane); false when liveness was uncertain (the daemon re-checks locally
           // and re-attaches a live wrapper rather than SIGTERM-killing it).
           killLivePane,
+          refuseSend,
         }),
       {
         // #2301 (Task 4, R1/R3/R4): the reconnect session is ALREADY disconnected,
@@ -683,6 +708,19 @@ export class SessionRespawn {
         },
       }
     );
+
+    // Issue #7463: an order failed and the record has changed, so the failure may
+    // be the old payer's. A session that has come back meanwhile is the answer;
+    // else the press is taken once more, from its beginning. Once only.
+    const refusal = result.type === "error" ? refuseSend() : null;
+    if (refusal?.code === RECORD_CHANGED_CODE) {
+      if (this.sessionCache.getSession(sessionId)?.active) {
+        return { type: "success", newSessionId: sessionId };
+      }
+      return takenAgain
+        ? refusal
+        : this.reconnectSession(sessionId, signal, true);
+    }
 
     if (result.type === "success") {
       // Issue #6121 (R5, finding S4): clear the hub's archive mark when it is
@@ -833,11 +871,15 @@ export class SessionRespawn {
     // response), PROCEED with `--resume` unchanged — same #370/#494/#1396
     // principle: when state is uncertain, prefer "try to resume" over
     // "fail hard".
+    //
+    // #7030: `fork` makes a test instance answer for the folder the branch runs on, so
+    // a parent only the node's folder holds is refused here, not branched empty.
     if (claudeSessionId) {
       const exists = await this.rpcGateway.hasClaudeConversation(
         machineId,
         cwd,
-        claudeSessionId
+        claudeSessionId,
+        { fork: true }
       );
       if (exists === false) {
         this.errorLogger?.warn(

@@ -144,6 +144,7 @@ import { createTimeLogRoutes } from "./routes/timeLog";
 import { createBillableTimeRoutes } from "./routes/billableTime";
 import { createGitBranchesRoutes } from "./routes/gitBranches";
 import { createMcpCatalogRoutes } from "./routes/mcpCatalog";
+import { mayReadMcpList } from "./routes/guards";
 import { createWorktreeRemovalRoutes } from "./routes/worktreeRemoval";
 import { createSessionMetadataRoutes } from "./routes/sessionMetadata";
 import { createTranscriptRoutes } from "./routes/transcripts";
@@ -195,6 +196,7 @@ import { createCompactAtPreferenceRoutes } from "./routes/compactAtPreference";
 import { createOnboardingPreferenceRoutes } from "./routes/onboardingPreference";
 import { createSpawnPermissionPreferenceRoutes } from "./routes/spawnPermissionPreference";
 import { createClaudeModelsRoutes } from "./routes/claudeModels";
+import { createCliClaudeModelsRoutes } from "./routes/cliClaudeModels";
 import { createOutputStylesRoutes } from "./routes/outputStyles";
 import { createHarnessManifestsRoutes } from "./routes/harnessManifests";
 import { createOutputStyleUploadRoutes } from "./routes/outputStyleUpload";
@@ -256,6 +258,7 @@ import { createFederationProtectedSeatNoticeRoutes } from "./routes/federation/p
 import {
   localDaemonAccountConfigsShared,
   localDaemonIsMachineRotator,
+  localDaemonLeftoverLoginLocks,
   readNodeAccountHealth,
   sameDataDir,
   warnRoleUnknown,
@@ -827,13 +830,28 @@ export function buildWebApp(options: {
     readNativeSignInState: readNativeState,
   });
 
+  // Issue #7251 (R4): this node's own daemon's report of its account-configs layout,
+  // for the catalog, the sign-in and the account health readers below.
+  const readDaemonLayout = () =>
+    localDaemonAccountConfigsShared(options.store.machines.getMachines(), {
+      dataDir: configuration.dataDir,
+      host: hostname(),
+    });
+
   // Issue #2456: live Claude model catalog (GET /api/claude/models). Fetches
   // Anthropic's /v1/models with an account OAuth token (account-independent),
   // cached with graceful cache/fallback degradation. Mounted in the authed
   // section below.
   const claudeModelCatalog = new ClaudeModelCatalogService(
     accountService,
-    options.errorLogger
+    options.errorLogger,
+    fetch,
+    {
+      // #7030: above the warm fetch below, which reads tokens at once.
+      accountConfigsShared: () =>
+        resolveAccountConfigsLayout({ readDaemonLayout, env: process.env })
+          .shared,
+    }
   );
   // Issue #6070: nothing else fetches the catalog until a New Session page loads,
   // so without this the first spawn after a boot (a peer's, a scheduler's) fits
@@ -876,6 +894,11 @@ export function buildWebApp(options: {
   // throws and returns at once while the gate is off.
   if (catalogWarm) void catalogWarm.then(() => modelSupportService.warm());
 
+  // Issue #7428 (D-3): the same list for a session's wrapper, a sibling /cli
+  // route with its own CLI-token bearer auth. Mounted here, not beside the other
+  // /cli routes above, because it needs the catalog.
+  app.route("/cli", createCliClaudeModelsRoutes(claudeModelCatalog));
+
   // Per-account nickname store (epic #1855 follow-up). Backs the nickname PATCH
   // route below. File-backed (read fresh per get), so it stays coherent with the
   // shared UsageService's own NicknameStore in index.ts (#1909) — a nickname
@@ -905,11 +928,6 @@ export function buildWebApp(options: {
   // from XDG by default. Issue #7251 (R4): the post-login write-through writes
   // the ONE folder of the layout this node's own daemon reports (else this
   // process's env), so one refresh token never sits in two folders.
-  const readDaemonLayout = () =>
-    localDaemonAccountConfigsShared(options.store.machines.getMachines(), {
-      dataDir: configuration.dataDir,
-      host: hostname(),
-    });
   const accountLoginService = new AccountLoginService(accountService, {
     isolatedSyncOptions: { dataDir: configuration.dataDir },
     accountConfigsDir: inVmAccountConfigsDir,
@@ -992,6 +1010,12 @@ export function buildWebApp(options: {
     ?.setModelEffortLevelsResolver(claudeModelCatalog.effortLevelsResolver());
   // Issue #6546: optional on the engine side, so an engine fake needs no new method.
   options.getSyncEngine()?.setHarnessModelGate?.(modelSupportService);
+  // Issue #7428 (D-4): the window a session shows when Claude Code only assumed
+  // one. The list in memory, never a wait and no poll: peekModels() would start a
+  // fetch from the keep-alives whenever the list is old.
+  options
+    .getSyncEngine()
+    ?.setModelCatalogReader(model => claudeModelCatalog.modelsForWindow(model));
 
   // Issue #3806 (epic #3345): the LOCAL-node provider auth-state reader, shared by
   // the local /api/accounts/provider-auth-state route and the federation
@@ -1064,6 +1088,12 @@ export function buildWebApp(options: {
           warnRoleUnknown(options.errorLogger, why, local, machines.length)
         );
       },
+      // Issue #7554 (LK9): the count this node's own daemon reports.
+      readLeftoverLoginLocks: () =>
+        localDaemonLeftoverLoginLocks(options.store.machines.getMachines(), {
+          dataDir: configuration.dataDir,
+          host: hostname(),
+        }),
     });
   };
   // Issue #4461: THIS node's identity, the one stamped on an
@@ -1766,6 +1796,7 @@ export function buildWebApp(options: {
   app.route(
     "/api",
     createSystemJobsRoutes({
+      getSyncEngine: options.getSyncEngine,
       getSystemJobsService: () => systemJobsService,
       getLocalNodeId: () => options.federationConfig?.nodeId ?? null,
       getNodeRegistry: options.getNodeRegistry,
@@ -2140,8 +2171,8 @@ export function buildWebApp(options: {
   // Issue #2507 (epic #2493): per-VM backup age identity — one-time authenticated
   // reveal + force-ack + delete. GET /api/backup/identity/status, POST /reveal,
   // POST /acknowledge. 🔴 Mounted HERE, after the global JWT gate above → all three
-  // require auth (the mount position IS the auth mechanism; the factory applies no
-  // inline middleware). The SECRET identity never touches settings.json; it lives
+  // require a sign-in (the mount position IS that check), and the two POSTs answer
+  // the hub's owner (#7666). The SECRET identity never touches settings.json; it lives
   // transiently at ~/.config/hapimatic/age-identity.pending.txt and is shredded on ack.
   app.route("/api", createBackupIdentityRoutes(configuration.settingsFile));
   // Issue #4791: the node-local skip marker of the first-run backup-key step
@@ -2243,6 +2274,9 @@ export function buildWebApp(options: {
     c => {
       const engine = options.getSyncEngine();
       const projectDir = c.req.query("projectDir") ?? undefined;
+      if (!mayReadMcpList(c, engine, projectDir)) {
+        return c.json({ error: "forbidden" }, 403);
+      }
       const status = engine?.getMcpStatus(projectDir) ?? null;
       if (!status) {
         return c.json({ servers: [], checkedAt: null });
@@ -2311,6 +2345,10 @@ export function buildWebApp(options: {
     async c => {
       const engine = options.getSyncEngine();
       const projectDir = c.req.query("projectDir") ?? undefined;
+      // Before the poll, which starts `claude mcp list` (#7534).
+      if (!mayReadMcpList(c, engine, projectDir)) {
+        return c.json({ error: "forbidden" }, 403);
+      }
 
       const status = await pollMcpStatusOnDemand(projectDir);
       if (!status) {

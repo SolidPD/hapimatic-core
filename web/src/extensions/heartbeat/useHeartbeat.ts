@@ -6,6 +6,7 @@ import type {
   HeartbeatHistoryEntry,
   HeartbeatStatus,
 } from "@/types/api";
+import { failureSentence } from "@/lib/apiErrorMessage";
 import { queryKeys } from "@/lib/query-keys";
 
 export function useHeartbeatConfig(
@@ -107,6 +108,8 @@ export function useHeartbeatInstructions(
   enabled = true
 ): {
   content: string;
+  /** False until a text was read: offline, or after a failure, there is none. */
+  isLoaded: boolean;
   isLoading: boolean;
   error: string | null;
   refetch: () => Promise<unknown>;
@@ -122,13 +125,11 @@ export function useHeartbeatInstructions(
 
   return {
     content: query.data?.content ?? "",
+    isLoaded: query.data !== undefined,
     isLoading: query.isLoading,
-    error:
-      query.error instanceof Error
-        ? query.error.message
-        : query.error
-          ? "Failed to load heartbeat instructions"
-          : null,
+    error: query.error
+      ? failureSentence(query.error, "Failed to load heartbeat instructions")
+      : null,
     refetch: query.refetch,
   };
 }

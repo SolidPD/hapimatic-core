@@ -75,7 +75,7 @@ drift on the live system.
 
 ### Build Version & Upgrades (#4594)
 
-The CLI's version is the build's root `package.json` version, read from `server/src/version.generated.ts` through `cli/src/version.ts` (`CLI_VERSION`); `cli/package.json`'s `0.6.0` is never read. The daemon records it at boot as `startedWithCliVersion` (plus `startedWithCliMtimeMs`, which no code acts on since #4590; `hapi doctor` still prints it with the record).
+The CLI's version is the build's root `package.json` version, read from `server/src/version.generated.ts` through `cli/src/version.ts` (`CLI_VERSION`); `cli/package.json`'s `0.6.0` is never read. The daemon records it at boot and with every heartbeat as `buildVersion` (`daemonRecordVersionFields()`; read it with `recordedDaemonBuild()`). The old field `startedWithCliVersion` says `0.6.0` in every record since #7602 and may never change: a program built from 2026-01-05 to 2026-10-13 calls itself 0.6.0 and ends a daemon whose record names another version.
 
 Upgrades are the deploy flows' job: they replace the binary and restart the daemon's systemd unit (prod deploy script, `deploy-local.sh` + the closer's daemon restart, `worktree-build.sh --restart`, `deploy-node.sh`). No CLI command replaces a running daemon because its build differs (D-4594-1 A):
 
@@ -320,8 +320,8 @@ Graceful daemon shutdown.
   "pid": 12345,
   "httpPort": 50097,
   "startTime": "8/24/2025, 6:46:22 PM",
-  "startedWithCliVersion": "0.9.0-6",
-  "startedWithCliMtimeMs": 1724531182000,
+  "startedWithCliVersion": "0.6.0",
+  "buildVersion": "1.10.8",
   "lastHeartbeat": "8/24/2025, 6:47:22 PM",
   "daemonLogPath": "/path/to/daemon.log"
 }

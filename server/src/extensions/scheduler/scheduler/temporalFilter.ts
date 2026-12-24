@@ -269,12 +269,10 @@ function calculateBaseCandidate(
         const next = cron.nextRun();
         return next ? next.getTime() : null;
       } catch (error) {
-        console.error(
-          `[TemporalFilter] Invalid cron expression:`,
-          task.cronExpression,
-          error
+        // Null would leave the task on, never running, and nobody told (#7487).
+        throw new SchedulePlanError(
+          findPlanProblem(task) ?? cannotBeWorkedOut(error)
         );
-        return null;
       }
     }
 
@@ -325,6 +323,147 @@ function advanceCandidate(
   return null;
 }
 
+// ── Reading the stored limits ──────────────────────────────────────
+
+/** The limits stored as JSON text. The REST schema takes any string for both. */
+export type JsonLimit = "operatingSchedule" | "exclusionSchedule";
+
+/** Told which parts of a stored limit are no limit. */
+type OnUnreadable = (limit: JsonLimit, parts: string[]) => void;
+
+/**
+ * Every stored value is read through here: a clean limit, or undefined when the
+ * value is none. A value that cannot even be looked at (`Number()` throws on
+ * some objects) is none either, so one job can never stop the others (#4067).
+ */
+function read<T>(clean: () => T | undefined): T | undefined {
+  try {
+    return clean();
+  } catch {
+    return undefined;
+  }
+}
+
+/** A zone that does not exist makes every question about a day or hour throw. */
+function isKnownTimeZone(timezone: string): boolean {
+  return (
+    read(() => new Intl.DateTimeFormat("en-US", { timeZone: timezone })) !==
+    undefined
+  );
+}
+
+/** What a reader reports when a limit is asked for in such a zone. */
+const ZONE = "the time zone";
+
+const EVERY_DAY = [0, 1, 2, 3, 4, 5, 6];
+
+function readWeeks(value: unknown): number | undefined {
+  const weeks = Number(value);
+  return Number.isInteger(weeks) && weeks >= 1 ? weeks : undefined;
+}
+
+/** An empty list is a limit: no day at all. Text counts by the digits in it. */
+function readDays(value: unknown): number[] | undefined {
+  if (value === "") return EVERY_DAY;
+  const days =
+    typeof value === "string"
+      ? EVERY_DAY.filter(day => value.includes(String(day)))
+      : (value as number[]).filter(day => EVERY_DAY.includes(day));
+  return days.length || (value as unknown[]).length === 0 ? days : undefined;
+}
+
+/**
+ * A two-digit hour, then minutes or nothing. What follows them stays, because
+ * the filter compares times as text; only an afternoon mark would be misread.
+ */
+const CLOCK_TIME = /^([01]\d|2[0-4])(:?[0-5]\d|$)(?!.*pm)/i;
+
+/** An hour left empty is no limit on that side. */
+function readHour(value: unknown, none: string): string | undefined {
+  if (value === "") return none;
+  return typeof value === "string" && CLOCK_TIME.test(value)
+    ? value
+    : undefined;
+}
+
+/**
+ * Each part that is a limit limits the task; one that is none is left out and
+ * reported. In a time zone that does not exist, a limit is dropped whole, so
+ * that it never throws; a plan asks `requireKnownZone` first (#7487).
+ */
+function readOperatingSchedule(
+  text: string | null,
+  timezone: string,
+  onUnreadable: (parts: string[]) => void
+): OperatingSchedule | null {
+  if (!text) return null;
+  const stored = (read(() => JSON.parse(text)) ?? {}) as Partial<
+    Record<keyof OperatingSchedule, unknown>
+  >;
+  const { everyNWeeks, activeDays, clockIn, clockOut } = stored;
+  const weeks = read(() => readWeeks(everyNWeeks));
+  const days = read(() => readDays(activeDays));
+  const from = readHour(clockIn, "00:00");
+  const to = readHour(clockOut, "24:00");
+
+  const unreadable: string[] = [];
+  if (weeks === undefined) unreadable.push("everyNWeeks");
+  if (
+    days === undefined ||
+    (Array.isArray(activeDays) && days.length < activeDays.length)
+  ) {
+    unreadable.push("activeDays");
+  }
+  if (from === undefined) unreadable.push("clockIn");
+  if (to === undefined) unreadable.push("clockOut");
+  if (!isKnownTimeZone(timezone)) unreadable.push(ZONE);
+
+  const os: OperatingSchedule = {
+    everyNWeeks: weeks ?? 1,
+    activeDays: days ?? EVERY_DAY,
+    clockIn: from ?? "00:00",
+    clockOut: to ?? "24:00",
+  };
+  if (!unreadable.length) return os;
+  onUnreadable(unreadable);
+  return unreadable.includes(ZONE) ? null : os;
+}
+
+function isExclusion(entry: Partial<ExclusionEntry> | null): boolean {
+  return (
+    typeof entry?.month === "number" &&
+    typeof entry.day === "number" &&
+    (Boolean(entry.annualRepeat) || typeof entry.year === "number")
+  );
+}
+
+/**
+ * The entries that can be read; one that cannot does not cost the others. An
+ * entry for one year only needs its year. The time zone counts as above.
+ */
+function readExclusions(
+  text: string | null,
+  timezone: string,
+  onUnreadable: (parts: string[]) => void
+): ExclusionEntry[] {
+  if (!text) return [];
+  const stored: unknown = read(() => JSON.parse(text));
+  if (!Array.isArray(stored)) {
+    onUnreadable(["the list"]);
+    return [];
+  }
+  const readable = (stored as ExclusionEntry[]).filter(isExclusion);
+  if (readable.length === stored.length) {
+    if (!stored.length || isKnownTimeZone(timezone)) return readable;
+    onUnreadable([ZONE]);
+    return [];
+  }
+  const first = stored.findIndex(entry => !isExclusion(entry)) + 1;
+  const others = stored.length - readable.length - 1;
+  onUnreadable([`entry ${first}`, ...(others ? [`${others} more`] : [])]);
+  return isKnownTimeZone(timezone) ? readable : [];
+}
+
 // ── Main filter chain ──────────────────────────────────────────────
 
 /**
@@ -337,10 +476,13 @@ function advanceCandidate(
  * 5. Event Count — reject if limit reached
  *
  * Returns the next valid execution time in ms, or null if no valid time exists.
+ * A part of a stored limit that is no limit is left out and passed to
+ * `onUnreadable`.
  */
 export function calculateNextWithLayers(
   task: TemporalFilterInput,
-  now: number
+  now: number,
+  onUnreadable?: OnUnreadable
 ): number | null {
   // Layer 5 (Event Count) — check early, it's independent of candidate
   if (hasReachedEventLimit(task.eventCountCurrent, task.eventCountLimit)) {
@@ -351,24 +493,17 @@ export function calculateNextWithLayers(
   let candidate = calculateBaseCandidate(task, now);
   if (candidate === null) return null;
 
-  // Parse JSON columns (once, before the loop)
-  let os: OperatingSchedule | null = null;
-  if (task.operatingSchedule) {
-    try {
-      os = JSON.parse(task.operatingSchedule) as OperatingSchedule;
-    } catch {
-      // Invalid JSON — skip operating schedule layer
-    }
-  }
-
-  let exclusions: ExclusionEntry[] = [];
-  if (task.exclusionSchedule) {
-    try {
-      exclusions = JSON.parse(task.exclusionSchedule) as ExclusionEntry[];
-    } catch {
-      // Invalid JSON — skip exclusion layer
-    }
-  }
+  // Read the JSON columns (once, before the loop)
+  const os = readOperatingSchedule(
+    task.operatingSchedule,
+    task.timezone,
+    parts => onUnreadable?.("operatingSchedule", parts)
+  );
+  const exclusions = readExclusions(
+    task.exclusionSchedule,
+    task.timezone,
+    parts => onUnreadable?.("exclusionSchedule", parts)
+  );
 
   const anchor = task.lifetimeStart ?? task.createdAt;
 
@@ -433,4 +568,226 @@ export function calculateNextWithLayers(
       `Returning null. Check schedule configuration.`
   );
   return null;
+}
+
+// ── What cannot be planned (#7487) ─────────────────────────────────
+
+/** The stored field that cannot be planned with, and why, in plain words. */
+export type PlanProblem = { field: string; message: string };
+
+export class SchedulePlanError extends Error {
+  constructor(
+    readonly problem: PlanProblem,
+    options?: ErrorOptions
+  ) {
+    super(problem.message, options);
+    this.name = "SchedulePlanError";
+  }
+}
+
+const unknownZone = (timezone: string): PlanProblem => ({
+  field: "timezone",
+  message: `the time zone ${timezone} does not exist`,
+});
+
+const cannotBeWorkedOut = (error: unknown): PlanProblem => ({
+  field: "schedule",
+  message: `the next run cannot be worked out: ${error instanceof Error ? error.message : String(error)}`,
+});
+
+/**
+ * Throws when only the zone keeps a stored limit from being read, because the
+ * task would lose its hours in silence (#7487). A limit that is damaged as well
+ * counts as none (#4067). Without a limit only a calendar expression uses the
+ * zone, and its own calculation throws.
+ */
+export function requireKnownZone(task: TemporalFilterInput): void {
+  const { timezone } = task;
+  const check = (parts: string[]): void => {
+    if (parts.length === 1 && parts[0] === ZONE) {
+      throw new SchedulePlanError(unknownZone(timezone));
+    }
+  };
+  readOperatingSchedule(task.operatingSchedule, timezone, check);
+  readExclusions(task.exclusionSchedule, timezone, check);
+}
+
+function throws(run: () => unknown): boolean {
+  try {
+    run();
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/** A problem and what is wrong in its field, so that an old one is known again. */
+type Fault = PlanProblem & { value: string };
+
+const HOUR_PARTS = 4;
+
+/** What a stored limit says in one part, null when it lacks it. */
+function storedPart(text: string | null, part: string): unknown {
+  return (
+    read(() => (JSON.parse(text ?? "") as Record<string, unknown>)[part]) ??
+    null
+  );
+}
+
+/** That value as text, or the whole limit when it lacks the part. */
+function partValue(text: string | null, part: string): string {
+  const value = storedPart(text, part);
+  return `${part}: ${value === null ? text : JSON.stringify(value)}`;
+}
+
+/**
+ * The door takes what `OperatingScheduleSchema` takes, with its times as HH:MM,
+ * and what a job runs with today: a part that is absent, null or empty is left
+ * out, and that is no fault beside a part that can be read. The reader names it all the same, for the log.
+ */
+function faultyHourParts(text: string | null, unreadable: string[]): string[] {
+  if (unreadable.length === HOUR_PARTS) return unreadable;
+  return unreadable.filter(part => (storedPart(text, part) ?? "") !== "");
+}
+
+/**
+ * So for `ExclusionEntrySchema`: an entry needs its month and day, and a year
+ * that is a number if it has one. Without a year, one that is not repeated never
+ * applies, and the log names it.
+ */
+function hasFaultyEntry(text: string | null): boolean {
+  const list = read(() => JSON.parse(text ?? "") as unknown);
+  if (!Array.isArray(list)) return true;
+  return (list as Array<Partial<ExclusionEntry> | null>).some(
+    entry =>
+      typeof entry?.month !== "number" ||
+      typeof entry.day !== "number" ||
+      !(isExclusion(entry) || (entry.year ?? "") === "")
+  );
+}
+
+/** A limit reads its days and hours in the zone, so it is lost without one. */
+function bringsLimit(task: TemporalFilterInput, before: SavedTask): boolean {
+  const { operatingSchedule: hours, exclusionSchedule: dates } = task;
+  const areNewDates = dates !== before.exclusionSchedule;
+  return (
+    Boolean(hours && hours !== before.operatingSchedule) ||
+    (areNewDates && readExclusions(dates, "UTC", () => {}).length > 0)
+  );
+}
+
+/** What each kind of task is planned by; without it there is no next run. */
+const PLANNED_BY = {
+  at: ["scheduledAt", "the time of the run is missing"],
+  every: ["intervalMs", "the interval is missing"],
+  cron: ["cronExpression", "the cron expression is missing"],
+} as const;
+
+/**
+ * Every field of a task that cannot be read, the zone first. No gate for every
+ * plan: an `every` task without hours never uses its zone, and a part of the
+ * hours that cannot be read counts as no limit (#4067).
+ */
+function findFaults(task: TemporalFilterInput): Fault[] {
+  const { timezone, cronExpression } = task;
+  const faults: Fault[] = [];
+  const isKnownZone = isKnownTimeZone(timezone);
+  if (!isKnownZone) faults.push({ ...unknownZone(timezone), value: timezone });
+  // An unknown zone is one fault: the others are looked for in one that exists.
+  const zone = isKnownZone ? timezone : "UTC";
+  const [field, message] = PLANNED_BY[task.scheduleType];
+  if (!task[field]) faults.push({ field, message, value: "" });
+  if (
+    task.scheduleType === "cron" &&
+    cronExpression &&
+    throws(() => new Cron(cronExpression, { timezone: zone }).nextRun())
+  ) {
+    faults.push({
+      field: "cronExpression",
+      message: `the cron expression "${cronExpression}" cannot be read`,
+      value: cronExpression,
+    });
+  }
+  readOperatingSchedule(task.operatingSchedule, zone, parts => {
+    for (const part of faultyHourParts(task.operatingSchedule, parts)) {
+      faults.push({
+        field: "operatingSchedule",
+        message: "the active hours cannot be read",
+        value: partValue(task.operatingSchedule, part),
+      });
+    }
+  });
+  readExclusions(task.exclusionSchedule, zone, () => {
+    if (!hasFaultyEntry(task.exclusionSchedule)) return;
+    faults.push({
+      field: "exclusionSchedule",
+      message: "the excluded dates cannot be read",
+      value: task.exclusionSchedule ?? "",
+    });
+  });
+  return faults;
+}
+
+const toProblem = ({ field, message }: Fault): PlanProblem => ({
+  field,
+  message,
+});
+
+/**
+ * The first field of a task that cannot be read, or null. It names why a
+ * calendar plan throws.
+ */
+export function findPlanProblem(task: TemporalFilterInput): PlanProblem | null {
+  const [first] = findFaults(task);
+  return first ? toProblem(first) : null;
+}
+
+type SavedTask = TemporalFilterInput & { enabled: boolean };
+
+/** All that `findFaults` reads: a change of none of them brings no fault. */
+const READ_FIELDS = [
+  "scheduleType",
+  "scheduledAt",
+  "intervalMs",
+  "cronExpression",
+  "timezone",
+  "operatingSchedule",
+  "exclusionSchedule",
+] as const;
+
+/**
+ * The door of a save. A new task (`before` is null) and a switch-on are refused
+ * for any fault, a change only for a fault that it brings: one that the task had
+ * already never blocks another change, and a task that is off may keep it. Only
+ * an old zone that does not exist refuses new hours or dates, which it would
+ * lose in silence.
+ */
+export function refuseFaults(task: SavedTask, before: SavedTask | null): void {
+  const isChange = before !== null && (before.enabled || !task.enabled);
+  if (isChange && READ_FIELDS.every(field => task[field] === before[field])) {
+    return;
+  }
+  const old = isChange ? findFaults(before) : [];
+  const fault = findFaults(task).find(
+    ({ field, value }) =>
+      !old.some(known => known.field === field && known.value === value)
+  );
+  if (fault) throw new SchedulePlanError(toProblem(fault));
+  if (isChange && task.enabled && !isKnownTimeZone(task.timezone)) {
+    if (bringsLimit(task, before)) {
+      throw new SchedulePlanError(unknownZone(task.timezone));
+    }
+  }
+}
+
+/** Plan for a save: an error of the calculation says so and names the schedule. */
+export function planOrRefuse<T>(plan: () => T): T {
+  try {
+    return plan();
+  } catch (error) {
+    const { code } = Object(error) as { code?: unknown };
+    const isStoreError = typeof code === "string" && code.startsWith("SQLITE_");
+    if (error instanceof SchedulePlanError || isStoreError) throw error;
+    throw new SchedulePlanError(cannotBeWorkedOut(error), { cause: error });
+  }
 }

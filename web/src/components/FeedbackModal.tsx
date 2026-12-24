@@ -102,6 +102,18 @@ const SCREENSHOT_FAILED_MESSAGE =
 const SENT_WITHOUT_SCREENSHOT_MESSAGE =
   "Feedback sent — thank you! The screenshot was still being captured, so it wasn't included.";
 
+/**
+ * The notices for a feedback whose email did not go out (#7645). The hub has
+ * saved the text by then, but of an attached file it keeps only the name, type
+ * and size: the file itself travels in the email alone.
+ */
+const SAVED_MESSAGE = "Thank you, your feedback is saved.";
+const FILES_NOT_SAVED_MESSAGE = "The attached files were not saved.";
+const SCREENSHOT_LEFT_OUT_MESSAGE =
+  "The screenshot was still being captured, so it wasn't included.";
+/** How long a saved notice stands that also names what is missing. */
+const SAVED_WITH_LOSS_TOAST_MS = 8_000;
+
 interface FeedbackModalProps {
   open: boolean;
   onClose: () => void;
@@ -159,7 +171,8 @@ export function FeedbackModal({
   // overlapping adds. Every write goes through `replaceAttachments`.
   const attachmentsRef = useRef<PendingFeedbackAttachment[]>([]);
   // Bumped each time the modal closes. An add that started before the close
-  // drops its result, so a late screenshot never lands in the next feedback.
+  // drops its result, so a late screenshot never lands in the next feedback, and
+  // a send that ends after it leaves the next form open (#7645).
   const generationRef = useRef(0);
   const capturingRef = useRef(false);
   // Issue #7244: the running capture's abort switch, and its promise until it
@@ -324,6 +337,13 @@ export function FeedbackModal({
     // The payload is the list as it is now; a capture still running is left
     // out, and its late result is dropped when the form closes.
     const screenshotLeftOut = capturingRef.current;
+    const filesSent = attachments.length > 0;
+    // Cancel works during a send. A form opened again since then holds a new
+    // text, and closing it would clear that text.
+    const generation = generationRef.current;
+    const closeSentForm = () => {
+      if (generation === generationRef.current) onClose();
+    };
     submit.mutate(
       {
         description: trimmed,
@@ -338,14 +358,27 @@ export function FeedbackModal({
             : undefined,
       },
       {
-        onSuccess: () => {
+        onSuccess: ({ delivered }) => {
+          // Only a literal false: an older hub does not say how the mail went.
+          if (delivered === false) {
+            const missing = [
+              ...(filesSent ? [FILES_NOT_SAVED_MESSAGE] : []),
+              ...(screenshotLeftOut ? [SCREENSHOT_LEFT_OUT_MESSAGE] : []),
+            ];
+            showToast([SAVED_MESSAGE, ...missing].join(" "), {
+              type: "success",
+              ...(missing.length > 0 && { duration: SAVED_WITH_LOSS_TOAST_MS }),
+            });
+            closeSentForm();
+            return;
+          }
           showToast(
             screenshotLeftOut
               ? SENT_WITHOUT_SCREENSHOT_MESSAGE
               : "Feedback sent — thank you!",
             { type: "success" }
           );
-          onClose();
+          closeSentForm();
         },
         onError: () => {
           showToast("Couldn't send feedback. Please try again.", {

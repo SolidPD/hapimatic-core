@@ -2,10 +2,10 @@
 import {
   chmodSync,
   closeSync,
-  copyFileSync,
-  existsSync,
+  constants,
+  fchmodSync,
   fsyncSync,
-  mkdirSync,
+  lstatSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -15,6 +15,14 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import {
+  inOwnFolder,
+  NotOwnPlaceError,
+  openOwnFile,
+  type OwnFolder,
+  readOwnFile,
+  replaceOwnFile,
+} from "@hapi/protocol/ownFolder";
 import { SITE_RECORD_MAX_HISTORY } from "@hapi/protocol/siteRecord";
 import { emptyKeeperState, type KeeperState } from "./champion";
 
@@ -22,8 +30,9 @@ import { emptyKeeperState, type KeeperState } from "./champion";
  * Live record keeper state persistence (issue #5975, Task 5, R7).
  *
  * `<dataDir>/record-keeper/state.json`, directory 0700 and file 0600, written
- * atomically: an exclusive temp file (`wx`, fsync), then the old file copied to
- * `state.json.prev`, then a rename. A file that does not parse or fails the
+ * atomically: an exclusive temp file (fsync), then the old file copied to
+ * `state.json.prev`, then a rename. The folder is opened first and every read, write and rename goes through it, so a link in the
+ * place of the folder or of the file is `unreadable` and left alone (#7627). A file that does not parse or fails the
  * schema is renamed `state.json.corrupt-<ts>` and reported as `corrupt`, and the
  * keeper refuses to publish (`state-corrupt`) rather than start a new title from
  * nothing. A missing file with such a set-aside copy beside it is reported as
@@ -153,32 +162,62 @@ export function loadState(
   dataDir: string,
   now: number = Date.now()
 ): LoadedState {
-  const path = statePath(dataDir);
+  try {
+    return inOwnFolder(dataDir, [RECORD_STATE_DIR], folder =>
+      loadFrom(folder, now)
+    );
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT") {
+      return { status: "absent", state: emptyKeeperState() };
+    }
+    if (error instanceof NotOwnPlaceError) {
+      return {
+        status: "unreadable",
+        failure: "it is a link, or not a folder; move it away",
+      };
+    }
+    return { status: "unreadable", failure: notOpened(dataDir, code) };
+  }
+}
+
+/** Why a folder that cannot be opened keeps the state unreadable. */
+function notOpened(dataDir: string, code: string): string {
+  try {
+    const there = lstatSync(statePath(dataDir), { throwIfNoEntry: false });
+    // Searchable, and no state.json in it: a set-aside copy cannot be ruled out.
+    if (!there) return `the folder cannot be listed (${code})`;
+  } catch {
+    // It cannot be searched either.
+  }
+  return `state.json cannot be read (${code})`;
+}
+
+function loadFrom(folder: OwnFolder, now: number): LoadedState {
   // No existence test: one cannot tell "absent" from "cannot look" (an unsearchable folder hides
   // the file from it). Only ENOENT is absence; any other failure is unreadable.
   let text: string;
   try {
-    text = readFileSync(path, "utf8");
+    text = readOwnFile(folder, RECORD_STATE_FILE);
   } catch (error) {
     const code = errorCode(error);
     if (code !== "ENOENT") {
       return {
         status: "unreadable",
-        failure: `state.json cannot be read (${code})`,
+        failure:
+          error instanceof NotOwnPlaceError
+            ? "state.json is a link, or not a plain file; move it away"
+            : `state.json cannot be read (${code})`,
       };
     }
     let names: string[];
     try {
-      names = readdirSync(stateDir(dataDir));
+      names = readdirSync(folder.inside);
     } catch (listError) {
-      const listCode = errorCode(listError);
-      if (listCode === "ENOENT") {
-        return { status: "absent", state: emptyKeeperState() };
-      }
       // A set-aside copy cannot be ruled out.
       return {
         status: "unreadable",
-        failure: `the folder cannot be listed (${listCode})`,
+        failure: `the folder cannot be listed (${errorCode(listError)})`,
       };
     }
     if (names.some(name => name.startsWith(SET_ASIDE_PREFIX))) {
@@ -199,7 +238,10 @@ export function loadState(
   }
   const stamp = new Date(now).toISOString().replace(/[:.]/g, "-");
   try {
-    renameSync(path, `${path}.corrupt-${stamp}`);
+    renameSync(
+      folder.at(RECORD_STATE_FILE),
+      folder.at(`${SET_ASIDE_PREFIX}${stamp}`)
+    );
   } catch {
     // Leave it in place; the keeper refuses to publish either way.
   }
@@ -325,27 +367,37 @@ export function seqReservation(
 
 /** Save the state atomically, owner-only, keeping the previous version as `.prev`. */
 export function saveState(dataDir: string, state: KeeperState): void {
-  const dir = stateDir(dataDir);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  chmodSync(dir, 0o700);
-  const path = statePath(dataDir);
-  const tmp = `${path}.tmp-${process.pid}`;
   const body = `${JSON.stringify(KeeperStateSchema.parse(state))}\n`;
-  // Exclusive create: a leftover temp file from a crashed run is removed first,
-  // and a file or symlink appearing in between makes the write fail.
-  rmSync(tmp, { force: true });
-  const fd = openSync(tmp, "wx", 0o600);
+  const write = (folder: OwnFolder): void => {
+    chmodSync(folder.inside, 0o700);
+    const previous = previousText(folder);
+    const tmp = `${RECORD_STATE_FILE}.tmp-${process.pid}`;
+    // Exclusive create: a leftover temp file from a crashed run is removed first,
+    // and a file or symlink appearing in between makes the write fail.
+    rmSync(folder.at(tmp), { force: true });
+    const { O_WRONLY, O_CREAT, O_EXCL } = constants;
+    const fd = openOwnFile(folder, tmp, O_WRONLY | O_CREAT | O_EXCL, 0o600);
+    try {
+      fchmodSync(fd, 0o600);
+      writeSync(fd, body);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    if (previous !== null) {
+      const prev = `${RECORD_STATE_FILE}.prev`;
+      replaceOwnFile(folder, prev, previous, { mode: 0o600 });
+    }
+    renameSync(folder.at(tmp), folder.at(RECORD_STATE_FILE));
+  };
+  inOwnFolder(dataDir, [RECORD_STATE_DIR], write, true);
+}
+
+function previousText(folder: OwnFolder): string | null {
   try {
-    writeSync(fd, body);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
+    return readOwnFile(folder, RECORD_STATE_FILE);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return null;
+    throw error;
   }
-  chmodSync(tmp, 0o600);
-  if (existsSync(path)) {
-    const prev = `${path}.prev`;
-    copyFileSync(path, prev);
-    chmodSync(prev, 0o600);
-  }
-  renameSync(tmp, path);
 }

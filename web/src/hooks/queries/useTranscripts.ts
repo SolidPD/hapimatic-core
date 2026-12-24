@@ -9,7 +9,11 @@ import type {
   TranscriptResumeResponse,
   TranscriptSummary,
 } from "@hapi/protocol/schemas";
-import type { ApiClient } from "@/api/client";
+import {
+  TranscriptArchiveStatusSchema,
+  type TranscriptArchiveStatus,
+} from "@hapi/protocol/transcriptArchive";
+import { ApiError, type ApiClient } from "@/api/client";
 import type { DecryptedMessage } from "@/types/api";
 import { queryKeys } from "@/lib/query-keys";
 import { useAgentToolResult } from "./useAgentTranscript";
@@ -28,6 +32,29 @@ export type TranscriptFilters = Omit<
 >;
 
 /**
+ * The transcript archive's block (#7056 R11) from a list answer that failed
+ * because the index is starting (503) or failed to start (500): the server
+ * sends the owner `status.archive` there too, and nothing else of `status`.
+ * Anything else, or a block that does not parse, is null.
+ */
+export function archiveFromListError(
+  error: unknown
+): TranscriptArchiveStatus | null {
+  if (!(error instanceof ApiError) || !error.body) return null;
+  try {
+    const body = JSON.parse(error.body) as {
+      status?: { archive?: unknown };
+    } | null;
+    const parsed = TranscriptArchiveStatusSchema.safeParse(
+      body?.status?.archive
+    );
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * List + search, paged by `offset` (#4050). The filters form the query key, so
  * a filter or sort change starts over at offset 0; "Show more" fetches the next
  * fixed-size page and appends it. Growing a single `limit` instead hit the
@@ -37,6 +64,10 @@ export type TranscriptFilters = Omit<
  * A failed "Show more" keeps the loaded rows and reports `loadMoreError`. A failed
  * background poll (backfill only) also keeps the rows, but is not surfaced —
  * TanStack reports it as `isRefetchError`, not `isFetchNextPageError`.
+ *
+ * `archive` is the transcript archive's block (#7056): from the last page's
+ * `status`, else from a starting or failed answer's body; null while the
+ * archive is off or the caller is not the node's owner namespace.
  */
 export function useTranscripts(
   api: ApiClient | null,
@@ -45,6 +76,7 @@ export function useTranscripts(
   transcripts: TranscriptSummary[];
   total: number;
   status: TranscriptIndexStatus | null;
+  archive: TranscriptArchiveStatus | null;
   isLoading: boolean;
   isError: boolean;
   hasMore: boolean;
@@ -99,6 +131,7 @@ export function useTranscripts(
     transcripts,
     total: last?.total ?? 0,
     status: last?.status ?? null,
+    archive: last?.status?.archive ?? archiveFromListError(q.error),
     isLoading: q.isLoading,
     isError: q.isError && !hasData,
     hasMore: Boolean(q.hasNextPage),

@@ -237,6 +237,9 @@ export interface ContextUsagePayload {
   totalTokens: number;
   /** Live usage percentage (0-100). */
   percentage: number;
+  /** Issue #7428: which rule gave the window: `env`, `settings`,
+   *  `model-default` or `auto`. Absent when the reply does not say. */
+  autocompactSource?: string;
 }
 
 /**

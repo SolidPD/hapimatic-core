@@ -14,7 +14,19 @@ import {
   SYSTEM_JOB_VERBS,
   dispatchLoopCronMutate,
 } from "../../../systemJobs/service";
-import { checkFederationToken, type FederationDeps } from "./shared";
+import {
+  JOBS_SENTENCE,
+  LOOP_SENTENCE,
+  mayChangeLoop,
+  ownsSession,
+} from "../../../systemJobs/callerLoops";
+import { OWNER_ONLY_CODE } from "../../middleware/ownerOnly";
+import { isOwnerNamespace } from "../guards";
+import {
+  checkFederationToken,
+  readCallerNamespace,
+  type FederationDeps,
+} from "./shared";
 
 /**
  * Node-to-node system-jobs receivers (issue #1536, epic #1534 ruling D1).
@@ -25,14 +37,15 @@ import { checkFederationToken, type FederationDeps } from "./shared";
  * These are PEER-INCOMING endpoints. The #1537 hub client route
  * (`/api/nodes/:nodeId/system-jobs/*`) proxies here via `proxyToNode` (POST-only,
  * mirroring the active-account / recent-paths receivers). Gated by the federation
- * token only (R7) — every handler calls `checkFederationToken` first. The mutate
+ * token (R7) — every handler calls `checkFederationToken` first. The mutate
  * body's `verb` is a fixed enum of the six R2 verbs; `command` is NOT an accepted
  * field (R9) and the strict body schema REJECTS it. Each receiver resolves the
  * job against THIS node's own `SystemJobsService` (in-process reconciler), so no
  * privileged action crosses the boundary beyond the named verb + args.
  *
- * System-jobs are node-global (not per-namespace), so — like the active-account
- * receivers — these do NOT call `checkCallerNamespace`.
+ * Who is answered (#7690): the same rule as at the asking hub
+ * (`systemJobs/callerLoops.ts`), applied to the name it forwards. A hub built
+ * before #7690 forwards none and is answered as before; its strict form is #6349's.
  */
 
 /**
@@ -176,6 +189,15 @@ export function createSystemJobsReceiverRoutes(
           503
         );
       }
+      const caller = readCallerNamespace(c, deps, "system-jobs/list", "#7690");
+      if (!isOwnerNamespace(caller)) {
+        const owns = ownsSession(caller, deps.getSyncEngine());
+        const jobs = service
+          .loops()
+          .filter(loop => owns(loop.sessionUuid))
+          .map(loop => ({ kind: "loop-cron" as const, loop }));
+        return c.json({ ok: true, jobs });
+      }
       const result = service.listJobs();
       return c.json(result, result.ok ? 200 : STATUS_BY_CODE[result.code]);
     }
@@ -216,6 +238,18 @@ export function createSystemJobsReceiverRoutes(
             code: "unsupported",
           },
           503
+        );
+      }
+      const caller = readCallerNamespace(
+        c,
+        deps,
+        "system-jobs/mutate",
+        "#7690"
+      );
+      if (!isOwnerNamespace(caller)) {
+        return c.json(
+          { ok: false, error: JOBS_SENTENCE, code: OWNER_ONLY_CODE },
+          403
         );
       }
       const body = await c.req.json().catch(() => null);
@@ -288,6 +322,25 @@ export function createSystemJobsReceiverRoutes(
             status: 400,
           },
           400
+        );
+      }
+      const caller = readCallerNamespace(
+        c,
+        deps,
+        "system-jobs/loop-cron/mutate",
+        "#7690"
+      );
+      if (
+        !mayChangeLoop(service, parsed.data.id, caller, deps.getSyncEngine())
+      ) {
+        return c.json(
+          {
+            ok: false,
+            error: LOOP_SENTENCE,
+            code: OWNER_ONLY_CODE,
+            status: 403,
+          },
+          200
         );
       }
       const result = await dispatchLoopCronMutate(service, parsed.data);

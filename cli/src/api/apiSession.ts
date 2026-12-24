@@ -125,6 +125,15 @@ export type ApiSessionClientOptions = {
    * `auth`, so every reconnect carries it.
    */
   runnerId?: string;
+  /**
+   * #7754: this program keeps a message that waits in it when it is emptied
+   * or ended: at a Stop, `/compact`, `/clear`, a restart (its limits:
+   * docs/internal/architecture/sync.md, "The operator's own message with the
+   * answers"). It rides the socket's fixed `auth` too. Only then does the hub
+   * send what the operator typed with his pin answers as a message of its own
+   * (`server/src/sync/pinOwnMessage.ts`); without it the hub counts on nothing.
+   */
+  keepsWaitingMessages?: boolean;
   /** Backfill retry bounds; tests shorten them. */
   backfillRetryMs?: { min: number; max: number };
 };
@@ -294,6 +303,7 @@ export class ApiSessionClient extends EventEmitter {
         // #6647 F1: this client reads `runner-superseded`, so the hub may count
         // a cut of it as a stop; a PR1 binary sends a runner id without this.
         readsStop: true,
+        ...(options.keepsWaitingMessages ? { keepsWaitingMessages: true } : {}),
       },
       path: "/socket.io/",
       reconnection: true,
@@ -934,6 +944,10 @@ export class ApiSessionClient extends EventEmitter {
         type: "event",
         data: event,
       },
+      meta: {
+        sentFrom: "cli",
+        generatedAt: Date.now(),
+      },
     };
 
     this.socket.emit("message", {
@@ -962,6 +976,10 @@ export class ApiSessionClient extends EventEmitter {
       contextWindowTokens?: number;
       contextUsedTokens?: number;
       contextPercentage?: number;
+      // Issue #7428: the window is Claude Code's (or the wrapper's) assumption,
+      // and the session compacts at the setting. Absent: the wrapper cannot tell.
+      contextWindowGuessed?: boolean;
+      compactsAtSetting?: boolean;
       // Issue #1653: blocked-on-TUI-prompt state rides the runtime object
       // (ruling D5 — NOT a 4th positional arg). Spread into the session-alive
       // payload below; the server mirrors `thinking`'s always-assign so this

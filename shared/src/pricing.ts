@@ -78,6 +78,18 @@ export const MODEL_PRICING_BY_PROVIDER: Record<
     // 0.05x multiplier -> $0.20 (NOT the usual 0.1x -> $0.40); standard/base rate only
     // (its fast-mode $8/$40 is a separate modifier the schema does not model).
     // Verified against platform.claude.com/docs/about-claude/pricing (live, 2026-09-23).
+    // Issue #7428 (W4): Opus 5.6, Sonnet 5.6 and 5.5 and Fable 5.2 each need an
+    // exact key too, or they fall to a shorter id of their family at its price.
+    // Cache reads are 0.05x the input price for the first three, 0.025x for
+    // Fable 5.2. Same page, read 2026-12-22. Haiku 5.5 has no row: it has two
+    // prices by prompt length, which this table cannot hold.
+    "claude-opus-5-6": {
+      inputPerMTok: 4,
+      cacheReadPerMTok: 0.2,
+      cacheWrite5mPerMTok: 5,
+      cacheWrite1hPerMTok: 8,
+      outputPerMTok: 20,
+    },
     "claude-opus-5-5": {
       inputPerMTok: 4,
       cacheReadPerMTok: 0.2,
@@ -99,12 +111,33 @@ export const MODEL_PRICING_BY_PROVIDER: Record<
       cacheWrite1hPerMTok: 10,
       outputPerMTok: 25,
     },
+    "claude-sonnet-5-6": {
+      inputPerMTok: 2,
+      cacheReadPerMTok: 0.1,
+      cacheWrite5mPerMTok: 2.5,
+      cacheWrite1hPerMTok: 4,
+      outputPerMTok: 10,
+    },
+    "claude-sonnet-5-5": {
+      inputPerMTok: 2,
+      cacheReadPerMTok: 0.1,
+      cacheWrite5mPerMTok: 2.5,
+      cacheWrite1hPerMTok: 4,
+      outputPerMTok: 10,
+    },
     "claude-sonnet-5": {
       inputPerMTok: 2,
       cacheReadPerMTok: 0.2,
       cacheWrite5mPerMTok: 2.5,
       cacheWrite1hPerMTok: 4,
       outputPerMTok: 10,
+    },
+    "claude-fable-5-2": {
+      inputPerMTok: 8,
+      cacheReadPerMTok: 0.2,
+      cacheWrite5mPerMTok: 10,
+      cacheWrite1hPerMTok: 16,
+      outputPerMTok: 40,
     },
     "claude-fable-5-1": {
       inputPerMTok: 10,
@@ -282,7 +315,8 @@ export const PRICING_VERIFIED_AT_MS_BY_PROVIDER: Record<string, number> = {
  * rather than the shorter `gpt-5`). Longest-prefix (not first-match) is required
  * now that a provider has keys where one is a prefix of another (`gpt-5` ⊂
  * `gpt-5.1`; `gemini-2.5-flash` ⊂ `gemini-2.5-flash-lite`). It is backward-
- * compatible for the non-colliding anthropic keys.
+ * compatible for the non-colliding anthropic keys. A key never matches inside a
+ * number: `claude-fable-5-2` is not a prefix of the dated `claude-fable-5-20260601`.
  *
  * When `provider` is given, only that provider's sub-table is searched (the
  * server path — the provider is the turn's `model_provider`). When omitted, ALL
@@ -307,6 +341,9 @@ function resolvePricingEntry(
     for (const key of Object.keys(sub)) {
       if (
         model.startsWith(key) &&
+        // #7428: never inside a number, or the date of `claude-fable-5-20260601`
+        // would read as Fable 5.2.
+        !/^\d/.test(model.slice(key.length)) &&
         (bestKey === null || key.length > bestKey.length)
       ) {
         bestKey = key;

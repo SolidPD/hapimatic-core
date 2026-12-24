@@ -34,6 +34,9 @@ export class QueuedMessageStore {
     body: string;
     clientGeneratedId?: string | null;
     origin?: MessageOrigin;
+    /** #7669 (R3): given by a put-back alone; see enqueueQueuedMessage. */
+    createdAt?: number;
+    updatedAt?: number;
   }): EnqueueResult {
     return enqueueQueuedMessage(this.db, args);
   }

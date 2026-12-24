@@ -41,6 +41,8 @@ import { getProjectPath } from "./utils/path";
  *   wrapper answers, a `user` `tool_result` for `t1`, and nothing more.
  * - `silent`: no output (a turn still in progress).
  * - `{ exitCode }`: exit with that code at once.
+ * - `{ frames }`: these stream-json frames as they are, for a turn whose own
+ *   frames matter, such as the ones a `/compact` ends with (#7442).
  */
 export type StandInTurn =
   | "normal"
@@ -48,7 +50,8 @@ export type StandInTurn =
   | "deny"
   | "plan"
   | "silent"
-  | { exitCode: number };
+  | { exitCode: number }
+  | { frames: object[] };
 
 export interface StandInChildScript {
   turns?: StandInTurn[];
@@ -140,6 +143,11 @@ function runTurn(turn) {
     process.exit(turn.exitCode);
   }
   init();
+  if (turn && Array.isArray(turn.frames)) {
+    turn.frames.forEach(emit);
+    armWake();
+    return;
+  }
   if (turn === "bounce") {
     const gap = me.bounceGapMs || 0;
     [0, 1, 2].forEach(function (i) {

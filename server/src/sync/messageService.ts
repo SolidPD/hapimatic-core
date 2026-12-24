@@ -13,7 +13,7 @@ import {
   tryResolveHarnessManifest,
 } from "@hapi/protocol";
 import type { Server } from "socket.io";
-import type { Store } from "../store";
+import type { Store, StoredMessage } from "../store";
 import { EventPublisher } from "./eventPublisher";
 import type { MessageOrigin, SentFrom } from "./sentFrom";
 import {
@@ -82,6 +82,15 @@ export class RecordVetoError extends Error {
 /** The `sendMessage` payload's optional in-transaction record step (#6452). */
 export type MessageRecordStep = () => boolean;
 
+/** #7440: a message stored right after the one being sent, in its transaction. */
+export type FollowingMessage = {
+  text: string;
+  localId: string;
+  origin?: MessageOrigin;
+  /** The caller's last look, after the hooks: `record` then acts on it. */
+  lastLook: () => Promise<void>;
+};
+
 /**
  * Dependencies the #3124 message-hook stage needs from the engine. Injected
  * optionally so tests (and any construction that predates the stage) work
@@ -98,6 +107,8 @@ export interface MessageHookDeps {
    */
   notifyUser?: (input: ProducerNotification) => void;
 }
+
+type SendPayload = Parameters<MessageService["sendMessage"]>[1];
 
 export class MessageService {
   constructor(
@@ -195,6 +206,10 @@ export class MessageService {
       // #6715 (R11): a drained message's queue record, stamped as
       // `meta.queuedOrigin`. Never forwarded to the hook stage.
       queuedOrigin?: MessageOrigin;
+      // #7669: when a drained message's words were queued or last edited (ms),
+      // stamped as `meta.queuedAt`. A record only; never forwarded to the hook
+      // stage, and never the row's own time.
+      queuedAt?: number;
       // #6452: run this in the SAME transaction as the message insert, after the
       // hook stage: the message and what `record` writes commit together or not
       // at all, and nothing is emitted until the commit. Returning false (or
@@ -205,8 +220,33 @@ export class MessageService {
       // given. Only the context-reset service passes it (R9); the CLI socket's
       // `message` path strips it from socket-written content.
       contextReset?: { armId: string };
+      // #7440: the message that follows this one, in its transaction.
+      followedBy?: FollowingMessage;
     }
   ): Promise<SendMessageResult> {
+    const next = payload.followedBy;
+    let addNext: (() => StoredMessage) | undefined;
+    if (next) {
+      const its = await this.passHooks(sessionId, next);
+      if (typeof its === "object") return its;
+      const content = this.contentOf(next, its);
+      addNext = () =>
+        this.store.messages.addMessage(sessionId, content, next.localId);
+    }
+    // With the hooks off an ordinary send still meets no await before its insert.
+    const text = messageHooksEnabled()
+      ? await this.passHooks(sessionId, payload)
+      : payload.text;
+    if (typeof text === "object") return text;
+    if (next) await next.lastLook();
+    return this.storeAndEmit(sessionId, payload, text, addNext);
+  }
+
+  /** The message-hook stage over one message: the text to store, or the denial. */
+  private async passHooks(
+    sessionId: string,
+    payload: Pick<SendPayload, "text" | "sentFrom" | "origin" | "kind">
+  ): Promise<string | Extract<SendMessageResult, { delivered: false }>> {
     const sentFrom = payload.sentFrom ?? "webapp";
     const origin = payload.origin;
 
@@ -317,32 +357,49 @@ export class MessageService {
         text = stage.text;
       }
     }
+    return text;
+  }
 
-    const content = {
+  private contentOf(payload: Omit<SendPayload, "text">, text: string) {
+    const origin = payload.origin;
+    return {
       role: "user",
       content: {
         type: "text",
         text,
       },
       meta: {
-        sentFrom,
+        sentFrom: payload.sentFrom ?? "webapp",
         // #3331: origin-class provenance (R2). Stamped alongside sentFrom; absent
         // when the sender supplied none (programmatic / drained sends).
         ...(origin ? { origin } : {}),
         ...(payload.queuedOrigin ? { queuedOrigin: payload.queuedOrigin } : {}),
+        ...(payload.queuedAt !== undefined
+          ? { queuedAt: payload.queuedAt }
+          : {}),
         ...(payload.contextReset
           ? { [CONTEXT_RESET_META_KEY]: { armId: payload.contextReset.armId } }
           : {}),
       },
     };
+  }
 
-    const record = payload.record;
+  /** Never async (#7440): nothing waits between the last look and the commit. */
+  private storeAndEmit(
+    sessionId: string,
+    payload: SendPayload,
+    text: string,
+    addNext?: () => StoredMessage
+  ): SendMessageResult {
+    const content = this.contentOf(payload, text);
+    const record = payload.record ?? (addNext && (() => true));
     const persisted = record
       ? this.persistWithRecord(
           sessionId,
           content,
           payload.localId ?? undefined,
-          record
+          record,
+          addNext
         )
       : {
           msg: this.store.messages.addMessage(
@@ -355,6 +412,7 @@ export class MessageService {
     const msg = persisted.msg;
 
     this.emitNewMessage(sessionId, msg);
+    if (persisted.next) this.emitNewMessage(sessionId, persisted.next);
 
     // #2357: surface the persisted-message metadata so the send route can report
     // {id,seq} plus a delivered-vs-queued signal. The message is already
@@ -555,15 +613,20 @@ export class MessageService {
    * record step describes a message that will never be stored (the insert
    * de-duplicates to the old row), and running it would mark state the agent
    * never hears about. The caller sees `replayed: true`.
+   *
+   * #7440: `addNext` runs after the insert. A row stored in the record step gets
+   * the lower `seq`, and the wrapper drops a live frame below the last one.
    */
   private persistWithRecord(
     sessionId: string,
     content: unknown,
     localId: string | undefined,
-    record: MessageRecordStep
+    record: MessageRecordStep,
+    addNext?: () => StoredMessage
   ): {
     msg: ReturnType<Store["messages"]["addMessage"]>;
     replayed: boolean;
+    next?: StoredMessage;
   } {
     const txn = this.store.getRawDb().transaction(() => {
       const replayed =
@@ -573,6 +636,7 @@ export class MessageService {
       return {
         msg: this.store.messages.addMessage(sessionId, content, localId),
         replayed,
+        next: replayed ? undefined : addNext?.(),
       };
     });
     return txn.immediate();

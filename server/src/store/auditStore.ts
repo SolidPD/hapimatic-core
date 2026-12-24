@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { Database } from "bun:sqlite";
+import type { InstallFlavor } from "@hapi/protocol";
 
 /**
  * Durable, non-droppable audit log for privileged host-mutating self-update
@@ -20,11 +21,24 @@ import type { Database } from "bun:sqlite";
 /** The action that produced the record. */
 export type AuditAction = "update" | "rollback";
 
-/** The terminal outcome of the action. */
-export type AuditOutcome = "success" | "failure";
+/**
+ * The outcome of the action. `started` (#6553, F8) is written BEFORE the
+ * command, the other two after it: a hub that dies during the command leaves
+ * the `started` row, and with it what the way back needs.
+ */
+export type AuditOutcome = "started" | "success" | "failure";
+
+/** What the machine last read as a program's installed version, and when. */
+export interface InstalledReading {
+  version: string | null;
+  checkedAt: number | null;
+}
 
 /** A row to append. `id` is assigned by SQLite (AUTOINCREMENT). */
 export interface AuditLogRow {
+  /** When it happened. For the end of an update or a way back: when its command
+   *  ended, not when the row was written, because {@link AuditStore.wayBack}
+   *  compares a reading's time with it. */
   timestamp: number;
   /** The JWT namespace of the operator that triggered the action, or null when
    *  the trigger has no request context (e.g. a system-initiated path). */
@@ -35,9 +49,10 @@ export interface AuditLogRow {
   from_version: string | null;
   to_version: string | null;
   outcome: AuditOutcome;
-  /** Free-form context: the stderr tail on failure, or a post-success throw
-   *  (a `detectNow`/`archiveSession` failure recorded WITHOUT flipping the
-   *  install outcome to failure). Null when there is nothing to add. */
+  /** A `started` row begins with `kind=native` or `kind=npm`, which
+   *  {@link AuditStore.lastInstallKind} reads. On an end row, free-form: the
+   *  stderr tail, what the version read, or a throw on the way (one of
+   *  `archiveSession` does not flip the outcome). Null when there is nothing. */
   detail: string | null;
 }
 
@@ -116,5 +131,86 @@ export class AuditStore {
       outcome: r.outcome as AuditOutcome,
       detail: r.detail,
     }));
+  }
+
+  /**
+   * The version "go back" leads to, or null when there is none (#6553, F1, F4,
+   * F8). A pure read of the rows, so neither a failed install nor a hub that
+   * dies during one can lose it:
+   *   1. the newest order TO the installed version decides: an update gives the
+   *      version it came from, a way back gives nothing;
+   *   2. no such row, or the program does not answer: the newest update that
+   *      came from another version than the installed one;
+   *   3. no such row either: `slot`, the version an older Hapimatic noted.
+   *
+   * A reading made before the newest order's time is no reading: the row of a
+   * missing program keeps its old version for a while (`harnessPollService.ts`,
+   * the miss rule). Only `update` and `rollback` rows are read, because rows with
+   * another action and empty versions can stand in this table. An
+   * order from a version to itself (a repair) names no way back.
+   */
+  wayBack(
+    node_id: string,
+    harness_id: string,
+    reading: InstalledReading,
+    slot: string | null
+  ): string | null {
+    const newest = this.db
+      .prepare(
+        `SELECT timestamp FROM audit_logs
+          WHERE node_id = ? AND harness_id = ?
+            AND action IN ('update', 'rollback')
+          ORDER BY id DESC LIMIT 1`
+      )
+      .get(node_id, harness_id) as { timestamp: number } | null;
+    const counts =
+      newest === null ||
+      (reading.checkedAt !== null && reading.checkedAt >= newest.timestamp);
+    const installed = counts ? reading.version : null;
+
+    if (installed !== null) {
+      const decides = this.db
+        .prepare(
+          `SELECT action, from_version FROM audit_logs
+            WHERE node_id = ? AND harness_id = ? AND to_version = ?
+              AND (action = 'rollback' OR
+                   (action = 'update' AND from_version <> to_version))
+            ORDER BY id DESC LIMIT 1`
+        )
+        .get(node_id, harness_id, installed) as {
+        action: string;
+        from_version: string | null;
+      } | null;
+      if (decides !== null) {
+        return decides.action === "rollback" ? null : decides.from_version;
+      }
+    }
+
+    const older = this.db
+      .prepare(
+        `SELECT from_version FROM audit_logs
+          WHERE node_id = ?1 AND harness_id = ?2 AND action = 'update'
+            AND from_version <> to_version
+            AND (?3 IS NULL OR from_version <> ?3)
+          ORDER BY id DESC LIMIT 1`
+      )
+      .get(node_id, harness_id, installed) as { from_version: string } | null;
+    if (older !== null) return older.from_version;
+    return slot !== installed ? slot : null;
+  }
+
+  /** The install kind the newest `started` row names (#6553): what is known of a
+   *  program that is no longer there to look at. Null when no row names one. */
+  lastInstallKind(node_id: string, harness_id: string): InstallFlavor | null {
+    const row = this.db
+      .prepare(
+        `SELECT detail FROM audit_logs
+          WHERE node_id = ? AND harness_id = ? AND outcome = 'started'
+            AND action IN ('update', 'rollback')
+          ORDER BY id DESC LIMIT 1`
+      )
+      .get(node_id, harness_id) as { detail: string | null } | null;
+    const kind = /^kind=(native|npm)\b/.exec(row?.detail ?? "")?.[1];
+    return kind === "native" || kind === "npm" ? kind : null;
   }
 }

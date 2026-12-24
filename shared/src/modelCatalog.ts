@@ -56,44 +56,57 @@ const NO_XHIGH_EFFORT: EffortLevel[] = ["low", "medium", "high", "max"];
  * read from the live `/v1/models` response (2026-07-30), so ids, display names,
  * and per-model effort support are accurate, not fabricated. The live API is
  * always preferred; this exists purely so the flyout is never empty/broken.
+ * `maxInputTokens` (#7428) only feeds the shown window; no start reads it.
  */
 export const FALLBACK_CLAUDE_MODELS: ClaudeModelInfo[] = [
   {
     id: "claude-opus-5",
     displayName: "Claude Opus 5",
     effortLevels: FULL_EFFORT,
+    maxInputTokens: 1_000_000,
   },
   {
     id: "claude-sonnet-5",
     displayName: "Claude Sonnet 5",
     effortLevels: FULL_EFFORT,
+    maxInputTokens: 1_000_000,
   },
   {
     id: "claude-fable-5",
     displayName: "Claude Fable 5",
     effortLevels: FULL_EFFORT,
+    maxInputTokens: 1_000_000,
   },
   {
     id: "claude-opus-4-8",
     displayName: "Claude Opus 4.8",
     effortLevels: FULL_EFFORT,
+    maxInputTokens: 1_000_000,
   },
   {
     id: "claude-opus-4-7",
     displayName: "Claude Opus 4.7",
     effortLevels: FULL_EFFORT,
+    maxInputTokens: 1_000_000,
   },
   {
     id: "claude-sonnet-4-6",
     displayName: "Claude Sonnet 4.6",
     effortLevels: NO_XHIGH_EFFORT,
+    maxInputTokens: 1_000_000,
   },
   {
     id: "claude-opus-4-6",
     displayName: "Claude Opus 4.6",
     effortLevels: NO_XHIGH_EFFORT,
+    maxInputTokens: 1_000_000,
   },
-  { id: "claude-haiku-4-5", displayName: "Claude Haiku 4.5", effortLevels: [] },
+  {
+    id: "claude-haiku-4-5",
+    displayName: "Claude Haiku 4.5",
+    effortLevels: [],
+    maxInputTokens: 200_000,
+  },
 ];
 
 /**
@@ -178,6 +191,33 @@ function normalizeModelPin(
 }
 
 /**
+ * A model of a list by its id, lowercased and without `[1m]`: the exact id, else
+ * the newest dated id `<id>-YYYYMMDD`, else for a dated id its undated one
+ * (issue #6070: a dated snapshot is the same model).
+ */
+export function findCatalogModel(
+  models: ClaudeModelInfo[],
+  target: string
+): ClaudeModelInfo | undefined {
+  const exact = models.find(m => m.id.toLowerCase() === target);
+  if (exact) return exact;
+  const dated = sortByReleaseDesc(
+    models.filter(m => {
+      const id = m.id.toLowerCase();
+      return (
+        id.startsWith(`${target}-`) &&
+        /^\d{8}$/.test(id.slice(target.length + 1))
+      );
+    })
+  )[0];
+  if (dated) return dated;
+  const undated = target.replace(/-\d{8}$/, "");
+  return undated === target
+    ? undefined
+    : models.find(m => m.id.toLowerCase() === undated);
+}
+
+/**
  * The effort levels the model a spawn pins supports, read from a model catalog
  * (issue #6028). `source` is where `models` came from (`ClaudeModelsResponse`).
  *
@@ -209,27 +249,10 @@ export function resolveModelEffortLevels(
     return newest ? [...newest.effortLevels] : undefined;
   }
 
-  const exact = models.find(m => m.id.toLowerCase() === target);
-  if (exact) return [...exact.effortLevels];
+  const listed = findCatalogModel(models, target);
+  if (listed) return [...listed.effortLevels];
 
-  const dated = sortByReleaseDesc(
-    models.filter(m => {
-      const id = m.id.toLowerCase();
-      return (
-        id.startsWith(`${target}-`) &&
-        /^\d{8}$/.test(id.slice(target.length + 1))
-      );
-    })
-  )[0];
-  if (dated) return [...dated.effortLevels];
-
-  // Issue #6070: a dated snapshot is the same model as its undated id.
   const undated = target.replace(/-\d{8}$/, "");
-  if (undated !== target) {
-    const base = models.find(m => m.id.toLowerCase() === undated);
-    if (base) return [...base.effortLevels];
-  }
-
   const fallback =
     FALLBACK_CLAUDE_MODELS.find(m => m.id === target) ??
     (undated !== target

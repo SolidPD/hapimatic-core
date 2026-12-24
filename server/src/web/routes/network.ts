@@ -4,6 +4,7 @@ import { defineCapability } from "@hapi/protocol";
 import { cataloged } from "../../capabilities/cataloged";
 import type { TailscaleJoinService } from "../../services/tailscaleJoinService";
 import type { WebAppEnv } from "../middleware/auth";
+import { ownerOnly } from "../middleware/ownerOnly";
 import { createRateLimiter } from "../middleware/rateLimit";
 
 const JOIN_LIMIT_PER_MINUTE = 10;
@@ -20,7 +21,8 @@ const STATUS_BY_CODE = {
  * user's tailnet from inside the instance (#6211 R23). The auth key travels only in
  * the POST body and is never logged (see `tailscaleJoinService.ts`).
  *
- * Mounted after the global JWT gate in `buildWebApp.ts`.
+ * Mounted after the global JWT gate in `buildWebApp.ts`. The join answers the hub's
+ * owner (#7666); the status answers everybody who is signed in.
  */
 export function createNetworkRoutes(opts: {
   getTailscaleJoinService: () => TailscaleJoinService;
@@ -78,6 +80,7 @@ export function createNetworkRoutes(opts: {
         probe: "skip",
       })
     ),
+    ownerOnly("Only the owner of this hub can add it to a tailnet."),
     joinLimiter,
     async c => {
       const body = (await c.req.json().catch(() => null)) as {

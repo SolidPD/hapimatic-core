@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import type { SessionView, UiCollapseState } from "@hapi/protocol";
-import { MAX_RUNNER_KEYS_PER_LIST } from "@hapi/protocol";
+import type { NotesWrite, SessionView, UiCollapseState } from "@hapi/protocol";
+import { MAX_RUNNER_KEYS_PER_LIST, mayReplaceNotes } from "@hapi/protocol";
 
 import type { StoredSession, VersionedUpdateResult } from "./types";
 import { safeJsonParse } from "./json";
@@ -36,6 +36,7 @@ type DbSessionRow = {
   active_at: number | null;
   seq: number;
   notes: string | null;
+  notes_rev?: number;
   persisted_view: string | null;
   prompt_draft: string | null;
   emoji: string | null;
@@ -106,6 +107,7 @@ function toStoredSession(
     activeAt: row.active_at,
     seq: row.seq,
     notes: row.notes,
+    notesRev: row.notes_rev,
     // Issue #3286: TEXT column → typed view. DB TEXT is untyped, so cast at this
     // boundary; the mutation schema (SessionViewSchema) validates on write.
     persistedView: row.persisted_view as SessionView | null,
@@ -432,17 +434,14 @@ export function getSessionByNamespace(
   return row ? toStoredSession(row, isBillableSwitchStorageReady(db)) : null;
 }
 
+/**
+ * Every session, newest first. It carries no `messageCount` (issue #4213): its
+ * one caller is the hub's boot (`SessionCache.reloadAll`), which never used it,
+ * and counting read every row of the messages table at each start.
+ */
 export function getSessions(db: Database): StoredSession[] {
   const rows = db
-    .prepare(
-      `
-        SELECT s.*, COUNT(m.id) as message_count
-        FROM sessions s
-        LEFT JOIN messages m ON m.session_id = s.id
-        GROUP BY s.id
-        ORDER BY s.updated_at DESC
-    `
-    )
+    .prepare("SELECT * FROM sessions ORDER BY updated_at DESC")
     .all() as DbSessionRow[];
   const ready = isBillableSwitchStorageReady(db);
   return rows.map(row => toStoredSession(row, ready));
@@ -495,33 +494,52 @@ export function deleteSessions(
   return result.changes;
 }
 
+/** What became of a notes write; "forced": written although the rule says no. */
+export type NotesWriteOutcome = "saved" | "forced" | "refused" | "missing";
+
 /**
  * Persist a session's notes. `notes` is OPAQUE to the store — it may be a legacy
  * plain string or a JSON-serialized `NotesContent` envelope (`{ text, attachments }`,
  * issue #1075). The `notes TEXT` column accepts either with NO schema migration;
  * clients decode via `parseNotes()` from `@hapi/protocol` on read.
+ *
+ * #3636: the ONE place that writes the column, so the write contract sits here,
+ * whoever calls: a write that would remove notes its writer has not seen is
+ * refused (`mayReplaceNotes`). Not with `isGuarded: false`, for a save without
+ * a version or with `HAPI_NOTES_NARROW_GUARD=off`: it comes back as "forced".
+ *
+ * #7742: a trigger (`migrateNotesCount`) counts in `notes_rev` the writes that
+ * changed the stored text, and nothing else. The text can come back to what it
+ * was, the count cannot.
  */
 export function updateSessionNotes(
   db: Database,
   id: string,
-  notes: string | null,
-  namespace: string
-): boolean {
+  { notes, seen }: NotesWrite,
+  namespace: string,
+  isGuarded = true
+): NotesWriteOutcome {
+  const row = db
+    .prepare(
+      "SELECT notes FROM sessions WHERE id = @id AND namespace = @namespace"
+    )
+    .get({ id, namespace }) as { notes: string | null } | null;
+  if (!row) return "missing";
+  const isAllowed = mayReplaceNotes(row.notes, notes, seen);
+  if (!isAllowed && isGuarded) return "refused";
+  // `IS @stored`: the row is still the one the rule was asked about.
   const result = db
     .prepare(
       `
         UPDATE sessions
         SET notes = @notes,
             seq = seq + 1
-        WHERE id = @id AND namespace = @namespace
+        WHERE id = @id AND namespace = @namespace AND notes IS @stored
     `
     )
-    .run({
-      id,
-      notes,
-      namespace,
-    });
-  return result.changes === 1;
+    .run({ id, notes, namespace, stored: row.notes });
+  if (result.changes !== 1) return "refused";
+  return isAllowed ? "saved" : "forced";
 }
 
 /**

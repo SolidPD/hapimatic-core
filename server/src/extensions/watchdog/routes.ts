@@ -6,16 +6,23 @@
  * POST /watchdog/check   — Trigger an immediate one-shot poll
  * GET  /watchdog/config  — Read current configuration
  * PUT  /watchdog/config  — Update configuration
+ *
+ * The check and the PUT answer the hub's owner (#7000); the reads answer everybody
+ * who is signed in.
  */
 
 import { Hono } from "hono";
 import { defineCapability } from "@hapi/protocol";
 import type { WebAppEnv } from "../../web/middleware/auth";
 import type { StallWatchdogService } from "./stallWatchdogService";
-import type { StallWatchdogConfig } from "./types";
 import { cataloged } from "../../capabilities/cataloged";
+import { ownerOnly } from "../../web/middleware/ownerOnly";
 import { readJsonBody } from "../../web/routes/jsonBody";
-import { saveStallWatchdogConfig, loadStallWatchdogConfig } from "./config";
+import {
+  WatchdogSettingsPatchSchema,
+  loadStallWatchdogConfig,
+  saveStallWatchdogConfig,
+} from "./config";
 import { configuration } from "../../configuration";
 
 export function createWatchdogRoutes(
@@ -79,6 +86,7 @@ export function createWatchdogRoutes(
         availability: { scope: "user" },
       })
     ),
+    ownerOnly("Only the owner of this hub can run its stall watchdog."),
     async c => {
       const service = requireService(c);
       if (service instanceof Response) return service;
@@ -134,17 +142,23 @@ export function createWatchdogRoutes(
         availability: { scope: "user" },
       })
     ),
+    ownerOnly("Only the owner of this hub can change its stall watchdog."),
     async c => {
       const service = requireService(c);
       if (service instanceof Response) return service;
 
-      const body = await readJsonBody<Partial<StallWatchdogConfig> | null>(c);
-      if (!body || typeof body !== "object") {
-        return c.json({ error: "Invalid request body" }, 400);
+      const parsed = WatchdogSettingsPatchSchema.safeParse(
+        await readJsonBody(c)
+      );
+      if (!parsed.success) {
+        return c.json(
+          { error: "Invalid watchdog settings", details: parsed.error.issues },
+          400
+        );
       }
 
-      await saveStallWatchdogConfig(configuration.dataDir, body);
-      await service.updateConfig(body);
+      await saveStallWatchdogConfig(configuration.dataDir, parsed.data);
+      await service.updateConfig(parsed.data);
 
       const config = await loadStallWatchdogConfig(configuration.dataDir);
       return c.json({ config });

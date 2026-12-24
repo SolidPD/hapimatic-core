@@ -280,6 +280,11 @@ export type SystemJobsNode = {
 export type SystemJobsAllResponse = {
   ok: true;
   nodes: SystemJobsNode[];
+  /**
+   * The hub's sentence for somebody who is not its owner (#7690); `nodes` then
+   * holds this machine alone, with the loops of their own sessions.
+   */
+  ownerOnly?: string;
 };
 
 /** Result of any per-node mutation (enable/disable/delete/reschedule/rename/description). */

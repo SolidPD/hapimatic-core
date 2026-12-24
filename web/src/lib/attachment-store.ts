@@ -36,6 +36,12 @@ export interface Attachment {
    * fall back gracefully when it is absent.
    */
   file?: File;
+  /**
+   * #3636: size and type from the persisted envelope, where there is no `File`
+   * to read them from. Without them the notes looked changed when opened.
+   */
+  size?: number;
+  mimeType?: string;
   name: string;
   isValid: boolean;
   storedName?: string;

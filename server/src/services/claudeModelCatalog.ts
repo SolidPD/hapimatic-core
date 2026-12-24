@@ -23,8 +23,10 @@ import { homedir } from "node:os";
 import {
   EFFORT_LEVELS,
   FALLBACK_CLAUDE_MODELS,
+  findCatalogModel,
   HOST_CHAIN_SHARED_REASON,
   resolveModelEffortLevels,
+  splitModelPin,
   type ClaudeModelInfo,
   type ClaudeModelsResponse,
   type EffortLevel,
@@ -35,7 +37,10 @@ import {
   isTenantVm,
   providerUsageReadAllowed,
 } from "@hapi/protocol/tenantMode";
+import type { InstanceKind } from "@hapi/protocol/instanceKind";
 import type { ErrorLogger } from "../logging/errorLogger";
+import { recordHoldsNodeLogin } from "./isolatedCredentialsSync";
+import { getServerInstanceKind } from "./serverInstanceKind";
 
 const ANTHROPIC_MODELS_URL = "https://api.anthropic.com/v1/models?limit=100";
 const CACHE_TTL_MS = 10 * 60 * 1000; // serve a live catalog for 10 minutes
@@ -47,22 +52,41 @@ const FETCH_TIMEOUT_MS = 8000;
  * {@link ClaudeModelCatalogService.modelsForSpawn}).
  */
 export const SPAWN_CATALOG_WAIT_MS = 3000;
+/** Issue #7428: how long the start of a model the list lacks waits for a fetch. */
+const NEW_MODEL_WAIT_MS = 3000;
+/** One live fetch per model id in this time, for the ids starts ask about. */
+const NEW_MODEL_FETCH_MIN_MS = 60 * 1000;
+const NEW_MODEL_MEMORY = 200;
+/** One live fetch in this time for the keep-alives, whatever they ask about. */
+const WINDOW_FETCH_MIN_MS = 10 * 60 * 1000;
 
 interface CacheEntry {
   at: number;
   models: ClaudeModelInfo[];
 }
 
-/** Where the catalog reads credential files (test seams; production passes nothing). */
+/** Where the catalog reads credential files, and whose they are. */
 export interface CatalogCredentialPaths {
-  /** #4349: defaults to `${XDG_CONFIG_HOME:-~/.config}/hapimatic/account-configs`. */
+  /** #4349: defaults to `${XDG_CONFIG_HOME:-~/.config}/hapimatic/account-configs` (test seam). */
   accountConfigsDir?: string;
+  /**
+   * #7030: the layout this instance's sessions read, as the usage and account health readers
+   * take it. Asked on a test instance only.
+   */
+  accountConfigsShared?: () => boolean;
+  /** #7030: this server's kind; defaults to the boot's reading (test seam). */
+  instanceKind?: () => InstanceKind;
 }
 
 export class ClaudeModelCatalogService {
   private cache: CacheEntry | null = null;
   private cooldownUntil = 0;
   private inflight: Promise<ClaudeModelInfo[]> | null = null;
+  /** A failed fetch was logged and none has succeeded since (#7428, F11). */
+  private outageLogged = false;
+  /** Model id -> when a start last caused a fetch for it, oldest first. */
+  private readonly asked = new Map<string, number>();
+  private windowFetchAt = Number.NEGATIVE_INFINITY;
 
   constructor(
     private readonly accountService: AccountService,
@@ -88,22 +112,69 @@ export class ClaudeModelCatalogService {
         : { models: FALLBACK_CLAUDE_MODELS, source: "fallback" };
     }
     try {
-      const models = await this.fetchLive();
-      this.cache = { at: Date.now(), models };
-      return { models, source: "live" };
-    } catch (err) {
-      this.cooldownUntil = Date.now() + FAIL_COOLDOWN_MS;
-      this.errorLogger?.warn(
-        `Claude model catalog live fetch failed: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-        { category: "claude-models" }
-      );
-      if (this.cache) {
-        return { models: this.cache.models, source: "cache" };
-      }
-      return { models: FALLBACK_CLAUDE_MODELS, source: "fallback" };
+      return { models: await this.fetchLive(), source: "live" };
+    } catch {
+      return this.inMemory();
     }
+  }
+
+  /**
+   * The catalog for the start of one model (issue #7428, F6): on a model's first
+   * day the list in memory can be older than the model. When that list lacks
+   * `id`, waits up to `maxWaitMs` for one live fetch, at most one a minute per
+   * id, and shares one already in flight; a fresh cache or a failure pause does
+   * not stop it. Never throws; answers what is in memory then.
+   */
+  async modelsFor(
+    id: string,
+    maxWaitMs = NEW_MODEL_WAIT_MS
+  ): Promise<ClaudeModelsResponse> {
+    if (!this.cacheHolds(id) && (this.inflight || this.mayFetchFor(id))) {
+      await settledWithin(this.fetchLive(), maxWaitMs);
+    }
+    return this.peekModels();
+  }
+
+  /**
+   * The list in memory for the window a keep-alive shows (issue #7428, D-4).
+   * Every open session reads it every few seconds, so it never waits, and it
+   * starts a fetch only for a model the list lacks, at most one in ten minutes
+   * ({@link peekModels} would poll whenever the list is old).
+   */
+  modelsForWindow(id: string): ClaudeModelsResponse {
+    const list = this.inMemory();
+    const now = Date.now();
+    if (
+      !holdsModel(list.models, id) &&
+      now - this.windowFetchAt >= WINDOW_FETCH_MIN_MS
+    ) {
+      this.windowFetchAt = now;
+      this.fetchLive().catch(() => undefined);
+    }
+    return list;
+  }
+
+  private inMemory(): ClaudeModelsResponse {
+    return this.cache
+      ? { models: this.cache.models, source: "cache" }
+      : { models: FALLBACK_CLAUDE_MODELS, source: "fallback" };
+  }
+
+  private cacheHolds(id: string): boolean {
+    return this.cache !== null && holdsModel(this.cache.models, id);
+  }
+
+  private mayFetchFor(id: string): boolean {
+    const now = Date.now();
+    const last = this.asked.get(id);
+    if (last !== undefined && now - last < NEW_MODEL_FETCH_MIN_MS) return false;
+    this.asked.delete(id);
+    if (this.asked.size >= NEW_MODEL_MEMORY) {
+      const [oldest] = this.asked.keys();
+      this.asked.delete(oldest);
+    }
+    this.asked.set(id, now);
+    return true;
   }
 
   /**
@@ -134,9 +205,7 @@ export class ClaudeModelCatalogService {
     const now = Date.now();
     const stale = !this.cache || now - this.cache.at >= CACHE_TTL_MS;
     if (stale && now >= this.cooldownUntil) void this.getModels();
-    return this.cache
-      ? { models: this.cache.models, source: "cache" }
-      : { models: FALLBACK_CLAUDE_MODELS, source: "fallback" };
+    return this.inMemory();
   }
 
   /**
@@ -161,29 +230,40 @@ export class ClaudeModelCatalogService {
     if (this.cache || !inflight || this.cooldownUntil !== 0) {
       return this.peekModels();
     }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        inflight.then(
-          () => undefined,
-          () => undefined
-        ),
-        new Promise<void>(resolve => {
-          timer = setTimeout(resolve, maxWaitMs);
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+    await settledWithin(inflight, maxWaitMs);
     return this.peekModels();
   }
 
-  /** Dedupe concurrent live fetches (many tabs opening the create page at once). */
+  /**
+   * One live fetch, shared by everyone who asks while it runs (many tabs opening
+   * the create page at once). Its result is cached; a failure starts the pause
+   * and is logged once per outage.
+   */
   private fetchLive(): Promise<ClaudeModelInfo[]> {
-    if (this.inflight) return this.inflight;
-    this.inflight = this.doFetch().finally(() => {
-      this.inflight = null;
-    });
+    this.inflight ??= this.doFetch()
+      .then(
+        models => {
+          this.cache = { at: Date.now(), models };
+          this.outageLogged = false;
+          return models;
+        },
+        (err: unknown) => {
+          this.cooldownUntil = Date.now() + FAIL_COOLDOWN_MS;
+          if (!this.outageLogged) {
+            this.outageLogged = true;
+            this.errorLogger?.warn(
+              `Claude model catalog live fetch failed: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+              { category: "claude-models" }
+            );
+          }
+          throw err;
+        }
+      )
+      .finally(() => {
+        this.inflight = null;
+      });
     return this.inflight;
   }
 
@@ -232,8 +312,8 @@ export class ClaudeModelCatalogService {
    * TokenRefreshService). doFetch tries each until one authenticates, so a single
    * stale token never forces a fallback; with none, the static catalog is served.
    * #6800: the `~/.claude` login is never read, and a record quarantined
-   * `host-chain-shared` (its token is that login's chain) is skipped. Never logs a
-   * token value.
+   * `host-chain-shared` (its token is that login's chain) is skipped. #7030: so is, on a
+   * test instance, a record that holds the node's own login. Never logs a token value.
    */
   private resolveTokens(): string[] {
     const tokens: string[] = [];
@@ -253,6 +333,15 @@ export class ClaudeModelCatalogService {
       }
       return tokens;
     }
+    const instanceKind = (this.paths.instanceKind ?? getServerInstanceKind)();
+    const folders = {
+      accountConfigsDir: this.paths.accountConfigsDir,
+      accountConfigsShared:
+        instanceKind === "test"
+          ? this.paths.accountConfigsShared?.()
+          : undefined,
+      instanceKind,
+    };
     const usable = (uuid: string): string | undefined => {
       const rec = this.accountService.getRaw(uuid);
       if (
@@ -261,6 +350,7 @@ export class ClaudeModelCatalogService {
       ) {
         return undefined;
       }
+      if (rec && recordHoldsNodeLogin(rec, folders)) return undefined;
       return rec?.accessToken;
     };
     const activeUuid = this.accountService.getActiveAccount()?.accountUuid;
@@ -275,6 +365,30 @@ export class ClaudeModelCatalogService {
     }
     return tokens;
   }
+}
+
+/** Resolves when `work` has settled or `ms` have passed, whichever is first. */
+async function settledWithin(
+  work: Promise<unknown>,
+  ms: number
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    work.then(
+      () => undefined,
+      () => undefined
+    ),
+    new Promise<void>(resolve => {
+      timer = setTimeout(resolve, ms);
+    }),
+  ]);
+  clearTimeout(timer);
+}
+
+/** Whether a list has a model, by its exact, dated or undated id. */
+function holdsModel(models: ClaudeModelInfo[], id: string): boolean {
+  const pin = splitModelPin(id);
+  return pin !== undefined && findCatalogModel(models, pin.id) !== undefined;
 }
 
 /** Normalize Anthropic's `/v1/models` payload into the shared shape. */

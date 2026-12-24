@@ -35,6 +35,7 @@ import {
 import { defineCapability } from "@hapi/protocol";
 
 import type { WebAppEnv } from "../../web/middleware/auth";
+import { ownerOnly } from "../../web/middleware/ownerOnly";
 import type { ErrorLogger } from "../../logging/errorLogger";
 import { cataloged } from "../../capabilities/cataloged";
 import { logAndJson } from "../../web/routes/routeErrorHelper";
@@ -102,6 +103,13 @@ const installBodySchema = z.object({
   overrideReason: z.string().min(1).max(500).optional(),
 });
 
+/** Said to anybody but the hub's owner (#7566). */
+const EXTENSIONS_OWNER_ONLY =
+  "Only the owner of this hub can change its extensions.";
+
+/** Below the 30 s the browser waits, so the page gets this route's own answer (#7646). */
+export const EXTENSION_CATALOG_TIMEOUT_MS = 10_000;
+
 function resolveCatalogUrl(): string {
   const env = (process.env.HAPI_EXTENSION_CATALOG_URL || "").trim();
   return env || DEFAULT_CATALOG_URL;
@@ -163,7 +171,14 @@ export function createMarketplaceRoutes(
       try {
         const catalog: CommunityExtensionsCatalog = await fetchCatalog(
           options?.catalogUrl ?? resolveCatalogUrl(),
-          fetchImpl
+          (async (input: string | URL | Request) => {
+            const res = await fetchImpl(input, {
+              signal: AbortSignal.timeout(EXTENSION_CATALOG_TIMEOUT_MS),
+            });
+            // Read here, so a body cut at the limit is a failed fetch and not
+            // an invalid catalog.
+            return new Response(await res.text(), { status: res.status });
+          }) as typeof fetch
         );
         return c.json({ ok: true, catalog });
       } catch (error) {
@@ -207,6 +222,7 @@ export function createMarketplaceRoutes(
         probe: "skip",
       })
     ),
+    ownerOnly(EXTENSIONS_OWNER_ONLY),
     async c => {
       let body: unknown;
       try {
@@ -383,6 +399,7 @@ export function createMarketplaceRoutes(
         probe: "skip",
       })
     ),
+    ownerOnly(EXTENSIONS_OWNER_ONLY),
     async c => {
       let body: unknown;
       try {

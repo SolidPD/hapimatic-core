@@ -106,7 +106,10 @@ export function createApprovalsRoutes(
         if (node) {
           const challengeId = c.req.param("challengeId");
           const nonce = c.req.query("nonce");
-          const headers: Record<string, string> = {};
+          const headers: Record<string, string> = {
+            // #7676 (#1097): the node re-asserts the caller's namespace.
+            "X-Hapi-Caller-Namespace": c.get("namespace"),
+          };
           if (options?.federationApiToken) {
             headers["Authorization"] = `Bearer ${options.federationApiToken}`;
           }

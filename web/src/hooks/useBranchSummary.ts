@@ -2,6 +2,7 @@
 import { useMemo } from "react";
 import type { DecryptedMessage, Session } from "@/types/api";
 import type { LinkedIssue } from "@hapi/protocol/types";
+import { isForkSession } from "@/lib/sessionHelpers";
 
 export type BranchSummary = {
   parentSessionName: string;
@@ -121,8 +122,9 @@ export function useBranchSummary(
   session: Session,
   parentMessages: DecryptedMessage[]
 ): BranchSummary | null {
+  const isFork = isForkSession(session);
   return useMemo(() => {
-    if (!session.parentSessionId || parentMessages.length === 0) {
+    if (!isFork || parentMessages.length === 0) {
       return null;
     }
 
@@ -163,7 +165,7 @@ export function useBranchSummary(
     // a poll that only moves `activeAt` must not rebuild the summary (and
     // through it the branch separator and the whole thread).
   }, [
-    session.parentSessionId,
+    isFork,
     session.branchLabel,
     session.emoji,
     session.metadata?.path,

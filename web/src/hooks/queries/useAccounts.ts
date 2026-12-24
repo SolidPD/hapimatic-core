@@ -109,9 +109,9 @@ export function useAccounts(
 
 /**
  * Query the local node's active (default) account (epic #1446, Sub-Issue I #1455).
- * Used by the create-session form to pre-select the node default. The endpoint
- * 404s/501s for remote/unsupported nodes — degrade to `null` rather than error,
- * matching `AccountSelectorModal`'s per-node behavior.
+ * Used by the create-session form to pre-select the node default. A read that
+ * fails answers `null` here while nothing is known, so the form goes on without
+ * a default; the stored answer stays an error for its other readers (#7563).
  */
 export function useNodeActiveAccount(
   api: ApiClient | null,
@@ -131,13 +131,13 @@ export function useNodeActiveAccount(
       if (!api || !nodeId) {
         return { activeAccount: null };
       }
-      try {
-        return await api.getNodeActiveAccount(nodeId, provider);
-      } catch {
-        return { activeAccount: null };
-      }
+      return await api.getNodeActiveAccount(nodeId, provider);
     },
     enabled: Boolean(api && enabled && nodeId),
+    // #7563: a machine's card shows this same stored answer. A failure must
+    // reach it as one ("Unavailable", never "no account"), and at once: the
+    // page's default retry would hold the card on its loading bar.
+    retry: false,
   });
 
   return {

@@ -9,6 +9,10 @@ import {
   parseSignInMarkerWrittenAt,
   type SignInMarker,
 } from "@hapi/protocol";
+import { accountFoldersOffLimits } from "@hapi/protocol/accountConfigLayout";
+import type { InstanceKind } from "@hapi/protocol/instanceKind";
+import { isTenantVm } from "@hapi/protocol/tenantMode";
+import { getServerInstanceKind } from "./serverInstanceKind";
 
 /**
  * Write-through of a freshly-obtained OAuth token into an account's EXISTING
@@ -105,6 +109,10 @@ export interface IsolatedCredentialsSyncOptions {
   accountConfigsShared?: boolean;
   /** Issue #7251 (R9): where a skipped write is reported; defaults to console.log. */
   log?: (line: string) => void;
+  /** Issue #7030: this server's kind; defaults to the boot's reading. */
+  instanceKind?: InstanceKind;
+  /** Issue #7030: whether this is a tenant VM; defaults to the machine's markers. */
+  tenantVm?: () => boolean;
 }
 
 /** Issue #7251: the two account-folder layouts, as a log line names them. */
@@ -160,14 +168,72 @@ function layoutCredentialPaths(
 }
 
 /**
+ * Issue #7030: whether the machine-wide folder is the node's login, which this
+ * test instance leaves alone. A layout nobody named counts as the machine-wide one.
+ */
+export function machineWideOffLimits(
+  opts: IsolatedCredentialsSyncOptions
+): boolean {
+  return accountFoldersOffLimits(
+    opts.instanceKind ?? getServerInstanceKind(),
+    opts.accountConfigsShared !== false,
+    (opts.tenantVm ?? isTenantVm)()
+  );
+}
+
+/**
+ * Issue #7030: whether a store record's refresh token is the one the node's own
+ * folder holds now, asked only where that folder is off limits (elsewhere false).
+ * A caller then sends none of the record's tokens. It compares hashes, with the
+ * machine-wide file only: the instance's own folder is not the node's login. A file
+ * that is missing or cannot be read has nothing to compare with, so false (limit
+ * N12). Never logs.
+ */
+export function recordHoldsNodeLogin(
+  record: { accountUuid: string; refreshToken?: string | null },
+  opts: IsolatedCredentialsSyncOptions = {}
+): boolean {
+  if (!record.refreshToken || !machineWideOffLimits(opts)) return false;
+  const paths = layoutCredentialPaths(record.accountUuid, opts);
+  if (paths === null) return false;
+  return (
+    readCredentialFacts(paths.machineWide, "isolated")?.fingerprint ===
+    createHash("sha256").update(record.refreshToken).digest("hex")
+  );
+}
+
+/**
+ * Issue #7030: whether nothing on this test instance renews a sign-in to this account
+ * (limit N2), because the node's folder for it exists, or one left in the instance's own
+ * data. The daemon defers for either; it also defers for a folder in another instance's
+ * home, which is not looked for here. False wherever the node's folders are not off limits.
+ */
+export function signInNotRenewedHere(
+  accountUuid: string,
+  opts: IsolatedCredentialsSyncOptions = {}
+): boolean {
+  if (!machineWideOffLimits(opts)) return false;
+  const paths = layoutCredentialPaths(accountUuid, opts);
+  return (
+    paths !== null &&
+    [paths.machineWide, paths.perInstance].some(
+      path => path !== null && existsSync(path)
+    )
+  );
+}
+
+/**
  * Issue #7251 (R8): the order the folder deadline and sign-in time readers
  * try: the per-instance layout first under that layout, else today's order.
+ * Issue #7030: never the machine-wide file (always the first path) where it is the
+ * node's login; its dates say nothing about this instance's record.
  */
 function readerCredentialPaths(
   accountUuid: string,
   opts: IsolatedCredentialsSyncOptions
 ): string[] {
   const paths = resolveIsolatedCredentialPaths(accountUuid, opts);
+  if (machineWideOffLimits(opts)) return paths.slice(1);
   return opts.accountConfigsShared === false ? paths.reverse() : paths;
 }
 

@@ -7,6 +7,7 @@ import { registerCliHarnessSignalsRoute } from "./cliHarnessSignals";
 import {
   sessionNameSchema,
   defineCapability,
+  isPlainSessionTag,
   type NotificationKind,
 } from "@hapi/protocol";
 import {
@@ -46,11 +47,10 @@ import {
 
 const bearerSchema = z.string().regex(/^Bearer\s+(.+)$/i);
 
-// Issue #1098: shape checks at the boundary (MetadataSchema: absolute, no
-// traversal, no NUL) so attacker-supplied paths can't reach the engine; the
-// content blacklist runs later in applyDisabledServerToggle (UnsafePathError).
+// Issue #1098, #7627: shape checks at the boundary (MetadataSchema: absolute, no traversal,
+// no NUL; a plain tag); applyDisabledServerToggle's blacklist runs later (UnsafePathError).
 const createOrLoadSessionSchema = z.object({
-  tag: z.string().min(1),
+  tag: z.string().refine(isPlainSessionTag),
   metadata: MetadataSchema,
   agentState: z.unknown().nullable().optional(),
   runner: runnerAttachSchema,

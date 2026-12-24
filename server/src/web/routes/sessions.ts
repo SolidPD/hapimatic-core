@@ -5,6 +5,11 @@ import {
   readOpenPinCounts,
 } from "../../sync/openPinCountReads";
 import {
+  RECORD_CHANGED_CODE,
+  WINDOW_UNCLEAR_CODE,
+  WINDOW_UNREAD_CODE,
+} from "../../sync/respawnBase";
+import {
   defineCapability,
   getPermissionModesForFlavor,
   isModelModeAllowedForFlavor,
@@ -517,7 +522,10 @@ export function createSessionsRoutes(
           const sessionId = c.req.param("id");
           const node = registry.findNodeForSession(sessionId);
           if (node) {
-            const headers: Record<string, string> = {};
+            const headers: Record<string, string> = {
+              // #7676 (#1097): the node re-asserts the caller's namespace.
+              "X-Hapi-Caller-Namespace": c.get("namespace"),
+            };
             if (options?.federationApiToken) {
               headers["Authorization"] = `Bearer ${options.federationApiToken}`;
             }
@@ -950,16 +958,28 @@ export function createSessionsRoutes(
         // can meet the daemon's memory gate; same retryable-conflict surface.
         // #7178 S1-7178: the pre-spawn gate's unreadable native sign-in, refused
         // before any claude process starts; the web shows the server's line.
+        // #7522: the sandbox's refusal, shown the same way.
         if (
           result.code === "at_capacity" ||
           result.code === "insufficient_memory" ||
-          result.code === "native_sign_in_unreadable"
+          result.code === "native_sign_in_unreadable" ||
+          result.code === "account_folders_not_kept"
         ) {
           return c.json({ error: result.message, code: result.code }, 409);
         }
         // Issue #5819: a session another node placed here on this node's key,
         // whose owner has since unshared it — a conflict, not a server fault.
         if (result.code === "api_key_not_shared") {
+          return c.json({ error: result.message, code: result.code }, 409);
+        }
+        // Issue #7546: the daemon ended nothing, because the session may still
+        // work. A conflict, with the daemon's own sentence for the person. The
+        // hub's own refusal of #7463 takes the same way: the session was changed.
+        if (
+          result.code === RECORD_CHANGED_CODE ||
+          result.code === WINDOW_UNREAD_CODE ||
+          result.code === WINDOW_UNCLEAR_CODE
+        ) {
           return c.json({ error: result.message, code: result.code }, 409);
         }
 
@@ -3024,8 +3044,9 @@ export function createSessionsRoutes(
       if (result.type === "not-found")
         return c.json({ error: "Session not found" }, 404);
       return c.json(
-        { error: result.message },
-        result.status as 400 | 500 | 502
+        // `code` says which refusal it is (#3636, `notes_newer`).
+        { error: result.message, code: result.code },
+        result.status as 400 | 409 | 500 | 502
       );
     }
   );
@@ -3817,7 +3838,10 @@ export function createSessionsRoutes(
         const sessionId = c.req.param("id");
         const node = registry.findNodeForSession(sessionId);
         if (node) {
-          const headers: Record<string, string> = {};
+          const headers: Record<string, string> = {
+            // #7676 (#1097): the node re-asserts the caller's namespace.
+            "X-Hapi-Caller-Namespace": c.get("namespace"),
+          };
           if (options?.federationApiToken) {
             headers["Authorization"] = `Bearer ${options.federationApiToken}`;
           }

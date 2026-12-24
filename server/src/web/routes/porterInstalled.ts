@@ -25,7 +25,7 @@ import {
   type DestinationRead,
 } from "../../porter/regularFile";
 import type { PorterLastImportBox } from "./porterImport";
-import { DEFAULT_NAMESPACE } from "../../utils/accessToken";
+import { isOwnerNamespace } from "./guards";
 import {
   isSafeMachinePath,
   machinePathPrefixDenial,
@@ -53,7 +53,7 @@ import { cataloged } from "../../capabilities/cataloged";
  *
  * Both routes answer only the full token's own namespace (#7510). The server
  * strips a namespace suffix from its token (`config/cliApiToken.ts`), so that
- * namespace is always {@link DEFAULT_NAMESPACE}. This view shows the files of
+ * namespace is always the default one (`isOwnerNamespace`). This view shows the files of
  * the instance's one owner, so any other namespace gets a bare 403. Behind the
  * gate a namespace is always set; only a direct test has none.
  */
@@ -458,8 +458,7 @@ export function createPorterInstalledRoutes(opts?: {
       })
     ),
     async c => {
-      const ns = c.get("namespace");
-      if (ns !== undefined && ns !== DEFAULT_NAMESPACE) {
+      if (!isOwnerNamespace(c.get("namespace"))) {
         return c.json({ error: STATUS_ERROR[403] }, 403);
       }
       const claudeDir = opts?.claudeDir ?? resolveClaudeConfigDir();
@@ -516,8 +515,7 @@ export function createPorterInstalledRoutes(opts?: {
       })
     ),
     async c => {
-      const ns = c.get("namespace");
-      if (ns !== undefined && ns !== DEFAULT_NAMESPACE) {
+      if (!isOwnerNamespace(c.get("namespace"))) {
         return c.json({ error: STATUS_ERROR[403] }, 403);
       }
       const dimension = c.req.query("dimension");

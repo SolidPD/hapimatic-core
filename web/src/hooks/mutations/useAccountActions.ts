@@ -294,6 +294,15 @@ export function useAccountActions(
       if (sessionId) clearActionPending(sessionId, "switch");
     },
     onSuccess: async (_data, target) => {
+      // #7563: a machine's very first account read has no data yet, so the
+      // refresh below would keep it running and take its old answer for the
+      // fresh one. End it first, before the account list is read, so the old
+      // account is never drawn. Only here: a refused switch must keep its read.
+      if (!sessionId && nodeId) {
+        await queryClient.cancelQueries({
+          queryKey: queryKeys.nodeActiveAccount(nodeId),
+        });
+      }
       await queryClient.invalidateQueries({ queryKey: queryKeys.accounts });
       if (sessionId) {
         await queryClient.invalidateQueries({

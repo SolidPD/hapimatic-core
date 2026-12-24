@@ -245,6 +245,13 @@ export function checkCallerNamespace(
  * uses this check for the same reason: no sender forwarded the header on that
  * route before #5291. `since` names the change a header-less sender predates,
  * so the warning stays accurate for each route.
+ *
+ * #7676: the reads of one session (the detail, the messages, the capability
+ * list, the slash commands and the approval state) use it too. For the detail, a
+ * missing name does not always mean an older sender: a hub that looks whether its
+ * own delete went through (`NodeRegistry.confirmDeletedOnNode`) names nobody on
+ * purpose, and takes "Session not found" as "gone". Give that look an answer of
+ * its own before the detail read turns strict (#6349).
  */
 const NAMESPACE_ABSENT_WARN_INTERVAL_MS = 60 * 60 * 1000;
 const namespaceAbsentWarnedAt = new Map<string, number>();
@@ -256,6 +263,24 @@ export function checkCallerNamespaceIfPresent(
   route: string,
   since = "#6224"
 ): Response | null {
+  const callerNamespace = readCallerNamespace(c, deps, route, since);
+  if (callerNamespace === undefined) return null;
+  if (session.namespace !== callerNamespace) {
+    return c.json({ error: "Session not found" }, 404);
+  }
+  return null;
+}
+
+/**
+ * The name of the person who asks, as the sending node forwards it. Undefined
+ * only from a node built before `since`, which is noted once per route per hour.
+ */
+export function readCallerNamespace(
+  c: Context<WebAppEnv>,
+  deps: Pick<FederationDeps, "errorLogger">,
+  route: string,
+  since: string
+): string | undefined {
   const callerNamespace = c.req.header("x-hapi-caller-namespace");
   if (callerNamespace === undefined) {
     const now = Date.now();
@@ -267,12 +292,8 @@ export function checkCallerNamespaceIfPresent(
         { category: "federation-namespace-absent", context: { route } }
       );
     }
-    return null;
   }
-  if (session.namespace !== callerNamespace) {
-    return c.json({ error: "Session not found" }, 404);
-  }
-  return null;
+  return callerNamespace;
 }
 
 /** Test-only: forget which routes already logged a missing namespace. */

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { realpathSync } from "node:fs";
+import { accessSync, constants, lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { InstallFlavor } from "@hapi/protocol";
@@ -97,6 +97,31 @@ export function detectInstallFlavor(
     // not a symlink and realpath still returns it) — classify the raw path.
   }
   return classifyInstallFlavor(real);
+}
+
+/** A plain version number: the only name looked up in the versions folder. */
+const PLAIN_VERSION_RE = /^\d+\.\d+\.\d+$/;
+
+/**
+ * The file a native Claude Code install keeps for one version, at the exact
+ * path `~/.local/share/claude/versions/<x.y.z>`, or null (#6553). The second
+ * road back: when the installed program is gone or does not start, the noted
+ * version's own file runs `install <x.y.z>`. Only an executable regular file
+ * counts (no link, no folder), and only a plain `x.y.z` is looked up.
+ */
+export function versionsFile(
+  version: string,
+  home: string = homedir()
+): string | null {
+  if (!PLAIN_VERSION_RE.test(version)) return null;
+  const file = join(home, ".local", "share", "claude", "versions", version);
+  try {
+    if (!lstatSync(file).isFile()) return null;
+    accessSync(file, constants.X_OK);
+    return file;
+  } catch {
+    return null;
+  }
 }
 
 /**

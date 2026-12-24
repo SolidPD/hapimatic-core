@@ -11,6 +11,7 @@ import {
   DeprovisionApplyRequestSchema,
   DeprovisionDryRunRequestSchema,
   ReconcileRepairRequestSchema,
+  VM_PAGES_OWNER_ONLY,
   VM_PARITY_HUB_ID,
   VmInventoryResponseSchema,
   VmParityHistoryResponseSchema,
@@ -38,7 +39,9 @@ import {
 } from "./adminVmsFleetParity";
 import { defineCapability } from "@hapi/protocol";
 import { cataloged } from "../../capabilities/cataloged";
+import { isOwnerNamespace } from "./guards";
 import {
+  assertGeneralRoadAccepts,
   buildJob,
   deleteEligibleIso,
   isTerminalState,
@@ -450,9 +453,8 @@ export function createAdminVmRoutes(
   // (house rule) so each `createAdminVmRoutes` call — including per test — gets a
   // fresh bucket map. Applied AFTER the capability 404-guard, so a user VM never
   // rate-limits (it 404s first). Covering `apply` here also caps confirmation-
-  // token attempts (brute-force guard). #2472's dedicated health/reconcile POSTs
-  // are ALSO job-creating and MUST reuse this limiter when they land; today those
-  // kinds are created via `POST /admin-vms/jobs`, which is already capped.
+  // token attempts (brute-force guard). The dedicated health and reconcile POSTs
+  // (#2472) are job-creating too and share this limiter.
   const jobCreationLimiter = createRateLimiter({
     name: "admin-vms-job-creation",
     limit: jobRateLimit,
@@ -512,10 +514,14 @@ export function createAdminVmRoutes(
     };
   }
 
-  // ── Capability 404-guard: path-scoped, gates on the top-level discriminant ──
+  // ── The path guard of every route here: the host first, then the person ─────
   app.use("/admin-vms/*", async (c, next) => {
     if (!provisioner.enabled) {
       return c.notFound(); // 404 — never advertise the routes on a user VM
+    }
+    // #7561: these pages answer the hub's owner.
+    if (!isOwnerNamespace(c.get("namespace"))) {
+      return c.json(VM_PAGES_OWNER_ONLY, 403);
     }
     return next();
   });
@@ -849,7 +855,7 @@ export function createAdminVmRoutes(
         domain: "harness-admin",
         surface: "rest",
         description:
-          "Create and start an admin provisioning job (provision, health-check, reconcile) from a validated kind, positionals, and allowlisted flags.",
+          "Create and start an admin provisioning job (provision, health-check, reconcile-detect) from a validated kind, positionals, and allowlisted flags.",
         whenToUse:
           "When the operator wants to run a cloud-VM provisioning operation.",
         invocation: {
@@ -870,6 +876,7 @@ export function createAdminVmRoutes(
 
       let built: BuiltJob;
       try {
+        assertGeneralRoadAccepts(body.data.kind, body.data.flags);
         built = buildJob(
           body.data.kind,
           {

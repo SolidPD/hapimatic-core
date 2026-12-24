@@ -43,6 +43,7 @@ import {
 } from "../../porter/porterStagingSweeper";
 import { defineCapability } from "@hapi/protocol";
 import { cataloged } from "../../capabilities/cataloged";
+import { isOwnerNamespace } from "./guards";
 
 /**
  * Configuration Porter import route (issue #2343, epic #2339 Sub D, Task 6).
@@ -60,8 +61,10 @@ import { cataloged } from "../../capabilities/cataloged";
  *    (F14), and return the {@link ImportResult} including validator output.
  *
  * 🔴 The MOUNT POSITION is the auth mechanism (like `createPorterKeyRoutes`,
- * #2341): this factory applies no inline auth and MUST be mounted AFTER the
- * global JWT gate in `server.ts`.
+ * #2341): this factory checks no token and MUST be mounted AFTER the global JWT
+ * gate in `server.ts`. WHO may import is checked here (#7518): each handler
+ * first refuses every namespace but the owner's (`isOwnerNamespace`), and a new route
+ * here needs that check too.
  */
 
 /**
@@ -356,6 +359,14 @@ export async function stageAndPlan(
   return { ok: true, plan, summary };
 }
 
+/**
+ * #7518: an import changes the node's own configuration, so only the owner's namespace
+ * may plan or commit one.
+ */
+const NOT_THE_OWNER = {
+  error: "Only the owner of this node may import a configuration.",
+};
+
 export function createPorterImportRoutes(opts: {
   settingsFile: string;
   dataDir: string;
@@ -437,6 +448,8 @@ export function createPorterImportRoutes(opts: {
       })
     ),
     async c => {
+      if (!isOwnerNamespace(c.get("namespace")))
+        return c.json(NOT_THE_OWNER, 403);
       // Expire stale plans and reap abandoned staging/backup dirs
       // opportunistically (Task 6 TTL sweep; #5170 shared sweeper).
       void stagingSweeper.sweep();
@@ -601,6 +614,8 @@ export function createPorterImportRoutes(opts: {
     ),
     commitLimiter,
     async c => {
+      if (!isOwnerNamespace(c.get("namespace")))
+        return c.json(NOT_THE_OWNER, 403);
       let raw: unknown;
       try {
         raw = await c.req.json();
@@ -702,7 +717,7 @@ export function createPorterImportRoutes(opts: {
         // reads use `err` on purpose — the body keeps the outer (rollback)
         // message, so the operator still learns it was rolled back.
         const failure = commitFailureOf(err);
-        if (failure instanceof StagingExpiredError) {
+        if (plan.closed || failure instanceof StagingExpiredError) {
           planStore.delete(plan.stagingHandle);
         }
         const status = statusForError(failure);

@@ -12,6 +12,11 @@ import { ToolErrorDetector } from "./utils/toolErrorDetector";
 import { ApiErrorDetector } from "./utils/apiErrorDetector";
 import { CronUsageDetector } from "./utils/cronUsageDetector";
 import { ContextUsageDetector } from "./utils/contextUsageDetector";
+import { planTerminalLaunch } from "./modelLaunch";
+import {
+  createTerminalRefusalWatch,
+  processWindowRefusals,
+} from "./windowRefusal";
 import {
   SurrogateErrorDetector,
   SURROGATE_LOOP_USER_MESSAGE,
@@ -27,7 +32,11 @@ import {
   ABORT_INTERRUPT_DEBOUNCE_MS,
   createInterruptHandler,
 } from "./claudeTmuxRemoteLauncher";
-import { createReadinessGate } from "./claudeTmuxRemote";
+import {
+  createReadinessGate,
+  createTmuxSubmitDelivery,
+  type TmuxSubmitDelivery,
+} from "./claudeTmuxRemote";
 import {
   resolveAccountTokenForSession,
   resolveAccountConfigDirForSession,
@@ -93,28 +102,20 @@ function resolvePtySubmitDelayMs(): number {
  */
 const PTY_SUBMIT_DELAY_MS = resolvePtySubmitDelayMs();
 
-export interface PtySubmitDelivery {
-  /** Write the bracketed-paste body now, then schedule the submit Enter. */
-  deliver: (message: string) => void;
-  /** Cancel all pending submit timers (call on abort/exit/finally). */
-  clearPending: () => void;
-  /** Pending submit-timer count (test introspection). */
-  pendingCount: () => number;
-}
+export type PtySubmitDelivery = TmuxSubmitDelivery;
 
 /**
  * Message-delivery sequencer for the PTY launcher (issue #1459).
  *
  * Each delivered message is written as TWO PTY writes:
- *   1. the bracketed-paste body (ESC[200~ … ESC[201~, no CR) — written now;
- *   2. the submit Enter (`\r`) — written after `submitDelayMs`, in its own
+ *   1. the bracketed-paste body (ESC[200~ … ESC[201~, no CR);
+ *   2. the submit Enter (`\r`), written after `submitDelayMs`, in its own
  *      write, so claude's paste debounce has flushed and the CR is treated as a
  *      submit rather than absorbed into the pending paste.
  *
- * Pending submit timers are tracked so they can be cancelled on abort/exit/
- * finally (mirrors the abort-listener cleanup discipline in claudePty.ts —
- * #1310). The timer re-checks liveness at fire time, so a teardown that races
- * the timer never writes to a dead handle.
+ * Issue #7442 (R7): one message at a time, over the same line as the tmux
+ * launcher ({@link createTmuxSubmitDelivery}): the order, the liveness check
+ * before each write and the reports of what was dropped are the same there.
  *
  * Exported for unit testing (mirrors the helper-export convention in
  * claudeTmuxRemoteLauncher.ts).
@@ -124,40 +125,21 @@ export function createPtySubmitDelivery(opts: {
   isAlive: () => boolean;
   submitDelayMs: number;
   /**
-   * Issue #1488 (Gap 3): invoked when a message body was written to the prompt
-   * but its submit `\r` was abandoned — either because the handle died before the
-   * submit timer fired, or because `clearPending()` cancelled a still-pending
-   * submit on teardown. The body is sitting unsubmitted; the caller surfaces an
-   * operator signal (log + toast) instead of dropping it silently.
+   * Issue #1488 (Gap 3): invoked for every message that will not be submitted,
+   * whether its body already stands in the prompt or it was still in line:
+   * the handle died, `clearPending()` ran on teardown, or the wrapper's process
+   * ends. The caller surfaces an operator signal (log + toast) instead of
+   * dropping it silently.
    */
   onSubmitDropped?: (message: string) => void;
 }): PtySubmitDelivery {
-  // Map timer → the message body it would submit, so a drop can report WHAT was
-  // abandoned. A submit that fires normally deletes its entry first, so it is
-  // never reported — only bodies caught mid-window by teardown surface a signal.
-  const pendingSubmits = new Map<ReturnType<typeof setTimeout>, string>();
-  return {
-    deliver: (message: string) => {
-      opts.write(wrapBracketedPaste(message));
-      const timer = setTimeout(() => {
-        pendingSubmits.delete(timer);
-        if (!opts.isAlive()) {
-          opts.onSubmitDropped?.(message);
-          return;
-        }
-        opts.write("\r");
-      }, opts.submitDelayMs);
-      pendingSubmits.set(timer, message);
-    },
-    clearPending: () => {
-      for (const [timer, message] of pendingSubmits) {
-        clearTimeout(timer);
-        opts.onSubmitDropped?.(message);
-      }
-      pendingSubmits.clear();
-    },
-    pendingCount: () => pendingSubmits.size,
-  };
+  return createTmuxSubmitDelivery({
+    sendBody: message => opts.write(wrapBracketedPaste(message)),
+    sendEnter: () => opts.write("\r"),
+    isAlive: opts.isAlive,
+    submitDelayMs: opts.submitDelayMs,
+    onSubmitDropped: opts.onSubmitDropped,
+  });
 }
 
 export async function claudePtyLauncher(
@@ -185,6 +167,10 @@ export async function claudePtyLauncher(
   // (and thus the context window) is known. The scanner closure reads it lazily;
   // scanner messages only arrive after the spawn, so the null guard is sufficient.
   let contextUsageDetector: ContextUsageDetector | null = null;
+  // Issue #7428: the running model whose `[1m]` came from us, and the watch for
+  // the API's refusal of it.
+  let suffixedModel: string | null = null;
+  const isRefusedWindow = createTerminalRefusalWatch(session);
   // Issue #1604: detect the UTF-16 surrogate-truncation 400 death-loop and break
   // it via this launcher's existing terminate (doAbort, defined below — referenced
   // lazily, only fires after spawn). reportError (server error_logs) happens inside
@@ -283,8 +269,13 @@ export async function claudePtyLauncher(
       // no-op when nothing is blocked.
       session.clearTuiPromptOnActivity(extractActivityEpochMs(message));
       toolErrorDetector.processMessage(message, session.sessionId);
+      // Issue #7428: a refused 1M option is answered in the chat, and neither
+      // auto-recovery nor the rate-limit chip can help with it.
+      const refusedWindow = isRefusedWindow(message, suffixedModel);
       // Detect and report Anthropic API errors to the error log system (#1232)
-      apiErrorDetector.processMessage(message, session.sessionId);
+      if (!refusedWindow) {
+        apiErrorDetector.processMessage(message, session.sessionId);
+      }
       cronUsageDetector.processMessage(message, session.sessionId);
       contextUsageDetector?.processMessage(message, session.sessionId);
       // Detect the surrogate-truncation 400 death-loop (#1604)
@@ -292,7 +283,9 @@ export async function claudePtyLauncher(
       // Surface model content-policy refusals in the chat thread (#1633)
       refusalDetector.processMessage(message, session.sessionId);
       // Surface the 429 session-limit rate-limited state + clear thinking (#1647)
-      rateLimitDetector.processMessage(message, session.sessionId);
+      if (!refusedWindow) {
+        rateLimitDetector.processMessage(message, session.sessionId);
+      }
       // Clear thinking on a clean turn-end — the Stop hook (#1611) is the fast
       // path but unreliable under tmux/pty; the transcript is the reliable
       // fallback (#1742).
@@ -337,8 +330,8 @@ export async function claudePtyLauncher(
     },
     isAlive: () => ptyHandle !== null && !ptyHandle.killed(),
     submitDelayMs: PTY_SUBMIT_DELAY_MS,
-    // Issue #1488 (Gap 3): a written body whose submit-Enter was cancelled on
-    // teardown is surfaced as a warning toast (reusing the #1078/#1460 toast
+    // Issue #1488 (Gap 3): a message not submitted before the teardown, typed or
+    // still in line, is surfaced as a warning toast (reusing the #1078/#1460 toast
     // path) rather than silently dropped. The user message text is kept out of
     // the toast body (it can be long/sensitive) — only a length preview is logged.
     onSubmitDropped: message => {
@@ -350,7 +343,7 @@ export async function claudePtyLauncher(
         context: JSON.stringify({
           toolName: "PTY message delivery",
           errorContent:
-            "A message was written to the prompt but its submit (Enter) was cancelled by session teardown — it may be sitting unsubmitted.",
+            "A message was not submitted before the session was torn down. Its text may stand unsubmitted in the prompt.",
         }),
       });
     },
@@ -513,11 +506,28 @@ export async function claudePtyLauncher(
         logger.warn(`[pty]: ${message}`)
       );
     }
-    const claudeArgs = await resolveSpawnClaudeArgs(
-      session,
-      accountConfigDir,
-      session.claudeArgs
-    );
+    // Issue #7428: the launch step on the final arguments.
+    const launch = await planTerminalLaunch({
+      args: await resolveSpawnClaudeArgs(
+        session,
+        accountConfigDir,
+        session.claudeArgs
+      ),
+      childEnv: resolveSessionChildEnv({
+        session,
+        base: withAccountToken(session.claudeEnvVars, accountToken),
+        accountConfigDir,
+        hasCredential: accountToken !== null,
+      }),
+      cwd: session.path,
+      refused: processWindowRefusals.read(),
+      signal: processAbortController.signal,
+    });
+    // Switched to local or ended during that wait: there is no child to end, and
+    // the signal has fired, so one started now would never hear of it.
+    if (processAbortController.signal.aborted) return exitReason ?? "exit";
+    const claudeArgs = launch.args;
+    suffixedModel = launch.suffixedModel;
     // Issue #1488 (Gap 2) + #1556: derive the context window from the spawn
     // `--model` value (pinned entitled model or explicit user selection), OR —
     // for a CLAUDE_CONFIG_DIR-isolated session that carries no `--model` pin
@@ -530,17 +540,13 @@ export async function claudePtyLauncher(
     contextUsageDetector = new ContextUsageDetector({
       contextWindowTokens,
       onContextUsage: session.onContextUsage,
+      compactsAtSetting: launch.compactsAtSetting,
     });
     ptyHandle = await claudePty({
       path: session.path,
       sessionId: session.sessionId,
       abort: processAbortController.signal,
-      claudeEnvVars: resolveSessionChildEnv({
-        session,
-        base: withAccountToken(session.claudeEnvVars, accountToken),
-        accountConfigDir,
-        hasCredential: accountToken !== null,
-      }),
+      claudeEnvVars: launch.env,
       claudeArgs,
       mcpServers: session.mcpServers,
       pinsEnabled: session.pinsEnabled,

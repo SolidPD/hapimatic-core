@@ -31,9 +31,13 @@ import {
   type UpdateJobState,
 } from "../../update/updateJobState";
 import { createAuthMiddleware, type WebAppEnv } from "../middleware/auth";
+import { ownerOnly } from "../middleware/ownerOnly";
 import type { ErrorLogger } from "../../logging/errorLogger";
 
 export { compareVersions } from "../../update/compareVersions";
+
+/** Said to anybody but the hub's owner (#7566). */
+const UPDATE_OWNER_ONLY = "Only the owner of this hub can update Hapimatic.";
 
 /**
  * Update status/trigger routes (issue #1006, D999-10 control-plane push;
@@ -55,6 +59,9 @@ export { compareVersions } from "../../update/compareVersions";
  * server-side (survives tab close + restart) until no session is thinking.
  *
  * `POST /update-cancel-deferral` (JWT AUTH, #2589) clears a pending deferral.
+ *
+ * Stage, trigger and cancel answer the hub's owner (#7566); `POST /update-check`
+ * only looks for a release and answers everybody who is signed in.
  *
  * Mounted BEFORE the global /api/* JWT middleware (like health.ts), so auth is
  * applied inline to the mutating routes only — mirrors health.ts:96-98.
@@ -707,6 +714,7 @@ export function createUpdateRoutes(
         availability: { scope: "operator" },
       })
     ),
+    ownerOnly(UPDATE_OWNER_ONLY),
     async c => {
       const status = getMarkerStatus(true);
       if (!status.updateAvailable) {
@@ -829,6 +837,7 @@ export function createUpdateRoutes(
         probe: "skip",
       })
     ),
+    ownerOnly(UPDATE_OWNER_ONLY),
     async c => {
       const parsed = (await c.req.json().catch(() => ({}))) as {
         mode?: unknown;
@@ -908,6 +917,7 @@ export function createUpdateRoutes(
         availability: { scope: "operator" },
       })
     ),
+    ownerOnly(UPDATE_OWNER_ONLY),
     c => {
       clearDeferral(dataDir);
       return c.json({ cancelled: true });

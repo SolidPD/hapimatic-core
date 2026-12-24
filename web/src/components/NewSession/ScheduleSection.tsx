@@ -39,6 +39,7 @@ export type ScheduleState = {
 
   // Layer 2: Operating Schedule
   everyNWeeks: number;
+  /** In the order of the buttons, Monday first; `lib/scheduleDays` gives the hub's numbers. */
   activeDays: boolean[];
   clockIn: string;
   clockOut: string;
@@ -49,6 +50,7 @@ export type ScheduleState = {
   // Layer 4: Event Timing
   eventCountLimit: string;
   rotationMode: "time" | "count";
+  /** In the order of the buttons too, and stored so: the hub reads none of them (#7503). */
   rotationDays: boolean[];
   rotationTime: string;
   rotationCount: string;
@@ -500,7 +502,7 @@ export function ScheduleSection(props: {
           <FormField
             label="Suppression Threshold"
             hint="characters"
-            tooltip="Responses shorter than this character count are suppressed from push notifications. Useful for heartbeat sessions that return short acknowledgment tokens."
+            tooltip="How many characters may stand beside HEARTBEAT_OK in an answer that sends no push. Every other answer of a Heartbeat Mode job is pushed, however short. One that comes after 4.5 minutes is not, if somebody wrote to the session first: it is only in the conversation."
             bookmarkId="schedule.suppression"
           >
             <input

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { join } from "node:path";
-import { utimes, writeFile } from "node:fs/promises";
+import { lutimes, writeFile } from "node:fs/promises";
 import { WORKTREE_PORT_MIN, WORKTREE_PORT_MAX } from "@hapi/protocol";
 
 /**
@@ -68,10 +68,11 @@ export function createWorktreePresenceTouch(config: {
     lastTouchMs = now; // set BEFORE the async write (burst-safe)
     const stamp = new Date(now);
     // Fire-and-forget: a producer error must NEVER surface to the SSE path.
-    void utimes(sidecar, stamp, stamp).catch((err: NodeJS.ErrnoException) => {
+    // Neither call follows a link at that name (#7627).
+    void lutimes(sidecar, stamp, stamp).catch((err: NodeJS.ErrnoException) => {
       if (err.code === "ENOENT") {
         // First touch: create the sidecar (its mtime is set to now).
-        void writeFile(sidecar, "").catch(() => {});
+        void writeFile(sidecar, "", { flag: "wx" }).catch(() => {});
       }
       // Any other error is intentionally swallowed.
     });

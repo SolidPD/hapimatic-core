@@ -18,6 +18,7 @@ import { useHarnessActions } from "@/hooks/mutations/useHarnessActions";
 import { HarnessUpdateCard } from "@/components/harnessUpdates/HarnessUpdateCard";
 import { HarnessUpdateActions } from "@/components/harnessUpdates/HarnessUpdateActions";
 import { HarnessPollSettings } from "@/components/harnessUpdates/HarnessPollSettings";
+import { ThisMachineOnly } from "@/components/harnessUpdates/ThisMachineOnly";
 import { ChangelogSpanView } from "@/components/harnessUpdates/ChangelogSpanView";
 import { ImpactHeadline } from "@/components/harnessUpdates/ImpactHeadline";
 import { ImpactItemRow } from "@/components/harnessUpdates/ImpactItemRow";
@@ -38,8 +39,9 @@ import type {
  * `POST /api/harness/:id/analyze`). Renders graceful loading / unavailable / empty /
  * error / terminal states — never an indefinite spinner (R8).
  *
- * The status response is single-node (this node); its `node_id` is surfaced as a
- * header so per-node selection is an additive later step (R7).
+ * The status response is single-node (this node), and so is an update: the page
+ * says so by the machine's name above the list (`ThisMachineOnly`, #7553), so
+ * per-node selection is an additive later step (R7).
  */
 export default function AdminHarnessUpdatesPage() {
   useDocumentTitle("Harness Updates - Hapimatic");
@@ -86,18 +88,10 @@ export default function AdminHarnessUpdatesPage() {
           </p>
         ) : (
           <div className="flex flex-col gap-4 px-4 py-3">
-            <div className="flex items-center gap-2">
-              <span
-                className="h-2 w-2 flex-shrink-0 rounded-full bg-emerald-400"
-                aria-hidden="true"
-              />
-              <h2 className="min-w-0 truncate text-[length:var(--text-caption)] font-medium uppercase tracking-wide text-[var(--app-hint)]">
-                {status.node_id}
-              </h2>
-              <span className="text-[length:var(--text-caption)] text-[var(--app-hint)]">
-                this node
-              </span>
-            </div>
+            {/* #7553: which machine an update changes, for every program below. */}
+            <p className="text-[length:var(--text-body)] leading-[var(--leading-body)] text-[var(--app-fg)]">
+              <ThisMachineOnly api={api} />
+            </p>
             {/* #1775 (Sub-Issue F): global poll-cadence control. Rendered once
                 (not per-harness) — v1's cadence is a single global value (KD-2). */}
             <HarnessPollSettings api={api} />
@@ -114,6 +108,9 @@ export default function AdminHarnessUpdatesPage() {
     </div>
   );
 }
+
+/** The hook keeps the failure and the card says it, so nothing is left to catch. */
+const saidOnTheCard = (): void => {};
 
 /**
  * One harness's full section: the card (with the "Review impact" trigger), the
@@ -134,7 +131,8 @@ function HarnessUpdateSection({
     null
   );
   // #1775 (Sub-Issue F): "Check now" reuses #1770's POST /api/harness/check.
-  const { checkNow, isChecking, checkCoalesced } = useHarnessActions(api);
+  const { checkNow, isChecking, checkCoalesced, checkError } =
+    useHarnessActions(api);
 
   const updateAvailable = state?.update_available === true;
   const from = state?.installed_version ?? null;
@@ -150,7 +148,7 @@ function HarnessUpdateSection({
     updateAvailable ? descriptor.id : null,
     range
   );
-  const { reviewImpact, isPending } = useReviewImpact(api);
+  const { reviewImpact, isPending, error: reviewError } = useReviewImpact(api);
 
   const analyzing = isPending || analysis?.status === "analyzing";
   const reviewLabel = analyzing
@@ -167,7 +165,7 @@ function HarnessUpdateSection({
             if (res.status === "analyzing" && res.session_id) {
               setAnalysisSessionId(res.session_id);
             }
-          });
+          }, saidOnTheCard);
         };
 
   return (
@@ -178,9 +176,11 @@ function HarnessUpdateSection({
         onReviewImpact={onReviewImpact}
         reviewLabel={reviewLabel}
         reviewDisabled={analyzing}
-        onCheckNow={() => void checkNow()}
+        onCheckNow={() => void checkNow().catch(saidOnTheCard)}
         checkingNow={isChecking}
         checkNote={checkCoalesced ? "A check is already running…" : null}
+        checkError={checkError}
+        reviewError={reviewError}
       />
 
       {/* #1774 (Sub-Issue E): Update + Rollback actions. Rendered here (not in

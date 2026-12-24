@@ -17,7 +17,7 @@ import { useSendMessage } from "@/hooks/mutations/useSendMessage";
 import { useSessionActions } from "@/hooks/mutations/useSessionActions";
 import { useNeedsReview } from "@/hooks/useNeedsReview";
 import { useComposeFocusMarkRead } from "@/hooks/useComposeFocusMarkRead";
-import { getSessionTitle } from "@/lib/sessionHelpers";
+import { getSessionTitle, isForkSession } from "@/lib/sessionHelpers";
 import { Button } from "@/components/ui/button";
 
 /**
@@ -58,7 +58,10 @@ export function SplitPaneSessionView(props: {
     refetch: refetchMessages,
   } = useMessages(api, sessionId);
   const { parentMessages, isLoading: parentMessagesLoading } =
-    useParentMessages(api, session?.parentSessionId);
+    useParentMessages(
+      api,
+      session && isForkSession(session) ? session.parentSessionId : null
+    );
   const { sendMessage, retryMessage, isSending } = useSendMessage(
     api,
     sessionId

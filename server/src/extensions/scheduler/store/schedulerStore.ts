@@ -23,7 +23,9 @@ import type {
   TaskExecution,
   UpdateScheduledTask,
 } from "../scheduler/types";
+import { SCHEDULER_EXECS_TABLE, SCHEDULER_TASKS_TABLE } from "../tableNames";
 import {
+  clearBroken,
   completeExecution,
   createExecution,
   createTask,
@@ -43,6 +45,7 @@ import {
   getStuckExecutions,
   getTask,
   getUnreapedConsumedOneShotExecutions,
+  markBroken,
   markExecutionReaped,
   toggleTask,
   updateConsecutiveErrors,
@@ -56,9 +59,20 @@ import {
 
 export class SchedulerStore {
   private readonly db: Database;
+  private canStoreReason = false;
+  private canStoreQuietReport = false;
+  private toldNoQuietReport = false;
 
   constructor(db: Database) {
     this.db = db;
+  }
+
+  /**
+   * Run `fn` whole or not at all (#7487). BEGIN IMMEDIATE, because every caller
+   * reads before it writes. Nested calls join the outer transaction.
+   */
+  transaction<T>(fn: () => T): T {
+    return this.db.transaction(fn).immediate();
   }
 
   // ── Task operations ────────────────────────────────────────────────
@@ -115,6 +129,54 @@ export class SchedulerStore {
     updateLastSessionId(this.db, id, sessionId);
   }
 
+  markBroken(id: string, reason: string): void {
+    if (this.hasReasonColumn()) markBroken(this.db, id, reason);
+  }
+
+  clearBroken(id: string): void {
+    if (this.hasReasonColumn()) clearBroken(this.db, id);
+  }
+
+  /**
+   * False when the migration that adds the column failed at this start. The
+   * reason is lost then, a job that breaks at each run sends a push each time,
+   * and a one-time run switched off while it is due is not found again. A write
+   * that throws would take the booking of every run with it (#7487).
+   */
+  private hasReasonColumn(): boolean {
+    this.canStoreReason ||= this.hasColumn(
+      SCHEDULER_TASKS_TABLE,
+      "broken_reason"
+    );
+    return this.canStoreReason;
+  }
+
+  /**
+   * The same for the text of a quiet heartbeat run (#7528): it is lost then. A
+   * write that throws would stop the report behind it.
+   */
+  private hasQuietReportColumn(): boolean {
+    this.canStoreQuietReport ||= this.hasColumn(
+      SCHEDULER_EXECS_TABLE,
+      "quiet_report"
+    );
+    if (!this.canStoreQuietReport && !this.toldNoQuietReport) {
+      this.toldNoQuietReport = true;
+      console.error(
+        `[Scheduler] ${SCHEDULER_EXECS_TABLE} has no column quiet_report: the texts of quiet heartbeat runs are not kept until a start of the hub adds it`
+      );
+    }
+    return this.canStoreQuietReport;
+  }
+
+  private hasColumn(table: string, column: string): boolean {
+    return (
+      this.db
+        .prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")
+        .get(table, column) !== null
+    );
+  }
+
   getDueTasks(nowMs: number): ScheduledTask[] {
     return getDueTasks(this.db, nowMs);
   }
@@ -133,9 +195,42 @@ export class SchedulerStore {
       completedAt?: number;
       status?: ExecutionStatus;
       errorMessage?: string | null;
+      quietReport?: string | null;
     }
   ): void {
+    if (updates.quietReport !== undefined && !this.hasQuietReportColumn()) {
+      updates = { ...updates, quietReport: undefined };
+    }
     updateExecution(this.db, id, updates);
+  }
+
+  /**
+   * Give up on a run: its failed row and, if `switchOff`, the end of its task,
+   * all of it or nothing (#4067). The task is kept (deleteAfterRun off, or the
+   * consumed-one-shot sweep could delete it and cascade the record away).
+   */
+  recordDroppedRun(
+    task: ScheduledTask,
+    scheduledFor: number,
+    errorMessage: string,
+    {
+      nowMs,
+      switchOff,
+      openRun,
+    }: { nowMs: number; switchOff: boolean; openRun?: string }
+  ): void {
+    this.transaction(() => {
+      const id = openRun ?? this.createExecution(task.id, scheduledFor).id;
+      this.updateExecution(id, {
+        status: "failed",
+        completedAt: nowMs,
+        errorMessage,
+      });
+      if (!switchOff) return;
+      const off = { enabled: false, deleteAfterRun: false };
+      this.updateTask(task.id, off, task.namespace);
+      this.updateNextExecution(task.id, null);
+    });
   }
 
   getExecutionHistory(

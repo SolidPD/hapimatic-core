@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import {
+  inOwnFolder,
+  NotOwnPlaceError,
+  type OwnFolder,
+  readOwnFile,
+  replaceOwnFile,
+} from "@hapi/protocol/ownFolder";
 
 /**
  * Durable two-phase-updater lifecycle state (issue #3057).
@@ -22,7 +28,8 @@ import path from "node:path";
  * Reads are fail-safe (a missing/corrupt/foreign-schema file returns null — a
  * bad marker must never strand a phantom phase), mirroring `readMarker` /
  * `readDeferral`. Writes are temp-file + atomic rename so a killed writer never
- * leaves a torn record a concurrent reader could parse.
+ * leaves a torn record a concurrent reader could parse. Both go through the opened
+ * folder (#7627), so what a link there leads to is neither read nor written.
  */
 
 export type UpdatePhase =
@@ -48,8 +55,41 @@ export interface UpdateJobState {
   rollback?: boolean;
 }
 
-const JOB_DIR = "staged-update";
+/** The folder of the update's records, shared with `deferredApply.ts`. */
+const UPDATE_DIR = "staged-update";
 const JOB_FILE = "job.json";
+
+/** Places a read met as a link, or as no file, and named; once, because a timer reads (#7627). */
+const toldPlaces = new Set<string>();
+
+/** The text of the update record `name`; null when there is none to use. */
+export function readUpdateRecord(dataDir: string, name: string): string | null {
+  const folder = path.join(dataDir, UPDATE_DIR);
+  let refused: NotOwnPlaceError | null = null;
+  let text: string | null = null;
+  try {
+    text = inOwnFolder(dataDir, [UPDATE_DIR], f => readOwnFile(f, name));
+  } catch (error) {
+    if (error instanceof NotOwnPlaceError) refused = error;
+  }
+  for (const place of [folder, path.join(folder, name)]) {
+    if (refused?.place !== place) toldPlaces.delete(place);
+  }
+  if (refused && !toldPlaces.has(refused.place)) {
+    toldPlaces.add(refused.place);
+    console.warn(`[update] ${refused.message}`);
+  }
+  return text;
+}
+
+/** Act in the folder of the update's records; `make` makes it with the default mode. */
+export function inUpdateFolder(
+  dataDir: string,
+  act: (folder: OwnFolder) => void,
+  make: boolean
+): void {
+  inOwnFolder(dataDir, [UPDATE_DIR], act, make ? 0o777 : false);
+}
 
 /**
  * TTL after which a record still in an ACTIVE phase (`staging`/`applying`) is
@@ -72,10 +112,6 @@ const VALID_PHASES: ReadonlySet<UpdatePhase> = new Set<UpdatePhase>([
   "failed",
 ]);
 
-function jobPath(dataDir: string): string {
-  return path.join(dataDir, JOB_DIR, JOB_FILE);
-}
-
 /**
  * Read the durable job-state record. Returns null on missing / malformed /
  * unknown-schema / unknown-phase (fail-safe — a corrupt record must never strand
@@ -96,7 +132,8 @@ export function readJobState(
   opts?: { now?: number; ttlMs?: number }
 ): UpdateJobState | null {
   try {
-    const raw = readFileSync(jobPath(dataDir), "utf8");
+    const raw = readUpdateRecord(dataDir, JOB_FILE);
+    if (raw === null) return null;
     const parsed = JSON.parse(raw) as Partial<UpdateJobState>;
     if (parsed.schemaVersion !== 1) return null;
     if (
@@ -159,11 +196,8 @@ export function readJobState(
  * durable `ready`/`succeeded`/`failed` transitions.
  */
 export function writeJobState(dataDir: string, state: UpdateJobState): void {
-  const dir = path.join(dataDir, JOB_DIR);
-  mkdirSync(dir, { recursive: true });
-  const tmp = path.join(dir, `.job.json.${process.pid}.tmp`);
-  writeFileSync(tmp, JSON.stringify(state, null, 2));
-  renameSync(tmp, jobPath(dataDir));
+  const text = JSON.stringify(state, null, 2);
+  inUpdateFolder(dataDir, f => replaceOwnFile(f, JOB_FILE, text), true);
 }
 
 /** A phase in which a stage/apply process is actively running (409-worthy). */

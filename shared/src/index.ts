@@ -4,6 +4,7 @@ export * from "./modes";
 export * from "./effort";
 export * from "./interruptOrigin";
 export * from "./modelCatalog";
+export * from "./modelWindow";
 export * from "./geminiModelCatalog";
 export * from "./codexModelCatalog";
 export * from "./sessionName";

@@ -335,9 +335,8 @@ export class RpcGateway {
           // by syncEngine.spawnEffort.test.ts.
           effort: opts.effort,
           rawModel: opts.rawModel,
-          // Issue #1733: forward the OpenRouter model (#1262 trap — un-listed
-          // fields are silently dropped on the wire to the daemon).
-          model: opts.model,
+          model: opts.model, // #1733: the OpenRouter model (#1262 trap)
+          ownPlace: opts.ownPlace, // #7444; spawnOwnPlace.test.ts (#1262 trap)
           // Issue #3349 (D4(a)): forward the native-vs-OpenRouter routing
           // discriminator (#1262 trap — un-listed here, the daemon never sees a
           // native opencode selection and misroutes it to the OpenRouter branch).
@@ -478,32 +477,29 @@ export class RpcGateway {
   }
 
   /**
-   * Issue #1396: Validate that Claude Code's conversation store contains a
-   * JSONL file for the given session ID at the given cwd. Used by
-   * reconnectSession() to pre-check `claudeSessionId` before invoking
-   * `--resume <id>` — preventing the "No conversation found with session ID"
-   * crash class when the stored ID is stale-but-present.
-   *
-   * Return semantics (THREE values — mirrors null-tolerance from #494):
-   *   - `true`  : conversation file exists; caller proceeds with --resume unchanged
-   *   - `false` : conversation file is absent; caller MUST clear claudeSessionId
-   *               so the existing spawn-fresh fall-through fires
-   *   - `null`  : validation is UNCERTAIN (RPC error, daemon offline, malformed
-   *               response). Caller MUST NOT block recovery — proceed with
-   *               --resume unchanged, same as today. This matches the #370/#494
-   *               principle: when state is uncertain, prefer "try to resume"
-   *               over "fail hard".
+   * Issue #1396: whether Claude Code's store holds a JSONL file for this session ID
+   * at this cwd. Asked before `--resume <id>`, which crashes on a stale ID.
+   *   - `true`  : it is there; the caller proceeds with --resume unchanged
+   *   - `false` : it is absent; the caller MUST clear claudeSessionId so the
+   *               spawn-fresh fall-through fires (a branch is refused, #1401)
+   *   - `null`  : UNCERTAIN (RPC error, daemon offline, malformed response). The
+   *               caller MUST NOT block recovery: "try to resume" over "fail hard"
+   *               (#370/#494).
+   * `fork` is a branch's question (#7030): a test instance then looks only in the
+   * folder the branch runs on (as before with the per-instance layout). An older
+   * daemon ignores it.
    */
   async hasClaudeConversation(
     machineId: string,
     cwd: string,
-    claudeSessionId: string
+    claudeSessionId: string,
+    { fork }: { fork?: boolean } = {}
   ): Promise<boolean | null> {
     try {
       const result = await this.machineRpc(
         machineId,
         "has-claude-conversation",
-        { cwd, claudeSessionId }
+        { cwd, claudeSessionId, ...(fork ? { fork } : {}) }
       );
       if (result && typeof result === "object") {
         const obj = result as Record<string, unknown>;
@@ -628,11 +624,11 @@ export class RpcGateway {
   }
 
   /**
-   * Issue #2299 (Task 3): read-only capacity probe for switchAccount's pre-kill
-   * pre-check. Asks the owning daemon whether a reused-window respawn of
-   * `creditHapiSessionId` would be admitted RIGHT NOW, WITHOUT spawning or
-   * killing. Uses the same credited `computeEffectiveCount` the spawn gate uses,
-   * so the pre-check and the eventual respawn gate agree.
+   * Issue #2299 (Task 3): read-only capacity probe for the pre-kill check of an
+   * account switch and a sign-in renewal. Asks the owning daemon whether the
+   * respawn of `creditHapiSessionId` would be admitted RIGHT NOW, WITHOUT
+   * spawning or killing. Both callers restart a running session, so it says
+   * `ownRestart` (#7444): yes over the limit too, for a session the credit finds.
    *
    * Return semantics (null-tolerant — Fallback Preservation Rule, mirrors
    * isSessionAlive): a shaped `{ effectiveCount, maxConcurrent, wouldAdmit }` on
@@ -653,6 +649,7 @@ export class RpcGateway {
     try {
       const result = await this.machineRpc(machineId, "capacity-probe", {
         creditHapiSessionId,
+        ownRestart: true,
       });
       if (result && typeof result === "object") {
         const obj = result as Record<string, unknown>;

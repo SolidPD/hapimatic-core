@@ -20,19 +20,22 @@
  *
  * The workspace holds nothing secret: only the persona and the public docs.
  *
+ * It is written and emptied through the opened folder (#7627), so what a link at
+ * one of its names leads to is left alone, and the call throws with the place.
+ *
  * Pattern: the version-stamped materialization of
  * `scripts/lib/provision-helpers.sh` (`push_agent_self_knowledge`).
  */
 import { createHash } from "node:crypto";
+import { chmodSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
 import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+  inOwnFolder,
+  type OwnFolder,
+  readOwnFile,
+  removeOwnEntry,
+  writeOwnFile,
+} from "@hapi/protocol/ownFolder";
 import {
   SUPPORT_DOCS,
   SUPPORT_PERSONA,
@@ -43,9 +46,8 @@ export const SUPPORT_DIR_NAME = "support";
 export const SUPPORT_VERSION_FILE = ".support-version";
 export const PERSONA_FILE_NAMES = ["CLAUDE.md", "AGENTS.md", "GEMINI.md"];
 
-/** Modes for the private trees this module and `nodeDocs.ts` write. */
+/** Mode of the private folders this module and `nodeDocs.ts` write; their files are 0600. */
 export const PRIVATE_DIR_MODE = 0o700;
-export const PRIVATE_FILE_MODE = 0o600;
 
 export interface SupportWorkspaceContent {
   persona: string;
@@ -81,12 +83,30 @@ export function supportStamp(
   return `${version}+${hash.digest("hex").slice(0, 12)}`;
 }
 
-/** Write a file 0600, creating its parent folders 0700. */
-export function writePrivate(path: string, text: string): void {
-  mkdirSync(dirname(path), { recursive: true, mode: PRIVATE_DIR_MODE });
-  writeFileSync(path, text, { mode: PRIVATE_FILE_MODE });
-  // writeFileSync's mode applies only on create — re-assert on overwrite.
-  chmodSync(path, PRIVATE_FILE_MODE);
+/**
+ * Write the file `name` 0600 in the folder `levels` leads to below `home`, and make
+ * its missing folders 0700. Each level is opened from the top again, so a folder that
+ * was exchanged for a link since the last file is refused (#7627).
+ */
+export function writePrivateAt(
+  home: string,
+  levels: readonly string[],
+  name: string,
+  text: string
+): void {
+  inOwnFolder(home, levels, folder => writeOwnFile(folder, name, text), true);
+}
+
+/** `writePrivateAt` for a file named by its plain path (`guide/a.md`) below `levels`. */
+export function writePrivatePage(
+  home: string,
+  levels: readonly string[],
+  path: string,
+  text: string
+): void {
+  const names = path.split("/");
+  const name = names.pop() ?? "";
+  writePrivateAt(home, [...levels, ...names], name, text);
 }
 
 /**
@@ -101,11 +121,11 @@ export function isPlainRelativePath(path: string): boolean {
 }
 
 /**
- * Resolve a bundled doc path under the workspace's `docs/`, refusing an
- * escape. Plain segments only: `docs/../CLAUDE.md` stays inside the workspace
+ * Check a bundled doc path: it lies under the workspace's `docs/`, or this
+ * throws. Plain segments only: `docs/../CLAUDE.md` stays inside the workspace
  * yet would overwrite the persona file written before the docs (#6219).
  */
-function docTarget(workspace: string, docPath: string): string {
+function checkDocPath(workspace: string, docPath: string): void {
   const target = resolve(workspace, docPath);
   if (
     !isPlainRelativePath(docPath) ||
@@ -114,7 +134,18 @@ function docTarget(workspace: string, docPath: string): string {
   ) {
     throw new Error(`support doc path escapes the workspace: ${docPath}`);
   }
-  return target;
+}
+
+/** The stamp of the workspace that is there; null when there is none to rely on. */
+function currentStamp(home: string): string | null {
+  try {
+    return inOwnFolder(home, [SUPPORT_DIR_NAME], folder =>
+      readOwnFile(folder, SUPPORT_VERSION_FILE).trim()
+    );
+  } catch {
+    // None yet, or not readable, or not Hapimatic's own: the write says which.
+    return null;
+  }
 }
 
 export function materializeSupportWorkspace(
@@ -127,43 +158,36 @@ export function materializeSupportWorkspace(
 ): MaterializeResult {
   const workspace = supportWorkspacePath(dataDir);
   const stamp = supportStamp(version, content);
-  const stampPath = join(workspace, SUPPORT_VERSION_FILE);
-
-  if (existsSync(stampPath)) {
-    try {
-      if (readFileSync(stampPath, "utf8").trim() === stamp) {
-        return { path: workspace, written: false, stamp };
-      }
-    } catch {
-      // Unreadable stamp: fall through and rewrite the workspace.
-    }
+  const home = resolve(dataDir);
+  if (currentStamp(home) === stamp) {
+    return { path: workspace, written: false, stamp };
   }
 
-  // Resolve every target before anything on disk changes, so an escaping path
+  // Check every path before anything on disk changes, so an escaping path
   // throws with the previous workspace intact (#6219).
-  const targets = content.docs.map(doc => ({
-    target: docTarget(workspace, doc.path),
-    body: doc.body,
-  }));
+  for (const doc of content.docs) checkDocPath(workspace, doc.path);
 
-  mkdirSync(workspace, { recursive: true, mode: PRIVATE_DIR_MODE });
-  chmodSync(workspace, PRIVATE_DIR_MODE);
-  // Remove the old stamp before the old docs (#6219): the stamp sits outside
-  // `docs/`, so if the rewrite below is interrupted a surviving stamp would
-  // still match an older binary (after an updater rollback) over a
-  // half-written tree.
-  rmSync(stampPath, { force: true });
-  rmSync(join(workspace, "docs"), { recursive: true, force: true });
+  const levels = [SUPPORT_DIR_NAME];
+  const clear = (folder: OwnFolder): void => {
+    chmodSync(folder.inside, PRIVATE_DIR_MODE);
+    // Remove the old stamp before the old docs (#6219): the stamp sits outside
+    // `docs/`, so if the rewrite below is interrupted a surviving stamp would
+    // still match an older binary (after an updater rollback) over a
+    // half-written tree.
+    removeOwnEntry(folder, SUPPORT_VERSION_FILE);
+    removeOwnEntry(folder, "docs");
+  };
+  inOwnFolder(home, levels, clear, true);
 
   for (const name of PERSONA_FILE_NAMES) {
-    writePrivate(join(workspace, name), content.persona);
+    writePrivateAt(home, levels, name, content.persona);
   }
-  for (const { target, body } of targets) {
-    writePrivate(target, body);
+  for (const doc of content.docs) {
+    writePrivatePage(home, levels, doc.path, doc.body);
   }
   // The stamp goes last: an interrupted write leaves no stamp at all, so the
   // next call rewrites everything.
-  writePrivate(stampPath, `${stamp}\n`);
+  writePrivateAt(home, levels, SUPPORT_VERSION_FILE, `${stamp}\n`);
 
   return { path: workspace, written: true, stamp };
 }

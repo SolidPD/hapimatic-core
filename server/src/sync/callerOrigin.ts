@@ -237,6 +237,35 @@ export function deriveCallerOrigin(
   };
 }
 
+/**
+ * #7440 (R10): the origin an ordinary Send of the same request would carry, for
+ * the operator's own message of a Pins Submit. Only the door differs: the
+ * Submit's `pins-submit`, on the origin itself or on its `via` (a forwarded
+ * Submit), becomes the ordinary Send's door for the same evidence. The rules
+ * that ask whether a line was typed in the web app read that door
+ * (`isTypedInWebApp`); the answers message keeps `pins-submit`.
+ */
+export function typedOriginOf<
+  T extends {
+    door?: OriginDoor;
+    evidence?: OriginEvidence;
+    via?: ForwardedVia;
+  },
+>(origin: T | undefined): T | undefined {
+  if (!origin) return undefined;
+  const typed = <D extends { door?: OriginDoor; evidence?: OriginEvidence }>(
+    at: D
+  ): D =>
+    at.door === "pins-submit"
+      ? {
+          ...at,
+          door: at.evidence === "browser" ? "browser" : "unattributed",
+        }
+      : at;
+  const own = typed(origin);
+  return own.via ? { ...own, via: typed(own.via) } : own;
+}
+
 /** The longest forwarded record-only identifier kept (the resolved sender id,
  *  the forwarder's node id). The raw sender `sessionId` is never capped: it is
  *  the stamp, and a session controls its own header (L1). */

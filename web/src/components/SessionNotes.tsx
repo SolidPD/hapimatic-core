@@ -7,7 +7,6 @@ import {
   useState,
 } from "react";
 import type { ApiClient } from "@/api/client";
-import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { SessionNotesEditorModal } from "@/components/SessionNotesEditorModal";
 import {
   moveLineUp,
@@ -25,12 +24,19 @@ import { AttachmentManagementModal } from "@/components/AssistantChat/Attachment
 import { PromptTextTools } from "@/components/AssistantChat/PromptTextTools";
 import { usePlatform } from "@/hooks/usePlatform";
 import { isPinchZoomed } from "@/lib/pinchZoom";
+import { useClearNotes } from "@/components/NotesEditorBody";
+import { NotesKeptPanel } from "@/components/NotesKeptPanel";
 import { useNotesPopOut } from "@/components/NotesPopOut";
 import {
+  notesLimit,
+  useNotesCaret,
   useSessionNotesAutosave,
   MAX_NOTES_LENGTH,
 } from "@/hooks/useSessionNotesAutosave";
 
+/** #3636: the boxes over which he has closed the section, while the page lives:
+ * the section mounts anew when it changes its row. */
+const closedOver = new Set<string>();
 const NOTES_HEIGHT_KEY = "hapi:sessionNotesHeight:v2"; // v2: reset stale rows=2 heights (#739)
 const MIN_HEIGHT = 36; // ~single row text-sm + py-2 padding (#739)
 const MAX_HEIGHT = 110; // ~5 lines at text-sm/leading-snug
@@ -123,6 +129,7 @@ export function SessionNotes(props: {
     chromeless,
   } = props;
   const notesAttach = useNotesAttachments(sessionId);
+  const { hydrateFromPersisted } = notesAttach;
   // Collapse UI state (a component concern; kept out of the shared hook).
   const [isExpanded, setIsExpanded] = useState(
     initialNotesCollapsed !== undefined
@@ -133,29 +140,30 @@ export function SessionNotes(props: {
   // Shared notes autosave machinery (issue #1617, R3). The attachment store
   // stays in this component and feeds the hook via getAttachments; onHydrate
   // lets the hook drive store hydration + expand state on a server sync.
+  const hasBoxRef = useRef(false);
   const handleHydrate = useCallback(
     (attachments: NotesAttachment[]) => {
-      notesAttach.hydrateFromPersisted(attachments);
+      hydrateFromPersisted(attachments);
+      if (hasBoxRef.current) return; // A box is open, see below.
       setIsExpanded(
         initialNotesCollapsed !== undefined
           ? !initialNotesCollapsed
           : Boolean(initialNotes || attachments.length > 0)
       );
     },
-    // notesAttach is a stable store handle; re-deriving on its identity would
-    // needlessly recreate the callback.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [initialNotesCollapsed, initialNotes]
+    // #3636: `hydrateFromPersisted` writes into ONE session's store. Without it
+    // here, the next session's files went into the previous session's list.
+    [initialNotesCollapsed, initialNotes, hydrateFromPersisted]
   );
   const {
     notes,
     handleChange: handleNotesChange,
     saveEnvelope,
-    flush,
     isSaving,
     error,
-    markEditing,
-    endEditing,
+    kept,
+    addWords,
+    typing,
   } = useSessionNotesAutosave({
     api,
     sessionId,
@@ -165,14 +173,16 @@ export function SessionNotes(props: {
     onNotesChange,
     onHydrate: handleHydrate,
   });
+  const boxes = kept.map(({ id, sentence }) => `${id} ${sentence}`).join();
+  hasBoxRef.current = boxes !== "" && !closedOver.has(boxes);
   // Live mirror of notes for the receiveMove closure (registered once; reads the
   // latest text without re-registering per keystroke).
   const notesRef = useRef(notes);
   notesRef.current = notes;
 
-  const [clearDialogOpen, setClearDialogOpen] = useState(false);
   const [fullscreenOpen, setFullscreenOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  useNotesCaret(textareaRef, notes);
   const containerRef = useRef<HTMLDivElement>(null);
   const [persistedHeight, setPersistedHeightState] = useState<number | null>(
     getPersistedHeight
@@ -326,8 +336,7 @@ export function SessionNotes(props: {
       const pos = ta.selectionStart;
       const result = moveFn(notes, pos);
       if (!result) return;
-      const value = result.text.slice(0, MAX_NOTES_LENGTH);
-      handleNotesChange(value);
+      handleNotesChange(result.text);
       setCursorPos(result.cursorPos);
       requestAnimationFrame(() => {
         ta.setSelectionRange(result.cursorPos, result.cursorPos);
@@ -339,23 +348,22 @@ export function SessionNotes(props: {
 
   // Tab / Shift+Tab indent + outdent (mirror HappyComposer). The helper calls
   // preventDefault only when the text actually changed, so an unhandled Tab
-  // still moves focus. The result is capped to MAX_NOTES_LENGTH like applyMove.
+  // still moves focus. Without room for the indent nothing happens: the end of
+  // the notes would go missing (#3636).
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
       if (e.nativeEvent.isComposing) return;
       const indent = handleIndentKeyDown(e, e.currentTarget);
-      if (!indent) return;
+      if (!indent || indent.text.length > notesLimit(notes)) return;
       const ta = e.currentTarget;
-      const value = indent.text.slice(0, MAX_NOTES_LENGTH);
-      const selStart = Math.min(indent.selectionStart, value.length);
-      const selEnd = Math.min(indent.selectionEnd, value.length);
-      handleNotesChange(value);
-      setCursorPos(selStart);
+      const { text, selectionStart, selectionEnd } = indent;
+      handleNotesChange(text);
+      setCursorPos(selectionStart);
       requestAnimationFrame(() => {
-        ta.setSelectionRange(selStart, selEnd);
+        ta.setSelectionRange(selectionStart, selectionEnd);
       });
     },
-    [handleNotesChange]
+    [notes, handleNotesChange]
   );
 
   // ResizeObserver to persist textarea height on resize (desktop only)
@@ -427,21 +435,21 @@ export function SessionNotes(props: {
   }, [notes, isFocused, persistedHeight]);
 
   // Track when user starts editing
+  const focusCount = useRef(0);
   const handleFocus = useCallback(() => {
-    markEditing();
+    focusCount.current += 1; // This field's own; the editors share `typing`.
+    typing.onFocus();
     setIsFocused(true);
-  }, [markEditing]);
+  }, [typing]);
 
-  // Save on blur (immediate save when user leaves field). saveEnvelope dedups
-  // internally against the last-saved envelope, so an unchanged note is a no-op.
+  // Save on blur (immediate save when user leaves field). An unchanged note
+  // sends nothing. #3636: back in the field while the save was under way, it
+  // stays open.
   const handleBlur = useCallback(async () => {
-    // flush() cancels the pending debounce and saves the current envelope; it
-    // dedups internally, so an unchanged note is a no-op.
-    await flush();
-    // Clear editing mode after save completes to allow sync again
-    endEditing();
-    setIsFocused(false);
-  }, [flush, endEditing]);
+    const count = focusCount.current;
+    await typing.onBlur();
+    if (count === focusCount.current) setIsFocused(false);
+  }, [typing]);
 
   const toggleExpanded = useCallback(() => {
     // #1079: call onNotesCollapseChange OUTSIDE the setState updater. The parent
@@ -449,26 +457,23 @@ export function SessionNotes(props: {
     // and a parent setState from inside a child's updater triggers React's
     // "cannot update a component while rendering a different component" warning.
     const next = !isExpanded;
+    if (!next) closedOver.add(boxes);
     setIsExpanded(next);
     onNotesCollapseChange?.(!next);
-  }, [isExpanded, onNotesCollapseChange]);
+  }, [isExpanded, onNotesCollapseChange, boxes]);
 
-  // Trashcan: clear text AND attachments together, delete uploaded files from
-  // server storage (R6, R7), and persist the now-empty note.
+  // Trashcan: clear text AND attachments together and persist the now-empty note.
+  // #3636 (the operator's answer O2): the files stay on the server, so a refused
+  // or failed Clear costs nothing, and notes can be put back whole.
   const handleClear = useCallback(async () => {
-    const storedNames = notesAttach
-      .getStateForPersist()
-      .map(a => a.storedName)
-      .filter((n): n is string => Boolean(n));
     handleNotesChange("");
     notesAttach.clearAll();
     await saveEnvelope({ text: "", attachments: [] });
-    if (storedNames.length > 0) {
-      void api.removeUploadedFiles(sessionId, storedNames).catch(() => {
-        // Best-effort file cleanup; the notes record is already cleared.
-      });
-    }
-  }, [notesAttach, handleNotesChange, saveEnvelope, api, sessionId]);
+  }, [notesAttach, handleNotesChange, saveEnvelope]);
+  const clearing = useClearNotes(
+    JSON.stringify([notes, ...notesAttach.attachments.map(a => a.id)]),
+    handleClear
+  );
 
   // Move notes content (text + settled attachments) to the composer, then clear
   // notes. Attachments are re-parented (metadata-only) — no re-upload (R3, R15).
@@ -491,16 +496,7 @@ export function SessionNotes(props: {
       text: "",
       attachments: notesAttach.getStateForPersist(),
     });
-    // Reset editing mode so future syncs from parent (e.g., text moved back) work
-    endEditing();
-  }, [
-    notes,
-    onMoveToComposer,
-    notesAttach,
-    saveEnvelope,
-    handleNotesChange,
-    endEditing,
-  ]);
+  }, [notes, onMoveToComposer, notesAttach, saveEnvelope, handleNotesChange]);
 
   // Receive a composer → notes move (registered via onReceiveMoveRef). Absorb
   // the composer's attachments, append its text, and persist immediately so the
@@ -508,18 +504,25 @@ export function SessionNotes(props: {
   const receiveMove = useCallback(
     (payload: { text: string; attachments: Attachment[] }) => {
       notesAttach.absorbAttachments(payload.attachments);
-      // The composer already includes the separator in payload.text (a leading
-      // "\n" when notes is non-empty), so concatenate directly — do NOT add
-      // another newline (that would double the separator).
-      const combined = notesRef.current
-        ? `${notesRef.current}${payload.text}`
-        : payload.text;
-      const capped = combined.slice(0, MAX_NOTES_LENGTH);
-      handleNotesChange(capped);
+      // The composer puts a leading "\n" into payload.text when its copy of the
+      // notes is not empty. Only what stands here says whether one is needed
+      // (#3636): words that are not saved yet are not in that copy.
+      const { current: before } = notesRef;
+      const isJoined =
+        !before ||
+        !payload.text ||
+        /\n$/.test(before) ||
+        /^\n/.test(payload.text);
+      const combined = `${before}${isJoined ? "" : "\n"}${payload.text}`;
+      // #3636: words that find no room are not cut off; they go into the box.
+      const isTooLong = combined.length > notesLimit(notesRef.current);
+      const text = isTooLong ? notesRef.current : combined;
+      handleNotesChange(text);
       void saveEnvelope({
-        text: capped,
+        text,
         attachments: notesAttach.getStateForPersist(),
       });
+      if (isTooLong) addWords(payload.text);
       // A moved composer file may still be `pending` (the prompt uploads at
       // Send, not at attach). Settle it now so it lands in the persist shape —
       // the unified save effect persists the envelope once uploads resolve.
@@ -527,7 +530,7 @@ export function SessionNotes(props: {
         void notesAttach.uploadAll();
       }
     },
-    [notesAttach, handleNotesChange, saveEnvelope]
+    [notesAttach, handleNotesChange, saveEnvelope, addWords]
   );
 
   useEffect(() => {
@@ -600,6 +603,9 @@ export function SessionNotes(props: {
     onChange: handleNotesChange,
     maxLength: MAX_NOTES_LENGTH,
     disabled,
+    typing,
+    error,
+    kept,
     attachments: notesAttach.attachments,
     onRemoveAttachment: notesAttach.removeFile,
     onPaste: handleNotesPaste,
@@ -613,7 +619,6 @@ export function SessionNotes(props: {
       notesPriorExpandedRef.current = isExpanded;
       setIsExpanded(false);
       setFullscreenOpen(false); // R2 — no Dialog behind the pop-out.
-      markEditing();
       onPopOutActiveChange?.(true); // #3638 (R3)
     },
     onPopOutClose: origin => {
@@ -626,13 +631,19 @@ export function SessionNotes(props: {
         if (notesPriorExpandedRef.current !== null) {
           setIsExpanded(notesPriorExpandedRef.current);
         }
-        endEditing();
       }
       notesPriorExpandedRef.current = null;
       onPopOutActiveChange?.(false); // #3638 (R3)
     },
   });
   const canPopOutNotes = notesPopOut.isSupported && !isTouch;
+
+  // #3636: a collapsed section opens when words are held back, on this page only
+  // (KD-6). He may close it again; a new box, or a new sentence, opens it anew.
+  const isPoppedOut = notesPopOut.isOpen;
+  useEffect(() => {
+    if (boxes && !isPoppedOut && !closedOver.has(boxes)) setIsExpanded(true);
+  }, [boxes, isPoppedOut]);
 
   if (!isExpanded) {
     return (
@@ -668,7 +679,7 @@ export function SessionNotes(props: {
   return (
     <>
       {notesPopOut.shell}
-      <div ref={containerRef} className="space-y-1">
+      <div ref={containerRef} data-notes-open="" className="space-y-1">
         {/* Header row: Notes label with count on left, buttons on right */}
         <div className="flex items-center justify-between">
           {/* Left side: Minus sign + Notes (white) + character count (gray) */}
@@ -687,37 +698,36 @@ export function SessionNotes(props: {
 
           {/* Issue #3289 (S4, R5): Notes Text Tools relocated into the shared
               <PromptTextTools> with direction="up" (Push Up to Prompt Field). */}
-          <PromptTextTools
-            direction="up"
-            disabled={disabled}
-            hasContent={hasContent}
-            copyText={notes}
-            onMoveLineUp={() => applyMove(moveLineUp)}
-            canMoveLineUp={
-              hasContent &&
-              !disabled &&
-              isFocused &&
-              !isFirstLine(notes, cursorPos)
-            }
-            onMoveLineDown={() => applyMove(moveLineDown)}
-            canMoveLineDown={
-              hasContent &&
-              !disabled &&
-              isFocused &&
-              !isLastLine(notes, cursorPos)
-            }
-            onPush={onMoveToComposer ? handleMoveToComposer : undefined}
-            canPush={hasContent && !disabled}
-            onPopOut={canPopOutNotes ? notesPopOut.onPopOut : undefined}
-            onExpand={() => {
-              setFullscreenOpen(true);
-              markEditing();
-            }}
-            onAttach={() => setShowAttachmentModal(true)}
-            attachmentCount={attachmentCount}
-            hasInvalidFiles={hasInvalidFiles}
-            onDelete={() => setClearDialogOpen(true)}
-          />
+          <div className="contents" {...clearing.press}>
+            <PromptTextTools
+              direction="up"
+              disabled={disabled}
+              hasContent={hasContent}
+              copyText={notes}
+              onMoveLineUp={() => applyMove(moveLineUp)}
+              canMoveLineUp={
+                hasContent &&
+                !disabled &&
+                isFocused &&
+                !isFirstLine(notes, cursorPos)
+              }
+              onMoveLineDown={() => applyMove(moveLineDown)}
+              canMoveLineDown={
+                hasContent &&
+                !disabled &&
+                isFocused &&
+                !isLastLine(notes, cursorPos)
+              }
+              onPush={onMoveToComposer ? handleMoveToComposer : undefined}
+              canPush={hasContent && !disabled}
+              onPopOut={canPopOutNotes ? notesPopOut.onPopOut : undefined}
+              onExpand={() => setFullscreenOpen(true)}
+              onAttach={() => setShowAttachmentModal(true)}
+              attachmentCount={attachmentCount}
+              hasInvalidFiles={hasInvalidFiles}
+              onDelete={clearing.ask}
+            />
+          </div>
         </div>
         <div
           className="relative"
@@ -741,6 +751,7 @@ export function SessionNotes(props: {
               onChange={e => handleNotesChange(e.target.value)}
               onSelect={handleCursorChange}
               onKeyDown={handleKeyDown}
+              {...typing}
               onFocus={handleFocus}
               onBlur={handleBlur}
               onPaste={handleNotesPaste}
@@ -761,41 +772,22 @@ export function SessionNotes(props: {
             <div className="pointer-events-none absolute inset-0 rounded-lg border-2 border-dashed border-[var(--app-link)] bg-[var(--app-link)]/5" />
           )}
         </div>
-        {error && <p className="text-xs text-red-500">{error}</p>}
+        <NotesKeptPanel error={error} kept={kept} />
       </div>
 
-      {/* Clear confirmation dialog */}
-      <ConfirmDialog
-        isOpen={clearDialogOpen}
-        onClose={() => setClearDialogOpen(false)}
-        title="Clear Notes?"
-        description={
-          notesAttach.attachments.length > 0
-            ? `This will delete all notes for this session, including ${
-                notesAttach.attachments.length
-              } attachment${
-                notesAttach.attachments.length === 1 ? "" : "s"
-              } (removed from server storage). This action cannot be undone.`
-            : "This will delete all notes for this session. This action cannot be undone."
-        }
-        confirmLabel="Clear"
-        confirmingLabel="Clearing..."
-        onConfirm={handleClear}
-        isPending={false}
-        destructive
-      />
+      {clearing.dialog}
 
       {/* Fullscreen editor modal */}
       <SessionNotesEditorModal
         isOpen={fullscreenOpen}
-        onClose={() => {
-          setFullscreenOpen(false);
-          endEditing();
-        }}
+        onClose={() => setFullscreenOpen(false)}
         notes={notes}
         onChange={handleNotesChange}
         maxLength={MAX_NOTES_LENGTH}
         disabled={disabled}
+        typing={typing}
+        error={error}
+        kept={kept}
         sessionName={sessionName}
         attachments={notesAttach.attachments}
         onRemoveAttachment={notesAttach.removeFile}

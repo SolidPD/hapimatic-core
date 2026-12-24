@@ -16,7 +16,6 @@ import {
 import { permissionNarrowingHolds } from "@/claude/spawnPermissionSeed";
 import { SdkRequestError } from "@/claude/sdk/types";
 import { readBackAppliedEffort } from "@/claude/claudeRemote";
-import { parseSpecialCommand } from "@/parsers/specialCommands";
 import { ContextResetActuator } from "@/claude/services/contextResetActuator";
 import { getEnvironmentInfo } from "@/ui/doctor";
 import {
@@ -28,6 +27,7 @@ import {
   isBlockingPromptNotification,
   type SessionHookData,
 } from "@/claude/utils/startHookServer";
+import { enqueueUserText } from "@/claude/utils/enqueueUserText";
 import { TurnReporter } from "@/claude/utils/turnReporter";
 import { createPinStopNudge } from "@/claude/utils/pinStopNudge";
 import { configuration } from "@/configuration";
@@ -57,6 +57,7 @@ import {
   sessionSettingsDir,
 } from "@/claude/accountTokenInjection";
 import { resolveSpawnModelState } from "@/claude/spawnModelState";
+import { adoptRecordedRefusal, noteCompactAt } from "@/claude/modelLaunch";
 import { prepareTestInstanceConfigDir } from "@/claude/testInstanceConfigDir";
 import { isTestInstanceProcess } from "@/utils/testInstanceProcess";
 import {
@@ -215,6 +216,15 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     workingDirectory
   );
 
+  // Issue #6617 round 5: the launcher is resolved ONCE, here (env > settings >
+  // default), and loop() selects the remote launcher from this same value, so
+  // the kind here IS the launcher that runs; the D7-1 refusal (`launcherKind`
+  // below) keys on it. A `hapi launcher set` after this read changes only later
+  // wrappers. #7754: before the bootstrap, because what this program can say of
+  // itself when it connects (`keepsWaitingMessages`) hangs on the launcher.
+  const activeLauncher = resolveActiveLauncher();
+  const activeLauncherKind = activeLauncher.kind;
+
   const initialState: AgentState = {};
   const { api, session, sessionInfo } = await bootstrapSession({
     flavor: "claude",
@@ -225,6 +235,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     sessionRole: options.sessionRole,
   });
   logger.debug(`Session created: ${sessionInfo.id}`);
+  // Issue #7428: a refused 1M option outlives the wrapper that met it.
+  await adoptRecordedRefusal(session);
 
   // Extract SDK metadata in background and update session when ready
   extractSDKMetadataAsync(
@@ -295,13 +307,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
   // stream to derive Claude's thinking state from, so the web session status dot
   // stays stuck. Derive `thinking` from UserPromptSubmit/Stop lifecycle hooks
   // instead. Scoped to non-sdk launchers so the sdk launcher's existing
-  // stream-driven thinking is NOT double-driven (R5). Issue #6617 round 5: the
-  // launcher is resolved ONCE, here (env > settings > default), and loop()
-  // selects the remote launcher from this same value, so the kind here IS the
-  // launcher that runs; the D7-1 refusal (`launcherKind` below) keys on it. A
-  // `hapi launcher set` after this read changes only later wrappers.
-  const activeLauncher = resolveActiveLauncher();
-  const activeLauncherKind = activeLauncher.kind;
+  // stream-driven thinking is NOT double-driven (R5): `activeLauncherKind`,
+  // resolved before the bootstrap above.
   // Issue #6617 (R8, Task 6b): the narrowing switch this wrapper runs with. A
   // running wrapper keeps the value it started with, so this line, with
   // `hapi daemon status` for new wrappers, is how a node reads back which value
@@ -453,10 +460,11 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
   // block (R6). Safe mode drops the file anyway (#1633), so it is skipped there.
   // The value is read once here: a running process keeps the value it started
   // with, and a changed preference reaches new and restarted sessions only.
+  // Issue #7428: the launch step of every child goes by this read as well.
+  const compactAt = resolveSessionCompactionEnv();
+  noteCompactAt(compactAt !== null);
   const compactionEnv =
-    options.safeMode === true
-      ? undefined
-      : (resolveSessionCompactionEnv() ?? undefined);
+    options.safeMode === true ? undefined : (compactAt ?? undefined);
   const hookSettingsPath = generateHookSettingsFile(
     hookServer.port,
     hookServer.token,
@@ -876,38 +884,15 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
       return;
     }
 
-    // Check for special commands before processing
-    const specialCommand = parseSpecialCommand(message.content.text);
-
-    if (specialCommand.type === "compact") {
-      logger.debug("[start] Detected /compact command");
-      messageQueue.pushIsolateAndClear(
-        specialCommand.originalMessage || message.content.text,
-        enhancedMode,
-        { identity: frame.identity }
-      );
-      logger.debugLargeJson(
-        "[start] /compact command pushed to queue:",
-        message
-      );
-      return;
-    }
-
-    if (specialCommand.type === "clear") {
-      logger.debug("[start] Detected /clear command");
-      messageQueue.pushIsolateAndClear(
-        specialCommand.originalMessage || message.content.text,
-        enhancedMode,
-        { identity: frame.identity }
-      );
-      logger.debugLargeJson("[start] /clear command pushed to queue:", message);
-      return;
-    }
-
-    // Push with resolved permission mode, model, system prompts, and tools.
-    // Issue #4194 (Task 1): the stored message's identity rides the item.
-    messageQueue.push(message.content.text, enhancedMode, {
+    // Push with resolved permission mode, model, system prompts, and tools; a
+    // typed /compact or /clear runs alone (issue #7442).
+    enqueueUserText({
+      queue: messageQueue,
+      text: message.content.text,
+      mode: enhancedMode,
       identity: frame.identity,
+      postLine: line =>
+        session.sendSessionEvent({ type: "message", message: line }),
     });
     logger.debugLargeJson("User message pushed to queue:", message);
   });
@@ -1132,6 +1117,11 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
         getLiveQuery: () => currentSessionRef.current?.getLiveQuery() ?? null,
         currentModel,
         modelBefore,
+        pinNow: () => currentModel,
+        // Issue #7428: while a query runs, `process.env` holds the launcher's
+        // own additions (claudeRemote mirrors them).
+        childEnv: options.claudeEnvVars,
+        cwd: workingDirectory,
         warn: msg => logger.warn(msg),
       });
       if (method === "sdk") rereadAppliedEffort();
@@ -1254,6 +1244,11 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
         getLiveQuery: () => currentSessionRef.current?.getLiveQuery() ?? null,
         currentModel,
         modelBefore,
+        pinNow: () => currentModel,
+        // Issue #7428: while a query runs, `process.env` holds the launcher's
+        // own additions (claudeRemote mirrors them).
+        childEnv: options.claudeEnvVars,
+        cwd: workingDirectory,
         warn: msg => logger.warn(msg),
       });
       if (method === "sdk") rereadAppliedEffort();

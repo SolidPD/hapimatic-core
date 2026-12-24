@@ -43,6 +43,11 @@ import {
   type OverlapAnalysis,
   type StateFingerprint,
 } from "./stateBinding";
+import {
+  HOST_GITHUB_OFF_REASON,
+  hostGitHubOff,
+  logHostGitHubOff,
+} from "../utils/hostGitHub";
 import type { ApprovalTokensConfig } from "../config/approvalTokensConfig";
 import type {
   ForwardedVia,
@@ -631,9 +636,11 @@ function isSelfSend(
 const CHECK_TIMED_OUT: unique symbol = Symbol("approval-check-timed-out");
 
 /** #6715 (R9): the denial for a check that ran out of time; the challenge is kept. */
+const CHECK_TIMED_OUT_REASON =
+  "state-indeterminate: the machine was too busy to check, please send the code again";
 const CHECK_TIMED_OUT_RESULT: VerifyResult = {
   ok: "denied",
-  reason: "state-indeterminate: the approval check ran out of time",
+  reason: CHECK_TIMED_OUT_REASON,
 };
 
 /**
@@ -824,7 +831,7 @@ export type OriginTipResolver = (input: {
 }) => Promise<{ tip: string } | { error: string }>;
 
 // #3619: prod-merge tip-fetch budget. Tighter than runGit's 30s default so the
-// fetch denies WITHIN the 5s message-gate window (approvalTokenHook timeoutMs)
+// fetch denies WITHIN the 9s message-gate window (approvalTokenHook timeoutMs)
 // with a specific reason rather than tripping the gate's fail-closed hard-deny.
 // Env-overridable via HAPI_PROD_MERGE_TIP_TIMEOUT_MS.
 const PROD_MERGE_TIP_TIMEOUT_MS = (() => {
@@ -838,6 +845,9 @@ const PROD_MERGE_TIP_TIMEOUT_MS = (() => {
  * env, no-shallow). ANY failure (transient timeout OR a plain non-zero git exit,
  * e.g. missing credentials / unknown ref) maps to { error } so the caller denies
  * as indeterminate. Mirrors rp1-home prod_merge_binding.capture_origin_dev_tip.
+ *
+ * #7031: on a test instance it returns { error } before the fetch, because git's
+ * credential helper on a fleet node is this node's own `gh` login.
  */
 export async function defaultProdMergeTipResolver(
   input: {
@@ -851,11 +861,15 @@ export async function defaultProdMergeTipResolver(
     budgetMs?: number;
   } = {}
 ): Promise<{ tip: string } | { error: string }> {
+  if (hostGitHubOff()) {
+    logHostGitHubOff();
+    return { error: HOST_GITHUB_OFF_REASON };
+  }
   const { repoPath, devBranch, signal } = input;
   const git = deps.runGit ?? runGit;
   const now = deps.now ?? Date.now;
   // #6715 (C2): the fetch and the rev-parse share ONE budget (they were two
-  // sequential 4 s budgets, 8 s worst case against the 5 s gate).
+  // sequential 4 s budgets, 8 s worst case against the 5 s gate of that time).
   const deadline = now() + (deps.budgetMs ?? PROD_MERGE_TIP_TIMEOUT_MS);
   const remaining = (): number => deadline - now();
   try {
@@ -963,6 +977,8 @@ async function verifyProdMergeBinding(
  *   4. self-send — a cli-api token from the session it gates → `provenance-rejected`;
  *   5. allowlist denies the action (only when the flag is ON; SKIPPED for a
  *      bypass match — `scope:"bypass"` IS the family's allowlist entry) → `provenance-rejected`;
+ *   5b. #7031: on a test instance, a bypass code or a challenge with no fingerprint →
+ *      conservative deny, so such an instance grants nothing at all;
  *   6. #3332 state-binding: issue-scope → crisp Layer-1/Layer-2; bypass → the
  *      hygiene-TTL clock (D4/A′, fingerprint-less). invalid → `state-drift`;
  *      indeterminate → conservative deny; overlap → the decision-menu flow (NO
@@ -1163,6 +1179,20 @@ export async function verifyToken(
     return { ok: "denied", reason: "provenance-rejected" };
   }
 
+  // 5b. #7031: a test instance grants no approval at all. Step 6 denies every code whose
+  //     check needs GitHub; these two need none, so they stop here: a bypass code (its
+  //     grant would go to the node's own state folder) and a challenge with no
+  //     fingerprint. The two resumes above stay, because they mint nothing.
+  if (
+    opts.config.instanceKind === "test" &&
+    (isBypass || !challenge.state_binding)
+  ) {
+    return {
+      ok: "denied",
+      reason: "state-indeterminate: a test instance grants no approval (#7031)",
+    };
+  }
+
   // 6. State-binding via #3332. An issue-scope match drives the crisp
   //    Layer-1/Layer-2 fingerprint check (byte-identical to pre-#3538, R2). A
   //    BYPASS match (D4/A′) is handed a fingerprint-LESS record so `isValid`
@@ -1206,7 +1236,14 @@ export async function verifyToken(
       }),
       opts.signal
     );
-    if (check === CHECK_TIMED_OUT) return CHECK_TIMED_OUT_RESULT;
+    if (check === CHECK_TIMED_OUT) {
+      // #4438: a fetch that is too long for one check is too long for the next one
+      // as well; the agent's own rebase brings what it needs.
+      return {
+        ok: "denied",
+        reason: `${CHECK_TIMED_OUT_REASON}; if it happens again, rebase onto the target branch and re-mint`,
+      };
+    }
     switch (check.kind) {
       case "invalid":
         // All invalid reasons (content-changed / approved-path-absent /
@@ -1357,7 +1394,15 @@ export async function computeApprovalState(
   const check = await isValid(
     repoPath,
     { fingerprint: challenge.state_binding, minted_at: challenge.minted_at },
-    opts
+    {
+      ...opts,
+      // #4438: the card asks every two seconds, so it never fetches. Behind a list
+      // that GitHub cut the code stays `pending`; the check at approval decides.
+      resolveFullTargetChanges: async () => ({
+        kind: "indeterminate",
+        reason: "truncated compare; not fetched on poll",
+      }),
+    }
   );
   switch (check.kind) {
     case "valid":

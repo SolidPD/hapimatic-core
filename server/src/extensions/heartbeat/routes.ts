@@ -9,14 +9,16 @@
  * GET  /heartbeat/history      — Recent heartbeat tick results
  * GET  /heartbeat/instructions — Read instructions file contents
  * PUT  /heartbeat/instructions — Write instructions file contents
+ *
+ * What changes, runs or reads the file answers the hub's owner (#7000); status,
+ * config and history answer everybody who is signed in, because every page reads
+ * them. The file itself is settled at each use (`config/heartbeatFile.ts`).
  */
 
-import { readFile, writeFile } from "node:fs/promises";
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import { defineCapability } from "@hapi/protocol";
 import type { WebAppEnv } from "../../web/middleware/auth";
 import type { HeartbeatService } from "./heartbeatService";
-import type { HeartbeatConfig } from "../../heartbeat/types";
 // #1274: the scheduler moved into `builtin.scheduler`. This is a TYPE-only
 // import across the core→extension boundary, kept until #1275 relocates these
 // heartbeat routes into `builtin.heartbeat`, which will read the scheduler
@@ -24,15 +26,44 @@ import type { HeartbeatConfig } from "../../heartbeat/types";
 import type { SchedulerService } from "../scheduler/scheduler/schedulerService";
 import type { ErrorLogger } from "../../logging/errorLogger";
 import { logAndJson } from "../../web/routes/routeErrorHelper";
+import { ownerOnly } from "../../web/middleware/ownerOnly";
 import { readJsonBody } from "../../web/routes/jsonBody";
 import { cataloged } from "../../capabilities/cataloged";
 import {
+  HeartbeatSettingsPatchSchema,
   saveHeartbeatConfig,
   loadHeartbeatConfig,
   hasHeartbeatConfig,
   deleteHeartbeatConfig,
 } from "../../config/heartbeatConfig";
+import {
+  HEARTBEAT_FILE_CODE,
+  HEARTBEAT_FILE_SENTENCE,
+  HeartbeatFileRefused,
+  readHeartbeatFile,
+  settleHeartbeatFile,
+  writeHeartbeatFile,
+} from "../../config/heartbeatFile";
 import { configuration } from "../../configuration";
+
+async function isInPlace(
+  ...settings: Parameters<typeof settleHeartbeatFile>
+): Promise<boolean> {
+  try {
+    await settleHeartbeatFile(...settings);
+    return true;
+  } catch (error) {
+    if (error instanceof HeartbeatFileRefused) return false;
+    throw error;
+  }
+}
+
+/** A stored path the hub does not use: its sentence. Anything else goes on. */
+function refusedFile(c: Context<WebAppEnv>, error: unknown): Response | null {
+  return error instanceof HeartbeatFileRefused
+    ? c.json({ error: error.message, code: HEARTBEAT_FILE_CODE }, 409)
+    : null;
+}
 
 export function createHeartbeatRoutes(
   getHeartbeatService: () => HeartbeatService | null,
@@ -124,6 +155,7 @@ export function createHeartbeatRoutes(
         availability: { scope: "user" },
       })
     ),
+    ownerOnly("Only the owner of this hub can run its heartbeat."),
     async c => {
       // If scheduler has a heartbeat task, run it via scheduler
       const dbTask = findHeartbeatTask();
@@ -170,20 +202,41 @@ export function createHeartbeatRoutes(
         availability: { scope: "user" },
       })
     ),
+    ownerOnly("Only the owner of this hub can change its heartbeat."),
     async c => {
       const service = requireService(c);
       if (service instanceof Response) return service;
 
-      const body = await readJsonBody<Partial<HeartbeatConfig> | null>(c);
-      if (!body || typeof body !== "object") {
-        return c.json({ error: "Invalid request body" }, 400);
+      const parsed = HeartbeatSettingsPatchSchema.safeParse(
+        await readJsonBody(c)
+      );
+      if (!parsed.success) {
+        return c.json(
+          { error: "Invalid heartbeat settings", details: parsed.error.issues },
+          400
+        );
+      }
+      // The loader reads an empty hour as the standard one, as it always did.
+      const updates = parsed.data as Parameters<typeof saveHeartbeatConfig>[1];
+      const { dataDir } = configuration;
+      const stored = await loadHeartbeatConfig(dataDir);
+      // A new folder may not put a file that is in use out of its place without a
+      // word. A file that was refused before keeps nobody from a new folder.
+      if (
+        updates.instructionsFile !== undefined ||
+        (updates.sessionDirectory !== undefined &&
+          (await isInPlace(dataDir, stored)))
+      ) {
+        if (!(await isInPlace(dataDir, { ...stored, ...updates }))) {
+          return c.json({ error: HEARTBEAT_FILE_SENTENCE }, 400);
+        }
       }
 
       // Persist to settings.json
-      await saveHeartbeatConfig(configuration.dataDir, body);
+      await saveHeartbeatConfig(configuration.dataDir, updates);
 
       // Notify service of config change
-      await service.updateConfig(body);
+      await service.updateConfig(updates);
 
       // Return updated config
       const config = await loadHeartbeatConfig(configuration.dataDir);
@@ -290,6 +343,7 @@ export function createHeartbeatRoutes(
         availability: { scope: "user" },
       })
     ),
+    ownerOnly("Only the owner of this hub can delete its heartbeat."),
     async c => {
       const service = getHeartbeatService();
       if (service) {
@@ -320,15 +374,18 @@ export function createHeartbeatRoutes(
         availability: { scope: "user" },
       })
     ),
+    ownerOnly(
+      "Only the owner of this hub can read its heartbeat's instructions."
+    ),
     async c => {
-      const config = await loadHeartbeatConfig(configuration.dataDir);
+      const { dataDir } = configuration;
+      const config = await loadHeartbeatConfig(dataDir);
       try {
-        const content = await readFile(config.instructionsFile, "utf-8");
-        return c.json({ content });
+        const content = await readHeartbeatFile(dataDir, config);
+        return c.json({ content: content ?? "" });
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-          return c.json({ content: "" });
-        }
+        const refused = refusedFile(c, err);
+        if (refused) return refused;
         return logAndJson(c, err, 500, {
           errorLogger,
           category: "heartbeat-read-instructions",
@@ -359,6 +416,9 @@ export function createHeartbeatRoutes(
         availability: { scope: "user" },
       })
     ),
+    ownerOnly(
+      "Only the owner of this hub can change its heartbeat's instructions."
+    ),
     async c => {
       const body = await readJsonBody<{ content?: unknown } | null>(c);
       if (
@@ -372,11 +432,14 @@ export function createHeartbeatRoutes(
         );
       }
 
-      const config = await loadHeartbeatConfig(configuration.dataDir);
+      const { dataDir } = configuration;
+      const config = await loadHeartbeatConfig(dataDir);
       try {
-        await writeFile(config.instructionsFile, body.content, "utf-8");
+        await writeHeartbeatFile(dataDir, config, body.content);
         return c.json({ success: true });
       } catch (err) {
+        const refused = refusedFile(c, err);
+        if (refused) return refused;
         return logAndJson(c, err, 500, {
           errorLogger,
           category: "heartbeat-write-instructions",

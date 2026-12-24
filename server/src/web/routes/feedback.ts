@@ -321,7 +321,8 @@ export interface FeedbackRoutesOptions {
  *  - R7: the row is persisted BEFORE the email is attempted — the SQLite row is
  *    the durable record (read by the #2666 admin viewer).
  *  - R10: an unconfigured / failed email still returns 201 with the row
- *    persisted; the outcome is recorded via `updateEmailStatus`.
+ *    persisted; the outcome is recorded via `updateEmailStatus`, and the answer
+ *    says it as `delivered` (issue #7645).
  *
  * Issue #2665 extends this with optional `attachments` (base64-in-payload):
  * each is re-validated server-side against the `upload.ts` MIME allowlist +
@@ -464,7 +465,7 @@ export function createFeedbackRoutes(
         });
       }
 
-      const { id } = await persistAndSendFeedback(
+      const { id, delivery } = await persistAndSendFeedback(
         store,
         senderConfig,
         {
@@ -479,7 +480,7 @@ export function createFeedbackRoutes(
       );
       void kickSinkForward(id);
 
-      return c.json({ id }, 201);
+      return c.json({ id, delivered: delivery === "sent" }, 201);
     }
   );
 

@@ -12,6 +12,9 @@
  *   - contextUsedTokens   = input_tokens + cache_creation_input_tokens + cache_read_input_tokens
  *   - contextWindowTokens = the spawn-resolved window (passed in at construction —
  *     `[1m]` → 1M, else 200k; see `resolveContextWindowForModel`)
+ *   - contextWindowGuessed = that 200k is an assumption, so the server shows the
+ *     catalog's window (#7428); not after the API refused the 1M option for this
+ *     account and model, where Claude Code itself runs at 200k
  *   - contextPercentage   = round(used / window * 100)
  *
  * The derived values feed `session.onContextUsage`, which propagates them via keepAlive
@@ -23,18 +26,23 @@
  * `onMessage` callback. No reset() needed — latest-assistant-message wins.
  */
 
+import { ASSUMED_SMALL_WINDOW_TOKENS } from "@hapi/protocol";
 import type { RawJSONLines } from "../types";
+import { processWindowRefusals, refusalCovers } from "../windowRefusal";
 
 export interface ContextUsage {
   resolvedModel: string;
   contextWindowTokens: number;
   contextUsedTokens: number;
   contextPercentage: number;
+  contextWindowGuessed: boolean;
+  compactsAtSetting?: boolean;
 }
 
 export class ContextUsageDetector {
   private readonly contextWindowTokens: number | undefined;
   private readonly onContextUsage: (usage: ContextUsage) => void;
+  private readonly compactsAtSetting?: () => boolean | undefined;
 
   constructor(opts: {
     /**
@@ -45,9 +53,12 @@ export class ContextUsageDetector {
      */
     contextWindowTokens: number | undefined;
     onContextUsage: (usage: ContextUsage) => void;
+    /** Issue #7428: from the launch plan (`planTerminalLaunch`). */
+    compactsAtSetting?: () => boolean | undefined;
   }) {
     this.contextWindowTokens = opts.contextWindowTokens;
     this.onContextUsage = opts.onContextUsage;
+    this.compactsAtSetting = opts.compactsAtSetting;
   }
 
   /**
@@ -80,7 +91,12 @@ export class ContextUsageDetector {
     const used = input + cacheCreate + cacheRead;
     if (used <= 0) return;
 
-    const window = this.contextWindowTokens;
+    // A refused 1M option leaves the running process at 200,000, whatever it
+    // was started with.
+    const refused = refusalCovers(processWindowRefusals.read(), model);
+    const window = refused
+      ? Math.min(this.contextWindowTokens, ASSUMED_SMALL_WINDOW_TOKENS)
+      : this.contextWindowTokens;
     const pct = Math.min(100, Math.round((used / window) * 100));
 
     this.onContextUsage({
@@ -88,6 +104,8 @@ export class ContextUsageDetector {
       contextWindowTokens: window,
       contextUsedTokens: used,
       contextPercentage: pct,
+      contextWindowGuessed: !refused && window === ASSUMED_SMALL_WINDOW_TOKENS,
+      compactsAtSetting: this.compactsAtSetting?.(),
     });
   }
 }

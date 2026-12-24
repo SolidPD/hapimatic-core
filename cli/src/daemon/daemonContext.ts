@@ -34,6 +34,7 @@ import type { InstanceKindReading } from "@hapi/protocol/instanceKindReader";
 import type { TrackedSession } from "./types";
 import type { DaemonLocallyPersistedState } from "@/persistence";
 import type { OwnStateWriter } from "./daemonStateOwnership";
+import type { UnreadSessions } from "./unreadSessions";
 
 /** Source of a daemon shutdown request (matches `startDaemon`'s union). */
 export type ShutdownSource =
@@ -88,6 +89,12 @@ export interface DaemonContext {
   /** tmux shell PID → the session awaiting descendant-PID population. */
   shellPidToTrackedSession: Map<number, TrackedSession>;
 
+  /**
+   * Issue #7546: the sessions this daemon's start could not read. `run.ts` always
+   * sets it, right after the spawner is made; only a test's context goes without.
+   */
+  unread?: UnreadSessions;
+
   // --- Infra clients / services (assigned incrementally during init) -------
   /** The HTTP API client. */
   api: ApiClient;
@@ -125,8 +132,6 @@ export interface DaemonContext {
   controlToken: string;
   /** The daemon control server's bound port. */
   controlPort: number;
-  /** The installed-CLI mtime captured at daemon start; recorded in daemon.state.json, acted on by no code since #4590. */
-  startedWithCliMtimeMs: number | undefined;
   /** The daemon's locally-persisted state record. */
   fileState: DaemonLocallyPersistedState;
   /**

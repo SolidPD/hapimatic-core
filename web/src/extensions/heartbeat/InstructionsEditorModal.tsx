@@ -10,6 +10,7 @@ import {
 import type { ApiClient } from "@/api/client";
 import { useHeartbeatInstructions } from "@/extensions/heartbeat/useHeartbeat";
 import { useHeartbeatMutations } from "@/extensions/heartbeat/useHeartbeatActions";
+import { failureSentence } from "@/lib/apiErrorMessage";
 import { CloseIcon } from "@/components/ui/icons";
 
 export function InstructionsEditorModal(props: {
@@ -18,7 +19,12 @@ export function InstructionsEditorModal(props: {
   onClose: () => void;
 }) {
   const { api, isOpen, onClose } = props;
-  const { content, isLoading } = useHeartbeatInstructions(api, isOpen);
+  const {
+    content,
+    isLoaded,
+    isLoading,
+    error: loadError,
+  } = useHeartbeatInstructions(api, isOpen);
   const { updateInstructions, isPending } = useHeartbeatMutations(api);
   const [localContent, setLocalContent] = useState("");
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -49,9 +55,7 @@ export function InstructionsEditorModal(props: {
       await updateInstructions(localContent);
       onClose();
     } catch (err) {
-      setSaveError(
-        err instanceof Error ? err.message : "Failed to save instructions"
-      );
+      setSaveError(failureSentence(err, "Failed to save instructions"));
     }
   }, [localContent, updateInstructions, onClose]);
 
@@ -78,9 +82,11 @@ export function InstructionsEditorModal(props: {
         </DialogHeader>
 
         <div className="flex-1 p-4 overflow-hidden">
-          {isLoading ? (
+          {!isLoaded ? (
+            // Never an empty field for a text that was not read: a Save would
+            // put it in place of the real one.
             <div className="flex h-full items-center justify-center text-sm text-[var(--app-hint)]">
-              Loading...
+              {loadError ?? "Loading..."}
             </div>
           ) : (
             <textarea
@@ -111,7 +117,7 @@ export function InstructionsEditorModal(props: {
             <button
               type="button"
               onClick={handleSave}
-              disabled={isPending}
+              disabled={isPending || !isLoaded}
               className="rounded-lg bg-[var(--brand-accent)] px-4 py-1.5 text-sm font-medium text-[var(--brand-primary)] transition-opacity hover:opacity-80 disabled:opacity-50"
             >
               {isPending ? "Saving..." : "Save"}

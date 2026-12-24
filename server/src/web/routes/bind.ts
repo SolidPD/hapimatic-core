@@ -10,6 +10,7 @@ import { getOrCreateOwnerId } from "../../config/ownerId";
 import { defineCapability } from "@hapi/protocol";
 import { cataloged } from "../../capabilities/cataloged";
 import type { WebAppEnv } from "../middleware/auth";
+import { isOwnerNamespace } from "./guards";
 import type { Store } from "../../store";
 
 const bindBodySchema = z.object({
@@ -96,6 +97,7 @@ export function createBindRoutes(
           username: result.user.username,
           firstName: result.user.first_name,
           lastName: result.user.last_name,
+          owner: isOwnerNamespace(namespace),
         },
       });
     }

@@ -16,7 +16,8 @@
  * not-found rotation also REMOVES the stored hold
  * ({@link rotationOutcomeClearsHold}), and so does a proven rotate decision
  * over a remote-session fault hold, so an old hold cannot mask a failing
- * rotation; an unsaved rotation keeps it (named limit L8).
+ * rotation; an unsaved rotation keeps it (named limit L8). Issue #7554 (R9): a
+ * rotation that could not take the login's locks records `login-lock` instead.
  */
 import {
   HOLD_REFRESH_MS,

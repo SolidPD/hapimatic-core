@@ -189,6 +189,7 @@ import type {
   HeartbeatConfigResponse,
   HeartbeatHistoryResponse,
   HeartbeatInstructionsResponse,
+  HeartbeatRunResult,
   HeartbeatStatus,
   ListDirectoryResponse,
   CreateDirectoryResponse,
@@ -292,6 +293,16 @@ import type {
  */
 export const PROTECTED_CONFIRM_HEADER = "X-Hapi-Protected-Confirm";
 export const PROTECTED_SEAT_REFUSED_CODE = "protected_seat_refused";
+const OWNER_ONLY_CODE = "owner_only";
+/**
+ * #7566: whether an answer is the hub's refusal of anybody but its owner: a 403 with
+ * that code. A designed answer that the page shows, so the client files no error
+ * report for it; any other status with the code is a fault and stays one.
+ */
+export function isOwnerOnlyAnswer(status: number, code: unknown): boolean {
+  return status === 403 && code === OWNER_ONLY_CODE;
+}
+
 /**
  * #7405: the protected-seat answers the client does not file as error reports:
  * every designed answer code of the ticket (the 500 write failure stays one).
@@ -411,6 +422,15 @@ const FEDERATION_HEALTH_REPORT_OPTS: RequestReportOptions = {
 };
 
 /**
+ * #7000: the hub's designed refusals of the heartbeat's settings and actions: a
+ * setting it does not take, somebody who is not its owner, a stored file it does
+ * not use. The page shows the hub's sentence.
+ */
+const HEARTBEAT_REPORT_OPTS: RequestReportOptions = {
+  expectedStatuses: [400, 403, 409],
+};
+
+/**
  * Issue #6516 IR-2: the nine Analytics reads under `/api/telemetry/*` answer
  * `503` with `telemetry_unavailable`, `telemetry_busy` or `telemetry_timeout`
  * by design (the query worker is unusable, its queue is full, or a job ran past
@@ -508,6 +528,16 @@ const THROUGHPUT_REPORT_OPTS: RequestReportOptions = {
  * cold request 69.7 s. One more minute lets the server's own 503 arrive first.
  */
 export const TELEMETRY_TIMEOUT_MS = 2 * (600_000 + 300_000) + 60_000;
+
+/**
+ * Issue #6553: how long the page waits for the end of a harness update or a way
+ * back. The hub answers when the install command has ended (at most 6 min) and
+ * the version was read again (`server/src/selfUpdate/updateOrchestrator.ts`);
+ * after 15 min another press may take over the lock of an update (both at the
+ * hub's default limit). With the 30 s default the page showed an error while
+ * the install went on.
+ */
+export const HARNESS_APPLY_TIMEOUT_MS = 15 * 60_000;
 
 /**
  * The POST init for a notification read / dismiss (#4916). With a `nodeId` the
@@ -1134,7 +1164,8 @@ export class ApiClient {
       if (
         !isExpectedStatus &&
         !isTransientNodeError &&
-        !isProtectedSeatAnswer
+        !isProtectedSeatAnswer &&
+        !isOwnerOnlyAnswer(res.status, parseErrorCode(body))
       ) {
         errorReporter.report({
           message: `HTTP ${res.status} ${res.statusText}: ${body}`.slice(
@@ -1402,9 +1433,13 @@ export class ApiClient {
     );
   }
 
-  async getSession(sessionId: string): Promise<SessionResponse> {
+  /** `live`: never the service worker's older copy, so it may fail (#7742). */
+  async getSession(
+    sessionId: string,
+    { live = false } = {}
+  ): Promise<SessionResponse> {
     return await this.request<SessionResponse>(
-      `/api/sessions/${encodeURIComponent(sessionId)}`
+      `/api/sessions/${encodeURIComponent(sessionId)}${live ? "?live=1" : ""}`
     );
   }
 
@@ -2468,7 +2503,7 @@ export class ApiClient {
       0,
       undefined,
       70_000,
-      { expectedStatuses: [400, 409, 502] }
+      { expectedStatuses: [400, 403, 409, 502] }
     );
   }
 
@@ -2901,7 +2936,7 @@ export class ApiClient {
   async updateSessionNotes(
     sessionId: string,
     notes: NotesContent | string | null,
-    opts: { keepalive?: boolean } = {}
+    opts: { keepalive?: boolean; seen?: string[] } = {}
   ): Promise<void> {
     // Issue #1075: a NotesContent object is serialized to the JSON envelope wire
     // string; a legacy plain string / null passes through unchanged (preserves
@@ -2910,13 +2945,22 @@ export class ApiClient {
       notes !== null && typeof notes === "object"
         ? serializeNotes(notes)
         : notes;
-    const body = JSON.stringify({ notes: serialized });
-    await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/notes`, {
-      method: "PUT",
-      body,
-      // #7310 Task 6: the save sent at page hide outlives the page (R6).
-      ...keepaliveInit(body, opts.keepalive),
-    });
+    // #3636: `seen` names the stored versions the page has seen (`notesStamp`).
+    const body = JSON.stringify({ notes: serialized, seen: opts.seen });
+    await this.request(
+      `/api/sessions/${encodeURIComponent(sessionId)}/notes`,
+      {
+        method: "PUT",
+        body,
+        // #7310 Task 6: the save sent at page hide outlives the page (R6).
+        ...keepaliveInit(body, opts.keepalive),
+      },
+      0,
+      undefined,
+      ApiClient.DEFAULT_TIMEOUT_MS,
+      // #3636: 409 is the hub's refusal to remove newer notes, not a fault.
+      { expectedStatuses: [409] }
+    );
   }
 
   async updateSessionView(
@@ -3764,7 +3808,14 @@ export class ApiClient {
     if (directory) params.set("directory", directory);
     if (nodeId) params.set("nodeId", nodeId);
     const query = params.toString();
-    return await this.request(`/api/mcp-catalog${query ? `?${query}` : ""}`);
+    return await this.request(
+      `/api/mcp-catalog${query ? `?${query}` : ""}`,
+      undefined,
+      0,
+      undefined,
+      undefined,
+      { expectedStatuses: [403] }
+    );
   }
 
   /** Issue #6171: store (or, with `null`, clear) a project's default MCP set. */
@@ -4405,17 +4456,27 @@ export class ApiClient {
   ): Promise<HarnessApplyResponse> {
     return await this.request<HarnessApplyResponse>(
       `/api/harness/${encodeURIComponent(harnessId)}/update`,
-      { method: "POST", body: JSON.stringify({ version }) }
+      { method: "POST", body: JSON.stringify({ version }) },
+      0,
+      undefined,
+      HARNESS_APPLY_TIMEOUT_MS
     );
   }
 
-  /** POST /api/harness/:harnessId/rollback (#1774) — roll back to the captured
-   *  prior version (EXCLUSIVELY the server-held prior_version, never a
-   *  client-supplied version). 409 no_prior_version when none was captured. */
-  async rollbackHarness(harnessId: string): Promise<HarnessApplyResponse> {
+  /** POST /api/harness/:harnessId/rollback (#1774) — go back to the version the
+   *  server's audit rows name. `version` is what the pressed button said: the
+   *  server only compares it, and answers 409 way_back_changed when its rows
+   *  name another one (#6553). 409 no_prior_version when they name none. */
+  async rollbackHarness(
+    harnessId: string,
+    version: string
+  ): Promise<HarnessApplyResponse> {
     return await this.request<HarnessApplyResponse>(
       `/api/harness/${encodeURIComponent(harnessId)}/rollback`,
-      { method: "POST", body: JSON.stringify({}) }
+      { method: "POST", body: JSON.stringify({ version }) },
+      0,
+      undefined,
+      HARNESS_APPLY_TIMEOUT_MS
     );
   }
 
@@ -4451,11 +4512,24 @@ export class ApiClient {
     return await this.request<SystemJobsAllResponse>("/api/system-jobs/all");
   }
 
+  /**
+   * A change on the System Jobs page. The machine's jobs are the hub owner's and
+   * a loop is also its session's person's, so a 403 is a designed answer (#7690).
+   */
+  private async changeSystemJob<T>(
+    path: string,
+    init: RequestInit
+  ): Promise<T> {
+    return await this.request<T>(path, init, 0, undefined, undefined, {
+      expectedStatuses: [403],
+    });
+  }
+
   async enableSystemJob(
     nodeId: string,
     name: string
   ): Promise<SystemJobMutateResult> {
-    return await this.request<SystemJobMutateResult>(
+    return await this.changeSystemJob<SystemJobMutateResult>(
       `/api/nodes/${encodeURIComponent(nodeId)}/system-jobs/${encodeURIComponent(name)}/enable`,
       { method: "POST" }
     );
@@ -4465,7 +4539,7 @@ export class ApiClient {
     nodeId: string,
     name: string
   ): Promise<SystemJobMutateResult> {
-    return await this.request<SystemJobMutateResult>(
+    return await this.changeSystemJob<SystemJobMutateResult>(
       `/api/nodes/${encodeURIComponent(nodeId)}/system-jobs/${encodeURIComponent(name)}/disable`,
       { method: "POST" }
     );
@@ -4475,7 +4549,7 @@ export class ApiClient {
     nodeId: string,
     name: string
   ): Promise<SystemJobMutateResult> {
-    return await this.request<SystemJobMutateResult>(
+    return await this.changeSystemJob<SystemJobMutateResult>(
       `/api/nodes/${encodeURIComponent(nodeId)}/system-jobs/${encodeURIComponent(name)}`,
       { method: "DELETE" }
     );
@@ -4486,7 +4560,7 @@ export class ApiClient {
     name: string,
     schedule: string
   ): Promise<SystemJobMutateResult> {
-    return await this.request<SystemJobMutateResult>(
+    return await this.changeSystemJob<SystemJobMutateResult>(
       `/api/nodes/${encodeURIComponent(nodeId)}/system-jobs/${encodeURIComponent(name)}/reschedule`,
       { method: "POST", body: JSON.stringify({ schedule }) }
     );
@@ -4497,7 +4571,7 @@ export class ApiClient {
     name: string,
     newName: string
   ): Promise<SystemJobMutateResult> {
-    return await this.request<SystemJobMutateResult>(
+    return await this.changeSystemJob<SystemJobMutateResult>(
       `/api/nodes/${encodeURIComponent(nodeId)}/system-jobs/${encodeURIComponent(name)}/rename`,
       { method: "POST", body: JSON.stringify({ newName }) }
     );
@@ -4508,7 +4582,7 @@ export class ApiClient {
     name: string,
     description: string
   ): Promise<SystemJobMutateResult> {
-    return await this.request<SystemJobMutateResult>(
+    return await this.changeSystemJob<SystemJobMutateResult>(
       `/api/nodes/${encodeURIComponent(nodeId)}/system-jobs/${encodeURIComponent(name)}/description`,
       { method: "POST", body: JSON.stringify({ description }) }
     );
@@ -4540,7 +4614,7 @@ export class ApiClient {
     nodeId: string,
     id: string
   ): Promise<LoopCronMutationResult> {
-    return await this.request<LoopCronMutationResult>(
+    return await this.changeSystemJob<LoopCronMutationResult>(
       `/api/nodes/${encodeURIComponent(nodeId)}/system-jobs/loop-cron/${encodeURIComponent(id)}/pause`,
       { method: "POST" }
     );
@@ -4550,7 +4624,7 @@ export class ApiClient {
     nodeId: string,
     id: string
   ): Promise<LoopCronMutationResult> {
-    return await this.request<LoopCronMutationResult>(
+    return await this.changeSystemJob<LoopCronMutationResult>(
       `/api/nodes/${encodeURIComponent(nodeId)}/system-jobs/loop-cron/${encodeURIComponent(id)}/resume`,
       { method: "POST" }
     );
@@ -4561,7 +4635,7 @@ export class ApiClient {
     nodeId: string,
     id: string
   ): Promise<LoopCronMutationResult> {
-    return await this.request<LoopCronMutationResult>(
+    return await this.changeSystemJob<LoopCronMutationResult>(
       `/api/nodes/${encodeURIComponent(nodeId)}/system-jobs/loop-cron/${encodeURIComponent(id)}`,
       { method: "DELETE" }
     );
@@ -4569,7 +4643,7 @@ export class ApiClient {
 
   /** Run a real tick now; returns the verdict (R4). */
   async loopCronRunNow(nodeId: string, id: string): Promise<LoopCronRunResult> {
-    return await this.request<LoopCronRunResult>(
+    return await this.changeSystemJob<LoopCronRunResult>(
       `/api/nodes/${encodeURIComponent(nodeId)}/system-jobs/loop-cron/${encodeURIComponent(id)}/run`,
       { method: "POST" }
     );
@@ -4580,7 +4654,7 @@ export class ApiClient {
     id: string,
     interval: string
   ): Promise<LoopCronRescheduleResult> {
-    return await this.request<LoopCronRescheduleResult>(
+    return await this.changeSystemJob<LoopCronRescheduleResult>(
       `/api/nodes/${encodeURIComponent(nodeId)}/system-jobs/loop-cron/${encodeURIComponent(id)}/reschedule`,
       { method: "POST", body: JSON.stringify({ interval }) }
     );
@@ -4592,7 +4666,7 @@ export class ApiClient {
     id: string,
     actionText: string
   ): Promise<LoopCronUpdateActionResult> {
-    return await this.request<LoopCronUpdateActionResult>(
+    return await this.changeSystemJob<LoopCronUpdateActionResult>(
       `/api/nodes/${encodeURIComponent(nodeId)}/system-jobs/loop-cron/${encodeURIComponent(id)}/action`,
       { method: "POST", body: JSON.stringify({ actionText }) }
     );
@@ -4612,14 +4686,23 @@ export class ApiClient {
       {
         method: "PUT",
         body: JSON.stringify(updates),
-      }
+      },
+      0,
+      undefined,
+      undefined,
+      HEARTBEAT_REPORT_OPTS
     );
   }
 
   async deleteHeartbeatConfig(): Promise<{ success: boolean }> {
-    return await this.request<{ success: boolean }>("/api/heartbeat/config", {
-      method: "DELETE",
-    });
+    return await this.request<{ success: boolean }>(
+      "/api/heartbeat/config",
+      { method: "DELETE" },
+      0,
+      undefined,
+      undefined,
+      HEARTBEAT_REPORT_OPTS
+    );
   }
 
   async getHeartbeatStatus(): Promise<HeartbeatStatus> {
@@ -4634,14 +4717,23 @@ export class ApiClient {
 
   async getHeartbeatInstructions(): Promise<HeartbeatInstructionsResponse> {
     return await this.request<HeartbeatInstructionsResponse>(
-      "/api/heartbeat/instructions"
+      "/api/heartbeat/instructions",
+      undefined,
+      0,
+      undefined,
+      undefined,
+      HEARTBEAT_REPORT_OPTS
     );
   }
 
-  async triggerHeartbeat(): Promise<{ success: boolean; sessionId?: string }> {
-    return await this.request<{ success: boolean; sessionId?: string }>(
+  async triggerHeartbeat(): Promise<HeartbeatRunResult> {
+    return await this.request<HeartbeatRunResult>(
       "/api/heartbeat/trigger",
-      { method: "POST" }
+      { method: "POST" },
+      0,
+      undefined,
+      undefined,
+      HEARTBEAT_REPORT_OPTS
     );
   }
 
@@ -4653,7 +4745,11 @@ export class ApiClient {
       {
         method: "PUT",
         body: JSON.stringify({ content }),
-      }
+      },
+      0,
+      undefined,
+      undefined,
+      HEARTBEAT_REPORT_OPTS
     );
   }
 
@@ -5403,12 +5499,22 @@ export class ApiClient {
   }
 
   // ── MCP server status ────────────────────────────────────────────────
+  // The list answers the full token's own namespace, and any other one only about
+  // a folder of its own sessions (#7534): a 403 is a DESIGNED answer, so none of
+  // the list's three calls reports it (#2362).
 
   async getMcpStatus(projectDir?: string): Promise<McpStatusResponse> {
     const params = projectDir
       ? `?projectDir=${encodeURIComponent(projectDir)}`
       : "";
-    return await this.request<McpStatusResponse>(`/api/mcp-status${params}`);
+    return await this.request<McpStatusResponse>(
+      `/api/mcp-status${params}`,
+      undefined,
+      0,
+      undefined,
+      undefined,
+      { expectedStatuses: [403] }
+    );
   }
 
   async refreshMcpStatus(projectDir?: string): Promise<McpStatusResponse> {
@@ -5417,7 +5523,11 @@ export class ApiClient {
       : "";
     return await this.request<McpStatusResponse>(
       `/api/mcp-status/refresh${params}`,
-      { method: "POST", signal: AbortSignal.timeout(90_000) }
+      { method: "POST", signal: AbortSignal.timeout(90_000) },
+      0,
+      undefined,
+      undefined,
+      { expectedStatuses: [403] }
     );
   }
 
@@ -5650,8 +5760,8 @@ export class ApiClient {
 
   /**
    * Per-VM backup age identity surfaces (issue #2507, epic #2493) for the
-   * Admin → Backup Key page. All three routes mount under `/api` AFTER the
-   * global JWT gate — the mount position IS the auth mechanism.
+   * Admin → Backup Key page. All three routes need a sign-in; the two POSTs
+   * answer the hub's owner (#7666), so a 403 is a designed answer of both.
    */
   async getBackupIdentityStatus(): Promise<BackupIdentityStatus> {
     return await this.request<BackupIdentityStatus>(
@@ -5672,7 +5782,7 @@ export class ApiClient {
       0,
       undefined,
       undefined,
-      { expectedStatuses: [404, 410] }
+      { expectedStatuses: [403, 404, 410] }
     );
   }
 
@@ -5680,7 +5790,11 @@ export class ApiClient {
   async acknowledgeBackupIdentity(): Promise<{ ok: boolean }> {
     return await this.request<{ ok: boolean }>(
       "/api/backup/identity/acknowledge",
-      { method: "POST" }
+      { method: "POST" },
+      0,
+      undefined,
+      undefined,
+      { expectedStatuses: [403] }
     );
   }
 

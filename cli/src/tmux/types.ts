@@ -128,12 +128,14 @@ export interface TmuxManagerOptions {
 
   /**
    * Issue #4453: a bound in ms on the strict `sessionExists`,
-   * `probePaneState`, `probeWindowIdentity`, `probeWindowHapiSessionId` and
-   * `listWindowsWithIdentity`, which THROW on a timeout, and on `getWindowPid`
-   * (so also on the default `getWindowHapiSessionId`), which answers it with
-   * null. Some callers read that null as "no session" or "no pane", so set the
-   * bound only where a timeout is handled as a fault. Unset, all of them wait as
-   * long as tmux takes. The window scan behind a NAME is never bounded.
+   * `probePaneState`, `probeAllPaneStates`, `probeWindowIdentity`,
+   * `probeWindowHapiSessionId` and `listWindowsWithIdentity`, which THROW on a
+   * timeout, as `isArchiveTagged` does when it is strict (else it answers false),
+   * on `killWindowIf`, which answers `"fault"`, and on `getWindowPid` (so also on
+   * the default `getWindowHapiSessionId`), which answers null. Some callers read
+   * that null as "no session" or "no pane", so set the bound only where a timeout
+   * is handled as a fault. Unset, all of them wait as long as tmux takes. The
+   * window scan behind a NAME is never bounded.
    */
   readTimeoutMs?: number;
 }

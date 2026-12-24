@@ -100,6 +100,12 @@ export type ScheduledTask = {
   // Session configuration
   sessionType: "simple" | "worktree";
   worktreeBranchName: string | null;
+
+  /**
+   * Why the task is broken, or null (#7487). On a task that is switched off it
+   * can also say why its one run still waits. Optional: not every row has it.
+   */
+  brokenReason?: string | null;
 };
 
 /** A single execution record for a scheduled task */
@@ -120,6 +126,9 @@ export type TaskExecution = {
   /** Set once when the reaper freed or settled the slot (#2701). */
   reapedAt?: number | null;
   reapReason?: ReapReason | null;
+
+  /** Whole text of a heartbeat answer that sent no push; set = the run was quiet (#7528). */
+  quietReport?: string | null;
 };
 
 /** Input for creating a new scheduled task */
@@ -200,6 +209,13 @@ export const ONESHOT_DEFER_WINDOW_MS = MISSED_TASK_GRACE_MS;
 
 /** Default scheduler tick interval */
 export const TICK_INTERVAL_MS = 30_000; // 30 seconds
+
+/**
+ * How long a task whose step threw is held when its failed run could not be
+ * recorded, and between the tries of a one-time task (#7487). Also how long a
+ * lock is waited out before the run counts as failed and the user is told.
+ */
+export const BROKEN_TASK_RECHECK_MS = 10 * 60_000;
 
 /** Max concurrent scheduled task runs (Pi resource constraint) */
 export const MAX_CONCURRENT_RUNS = 1;

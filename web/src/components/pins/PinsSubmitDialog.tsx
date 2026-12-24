@@ -82,7 +82,9 @@ import {
   UnsentNote,
 } from "./PinsSubmitNotes";
 import {
+  checkPending,
   isMessageRefusal,
+  wordsStayed,
   MESSAGE_UNSUPPORTED_TEXT,
   requestFor,
   requestWithoutMessage,
@@ -95,8 +97,10 @@ import {
   refusedFieldsButton,
   refusedFieldsText,
   refusedFieldsTitle,
-  sentToastText,
 } from "./pinsSubmitText";
+
+/** What this opening sends; `earlier`: a Submit saved before it, whole. */
+type Built = BuiltSubmission & { earlier?: boolean };
 
 type Phase =
   | { kind: "checking" }
@@ -171,7 +175,7 @@ export function PinsSubmitDialog(props: {
   session: SubmitDialogSession;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /** The operator's words from the prompt field, to go in the same message. */
+  /** The operator's words from the prompt field, sent with the answers. */
   message?: string;
   /** Send pressed in the prompt field: a clean check goes out without a second press. */
   autoSend?: boolean;
@@ -190,7 +194,7 @@ export function PinsSubmitDialog(props: {
   const submit = useSubmitPinAnswers(api, sessionId);
   const { showToast } = useToast();
   const [phase, setPhase] = useState<Phase>({ kind: "checking" });
-  const [built, setBuilt] = useState<BuiltSubmission | null>(null);
+  const [built, setBuilt] = useState<Built | null>(null);
   // Bumped by Check again, so the opening's check runs again even when `built`
   // was already null (a failed reopen dry run never sets it; #6458 round 6).
   const [recheck, setRecheck] = useState(0);
@@ -327,7 +331,7 @@ export function PinsSubmitDialog(props: {
       // id alone could deliver its notes and questions twice.
       reopening.current = true;
       const token = opening.current;
-      void submit({ ...pending.request, dryRun: true }).then(
+      void checkPending(submit, pending.request).then(
         frozen => {
           if (token !== opening.current || !alive.current) return;
           reopening.current = false;
@@ -390,7 +394,7 @@ export function PinsSubmitDialog(props: {
       );
       return;
     }
-    let next: BuiltSubmission;
+    let next: Built;
     let firstTarget: string | null = null;
     if (pending) {
       // #6454: a pending id goes only where it went before.
@@ -404,7 +408,7 @@ export function PinsSubmitDialog(props: {
       );
       next = {
         ...build(subset, pending.submissionId, true),
-        request: pending.request,
+        ...{ request: pending.request, earlier: true },
       };
     } else {
       next = asNewSubmit(staged);
@@ -424,11 +428,18 @@ export function PinsSubmitDialog(props: {
     recheck,
   ]);
 
+  /**
+   * Whether this request may have arrived already. Its id is saved before a send
+   * leaves, so a page closed before the reply left no `uncertain` mark (#7440).
+   * For one use: whether the answers go again under the same id when the node
+   * refuses his words. What the dialog says of the outcome is as in 1.9.
+   */
+  const unknownOutcome = (request: PinSubmissionRequest): boolean =>
+    uncertainRef.current ||
+    loadPendingSubmission(sessionId)?.submissionId === request.submissionId;
+
   /** Show `next` and dry-run it for its first target. */
-  function previewFresh(
-    next: BuiltSubmission,
-    firstTarget: string | null = null
-  ) {
+  function previewFresh(next: Built, firstTarget: string | null = null) {
     setBuilt(next);
     const request = requestFor(next.request, firstTarget);
     if (!request) {
@@ -555,7 +566,7 @@ export function PinsSubmitDialog(props: {
     // The node predates a message with the answers: nothing was sent, so the
     // answers are checked again alone and the words stay in the prompt field.
     if (isMessageRefusal(error) && base) {
-      const alone = requestWithoutMessage(base);
+      const alone = requestWithoutMessage(base, unknownOutcome(base));
       setBuilt(prev => (prev ? { ...prev, request: alone } : prev));
       setRelayNotice(MESSAGE_UNSUPPORTED_TEXT);
       await check(null, alone);
@@ -727,12 +738,14 @@ export function PinsSubmitDialog(props: {
       const lateDrop = result.entries.some(
         e => e.outcome === "dropped" && !shown.has(e.key)
       );
-      if (pending.length > 0 || lateDrop) {
+      // Gone meanwhile (Back), it can only say in the toast that they stayed.
+      const stayed = alive.current && wordsStayed(request, result, unheard());
+      if (pending.length > 0 || lateDrop || stayed) {
         setPhase({ kind: "result", result });
         return;
       }
       // #6803 (R8): the toast names what went, by what it did to each pin.
-      showToast(sentToastText(request, result), { type: "success" });
+      showToast(closingText(request, result), { type: "success" });
       onOpenChange(false);
     } catch (error) {
       // #6521 S2/S3: a lost response or a 5xx may have delivered; the pending
@@ -865,18 +878,20 @@ export function PinsSubmitDialog(props: {
   const ready =
     (phase.kind === "preview" || phase.kind === "error") && Boolean(preview);
   const canSend = ready && (target !== null || sessionRunning);
+  const pmName = pm?.name ?? "its Project Manager";
   // The operator's own message (#7266). Called last: its effect, the one try
   // at sending without a second press, follows every effect above.
-  const { onDelivered, messageLine, wordsToSend } = usePromptMessage({
-    ...{ open, sessionId, phase, preview, target, sessionRunning, send },
-    ...{ autoSend: props.autoSend, message: props.message },
-    ...{ request: built?.request, held: built?.held.length ?? 0 },
-    ...{ queued: props.queued, onSendDelivered: props.onSendDelivered },
-    submitted: built?.submitted,
-    onMessageDelivered: props.onMessageDelivered,
-    notices: Boolean(relayNotice || carryNotice || moved),
-    pending: () => pinnedTarget !== undefined || uncertainRef.current,
-  });
+  const { onDelivered, messageLine, wordsToSend, closingText, unheard } =
+    usePromptMessage({
+      ...{ open, sessionId, phase, preview, target, sessionRunning, send },
+      ...{ autoSend: props.autoSend, message: props.message },
+      ...{ request: built?.request, held: built?.held.length ?? 0 },
+      ...{ queued: props.queued, onSendDelivered: props.onSendDelivered },
+      ...{ submitted: built?.submitted, earlier: built?.earlier },
+      onMessageDelivered: props.onMessageDelivered,
+      notices: Boolean(relayNotice || carryNotice || moved),
+      pending: () => pinnedTarget !== undefined || uncertainRef.current,
+    });
   // #6454: a stopped session offers Resume and, through its Project Manager on
   // the same node, a relay; a pending id keeps to the target it used.
   const offerRelay =
@@ -892,7 +907,6 @@ export function PinsSubmitDialog(props: {
     !sessionRunning &&
     target === null &&
     typeof pinnedTarget !== "string";
-  const pmName = pm?.name ?? "its Project Manager";
   // #6539: what a node that cannot take dismissals can still be sent.
   const isDismissal = (key: string) =>
     built?.request?.entries.some(e => e.key === key && e.dismiss === true) ??

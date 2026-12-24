@@ -3,6 +3,7 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -12,7 +13,16 @@ import {
   writeFileSync,
 } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { delimiter, dirname, isAbsolute, join, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, sep } from "node:path";
+import {
+  NotOwnPlaceError,
+  openFolderToWrite,
+  openOwnFolder,
+  type OwnFolder,
+  removeOwnEntry,
+  withOrdinaryPath,
+} from "@hapi/protocol/ownFolder";
+import { configuration } from "@/configuration";
 import type { EmbeddedAsset } from "#embedded-assets";
 import {
   isBunCompiled,
@@ -140,7 +150,8 @@ function publishRuntimeDir(
   key: string,
   warn: RuntimeLog
 ): void {
-  if (existsSync(finalDir)) {
+  // Not `existsSync`: a link that leads nowhere is moved aside too (#7606).
+  if (lstatSync(finalDir, { throwIfNoEntry: false }) !== undefined) {
     if (isRuntimeDirReady(finalDir, key)) {
       rmSync(tempDir, { recursive: true, force: true });
       return;
@@ -187,8 +198,9 @@ export interface PruneRuntimeDirsOptions {
  * other one (a session started by the previous build may still use it), and
  * deletes the rest once they are older than 24 hours. A `.stale-*` directory
  * (a torn copy moved aside) is removed after 24 hours and a `.tmp-*` extraction
- * after an hour; other dot-entries, files and symlinks are never touched. Never
- * throws: a pruning error is logged and swallowed.
+ * after an hour; other dot-entries, files and symlinks are never touched. A link
+ * in `baseDir`'s own place is never followed (#7606). Never throws: a pruning
+ * error is logged and swallowed.
  *
  * @returns the names it removed
  */
@@ -196,9 +208,11 @@ export function pruneRuntimeDirs(options: PruneRuntimeDirsOptions): string[] {
   const { baseDir, currentKey, now } = options;
   const log = options.log ?? defaultLog;
   const removed: string[] = [];
+  let base: OwnFolder | undefined;
   try {
+    base = openOwnFolder(dirname(baseDir), [basename(baseDir)]);
     const dirs: Array<{ name: string; mtimeMs: number }> = [];
-    for (const entry of readdirSync(baseDir, { withFileTypes: true })) {
+    for (const entry of readdirSync(base.inside, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.name === currentKey) {
         continue;
       }
@@ -213,10 +227,13 @@ export function pruneRuntimeDirs(options: PruneRuntimeDirsOptions): string[] {
       try {
         dirs.push({
           name: entry.name,
-          mtimeMs: statSync(join(baseDir, entry.name)).mtimeMs,
+          mtimeMs: statSync(base.at(entry.name)).mtimeMs,
         });
       } catch (error) {
-        log(`[RUNTIME] could not stat ${entry.name}; not pruning it`, error);
+        log(
+          `[RUNTIME] could not stat ${entry.name}; not pruning it`,
+          withOrdinaryPath(base, error)
+        );
       }
     }
 
@@ -235,7 +252,7 @@ export function pruneRuntimeDirs(options: PruneRuntimeDirsOptions): string[] {
         continue;
       }
       try {
-        rmSync(join(baseDir, dir.name), { recursive: true, force: true });
+        removeOwnEntry(base, dir.name);
         removed.push(dir.name);
         log(`[RUNTIME] pruned runtime directory ${dir.name}`);
       } catch (error) {
@@ -243,7 +260,13 @@ export function pruneRuntimeDirs(options: PruneRuntimeDirsOptions): string[] {
       }
     }
   } catch (error) {
-    log(`[RUNTIME] could not prune ${baseDir}`, error);
+    if (error instanceof NotOwnPlaceError) {
+      log(`[RUNTIME] pruned nothing (#7606): ${error.message}`);
+    } else {
+      log(`[RUNTIME] could not prune ${baseDir}`, error);
+    }
+  } finally {
+    base?.close();
   }
   return removed;
 }
@@ -269,6 +292,9 @@ export interface EnsureRuntimeDirOptions {
  * extraction, including one that left a tool missing or truncated, removes its
  * private directory and throws. A published directory whose files no longer
  * match its manifest is not ready, so it is moved aside and extracted again.
+ *
+ * #7606: while the sandbox is on, a link in `baseDir`'s own place is left alone:
+ * nothing is unpacked or pruned, one warn line says so, and the caller goes on.
  */
 export async function ensureRuntimeDir(
   options: EnsureRuntimeDirOptions
@@ -281,7 +307,16 @@ export async function ensureRuntimeDir(
     return finalDir;
   }
 
-  mkdirSync(baseDir, { recursive: true, mode: RUNTIME_DIR_MODE });
+  try {
+    openFolderToWrite(dirname(baseDir), [basename(baseDir)], {
+      sandboxOn: configuration.omniboxSandboxEnabled,
+      make: true,
+    }).close();
+  } catch (error) {
+    if (!(error instanceof NotOwnPlaceError)) throw error;
+    warn(`[RUNTIME] unpacked nothing (#7606): ${error.message}`);
+    return finalDir;
+  }
   const tempDir = join(baseDir, `${TEMP_PREFIX}${key}-${uniqueSuffix()}`);
   // Created private and renamed into place, so the published <key> directory
   // holding the tools is private too (#5103).

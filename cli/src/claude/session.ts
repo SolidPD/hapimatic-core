@@ -16,6 +16,7 @@ import type { LocalLaunchExitReason } from "@/agent/localLaunchPolicy";
 // does NOT import session.ts, and `import type` is erased at compile time, so
 // this introduces no runtime cycle.
 import type { Query } from "./sdk/query";
+import { PreRestartLatch } from "./utils/preRestartLatch";
 import { isResumeValue, stripOneTimeFlags } from "./utils/resumeArgs";
 
 /**
@@ -70,6 +71,12 @@ export class Session extends AgentSessionBase<EnhancedMode> {
    */
   readonly permissionModeFromFlag: boolean;
   localLaunchFailure: LocalLaunchFailure | null = null;
+  /**
+   * Issue #4194 (Task 7): after the hub's interrupt no message is taken before
+   * its kill. Issue #7449: held here, so an interrupt that lands in local mode
+   * or between the two modes still holds the next SDK launcher.
+   */
+  readonly restartLatch = new PreRestartLatch();
   /**
    * Issue #1664 (epic #1662, Sub B): the per-turn telemetry reporter for this
    * session. Attached once by `runClaude`'s `onSessionReady`, then shared by the

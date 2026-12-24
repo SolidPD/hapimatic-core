@@ -8,7 +8,7 @@ import {
   getMessagesAfter,
   countPendingUserMessages,
   seqOfMessage,
-  getLatestMessagesForSessions,
+  getMessageTextByLocalId,
   hasMessageWithLocalId,
 } from "./messages";
 
@@ -61,6 +61,11 @@ export class MessageStore {
     return hasMessageWithLocalId(this.db, sessionId, localId);
   }
 
+  /** The text stored under this `localId`, or undefined when there is none (#7440). */
+  textByLocalId(sessionId: string, localId: string): string | undefined {
+    return getMessageTextByLocalId(this.db, sessionId, localId);
+  }
+
   getMessages(
     sessionId: string,
     limit: number = 200,
@@ -85,13 +90,6 @@ export class MessageStore {
   /** #4194 (Task 4): user rows after `afterSeq` the wrapper takes as input. */
   countPendingUserMessages(sessionId: string, afterSeq: number): number {
     return countPendingUserMessages(this.db, sessionId, afterSeq);
-  }
-
-  getLatestMessagesForSessions(
-    sessionIds: string[],
-    limit: number = 200
-  ): Map<string, StoredMessage[]> {
-    return getLatestMessagesForSessions(this.db, sessionIds, limit);
   }
 
   /**

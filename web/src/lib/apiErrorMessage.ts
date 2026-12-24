@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { ApiError } from "@/api/client";
+import { ApiError, isOwnerOnlyAnswer } from "@/api/client";
 
 /**
  * Pull the server's human message out of an `ApiError`.
@@ -22,11 +22,23 @@ export function apiErrorMessage(err: unknown): string {
   if (!(err instanceof ApiError)) {
     return err instanceof Error ? err.message : String(err);
   }
+  const refusal = ownerRefusal(err);
+  if (refusal) return refusal;
   const serverMessage = apiErrorServerMessage(err);
   if (serverMessage) {
     return err.code ? `${serverMessage} (${err.code})` : serverMessage;
   }
   return err.code ? `${err.message} (${err.code})` : err.message;
+}
+
+/**
+ * The hub's sentence when it refuses anybody but its owner (#7566), as it stands and
+ * with no code behind it, else `undefined`: any other failure keeps the page's line.
+ */
+export function ownerRefusal(err: unknown): string | undefined {
+  return err instanceof ApiError && isOwnerOnlyAnswer(err.status, err.code)
+    ? apiErrorServerMessage(err)
+    : undefined;
 }
 
 /**
@@ -48,4 +60,25 @@ export function apiErrorServerMessage(err: unknown): string | undefined {
     // Non-JSON body: no server message.
     return undefined;
   }
+}
+
+/**
+ * What a page shows for a failed action: the hub's sentence for a refusal
+ * ({@link ownerRefusal}), else the error's own text (#7690).
+ */
+export function actionErrorText(error: unknown, fallback: string): string {
+  return (
+    ownerRefusal(error) ?? (error instanceof Error ? error.message : fallback)
+  );
+}
+
+/**
+ * What a page shows for a failure (#7000): the hub's own sentence as it is, else
+ * the error's message, else `fallback`.
+ */
+export function failureSentence(err: unknown, fallback: string): string {
+  return (
+    apiErrorServerMessage(err) ??
+    (err instanceof Error ? err.message : fallback)
+  );
 }

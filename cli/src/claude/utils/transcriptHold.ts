@@ -154,8 +154,8 @@ export function unpark<T>(
   options: { exceptReset?: boolean } = {}
 ): null {
   if (parked && !(options.exceptReset && parked.control === "reset")) {
-    const { message, mode, isolate, control, identity } = parked;
-    queue.unshift(message, mode, { isolate, control, identity });
+    const { message, mode, ...rest } = parked;
+    queue.unshift(message, mode, rest);
   }
   return null;
 }

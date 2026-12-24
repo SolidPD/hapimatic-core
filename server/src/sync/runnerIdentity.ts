@@ -16,6 +16,7 @@ import type {
 } from "../store/runnerIdentityDaily";
 import type { ResolvedRunnerIdentityMode } from "./runnerIdentityMode";
 import {
+  allKeepWaitingMessages,
   COND1_READABLE_AFTER_SECONDS,
   decideAttach,
   decideHandshake,
@@ -338,6 +339,12 @@ export class RunnerIdentity {
   /** Bound after the socket server exists: the sockets of room `session:<id>`. */
   bindLiveSockets(fn: (sessionId: string) => RunnerSocketLike[]): void {
     this.liveSockets = fn;
+  }
+
+  /** #7754: {@link allKeepWaitingMessages}, over the session's own sockets. */
+  keepsWaitingMessages(sessionId: string): boolean {
+    const room = this.liveSockets(sessionId);
+    return allKeepWaitingMessages(room, this.recordOf(sessionId));
   }
 
   /** Bound by the socket server: the namespace's own socket for an id (R5's cut). */
@@ -1461,6 +1468,7 @@ export function runnerHandshake(
       socket.data.runnerKey = runnerKeyOf(auth.runnerId);
     }
     if (auth?.readsStop === true) socket.data.readsStop = true; // F1
+    socket.data.keepsWaitingMessages = auth?.keepsWaitingMessages === true;
     return identity.handshake(socket);
   } catch {
     return true;

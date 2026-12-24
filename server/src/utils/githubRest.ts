@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { GitHubFailureReason } from "@hapi/protocol/githubFailureReason";
+import type { InstanceKind } from "@hapi/protocol/instanceKind";
+import { isAbortError } from "../federation/proxyFetchSignal";
+import { getServerInstanceKind } from "../services/serverInstanceKind";
 import type { GitHubAccountResult, GitHubRepoResult } from "./githubCli";
+import { hostGitHubOff } from "./hostGitHub";
 
 /**
  * Token-backed GitHub REST transport (issue #2327).
@@ -78,7 +82,8 @@ export type GitHubRestFailureReason = (typeof REST_FAILURE_REASONS)[number];
 
 export type GitHubRestResult<T> =
   | { ok: true; data: T }
-  | { ok: false; reason: GitHubRestFailureReason };
+  /** `timedOut`: a `network` that {@link GITHUB_REST_TIMEOUT_MS} ended (#7646). */
+  | { ok: false; reason: GitHubRestFailureReason; timedOut?: true };
 
 /** Injectable `fetch` so tests can drive every branch without network access. */
 export type FetchImpl = typeof fetch;
@@ -90,10 +95,15 @@ export type FetchImpl = typeof fetch;
  * installs on a user VM; `GITHUB_TOKEN` is accepted as the widely-used alias so
  * a CI or self-hosted deployment works without extra configuration. An
  * all-whitespace value is treated as absent.
+ *
+ * #7031: on a test instance there is no token, whatever the environment holds, because it
+ * would be the node's own (`hostGitHub.ts`).
  */
 export function resolveGitHubToken(
-  env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env,
+  kind: InstanceKind = getServerInstanceKind()
 ): string | null {
+  if (hostGitHubOff(kind)) return null;
   const raw = env.GH_TOKEN ?? env.GITHUB_TOKEN ?? null;
   if (!raw) return null;
   const trimmed = raw.trim();
@@ -148,6 +158,14 @@ export function classifyRestStatus(
 }
 
 /**
+ * How long one request may take before it gives up as `network`: a person waits
+ * for it in the pickers (#7646). The same as the gateway's twin of this module.
+ */
+export const GITHUB_REST_TIMEOUT_MS = 10_000;
+
+const TIMED_OUT = { ok: false, reason: "network", timedOut: true } as const;
+
+/**
  * Issue ONE authenticated GitHub REST request.
  *
  * The token enters here and does not leave: a non-2xx yields a reason enum, and
@@ -168,11 +186,13 @@ async function githubRequest<T>(
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "hapimatic",
       },
+      signal: AbortSignal.timeout(GITHUB_REST_TIMEOUT_MS),
     });
-  } catch {
+  } catch (error) {
     // Deliberately swallow the thrown error: a fetch rejection can embed the
-    // request (and therefore the Authorization header) in its message.
-    return { ok: false, reason: "network" };
+    // request (and therefore the Authorization header) in its message. Only its
+    // name is read.
+    return isAbortError(error) ? TIMED_OUT : { ok: false, reason: "network" };
   }
 
   const failure = classifyRestStatus(response);
@@ -180,8 +200,9 @@ async function githubRequest<T>(
 
   try {
     return { ok: true, data: (await response.json()) as T };
-  } catch {
-    return { ok: false, reason: "unknown" };
+  } catch (error) {
+    // The limit also covers the body; a body that stalls is `network`, like a hang.
+    return isAbortError(error) ? TIMED_OUT : { ok: false, reason: "unknown" };
   }
 }
 

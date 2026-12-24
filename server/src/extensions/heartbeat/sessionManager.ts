@@ -13,6 +13,11 @@
 
 import type { ErrorLogger } from "../../logging/errorLogger";
 import { logProtectedSeat, seatIsGuarded } from "../../sync/protectedSeat";
+import {
+  RECORD_CHANGED_CODE,
+  WINDOW_UNCLEAR_CODE,
+  WINDOW_UNREAD_CODE,
+} from "../../sync/respawnBase";
 import type { SyncEngine } from "../../sync/syncEngine";
 import type { HeartbeatConfig, HeartbeatState } from "../../heartbeat/types";
 
@@ -158,6 +163,18 @@ export class HeartbeatSessionManager {
     );
     const result = await this.syncEngine.reconnectSession(this.state.sessionId);
 
+    // Issue #7463: someone is changing this session right now. Issue #7546: it may
+    // still work. A fresh one beside it would run with bypassed permissions, so
+    // the next beat tries again.
+    if (
+      result.type === "error" &&
+      (result.code === RECORD_CHANGED_CODE ||
+        result.code === WINDOW_UNREAD_CODE ||
+        result.code === WINDOW_UNCLEAR_CODE)
+    ) {
+      return { ok: false, error: result.message };
+    }
+
     if (result.type === "error") {
       // If reconnect fails, try spawning fresh
       console.error(
@@ -278,7 +295,7 @@ export class HeartbeatSessionManager {
     this.state.beatsSinceRotation = 0;
     this.state.lastRotationAt = Date.now();
 
-    // Set session identity post-creation (emoji not part of spawn options)
+    // Set session identity post-creation (this spawn names no emoji)
     const sessionName = config.sessionName ?? "HEARTBEAT";
     const sessionEmoji = config.sessionEmoji ?? "💓";
     try {

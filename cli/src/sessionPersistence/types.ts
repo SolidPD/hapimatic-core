@@ -1,4 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+/** Issue #4453: see {@link PersistedSession.pendingKill}. */
+export interface PendingKill {
+  /** ISO timestamp of the first try. */
+  since: string;
+  /** What stopped the first try, for a person who opens the store. Nothing reads it. */
+  reason: string;
+}
+
+/**
+ * Issue #4453: a mark this old on a session that the hub still lists is left over
+ * from a delete that did not go through: the hub asks for the window's end before
+ * it drops its own row, and can still refuse to drop it.
+ */
+export function isPendingKillStale(mark: PendingKill): boolean {
+  return !(Date.now() - Date.parse(mark.since) < 5 * 60_000);
+}
+
 /**
  * Session Persistence Types
  *
@@ -56,16 +73,27 @@ export interface PersistedSession {
    * tmux window id (`@N`, e.g. `@7`) captured race-free at spawn from
    * `new-window -P -F '#{window_index} #{window_id}'` (#3734). Unlike
    * `tmuxWindow` (the NAME, shared by two same-issue sessions) the `@N` is
-   * globally unambiguous within the tmux server and never recycled, so it is
-   * THE 1:1 lifecycle key — every kill/probe/recovery op targets it, and a
-   * stale id fails SAFE (tmux exits 1) rather than resolving to another
-   * session's same-named window. Optional/nullable: absent for legacy records
+   * unambiguous within ONE lifetime of the tmux server, so it is THE 1:1
+   * lifecycle key: every kill/probe/recovery op targets it. After a tmux server
+   * restart the same id can name another session's window, so ownership is
+   * checked before each use (#4218). Optional/nullable: absent for legacy records
    * persisted before this field AND for terminal-started sessions that never
    * ran `createWindow`; those fall back to the `@hapi_identity` query, then to
    * the window whose process carries the session's tag (#4453). No CURRENT_SCHEMA_VERSION bump (the `tmuxWindowIndex?` / #2245
    * `archived?` precedent).
    */
   tmuxWindowId?: string | null;
+
+  /**
+   * Issue #4453: set when a delete could not end this session's window because
+   * tmux did not answer. It proves that the hub ASKED for the delete, not that
+   * the session is gone: the daemon's minute loop ends the window only while the
+   * hub's own list no longer has the session. A marked record takes no part in a
+   * recovery. Always a truthy object while the end is still to be done:
+   * `prunePolicy.ts` and `scripts/cleanup-stale-session-state.ts` test it for
+   * truth and keep such a record. A fresh spawn of the session (`save`) drops it.
+   */
+  pendingKill?: PendingKill | null;
 
   /** ISO timestamp when session was created */
   createdAt: string;

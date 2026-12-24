@@ -55,6 +55,28 @@ export function hasMessageWithLocalId(
   );
 }
 
+/**
+ * The text of the user message with this `localId`, or undefined when the
+ * session holds none (#7440: what an earlier attempt of a pin Submit stored).
+ */
+export function getMessageTextByLocalId(
+  db: Database,
+  sessionId: string,
+  localId: string
+): string | undefined {
+  const row = db
+    .prepare(
+      "SELECT content FROM messages WHERE session_id = ? AND local_id = ? LIMIT 1"
+    )
+    .get(sessionId, localId) as { content: string } | null;
+  if (!row) return undefined;
+  const content = safeJsonParse(row.content) as {
+    content?: { text?: unknown };
+  } | null;
+  const text = content?.content?.text;
+  return typeof text === "string" ? text : "";
+}
+
 export function addMessage(
   db: Database,
   sessionId: string,
@@ -354,50 +376,4 @@ export function countPendingUserMessages(
     .prepare(pendingUserCountSql(db))
     .get(sessionId, Number.isFinite(afterSeq) ? afterSeq : 0) as { n: number };
   return row.n;
-}
-
-const CHUNK_SIZE = 900;
-
-export function getLatestMessagesForSessions(
-  db: Database,
-  sessionIds: string[],
-  limit: number = 200
-): Map<string, StoredMessage[]> {
-  const result = new Map<string, StoredMessage[]>();
-  if (sessionIds.length === 0) return result;
-
-  const safeLimit = Number.isFinite(limit)
-    ? Math.max(1, Math.min(200, limit))
-    : 200;
-
-  for (let i = 0; i < sessionIds.length; i += CHUNK_SIZE) {
-    const chunk = sessionIds.slice(i, i + CHUNK_SIZE);
-    const placeholders = chunk.map(() => "?").join(", ");
-
-    const rows = db
-      .prepare(
-        `SELECT * FROM (
-          SELECT *, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY seq DESC) AS rn
-          FROM messages
-          WHERE session_id IN (${placeholders})
-        ) WHERE rn <= ?`
-      )
-      .all(...chunk, safeLimit) as (DbMessageRow & { rn: number })[];
-
-    for (const row of rows) {
-      let arr = result.get(row.session_id);
-      if (!arr) {
-        arr = [];
-        result.set(row.session_id, arr);
-      }
-      arr.push(toStoredMessage(row));
-    }
-  }
-
-  // Sort each session's messages ascending by seq (they come back in arbitrary order from the window query)
-  for (const [, messages] of result) {
-    messages.sort((a, b) => a.seq - b.seq);
-  }
-
-  return result;
 }

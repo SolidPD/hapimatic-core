@@ -488,6 +488,16 @@ export const PreflightResponseSchema = z.object({
 });
 export type PreflightResponse = z.infer<typeof PreflightResponseSchema>;
 
+/**
+ * What every `/admin-vms/*` road answers, with 403, to a person who is not the
+ * hub's owner (#7561): why, and what to do. The page shows the same sentence.
+ */
+export const VM_PAGES_OWNER_ONLY = {
+  error:
+    "The cloud machine pages are for the hub's owner. Sign in with the access token alone, without a name behind it.",
+  code: "not_hub_owner",
+} as const;
+
 // ── Deprovision two-step (R5) ────────────────────────────────────────────────
 /**
  * `POST /admin-vms/deprovision/dry-run` body. `subdomain` is re-validated by

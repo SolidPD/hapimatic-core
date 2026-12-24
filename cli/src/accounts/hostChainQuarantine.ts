@@ -70,7 +70,7 @@ import {
   HOST_CHAIN_SHARED_REASON,
   isEnvTokenAccount,
 } from "@hapi/protocol/accounts";
-import { isOlderSiblingVersion } from "@hapi/protocol";
+import { isOlderSiblingVersion, recordedDaemonBuild } from "@hapi/protocol";
 import { configuration } from "@/configuration";
 import {
   isolatedCredentialPathsAnywhere,
@@ -86,6 +86,8 @@ import {
 import {
   withNativeRefreshLock,
   withNativeStorageWriteLock,
+  NATIVE_REFRESH_LOCK_BUDGETS,
+  NATIVE_STORAGE_WRITE_LOCK_BUDGETS,
   type NativeLockBudgetSet,
 } from "@/accounts/nativeCredentialLock";
 import {
@@ -133,17 +135,16 @@ export const MOVE_ASIDE_LOCK_BUDGETS: CredentialLockBudgets = {
   retryIntervalMs: 100,
 };
 
+/** Only the waits are its own: everybody who takes a lock must watch a dead one equally long. */
 export const MOVE_ASIDE_NATIVE_LOCK_BUDGETS: NativeLockBudgetSet = {
   refresh: {
-    staleMs: 60_000,
-    heartbeatMs: 5_000,
+    ...NATIVE_REFRESH_LOCK_BUDGETS,
     waitMs: 2_000,
     minRetryMs: 100,
     maxRetryMs: 300,
   },
   storageWrite: {
-    staleMs: 15_000,
-    heartbeatMs: 5_000,
+    ...NATIVE_STORAGE_WRITE_LOCK_BUDGETS,
     waitMs: 2_000,
     minRetryMs: 100,
     maxRetryMs: 300,
@@ -283,12 +284,13 @@ export interface SiblingDaemonState {
   instanceHome: string;
   pid: number;
   lastHeartbeatAt: number | null;
-  startedWithCliVersion: string | null;
+  /** The build its record names (`recordedDaemonBuild`, #7602). */
+  buildVersion: string | null;
 }
 
 /**
  * For each instance home other than `ownHapiHome`, the `pid`,
- * `lastHeartbeatAt` and `startedWithCliVersion` of its `daemon.state.json`.
+ * `lastHeartbeatAt` and build of its `daemon.state.json`.
  * Only those fields are parsed out: the file also holds the daemon's control
  * token, which never leaves this function. A home with no state file, or one
  * that does not parse, is skipped. Never throws.
@@ -315,10 +317,7 @@ export async function readSiblingDaemonStates(
           typeof parsed.lastHeartbeatAt === "number"
             ? parsed.lastHeartbeatAt
             : null,
-        startedWithCliVersion:
-          typeof parsed.startedWithCliVersion === "string"
-            ? parsed.startedWithCliVersion
-            : null,
+        buildVersion: recordedDaemonBuild(parsed),
       });
     } catch {
       // no daemon here, or an unreadable record: not counted
@@ -373,7 +372,7 @@ export interface HostChainQuarantineDeps {
   identityPassMarkerPath: string;
   /** Sibling daemons on this machine (see {@link readSiblingDaemonStates}). */
   listSiblingDaemonStates: () => Promise<SiblingDaemonState[]>;
-  /** This daemon's `startedWithCliVersion`. */
+  /** This daemon's build. */
   ownVersion: string;
   isPidAlive: (pid: number) => boolean;
   now: () => number;
@@ -585,11 +584,11 @@ async function findOlderLiveSiblings(
       (s.lastHeartbeatAt === null ||
         now - s.lastHeartbeatAt <= SIBLING_HEARTBEAT_STALE_MS);
     if (!live) continue;
-    if (!isOlderSiblingVersion(s.startedWithCliVersion, deps.ownVersion)) {
+    if (!isOlderSiblingVersion(s.buildVersion, deps.ownVersion)) {
       continue;
     }
     count++;
-    const version = s.startedWithCliVersion ?? "unknown";
+    const version = s.buildVersion ?? "unknown";
     const key = `sibling:${s.instanceHome}:${s.pid}`;
     if (reported.get(key) === version) continue;
     reported.set(key, version);

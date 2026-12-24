@@ -1,7 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /* eslint-disable max-lines -- Cohesive session-state cache; architecture-hotspot-review.md verdict is "Keep" (not a decomposition target). Crossed 1500 in #2862 (tag-keyed pending-parent map for the timeout-after-success fix); matches the grandfathering on sibling orchestrators syncEngine.ts / nodeRegistry.ts / store/index.ts. */
+import { lstat } from "node:fs/promises";
+import { join } from "node:path";
 import { AgentStateSchema, MetadataSchema } from "@hapi/protocol/schemas";
-import { PromptCacheStateSchema, scrubThenCap } from "@hapi/protocol";
+import {
+  ASSUMED_SMALL_WINDOW_TOKENS,
+  PromptCacheStateSchema,
+  resolveReportedWindow,
+  scrubThenCap,
+  splitModelPin,
+  undatedModelId,
+  type ClaudeModelsResponse,
+} from "@hapi/protocol";
 import type {
   AuthBinding,
   BackgroundAgentEntry,
@@ -19,9 +29,10 @@ import type {
   UiCollapseState,
 } from "@hapi/protocol/types";
 import type { EffortLevel } from "@hapi/protocol/effort";
+import { inOwnFolder, removeOwnEntryInTurns } from "@hapi/protocol/ownFolder";
 import type { Store } from "../store";
 import type { ErrorLogger } from "../logging/errorLogger";
-import type { StoredSession, StoredMessage } from "../store/types";
+import type { StoredSession } from "../store/types";
 import type { BillableIntervalTracker } from "../billable/intervalTracker";
 import type {
   CloseLandedReport,
@@ -34,7 +45,8 @@ import type {
   BillableSwitchInitial,
   ManagerStampWrite,
 } from "../store/sessions";
-import type { BillableSwitchStartContext } from "@hapi/protocol";
+import type { BillableSwitchStartContext, NotesWrite } from "@hapi/protocol";
+import { logUnseenNotesWritten, notesGuard } from "./notesGuard";
 import {
   deleteSpentPendingStart,
   noteQueuedPendingStart,
@@ -48,7 +60,7 @@ import { clampAliveTime } from "./aliveTime";
 import { isHubArchiveHeld } from "./archiveHold";
 import { EventPublisher } from "./eventPublisher";
 import { buildSessionRecord } from "./sessionRecord";
-import { extractTodoWriteTodosFromMessageContent, TodosSchema } from "./todos";
+import { TodosSchema } from "./todos";
 
 /** What a keepAlive tick reports back to the engine (`handleSessionAlive`). */
 export interface SessionAliveResult {
@@ -87,6 +99,25 @@ const NO_STRETCH_MEASUREMENTS = { intervalsMs: 0, waitMs: 0, trimMs: 0 };
 function billableRequestIds(session: Session): Set<string> {
   const requests = session.agentState?.requests;
   return new Set(requests ? Object.keys(requests) : []);
+}
+
+/**
+ * Issue #7428: the API refused the 1M option for this session's account and
+ * model, so a 200,000 the record holds from before is no assumption.
+ */
+function wasRefusedOneMillion(
+  session: Session,
+  model: string | undefined
+): boolean {
+  const refusal = session.metadata?.windowRefusal;
+  if (!refusal) return false;
+  const [now, then] = [model, refusal.model].map(value =>
+    undatedModelId(splitModelPin(value)?.id ?? "")
+  );
+  return (
+    now === then &&
+    refusal.accountUuid === (session.metadata?.accountUuid ?? null)
+  );
 }
 
 /** A heartbeat the cache ignores (bad time, archive guard, unknown session). */
@@ -169,7 +200,6 @@ function mergeQueuedMark(
 export class SessionCache {
   private readonly sessions: Map<string, Session> = new Map();
   private readonly lastBroadcastAtBySessionId: Map<string, number> = new Map();
-  private readonly todoBackfillAttemptedSessionIds: Set<string> = new Set();
   /** Pending branch info for sessions that haven't registered yet */
   private readonly pendingBranchInfo: Map<
     string,
@@ -262,6 +292,9 @@ export class SessionCache {
   private readonly billableWrites?: IntervalWriteService;
   /** Issue #7225: where the operator-facing change log is written (persisted). */
   private readonly errorLogger: ErrorLogger | null;
+  /** Issue #7428: the node's model list, read for an assumed window only. */
+  private readModelCatalog: ((model: string) => ClaudeModelsResponse) | null =
+    null;
   /**
    * #6586 (`shadow` only): per session, the ids of the requests that are no wait
    * of the turn now running — a request still pending at a no-turn keepAlive, or
@@ -357,8 +390,10 @@ export class SessionCache {
 
   /**
    * Issue #5819: look up a session by its tag in any namespace. Tags are random
-   * and unique; the only caller (the spawn choke point's placement re-check) uses
-   * it to ADD a refusal, never to grant access.
+   * and unique. Only the spawn choke point calls it: the placement re-check uses it
+   * to ADD a refusal, and the own-place mark (#7444) to read whether the tag is a
+   * protected session, which lets its start pass the session limit. Neither gives
+   * the caller access to the session.
    */
   getSessionByTag(tag: string): Session | undefined {
     for (const session of this.sessions.values()) {
@@ -902,10 +937,9 @@ export class SessionCache {
 
   refreshSession(
     sessionId: string,
-    storedSession?: StoredSession,
-    preFetchedMessages?: StoredMessage[]
+    storedSession?: StoredSession
   ): Session | null {
-    let stored = storedSession ?? this.store.sessions.getSession(sessionId);
+    const stored = storedSession ?? this.store.sessions.getSession(sessionId);
     if (!stored) {
       // #6586: a deleted row closes its interval, whether or not it was cached.
       this.billableRemoved(sessionId);
@@ -917,31 +951,6 @@ export class SessionCache {
     }
 
     const existing = this.sessions.get(sessionId);
-
-    if (
-      stored.todos === null &&
-      !this.todoBackfillAttemptedSessionIds.has(sessionId)
-    ) {
-      this.todoBackfillAttemptedSessionIds.add(sessionId);
-      const messages =
-        preFetchedMessages ?? this.store.messages.getMessages(sessionId, 200);
-      for (let i = messages.length - 1; i >= 0; i -= 1) {
-        const message = messages[i];
-        const todos = extractTodoWriteTodosFromMessageContent(message.content);
-        if (todos) {
-          const updated = this.store.sessions.setSessionTodos(
-            sessionId,
-            todos,
-            message.createdAt,
-            stored.namespace
-          );
-          if (updated) {
-            stored = this.store.sessions.getSession(sessionId) ?? stored;
-          }
-          break;
-        }
-      }
-    }
 
     const metadata = (() => {
       const parsed = MetadataSchema.safeParse(stored.metadata);
@@ -1060,33 +1069,16 @@ export class SessionCache {
     return session;
   }
 
+  /**
+   * Loads every session at the hub's start. Issue #4213: it reads the sessions
+   * table only. It does not look for to-do lists in stored messages: a list is
+   * stored when its message lands (`publishStoredMessage`,
+   * socket/handlers/cli/sessionHandlers.ts), and that look read the whole
+   * messages table before the port opened.
+   */
   reloadAll(): void {
-    const sessions = this.store.sessions.getSessions();
-
-    // Identify sessions that will need todo backfill (and thus message fetching)
-    const backfillNeededIds: string[] = [];
-    for (const session of sessions) {
-      if (
-        session.todos === null &&
-        !this.todoBackfillAttemptedSessionIds.has(session.id)
-      ) {
-        backfillNeededIds.push(session.id);
-      }
-    }
-
-    // Bulk fetch messages for all sessions needing backfill in one query (+ chunks)
-    const messagesBySession =
-      backfillNeededIds.length > 0
-        ? this.store.messages.getLatestMessagesForSessions(backfillNeededIds)
-        : new Map<string, StoredMessage[]>();
-
-    for (const session of sessions) {
-      // Pass pre-fetched messages (or empty array to prevent fallback query)
-      const preFetchedMessages = backfillNeededIds.includes(session.id)
-        ? (messagesBySession.get(session.id) ?? [])
-        : undefined;
-
-      this.refreshSession(session.id, session, preFetchedMessages);
+    for (const session of this.store.sessions.getSessions()) {
+      this.refreshSession(session.id, session);
     }
   }
 
@@ -1115,6 +1107,10 @@ export class SessionCache {
     contextWindowTokens?: number;
     contextUsedTokens?: number;
     contextPercentage?: number;
+    // Issue #7428: the window above is Claude Code's assumption, and whether the
+    // session compacts at the setting. Absent from an older wrapper.
+    contextWindowGuessed?: boolean;
+    compactsAtSetting?: boolean;
     // Issue #1653: blocked-on-TUI-prompt state riding the keepAlive runtime.
     blockedOnTuiPrompt?: { message: string; since: number } | null;
     // Issue #1647: rate-limited (429 session-limit) state riding the runtime.
@@ -1184,6 +1180,7 @@ export class SessionCache {
     const previousContextWindowTokens = session.contextWindowTokens;
     const previousContextUsedTokens = session.contextUsedTokens;
     const previousContextPercentage = session.contextPercentage;
+    const previousContextWindowSource = session.contextWindowSource;
 
     session.active = true;
     session.activeAt = Math.max(session.activeAt, t);
@@ -1345,6 +1342,7 @@ export class SessionCache {
     if (payload.contextPercentage !== undefined) {
       session.contextPercentage = payload.contextPercentage;
     }
+    this.correctClaudeWindow(session, payload);
     if (
       session.contextWindowTokens !== previousContextWindowTokens ||
       session.contextUsedTokens !== previousContextUsedTokens ||
@@ -1373,7 +1371,8 @@ export class SessionCache {
       previousResolvedModel !== session.resolvedModel ||
       previousContextWindowTokens !== session.contextWindowTokens ||
       previousContextUsedTokens !== session.contextUsedTokens ||
-      previousContextPercentage !== session.contextPercentage;
+      previousContextPercentage !== session.contextPercentage ||
+      previousContextWindowSource !== session.contextWindowSource;
     // Issue #1653: compare by `since` (the prompt episode's identity), NOT by
     // reference — the payload is JSON-deserialized into a fresh object each
     // tick, so a reference compare would broadcast every 2s. This fires only on
@@ -1443,6 +1442,7 @@ export class SessionCache {
           contextWindowTokens: session.contextWindowTokens,
           contextUsedTokens: session.contextUsedTokens,
           contextPercentage: session.contextPercentage,
+          contextWindowSource: session.contextWindowSource,
         },
       });
     }
@@ -1455,6 +1455,67 @@ export class SessionCache {
         session.backgroundAgents
       ),
     };
+  }
+
+  /**
+   * Issue #7428 (D-4): the wrapper's numbers were just stored as they came. For
+   * a Claude session, replace a window Claude Code only assumed: by the model
+   * list's, else by none (then no percentage either). A respawned wrapper reports
+   * no window before its first answer, so a held 200,000 is judged as well, and a
+   * window nobody knew is asked about again.
+   */
+  private correctClaudeWindow(
+    session: Session,
+    tick: {
+      contextWindowTokens?: number;
+      contextWindowGuessed?: boolean;
+      compactsAtSetting?: boolean;
+    }
+  ): void {
+    const flavor = session.metadata?.flavor;
+    if (flavor && flavor !== "claude") return;
+    const reports = tick.contextWindowTokens !== undefined;
+    const unknown = !reports && session.contextWindowSource === "unknown";
+    const windowTokens = unknown
+      ? ASSUMED_SMALL_WINDOW_TOKENS
+      : session.contextWindowTokens;
+    if (windowTokens === undefined) return;
+    if (
+      !reports &&
+      (windowTokens !== ASSUMED_SMALL_WINDOW_TOKENS ||
+        session.contextWindowSource === "catalog")
+    ) {
+      return; // already corrected, or never an assumption
+    }
+
+    const model = session.resolvedModel ?? session.rawModel;
+    const report = {
+      model,
+      windowTokens,
+      usedTokens: session.contextUsedTokens,
+      guessed: reports
+        ? tick.contextWindowGuessed
+        : unknown || (wasRefusedOneMillion(session, model) ? false : undefined),
+      compactsAtSetting: tick.compactsAtSetting,
+      launcherKind: session.metadata?.launcherKind,
+    };
+    let shown = resolveReportedWindow(report, null);
+    // Only an assumed window has no answer without the list, so only that reads it.
+    if (shown.source === "unknown" && model && this.readModelCatalog) {
+      shown = resolveReportedWindow(report, this.readModelCatalog(model));
+    }
+    session.contextWindowSource = shown.source;
+    if (shown.windowTokens === session.contextWindowTokens) return;
+    session.contextWindowTokens = shown.windowTokens;
+    session.contextPercentage =
+      shown.windowTokens && session.contextUsedTokens !== undefined
+        ? Math.round((session.contextUsedTokens / shown.windowTokens) * 100)
+        : undefined;
+  }
+
+  /** Issue #7428: see `SyncEngine.setModelCatalogReader`. */
+  setModelCatalogReader(read: (model: string) => ClaudeModelsResponse): void {
+    this.readModelCatalog = read;
   }
 
   /**
@@ -1510,19 +1571,22 @@ export class SessionCache {
   zeroContextUsage(sessionId: string): boolean {
     const session = this.sessions.get(sessionId);
     if (!session) return false;
+    // #7428: a window nobody knows has no percentage, not even 0.
+    const percentage =
+      session.contextWindowSource === "unknown" ? undefined : 0;
     session.contextUsedTokens = 0;
-    session.contextPercentage = 0;
+    session.contextPercentage = percentage;
     this.store.sessions.updateSessionContextUsage(
       session.id,
       session.contextWindowTokens ?? null,
       0,
-      0,
+      percentage ?? null,
       session.namespace
     );
     this.publisher.emit({
       type: "session-updated",
       sessionId,
-      data: { contextUsedTokens: 0, contextPercentage: 0 },
+      data: { contextUsedTokens: 0, contextPercentage: percentage },
     });
     return true;
   }
@@ -2210,7 +2274,6 @@ export class SessionCache {
     this.billableRemoved(sessionId);
     this.sessions.delete(sessionId);
     this.lastBroadcastAtBySessionId.delete(sessionId);
-    this.todoBackfillAttemptedSessionIds.delete(sessionId);
 
     // #1075 (R7): cascade-delete the session's uploaded files (notes + prompt
     // attachments live in <cwd>/UserFileUploads/). Because that directory is
@@ -2227,14 +2290,20 @@ export class SessionCache {
         this.findOtherSessionsByCwd(deletedCwd, sessionId).length > 0;
       if (!cwdStillOwned) {
         try {
-          const { rm } = await import("node:fs/promises");
-          const { join } = await import("node:path");
-          await rm(join(deletedCwd, "UserFileUploads"), {
-            recursive: true,
-            force: true,
-          });
-        } catch {
-          // Best-effort cleanup — ignore (missing dir, permissions, etc.).
+          // Asked for off this thread first, because the open below is not: a
+          // network drive that is away must not hold the hub.
+          await lstat(join(deletedCwd, "UserFileUploads"));
+          // A real folder goes with what it holds; a link its owner made goes
+          // alone (#7627).
+          await inOwnFolder(deletedCwd, [], project =>
+            removeOwnEntryInTurns(project, "UserFileUploads")
+          );
+        } catch (error) {
+          // Best-effort cleanup: the project may be gone, and the rest is told.
+          const { code, message } = error as NodeJS.ErrnoException;
+          if (code !== "ENOENT") {
+            console.warn(`[SessionCache] uploads not removed: ${message}`);
+          }
         }
       }
     }
@@ -2314,7 +2383,6 @@ export class SessionCache {
         this.billableRemoved(id);
         this.sessions.delete(id);
         this.lastBroadcastAtBySessionId.delete(id);
-        this.todoBackfillAttemptedSessionIds.delete(id);
 
         this.publisher.emit({
           type: "queue-changed",
@@ -2341,25 +2409,35 @@ export class SessionCache {
     return { deleted: toDelete, skipped };
   }
 
+  /**
+   * #3636: "refused" when the write names a version and would remove notes that
+   * its writer has not seen.
+   */
   async updateSessionNotes(
     sessionId: string,
-    notes: string | null
-  ): Promise<void> {
+    write: NotesWrite
+  ): Promise<"saved" | "refused"> {
     const session = this.sessions.get(sessionId);
     if (!session) {
       throw new Error("Session not found");
     }
 
-    const updated = this.store.sessions.updateSessionNotes(
+    const outcome = this.store.sessions.updateSessionNotes(
       sessionId,
-      notes,
-      session.namespace
+      write,
+      session.namespace,
+      notesGuard.holds(write)
     );
-    if (!updated) {
+    if (outcome === "refused") return "refused";
+    if (outcome === "missing") {
       throw new Error("Failed to update session notes");
+    }
+    if (outcome === "forced") {
+      logUnseenNotesWritten(sessionId, session.notes, write.notes);
     }
 
     this.refreshSession(sessionId);
+    return "saved";
   }
 
   async updateSessionView(

@@ -287,7 +287,36 @@ export class SessionReaper {
     const pending = this.store.getCompletedUnreapedExecutions();
     this.pendingCompletion.clear();
     for (const entry of pending) this.pendingCompletion.add(entry.sessionId);
-    for (const entry of pending) await this.reapOne(entry, nowMs);
+    for (const entry of pending) {
+      try {
+        await this.reapOne(entry, nowMs);
+      } catch (error) {
+        this.warnRunFailed("Completed runs", entry.executionId, error);
+      }
+    }
+  }
+
+  /** One run could not be handled; the next one still has its turn (#7487). */
+  private warnRunFailed(
+    pass: string,
+    executionId: string,
+    error: unknown
+  ): void {
+    let taskName = "unknown";
+    try {
+      const found = this.store.getExecutionWithTask(executionId);
+      taskName = found?.taskName ?? taskName;
+    } catch {
+      /* the name is only for the reader of the log */
+    }
+    this.errorLogger?.warn(
+      `[Reaper] ${pass}: run ${executionId} of task "${taskName}" could not be handled`,
+      {
+        category: "scheduler-reaper",
+        stack: error instanceof Error ? error.stack : null,
+        context: { pass, executionId },
+      }
+    );
   }
 
   /**
@@ -453,7 +482,11 @@ export class SessionReaper {
     }
 
     for (const [sessionId, candidate] of candidates) {
-      await this.reapIdleOne(sessionId, candidate, nowMs, opts);
+      try {
+        await this.reapIdleOne(sessionId, candidate, nowMs, opts);
+      } catch (error) {
+        this.warnRunFailed("Idle sessions", candidate.execution.id, error);
+      }
     }
   }
 
@@ -583,25 +616,42 @@ export class SessionReaper {
    */
   sweepConsumedOneShots(nowMs: number): void {
     for (const exec of this.store.getUnreapedConsumedOneShotExecutions()) {
-      if (this.getSession(exec.sessionId)?.active) continue;
-      if (exec.status === "completed") {
-        this.store.markExecutionReaped(exec.executionId, "completed", nowMs);
-      } else {
-        this.store.markExecutionReaped(exec.executionId, "inactive", nowMs, {
-          status: "timed_out",
-          errorMessage: "Session ended without a completion signal",
-        });
+      try {
+        if (this.getSession(exec.sessionId)?.active) continue;
+        if (exec.status === "completed") {
+          this.store.markExecutionReaped(exec.executionId, "completed", nowMs);
+        } else {
+          this.store.markExecutionReaped(exec.executionId, "inactive", nowMs, {
+            status: "timed_out",
+            errorMessage: "Session ended without a completion signal",
+          });
+        }
+        this.pendingCompletion.delete(exec.sessionId);
+      } catch (error) {
+        this.warnRunFailed("Spent one-time tasks", exec.executionId, error);
       }
-      this.pendingCompletion.delete(exec.sessionId);
     }
 
     for (const task of this.store.getConsumedOneShotTasks()) {
-      if (!this.store.deleteTask(task.taskId, task.namespace)) continue;
-      this.emitScheduleChanged(
-        { id: task.taskId, namespace: task.namespace },
-        "deleted"
-      );
-      console.log(`[Scheduler] Auto-deleted consumed one-shot "${task.name}"`);
+      try {
+        if (!this.store.deleteTask(task.taskId, task.namespace)) continue;
+        this.emitScheduleChanged(
+          { id: task.taskId, namespace: task.namespace },
+          "deleted"
+        );
+        console.log(
+          `[Scheduler] Auto-deleted consumed one-shot "${task.name}"`
+        );
+      } catch (error) {
+        this.errorLogger?.warn(
+          `[Reaper] Spent one-time task "${task.name}" could not be deleted`,
+          {
+            category: "scheduler-reaper",
+            stack: error instanceof Error ? error.stack : null,
+            context: { taskId: task.taskId },
+          }
+        );
+      }
     }
   }
 }

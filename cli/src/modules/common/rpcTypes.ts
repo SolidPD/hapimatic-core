@@ -161,7 +161,12 @@ export interface SpawnSessionOptions {
    *  so the adapter does a fresh daemon-local liveness re-check before killing —
    *  a genuinely-live wrapper is re-attached, never respawn-killed. Threaded
    *  field-by-field through the spawn RPC (the #1262 trap), so any un-enumerated
-   *  hop silently drops it. */
+   *  hop silently drops it.
+   *  Issue #7463: the field, true or false, also MARKS the request as a Reconnect:
+   *  the daemon joins it to a start of the session that is under way. No other
+   *  road may set it, because its start would then be swallowed by that join.
+   *  And `false` is the hub's wish, no promise: when the daemon itself was unsure
+   *  because of a start with another payer or posture, it ends that start. */
   killLivePane?: boolean;
   /** Issue #3632: the OWNING SERVER's `messageHooksEnabled()` snapshot at spawn
    *  time (server env `HAPI_MESSAGE_HOOKS`), threaded to the daemon so it can
@@ -199,6 +204,15 @@ export interface SpawnSessionOptions {
    *  a claude spawn's DEFAULT effort is clamped to it — a fresh spawn, or since
    *  #6166 a resume that names no effort; a body effort is never clamped. */
   modelEffortLevels?: string[];
+  /** Issue #7444: the hub's own word that this start may not be refused for the
+   *  session limit, and why: `"seat"`, a protected session's own return;
+   *  `"restart"`, a running session's own restart, whose kill the hub just did.
+   *  Set by the hub alone (`server/src/sync/ownPlace.ts`);
+   *  the daemon's local `/spawn-session` route does not name it. Counts only with
+   *  `hapiSessionId`; an unknown value or an absent one (an older hub) leaves the
+   *  limit in force. Threaded field-by-field through every spawn hop (the #1262
+   *  trap; guarded by apiMachine.spawnOwnPlace.test.ts). */
+  ownPlace?: "seat" | "restart";
 }
 
 /**
@@ -327,8 +341,10 @@ export interface IsSessionAliveRequest {
  *  - `false` — the session is untracked OR its pane is dead → the caller may
  *              respawn (a dead session's pane usually holds a live `; exec bash`
  *              shell that must be forcibly respawned).
- *  - `null`  — liveness is UNCERTAIN (RPC fault, daemon offline, malformed
- *              response). The caller MUST NOT block recovery — it falls through
+ *  - `null`  — liveness is UNCERTAIN: a start of the session is under way
+ *              (#7463, before the other two), a tracked session has no tmux
+ *              window, an RPC fault, the daemon is offline, or a malformed
+ *              response. The caller MUST NOT block recovery — it falls through
  *              to the respawn path with a fresh daemon-local re-check
  *              (Fallback Preservation Rule).
  */

@@ -31,7 +31,10 @@
  * fallback (rp1-home#1750) can port or shell to it faithfully. Network I/O in
  * Layer 2 is inherent (target drift is a remote fact) and is reached through an
  * INJECTABLE resolver whose default uses the gh-then-REST transport; a port
- * supplies its own resolver.
+ * supplies its own resolver. When GitHub's list may be cut (#4438), a second
+ * resolver reads the complete list from git: its fetch adds objects to the
+ * session's repository and moves no ref. Two answers that contradict each other
+ * are never `valid`.
  *
  * ## No shallow git (R7)
  *
@@ -49,7 +52,13 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
-import { runGhWithBunSpawn, type GhRunner } from "../utils/githubCli";
+import type { GhRunner } from "../utils/githubCli";
+import {
+  HOST_GITHUB_OFF_REASON,
+  hostGitHubOff,
+  logHostGitHubOff,
+  spawnHostGh,
+} from "../utils/hostGitHub";
 import { resolveGitHubToken, type FetchImpl } from "../utils/githubRest";
 
 const execFileAsync = promisify(execFile);
@@ -93,6 +102,10 @@ function buildScrubbedGitEnv(): NodeJS.ProcessEnv {
   for (const key of GIT_ENV_VARS_TO_STRIP) {
     delete scrubbed[key];
   }
+  // #4438: a `git replace` entry of the session's repository shows another object in
+  // place of the real one, so a changed file could look unchanged. Every call here
+  // reads the real objects.
+  scrubbed.GIT_NO_REPLACE_OBJECTS = "1";
   return scrubbed;
 }
 
@@ -445,13 +458,27 @@ export type TargetDriftResolver = (input: {
   targetBranch: string;
   /** #6715 (C2): the approval check's deadline; a resolver stops its I/O on it. */
   signal?: AbortSignal;
-}) => Promise<
-  { kind: "files"; files: string[] } | { kind: "indeterminate"; reason: string }
->;
+}) => Promise<TargetDrift>;
+
+/** The files a resolver read (#4438 for all but `files`). */
+interface FilesRead {
+  kind: "files";
+  files: string[];
+  /** The list may lack files. Absent means complete. */
+  truncated?: boolean;
+  /** The entries' present names alone: a copied file's source did not change. */
+  shown?: string[];
+  /** The target's commit that was read: whole from git, its first characters from GitHub. */
+  tip?: string;
+}
+
+type TargetDrift = FilesRead | { kind: "indeterminate"; reason: string };
 
 export interface CheckLayer2Options {
   /** Override the target-drift resolver (default: gh-then-REST compare). */
   resolveTargetChanges?: TargetDriftResolver;
+  /** #4438: reads the complete list when the first may be cut (default: git). */
+  resolveFullTargetChanges?: TargetDriftResolver;
   /** Env for the default resolver's token lookup (default: `process.env`). */
   env?: Record<string, string | undefined>;
   /** Injectable `gh` runner for the default resolver (default: real spawn). */
@@ -463,6 +490,38 @@ export interface CheckLayer2Options {
    * the default resolver's `gh` process and aborts its REST fallback.
    */
   signal?: AbortSignal;
+  /** #4438: the bound of a check that brings no `signal` (tests only). */
+  deadlineMs?: number;
+}
+
+/**
+ * #4438: GitHub's comparison lists at most this many changed files, on its first
+ * page only, and does not say when it left some out (REST docs, "Compare two
+ * commits"). A list this long therefore means "perhaps more".
+ */
+export const COMPARE_FILE_CAP = 300;
+
+/** #4438: the bound of a check that brings no signal, as the message gate's (#6715). */
+const LAYER2_DEADLINE_MS = 8000;
+
+/**
+ * #4438 (K-REF, the same rule as rp1-home's engine): a branch name read from a
+ * challenge file, checked before any git, gh or REST call. Null when it is fine;
+ * the words never repeat the value.
+ */
+export function branchRefProblem(value: unknown): string | null {
+  return typeof value === "string" &&
+    /^[A-Za-z0-9_][A-Za-z0-9._/-]{0,254}$/.test(value) &&
+    !/\.\.|\/\/|[/.]$|\.lock$/.test(value)
+    ? null
+    : "invalid branch name";
+}
+
+/** #4438 (K-REF): a merge base is a full commit id and nothing else. */
+export function mergeBaseRefProblem(value: unknown): string | null {
+  return typeof value === "string" && /^[0-9a-f]{40}$/.test(value)
+    ? null
+    : "invalid merge base";
 }
 
 /** GitHub compare payload fields this engine consumes (both transports). */
@@ -491,6 +550,61 @@ export function extractCompareFiles(payload: ComparePayload): string[] {
   return [...out];
 }
 
+function isCompareFile(
+  entry: unknown
+): entry is CompareFile & { filename: string } {
+  if (typeof entry !== "object" || entry === null) return false;
+  const { filename, previous_filename } = entry as Record<string, unknown>;
+  return (
+    typeof filename === "string" &&
+    filename.length > 0 &&
+    (previous_filename == null || typeof previous_filename === "string")
+  );
+}
+
+/**
+ * #4438: one comparison payload as the resolver's answer, for both transports. A
+ * payload that is no list of files (an error or a rate limit told in a good
+ * answer) says nothing about the target. The raw entries are counted, because the
+ * collected names also hold the old names of renamed files.
+ */
+function readCompare(payload: unknown): TargetDrift {
+  const { files, permalink_url } = (payload ?? {}) as Record<string, unknown>;
+  if (!Array.isArray(files) || !files.every(isCompareFile)) {
+    return {
+      kind: "indeterminate",
+      reason: "compare payload has no files list",
+    };
+  }
+  return {
+    kind: "files",
+    files: extractCompareFiles({ files }),
+    truncated: files.length >= COMPARE_FILE_CAP,
+    shown: files.map(f => f.filename),
+    // ".../compare/<owner>:<commit>...<owner>:<commit>", the target's last.
+    tip:
+      typeof permalink_url === "string"
+        ? /^(?:[^:/]+:)?([0-9a-f]{7,40})$/.exec(
+            permalink_url.split("...").at(-1) ?? ""
+          )?.[1]
+        : undefined,
+  };
+}
+
+/**
+ * #4438: why git's complete list cannot be about what GitHub compared, or null. A
+ * setting of the session's folder decides whom git asks, so its list counts only when
+ * it was read at the commit GitHub names and holds every file GitHub shows.
+ */
+function contradiction(github: FilesRead, git: FilesRead): string | null {
+  if (!github.tip) return "tip-unverified";
+  if (!git.tip?.startsWith(github.tip)) return "tips-disagree";
+  const whole = new Set(git.files);
+  return (github.shown ?? github.files).every(name => whole.has(name))
+    ? null
+    : "lists-disagree";
+}
+
 /** Parse `owner/repo` from a git remote URL (ssh or https). */
 export function parseRepoSlug(remoteUrl: string): string | null {
   const trimmed = remoteUrl.trim();
@@ -502,26 +616,15 @@ export function parseRepoSlug(remoteUrl: string): string | null {
 }
 
 /**
- * #6715 (C2): the `gh` runner used when the approval check has a deadline: the
- * process is killed (SIGKILL) when the signal aborts, so a hung compare call
- * cannot outlive the gate budget.
+ * #6715 (C2): the `gh` runner of the approval check: the process is killed
+ * (SIGKILL) when the signal aborts, so a hung compare call cannot outlive the gate
+ * budget, or the check's own bound when it brings no signal (#4438).
  */
 async function runGhUntil(
   argv: string[],
   signal: AbortSignal
 ): Promise<{ code: number; stdout: string; stderr: string }> {
-  const proc = Bun.spawn(argv, {
-    stdout: "pipe",
-    stderr: "pipe",
-    signal,
-    killSignal: "SIGKILL",
-  });
-  const [code, stdout, stderr] = await Promise.all([
-    proc.exited,
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-  ]);
-  return { code, stdout, stderr };
+  return spawnHostGh(argv, { signal });
 }
 
 /**
@@ -534,26 +637,30 @@ async function runGhUntil(
  * Both transports fetch the compare object and extract files in JS via
  * {@link extractCompareFiles} (one rename-handling source of truth). Renames are
  * detected on both the old and new path.
+ *
+ * #7031: on a test instance it answers `indeterminate` before anything else, because both
+ * transports use this node's own GitHub login. The caller denies the code.
  */
 function defaultTargetDriftResolver(
-  opts: CheckLayer2Options
+  opts: CheckLayer2Options & { signal: AbortSignal }
 ): TargetDriftResolver {
   const signal = opts.signal;
-  const runGh =
-    opts.runGh ??
-    (signal ? (argv: string[]) => runGhUntil(argv, signal) : runGhWithBunSpawn);
+  const runGh = opts.runGh ?? ((argv: string[]) => runGhUntil(argv, signal));
   const fetchImpl = opts.fetchImpl ?? fetch;
   const env = opts.env ?? process.env;
 
   return async ({ repoPath, mergeBase, targetBranch }) => {
+    if (hostGitHubOff()) {
+      logHostGitHubOff();
+      return { kind: "indeterminate", reason: HOST_GITHUB_OFF_REASON };
+    }
+    const problem =
+      mergeBaseRefProblem(mergeBase) ?? branchRefProblem(targetBranch);
+    if (problem) return { kind: "indeterminate", reason: problem };
     let slug: string | null = null;
     try {
       const url = (
-        await runGit(
-          ["remote", "get-url", "origin"],
-          repoPath,
-          signal ? { signal } : undefined
-        )
+        await runGit(["remote", "get-url", "origin"], repoPath, { signal })
       ).stdout.trim();
       slug = parseRepoSlug(url);
     } catch (err) {
@@ -569,21 +676,21 @@ function defaultTargetDriftResolver(
       };
     }
 
-    const basehead = `${mergeBase}...${targetBranch}`;
+    // #4438: encoded for both transports, so a name can never add a query. One
+    // commit a page: the file list stands on the first page whatever the page size
+    // (GitHub's REST docs), and the commits nobody reads were half of the answer.
+    const compare = `repos/${slug}/compare/${encodeURIComponent(
+      mergeBase
+    )}...${encodeURIComponent(targetBranch)}?per_page=1`;
 
     // Transport 1: `gh api` (tried first — byte-identical behavior on RP1 and
     // every federation peer). A missing binary THROWS; a non-zero exit returns a
     // non-zero code. Both fall through to REST.
     try {
-      const { code, stdout } = await runGh([
-        "gh",
-        "api",
-        `repos/${slug}/compare/${basehead}`,
-      ]);
+      const { code, stdout } = await runGh(["gh", "api", compare]);
       if (code === 0) {
         try {
-          const payload = JSON.parse(stdout) as ComparePayload;
-          return { kind: "files", files: extractCompareFiles(payload) };
+          return readCompare(JSON.parse(stdout));
         } catch {
           return {
             kind: "indeterminate",
@@ -606,20 +713,15 @@ function defaultTargetDriftResolver(
     }
     let response: Response;
     try {
-      response = await fetchImpl(
-        `https://api.github.com/repos/${slug}/compare/${encodeURIComponent(
-          mergeBase
-        )}...${encodeURIComponent(targetBranch)}`,
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            Accept: "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "hapimatic",
-          },
-          ...(signal ? { signal } : {}),
-        }
-      );
+      response = await fetchImpl(`https://api.github.com/${compare}`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28",
+          "User-Agent": "hapimatic",
+        },
+        signal,
+      });
     } catch {
       return { kind: "indeterminate", reason: "compare REST network failure" };
     }
@@ -630,8 +732,7 @@ function defaultTargetDriftResolver(
       };
     }
     try {
-      const payload = (await response.json()) as ComparePayload;
-      return { kind: "files", files: extractCompareFiles(payload) };
+      return readCompare(await response.json());
     } catch {
       return {
         kind: "indeterminate",
@@ -640,6 +741,93 @@ function defaultTargetDriftResolver(
     }
   };
 }
+
+/**
+ * #4438: every file the target changed since `mergeBase`, read from git, for a
+ * comparison that GitHub may have cut. Any step that fails answers
+ * `indeterminate` with the step's name, never with git's own words (an address
+ * can hold a credential).
+ *
+ * - The tip is the commit the remote names now, not a local name that may be stale.
+ *   It is asked beside the fetch, because the whole check has eight seconds. If the
+ *   fetch lacks that commit (the target moved in between), the diff fails and refuses.
+ * - The fetch writes no ref, no `FETCH_HEAD` and enters no submodule: an agent works
+ *   in this folder.
+ * - `diff-tree` lists names from the top of the repository, as GitHub does, wherever
+ *   the session's folder is, and no `diff.*` or submodule setting narrows it. Without
+ *   renames a moved file is listed under its old name too (3332-4).
+ *
+ * Every value from the challenge file is checked first and stands behind a fixed
+ * prefix or is a commit id, so git cannot read it as an option. #7031: a test
+ * instance asks nothing, because git's credential helper is this node's own login.
+ */
+export const defaultFullDiffResolver: TargetDriftResolver = async ({
+  repoPath,
+  mergeBase,
+  targetBranch,
+  signal,
+}) => {
+  if (hostGitHubOff()) {
+    logHostGitHubOff();
+    return { kind: "indeterminate", reason: HOST_GITHUB_OFF_REASON };
+  }
+  const refused = (step: string): TargetDrift => ({
+    kind: "indeterminate",
+    reason: signal?.aborted ? "deadline" : step,
+  });
+  if (mergeBaseRefProblem(mergeBase) ?? branchRefProblem(targetBranch)) {
+    return refused("ref-refused");
+  }
+  const options = signal ? { signal } : undefined;
+  const ref = `refs/heads/${targetBranch}`;
+  const [named, fetched] = await Promise.allSettled([
+    runGit(["ls-remote", "origin", ref], repoPath, options),
+    runGit(
+      [
+        "fetch",
+        "--no-tags",
+        "--refmap=",
+        "--no-write-fetch-head",
+        "--no-auto-maintenance",
+        "--no-recurse-submodules",
+        "origin",
+        ref,
+      ],
+      repoPath,
+      options
+    ),
+  ]);
+  const tip =
+    named.status === "fulfilled"
+      ? named.value.stdout
+          .split("\n")
+          .map(line => line.split("\t"))
+          .find(([, name]) => name === ref)?.[0]
+      : undefined;
+  if (tip === undefined || mergeBaseRefProblem(tip)) {
+    return refused("tip-unverified");
+  }
+  if (fetched.status === "rejected") return refused("fetch-failed");
+  try {
+    const { stdout } = await runGit(
+      [
+        "diff-tree",
+        "-r",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--ignore-submodules=none",
+        mergeBase,
+        tip,
+      ],
+      repoPath,
+      options
+    );
+    return { kind: "files", files: stdout.split("\0").filter(Boolean), tip };
+  } catch {
+    return refused("diff-failed");
+  }
+};
 
 /** Secret / config surfaces: a collision here always escalates (R4). */
 const SENSITIVE_PATTERN =
@@ -659,19 +847,23 @@ function pathRequiresEscalation(path: string): boolean {
   return !MECHANICAL_CODE.test(path);
 }
 
-function buildOverlapAnalysis(collided: string[]): OverlapAnalysis {
-  // A single pass: escalation is required iff any collided path escalates.
-  const escalated = collided.filter(pathRequiresEscalation);
+/** `unread` (#4438): the approved files that a list which may be cut does not show. */
+function buildOverlapAnalysis(
+  collided: string[],
+  unread: string[] = []
+): OverlapAnalysis {
+  // Escalation is required iff any path that collided, or may have, escalates.
+  const escalated = [...collided, ...unread].filter(pathRequiresEscalation);
   const escalation_required = escalated.length > 0;
   return {
     collided_files: collided,
-    incoming_change_description: `The target branch modified ${collided.length} of the approved file(s) since the approval merge-base: ${collided.join(
+    incoming_change_description: `The target branch modified ${unread.length > 0 ? "at least " : ""}${collided.length} of the approved file(s) since the approval merge-base: ${collided.join(
       ", "
-    )}.`,
+    )}.${unread.length > 0 ? ` GitHub's list may have been cut and does not show the other ${unread.length} approved file(s).` : ""}`,
     plausible_interaction_assessment:
       "The approved change and the incoming target-branch change touch the same file(s), so they may conflict or interact — a rebase will replay the approved change on top of the incoming one.",
     recommendation: escalation_required
-      ? `Escalate to the user: the collision touches sensitive / subjective surfaces (${escalated.join(
+      ? `Escalate to the user: the collision ${unread.length > 0 ? "touches or may touch" : "touches"} sensitive / subjective surfaces (${escalated.join(
           ", "
         )}) that need human judgment before the approval is re-consumed.`
       : "Mechanical rebase-and-proceed: rebase the approved change onto the current target tip and re-verify; no subjective judgment is required.",
@@ -685,20 +877,29 @@ function buildOverlapAnalysis(collided: string[]): OverlapAnalysis {
  * Overlap ⇒ an {@link OverlapAnalysis} for the decision-menu flow (a DECISION,
  * not a rejection — epic D1a). An indeterminate target read ⇒ `indeterminate`,
  * never valid (3332-3).
+ *
+ * #4438: a list that may be cut never says "no shared file". git is asked for the
+ * complete list only where the answer would otherwise be `valid`, so a file that
+ * the first list shows stays known, whatever the second one says. A second list that
+ * contradicts the first is refused ({@link contradiction}).
  */
 export async function checkLayer2(
   repoPath: string,
   fingerprint: StateFingerprint,
   opts: CheckLayer2Options = {}
 ): Promise<StateCheckResult> {
+  const signal =
+    opts.signal ?? AbortSignal.timeout(opts.deadlineMs ?? LAYER2_DEADLINE_MS);
   const resolver =
-    opts.resolveTargetChanges ?? defaultTargetDriftResolver(opts);
-  const drift = await resolver({
+    opts.resolveTargetChanges ??
+    defaultTargetDriftResolver({ ...opts, signal });
+  const target = {
     repoPath,
     mergeBase: fingerprint.merge_base,
     targetBranch: fingerprint.target_branch,
-    ...(opts.signal ? { signal: opts.signal } : {}),
-  });
+    signal,
+  };
+  const drift = await resolver(target);
   if (drift.kind === "indeterminate") {
     return {
       kind: "indeterminate",
@@ -706,7 +907,30 @@ export async function checkLayer2(
     };
   }
   const approved = new Set(fingerprint.files.map(f => f.path));
-  const collided = drift.files.filter(p => approved.has(p));
+  let collided = drift.files.filter(p => approved.has(p));
+  const unread = drift.truncated
+    ? [...approved].filter(p => !collided.includes(p))
+    : [];
+  if (collided.length > 0) {
+    return {
+      kind: "overlap",
+      analysis: buildOverlapAnalysis(collided, unread),
+    };
+  }
+  if (unread.length > 0) {
+    const full = await (
+      opts.resolveFullTargetChanges ?? defaultFullDiffResolver
+    )(target);
+    const step =
+      full.kind === "indeterminate" ? full.reason : contradiction(drift, full);
+    if (full.kind === "indeterminate" || step) {
+      return {
+        kind: "indeterminate",
+        reason: `layer-2 target read: compare truncated at ${COMPARE_FILE_CAP} files and full diff unavailable (${step}); rebase onto the target branch and re-mint`,
+      };
+    }
+    collided = full.files.filter(p => approved.has(p));
+  }
   if (collided.length === 0) {
     return { kind: "valid" };
   }

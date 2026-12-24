@@ -2,6 +2,7 @@
 /**
  * Recovery Service Types
  */
+import type { PersistedSession } from "@/sessionPersistence";
 
 export interface RecoveryStatus {
   /** Total sessions found in persistence */
@@ -32,9 +33,40 @@ export interface RecoveryError {
   timestamp: string;
 }
 
+/**
+ * Issue #7546: what a read of one session showed. Only `ended` allows a new
+ * process in its window, so it needs a proof; every doubt is one of the last two.
+ * - `running`: its process works in `windowId`.
+ * - `ended`: no window runs it, and its own is dead or holds an empty shell. When
+ *   tmux shows none of its own, /proc shows none of its processes below a tmux
+ *   server either (`tmux/sessionProcess.ts`).
+ * - `unread`: a read failed, or the window changed meanwhile. A later read can
+ *   settle it.
+ * - `unclear`: every read was answered, and something runs in `windowId` that is
+ *   not proven to be this session. It lasts until that program or window ends.
+ */
+export type RecoveryOutcome = "running" | "ended" | "unread" | "unclear";
+
 export interface RecoveryResult {
   /** Session that was recovered */
   hapiSessionId: string;
+
+  /** What the read showed (#7546). Set at every return. */
+  outcome: RecoveryOutcome;
+
+  /** The window (`@N`) and its name that `outcome` is about, when one is (#7546). */
+  windowId?: string;
+  windowName?: string;
+
+  /** `unclear`, because ANOTHER session runs in that window (#7546). */
+  another?: true;
+
+  /** A tmux call of this read took longer than its limit (#7546). */
+  timedOut?: boolean;
+
+  /** `running`, by a later read only: the record as the daemon's list holds it,
+   *  with the window it was found in. The store keeps its own (#7546). */
+  record?: PersistedSession;
 
   /** Whether recovery was successful */
   success: boolean;

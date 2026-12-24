@@ -62,6 +62,10 @@ type SessionAlivePayload = {
   contextWindowTokens?: number;
   contextUsedTokens?: number;
   contextPercentage?: number;
+  // Issue #7428: the window is an assumption of Claude Code's; whether the
+  // session compacts at the setting (both judged in sessionCache).
+  contextWindowGuessed?: boolean;
+  compactsAtSetting?: boolean;
   // Issue #1647: rate-limited (429 session-limit) state riding the keepAlive
   // runtime. (blockedOnTuiPrompt also flows here untyped at runtime; rateLimited
   // is typed honestly so the handler forward is type-checked.)

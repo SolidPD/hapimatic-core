@@ -12,6 +12,7 @@
 import { useState } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 
+import { apiErrorMessage } from "@/lib/apiErrorMessage";
 import { useAppContext } from "@/lib/app-context";
 import { useAppGoBack } from "@/hooks/useAppGoBack";
 import { useDocumentTitle } from "@/hooks/useDocumentTitle";
@@ -55,7 +56,7 @@ export default function ExtensionMarketplacePage(props?: {
     onError: (err: Error, vars) =>
       setResults(prev => ({
         ...prev,
-        [vars.id]: { ok: false, error: err.message },
+        [vars.id]: { ok: false, error: apiErrorMessage(err) },
       })),
   });
 

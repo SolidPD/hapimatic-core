@@ -33,7 +33,11 @@ import {
   type TranscriptResumeResponse,
   type TranscriptSummary,
 } from "@hapi/protocol/schemas";
+import type { TranscriptArchiveStatus } from "@hapi/protocol/transcriptArchive";
+import { configuration } from "../../configuration";
+import { getArchiveStatus } from "../../services/transcriptArchive/archiver";
 import type { SyncEngine } from "../../sync/syncEngine";
+import { parseAccessToken } from "../../utils/accessToken";
 import { resolveTranscriptPaths } from "../../sync/transcript/transcriptPath";
 import {
   INDEXED_ENTRY_TYPES,
@@ -125,6 +129,19 @@ function scrubSummary<T extends TranscriptSummary>(
 /** This node's known instance tokens (cached by the service). */
 const defaultLiterals = (): readonly string[] =>
   getKnownSecretLiterals({ ownToken: null });
+
+/**
+ * The namespace that owns this node, parsed from its own `cliApiToken` as the
+ * indexer does (`services/transcriptIndexer.ts` `start`), or null when the
+ * configuration cannot be read. Read only while the archive is on (#7056).
+ */
+const defaultOwnerNamespace = (): string | null => {
+  try {
+    return parseAccessToken(configuration.cliApiToken)?.namespace ?? null;
+  } catch {
+    return null;
+  }
+};
 
 /**
  * Adapt one raw JSONL entry to the renderer's `DecryptedMessage` input.
@@ -394,22 +411,47 @@ export function createTranscriptRoutes(
   getSyncEngine: () => SyncEngine | null,
   getIndexer: () => TranscriptIndexer | null = getTranscriptIndexer,
   getLiterals: () => readonly string[] = defaultLiterals,
-  getState: () => TranscriptIndexState = getTranscriptIndexState
+  getState: () => TranscriptIndexState = getTranscriptIndexState,
+  getArchive: () => TranscriptArchiveStatus | undefined = getArchiveStatus,
+  getOwnerNamespace: () => string | null = defaultOwnerNamespace
 ): Hono<WebAppEnv> {
   const app = new Hono<WebAppEnv>();
+
+  /**
+   * The transcript archive's status block (#7056 R11): counts and codes only,
+   * and only while the archiver is on and the caller is the namespace that
+   * owns this node. `isOwner` comes from the indexer's scope when one exists;
+   * otherwise from the node's own token. With the archive off the answer is
+   * exactly what it was before #7056 (R13).
+   */
+  const archiveFor = (
+    c: Context<WebAppEnv>,
+    isOwner?: boolean
+  ): TranscriptArchiveStatus | undefined => {
+    // The owner first: nobody else's request costs the archiver a count.
+    const owner = isOwner ?? getOwnerNamespace() === c.get("namespace");
+    return owner ? getArchive() : undefined;
+  };
 
   /**
    * The answer when no indexer instance exists (#4053): a failed start is a
    * distinct 500 (not "starting" forever); a disabled instance with no index
    * answers `indexer_disabled`; otherwise it is genuinely still starting.
+   * `archive` (the list route only, #7056 7056-17) rides the starting and
+   * failed answers as `status.archive`, so the owner still sees it.
    */
-  const indexUnavailable = (c: Context<WebAppEnv>): Response => {
+  const indexUnavailable = (
+    c: Context<WebAppEnv>,
+    archive?: TranscriptArchiveStatus
+  ): Response => {
     const current = getState();
+    const extra = archive ? { status: { archive } } : {};
     if (current === "failed") {
       return c.json(
         {
           error: "Transcript index failed to start",
           code: "indexer_start_failed",
+          ...extra,
         },
         500
       );
@@ -423,7 +465,7 @@ export function createTranscriptRoutes(
         404
       );
     }
-    return c.json({ error: "Transcript index is starting" }, 503);
+    return c.json({ error: "Transcript index is starting", ...extra }, 503);
   };
   const disabledNoIndex = (): boolean => getState() === "disabled-no-index";
 
@@ -457,6 +499,7 @@ export function createTranscriptRoutes(
     c => {
       const indexer = getIndexer();
       if (!indexer) {
+        const archive = archiveFor(c);
         if (disabledNoIndex()) {
           return c.json({
             transcripts: [],
@@ -467,10 +510,11 @@ export function createTranscriptRoutes(
               fts5: false,
               lastSweepAtMs: null,
               disabled: true,
+              ...(archive ? { archive } : {}),
             },
           });
         }
-        return indexUnavailable(c);
+        return indexUnavailable(c, archive);
       }
       const parsed = TranscriptListQuerySchema.safeParse({
         q: strQuery(c.req.query("q")),
@@ -493,10 +537,12 @@ export function createTranscriptRoutes(
       const scope = indexer.scopeFor(c.get("namespace"));
       const result = indexer.indexStore.query(scope, parsed.data);
       const literals = getLiterals();
+      const status = indexer.status();
+      const archive = archiveFor(c, scope.isOwner);
       return c.json({
         ...result,
         transcripts: result.transcripts.map(t => scrubSummary(t, literals)),
-        status: indexer.status(),
+        status: archive ? { ...status, archive } : status,
       });
     }
   );

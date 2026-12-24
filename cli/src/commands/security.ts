@@ -38,8 +38,8 @@
  *     RANGE of a checkout passed with `--repo`, never a working tree, never full history.
  *   - `--fix` IS chmod-TIGHTEN + rotate-PROMPT ONLY. It removes group/world bits, keeps
  *     (and if needed restores) owner read/write, refuses symlinks and anything whose
- *     realpath leaves the instance data dir or the account-config dir, and never rotates,
- *     deletes or rewrites anything.
+ *     realpath leaves the instance data dir, the account-config dir or the transcript
+ *     archive root (#7056), and never rotates, deletes or rewrites anything.
  *   - THE DEFAULT RUN IS READ-ONLY. Each account record is read as a file and checked with
  *     `validateAnyStoredAccount` (what `AccountStore.getAny` does) — never
  *     `AccountStore.list()`, which runs the initial-population migration (a write). Each
@@ -97,6 +97,8 @@ import {
   unreadableFinding,
 } from "./securityFailClosed";
 import { checkSharedApiKeys } from "./securitySharedKeys";
+import { checkTranscriptArchive, octal } from "./securityTranscriptArchive";
+import { ARCHIVE_HELP_LINE } from "./securityTranscriptArchive";
 import {
   defaultGetUid,
   defaultListInterfaceAddresses,
@@ -254,10 +256,6 @@ function resolveDeps(deps: AuditDeps): Required<AuditDeps> {
 }
 
 // ─────────────────────────────── helpers ───────────────────────────────
-
-function octal(mode: number): string {
-  return `0${(mode & 0o777).toString(8).padStart(3, "0")}`;
-}
 
 function isUnder(child: string, parent: string): boolean {
   return (
@@ -1170,6 +1168,7 @@ export async function runSecurityAudit(
     },
     paths.settingsFile
   );
+  const archive = checkTranscriptArchive(); // #7056 (R16)
   const sandbox = checkSandbox(inputs.daemonIdentity, deps).map(f =>
     f.id === "sandbox-disabled" && sharedKeys.anyShared
       ? { ...f, severity: "medium" as const }
@@ -1182,6 +1181,7 @@ export async function runSecurityAudit(
     ...checkSettings(paths, inputs.settings),
     ...sandbox,
     ...sharedKeys.findings,
+    ...archive.findings,
     ...accounts.problems,
     ...checkAccounts(accounts),
     ...checkSupplyChain(paths),
@@ -1207,6 +1207,7 @@ export async function runSecurityAudit(
   let remaining = all;
   if (options.fix) {
     const roots = [paths.happyHomeDir, ...fixRootDirs(inputs.bases)];
+    roots.push(...archive.fixRoots);
     const fixed = new Set<string>();
     for (const f of all) {
       if (f.fixable === "chmod" && f.path && f.pathKind) {
@@ -1378,9 +1379,8 @@ function printHelp(isError: boolean): number {
   out(
     "  sandbox; unrefreshable accounts; installed extensions with a stored block verdict;"
   );
-  out(
-    "  gitleaks availability; and, with --repo, committed tokens in a commit range."
-  );
+  out(ARCHIVE_HELP_LINE);
+  out("  and, with --repo, committed tokens in a commit range.");
   out("");
   out(
     "  --deep              Also probe this host's non-loopback addresses (no credentials)"

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {
   AccountHealthEntrySchema,
+  LeftoverLoginLocksSchema,
   accountProviderOf,
   deriveAccountHealth,
   isNativeAnthropicAccount,
   remoteSessionHoldCause,
   trustedUnrefreshableAt,
   type AccountHealthEntry,
+  type LeftoverLoginLocks,
   type NativeAnthropicStoredAccount,
   type NodeAccountHealthFacts,
   type StoredAccount,
@@ -28,9 +30,10 @@ const DEGRADED_REMOTE_HOLD = remoteSessionHoldCause("degraded");
  * Node-local account-health reader (issue #4461, epic #4460 sub-issue A).
  *
  * Returns the bare facts — `{ accounts, fetchedAt }` — for every account record
- * THIS node holds; the routes (`web/routes/federation/accountHealth.ts`) add the
- * node identity and status and parse the whole row on egress (the
- * `providerAuthState` split: the reader owns facts, the route owns the envelope).
+ * THIS node holds, and the daemon's `leftoverLoginLocks` count (#7554); the
+ * routes (`web/routes/federation/accountHealth.ts`) add the node identity and
+ * status and parse the whole row on egress (the `providerAuthState` split: the
+ * reader owns facts, the route owns the envelope).
  *
  * READ-ONLY and cache-only: it never refreshes a token, never imports provider
  * records (`triggerProviderImport` writes), and reads usage through
@@ -84,6 +87,11 @@ export interface AccountHealthReaderDeps {
    * hold; absent ⇒ the aggregator's own record (`unreachedNodeIdsFor`).
    */
   readUnreachedNodeIds?: (accountUuid: string, nowMs: number) => string[];
+  /**
+   * Issue #7554 (LK9): this node's own daemon's count of removed leftover login
+   * locks (`localDaemonLeftoverLoginLocks`).
+   */
+  readLeftoverLoginLocks?: () => LeftoverLoginLocks | undefined;
 }
 
 /** A fact the envelope may carry: a finite number, else null. */
@@ -164,7 +172,7 @@ export type LocalDaemonMachine = Pick<
 
 /**
  * Issue #7251 (Task 4): THIS server's own daemon's machine record, the one
- * lookup both own-daemon readers use: the stored machine on this host
+ * lookup every own-daemon reader in this file uses: the stored machine on this host
  * (`metadata.host`) whose `metadata.happyHomeDir` is this server's data dir;
  * when a re-registered machine left several, the most recently active
  * (`activeAt ?? updatedAt`) speaks. Null when none matches.
@@ -230,6 +238,22 @@ export function localDaemonAccountConfigsShared(
   return typeof value === "boolean"
     ? { shared: value, reason: null }
     : { shared: null, reason: "not-boolean" };
+}
+
+/**
+ * Issue #7554 (LK6, LK9): how many leftover login locks THIS server's own
+ * daemon reports it has removed, from its stored DaemonState. None without a
+ * record, before the first removal, or for a value that is not a count.
+ */
+export function localDaemonLeftoverLoginLocks(
+  machines: readonly LocalDaemonMachine[],
+  local: { dataDir: string; host: string }
+): LeftoverLoginLocks | undefined {
+  const state = localDaemonRecord(machines, local)?.daemonState as
+    | { leftoverLoginLocks?: unknown }
+    | null
+    | undefined;
+  return LeftoverLoginLocksSchema.safeParse(state?.leftoverLoginLocks).data;
 }
 
 /**
@@ -416,5 +440,9 @@ export function readNodeAccountHealth(
       )
     );
   }
-  return { accounts, fetchedAt: deps.now() };
+  return {
+    accounts,
+    fetchedAt: deps.now(),
+    leftoverLoginLocks: deps.readLeftoverLoginLocks?.(),
+  };
 }

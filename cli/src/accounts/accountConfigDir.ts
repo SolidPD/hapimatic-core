@@ -828,6 +828,33 @@ export async function readIsolatedCredentialsState(
   return (await readCredentialsStateWithTop(accountUuid)).state;
 }
 
+/** What {@link compareWithFolderLogin} found; `not-made` says why in fixed text. */
+export type FolderLoginComparison =
+  | { kind: "same" }
+  | { kind: "different" }
+  | { kind: "not-made"; reason: string };
+
+/**
+ * Whether a store record holds the login its account's folder has now (#7030). On a test
+ * instance that folder is the node's, and a record with the same login is not used.
+ * `not-made` when there is no login to compare with: no file, one Claude Code emptied, or
+ * one that cannot be read. Never throws for a stored record, and logs nothing.
+ */
+export async function compareWithFolderLogin(
+  record: Pick<StoredAccount, "accountUuid" | "refreshToken">
+): Promise<FolderLoginComparison> {
+  if (!record.refreshToken) return { kind: "different" };
+  const folder = await readIsolatedCredentialsState(record.accountUuid);
+  if (folder.kind === "readable") {
+    const same = folder.oauth.refreshToken === record.refreshToken;
+    return { kind: same ? "same" : "different" };
+  }
+  return {
+    kind: "not-made",
+    reason: folder.kind === "malformed" ? folder.detail : folder.kind,
+  };
+}
+
 /**
  * {@link readIsolatedCredentialsState} plus the parsed top-level object (null
  * when the file is absent, unreadable, not JSON, or not a JSON object), so a

@@ -12,17 +12,19 @@ import {
   access,
   copyFile,
   link,
+  lstat,
   open,
   readdir,
   readFile,
   rename,
   stat,
-  truncate,
   unlink,
   writeFile,
+  type FileHandle,
 } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, join } from "node:path";
+import { openOwnFileHandle, openOwnFolder } from "@hapi/protocol/ownFolder";
 import { logger } from "@/ui/logger";
 import type {
   PersistedSession,
@@ -206,6 +208,10 @@ export class SessionStore {
    * skipped, never re-inserted (#4320 R4). A caller that writes back a snapshot
    * taken earlier uses this, so a record another writer removed meanwhile (a
    * delete or a prune) stays removed. Returns the ids that were skipped.
+   *
+   * The stored `pendingKill` always wins (#4453): the snapshot was read before
+   * the lock, so it can miss a mark that was set since, or still hold one that a
+   * respawn has dropped.
    */
   async updateExisting(sessions: PersistedSession[]): Promise<string[]> {
     if (sessions.length === 0) return [];
@@ -219,8 +225,12 @@ export class SessionStore {
         const existingIndex = data.sessions.findIndex(
           s => s.hapiSessionId === session.hapiSessionId
         );
-        if (existingIndex >= 0) {
-          data.sessions[existingIndex] = session;
+        const stored = data.sessions[existingIndex];
+        if (stored) {
+          const { pendingKill: _snapshot, ...rest } = session;
+          data.sessions[existingIndex] = stored.pendingKill
+            ? { ...rest, pendingKill: stored.pendingKill }
+            : rest;
           updated++;
         } else {
           skipped.push(session.hapiSessionId);
@@ -536,6 +546,45 @@ export class SessionStore {
   }
 
   /**
+   * Issue #4453: record that the window of this session is still to be ended. A
+   * record that is marked keeps its first mark. Answers false when the record is
+   * gone; it is never put back.
+   */
+  async markPendingKill(
+    hapiSessionId: string,
+    reason: string
+  ): Promise<boolean> {
+    return await this.changeExisting(hapiSessionId, session => {
+      session.pendingKill ??= { since: new Date().toISOString(), reason };
+    });
+  }
+
+  /** Issue #4453: drop the mark of {@link markPendingKill}, and nothing else. */
+  async clearPendingKill(hapiSessionId: string): Promise<boolean> {
+    return await this.changeExisting(hapiSessionId, session => {
+      delete session.pendingKill;
+    });
+  }
+
+  /** Change one record under the lock. False, and no write, when it is gone. */
+  private async changeExisting(
+    hapiSessionId: string,
+    change: (session: PersistedSession) => void
+  ): Promise<boolean> {
+    return await this.withLock(async () => {
+      const data = await this.readStore();
+      const session = data.sessions.find(
+        s => s.hapiSessionId === hapiSessionId
+      );
+      if (!session) return false;
+      change(session);
+      data.updatedAt = new Date().toISOString();
+      await this.writeStore(data);
+      return true;
+    });
+  }
+
+  /**
    * Mark all sessions as offline (called on startup before recovery)
    */
   async markAllOffline(): Promise<void> {
@@ -724,22 +773,43 @@ export class SessionStore {
    * lock.
    */
   private async dropCutShortTail(sideFile: string): Promise<number | null> {
-    let content: Buffer;
+    let handle: FileHandle;
     try {
-      content = await readFile(sideFile);
+      handle = await this.openSideFile(sideFile, fsConstants.O_RDWR);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw error;
     }
-    if (content.length === 0 || content[content.length - 1] === 0x0a) {
-      return content.length;
+    try {
+      const content = await handle.readFile();
+      if (content.length === 0 || content[content.length - 1] === 0x0a) {
+        return content.length;
+      }
+      const keep = content.lastIndexOf(0x0a) + 1;
+      await handle.truncate(keep);
+      logger.warn(
+        `[SessionStore] Removed a cut-short last line (${content.length - keep} bytes) from ${sideFile}; its prune never wrote the store, so its records are still in the store`
+      );
+      return keep;
+    } finally {
+      await handle.close();
     }
-    const keep = content.lastIndexOf(0x0a) + 1;
-    await truncate(sideFile, keep);
-    logger.warn(
-      `[SessionStore] Removed a cut-short last line (${content.length - keep} bytes) from ${sideFile}; its prune never wrote the store, so its records are still in the store`
-    );
-    return keep;
+  }
+
+  /**
+   * Open the side file for one act on it. Issue #7606: a link, a pipe or a folder in
+   * its place throws, so the prune ends before it writes there or in the store.
+   */
+  private async openSideFile(
+    sideFile: string,
+    flags: number
+  ): Promise<FileHandle> {
+    const folder = openOwnFolder(dirname(sideFile), []);
+    try {
+      return await openOwnFileHandle(folder, basename(sideFile), flags, 0o666);
+    } finally {
+      folder.close();
+    }
   }
 
   /**
@@ -748,7 +818,8 @@ export class SessionStore {
    * round 2).
    */
   private async appendDurably(path: string, content: string): Promise<void> {
-    const handle = await open(path, "a");
+    const { O_WRONLY, O_APPEND, O_CREAT } = fsConstants;
+    const handle = await this.openSideFile(path, O_WRONLY | O_APPEND | O_CREAT);
     try {
       await handle.appendFile(content, "utf-8");
       await handle.sync();
@@ -1082,8 +1153,20 @@ export class SessionStore {
         if ((await stat(copy)).size !== content.length) continue;
         if ((await readFile(copy)).equals(content)) return;
       }
-      await writeFile(backupPath, content);
-      logger.warn(`[SessionStore] Backed up corrupted store to: ${backupPath}`);
+      // #7606: exclusive, so the copy never goes through something left at its name.
+      const refused = await writeFile(backupPath, content, { flag: "wx" }).then(
+        () => false,
+        async (error: NodeJS.ErrnoException) => {
+          if (error.code !== "EEXIST") throw error;
+          // A plain file there is the copy of a read in the same millisecond.
+          return !(await lstat(backupPath)).isFile();
+        }
+      );
+      logger.warn(
+        refused
+          ? `[SessionStore] The corrupted store was not copied (#7606): ${backupPath} is a link, or not a plain file; left alone`
+          : `[SessionStore] Backed up corrupted store to: ${backupPath}`
+      );
     } catch {
       logger.warn("[SessionStore] Failed to backup corrupted store");
     }

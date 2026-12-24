@@ -18,7 +18,7 @@ import type {
   ModelMode,
   NativeSessionIdAxis,
 } from "@hapi/protocol";
-import type { RecoveryStatus } from "@/types/api";
+import type { RecoveryStatus, Session } from "@/types/api";
 import { computeStaleness } from "@/hooks/useSessionStaleness";
 
 /**
@@ -575,6 +575,20 @@ export function getSessionTypeInfo(session: SessionLike): SessionTypeInfo {
     return SESSION_TYPES.scheduled;
   }
   return SESSION_TYPES.standard;
+}
+
+/**
+ * Whether the session was forked from its parent's conversation. The header, the
+ * list row and the chat body all ask this one function, so they agree (#2904).
+ * A PM-spawned peer has a parent too, but it is not a fork (#2479). A fork from
+ * before the relationship was recorded has none, so only "spawn" is excluded.
+ */
+export function isForkSession(
+  session: Pick<Session, "parentSessionId" | "parentRelationship">
+): boolean {
+  return (
+    Boolean(session.parentSessionId) && session.parentRelationship !== "spawn"
+  );
 }
 
 /** Scheduled type info constant — for sessions spawned by schedules (blue badge). */

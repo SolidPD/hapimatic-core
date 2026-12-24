@@ -5,17 +5,22 @@ import { z } from "zod";
 import { defineCapability } from "@hapi/protocol";
 import { cataloged } from "../../capabilities/cataloged";
 import { createAuthMiddleware, type WebAppEnv } from "../middleware/auth";
+import { ownerOnly } from "../middleware/ownerOnly";
+import { PROGRAMS_OWNER_ONLY } from "./harness";
 import type { NodeRegistry } from "../../federation/nodeRegistry";
 import type { ErrorLogger } from "../../logging/errorLogger";
 import { createRateLimiter } from "../middleware/rateLimit";
 import type { UpdateService } from "../../selfUpdate/updateService";
-import type { UpdateErrorCode } from "../../selfUpdate/updateOrchestrator";
+import type {
+  UpdateErrorCode,
+  UpdateResult,
+} from "../../selfUpdate/updateOrchestrator";
 
 /**
  * Harness self-update apply routes (issue #1774, Sub E of epic #1769).
  *
  *   POST /api/harness/:harnessId/update    body { version, node_id? }
- *   POST /api/harness/:harnessId/rollback  body { node_id? }
+ *   POST /api/harness/:harnessId/rollback  body { version?, node_id? }
  *
  * 🔴 These are PRIVILEGED, host-mutating routes, so each one authenticates
  * ITSELF (#3261): the factory applies `createAuthMiddleware` on the two exact
@@ -27,7 +32,8 @@ import type { UpdateErrorCode } from "../../selfUpdate/updateOrchestrator";
  * #3261 a pre-gate mount would have shipped these routes UNAUTHENTICATED with
  * zero type errors (cf. the v1.0.644 `GET /api/jobs` precedent); the
  * isolated-mount tests in the test file now prove the routes reject an
- * unauthenticated request regardless of the mount.
+ * unauthenticated request regardless of the mount. Both then answer the hub's
+ * owner (`ownerOnly`, #7566), ahead of the limiter.
  *
  * The privileged command NEVER reaches the client (R11): the request carries
  * only `{ action, harnessId, version }` and the command is resolved server-side
@@ -44,8 +50,14 @@ const updateBodySchema = z
   .object({ version: z.string().min(1), node_id: z.string().optional() })
   .strict();
 
+/** `version` is what the pressed button named (#6553): only compared, never the
+ *  source of the target. A page from before it does not send it, and is told to
+ *  reload. */
 const rollbackBodySchema = z
-  .object({ node_id: z.string().optional() })
+  .object({
+    version: z.string().min(1).optional(),
+    node_id: z.string().optional(),
+  })
   .strict();
 
 /** Orchestrator error code → HTTP status. */
@@ -54,10 +66,20 @@ const STATUS_BY_CODE: Record<UpdateErrorCode, ContentfulStatusCode> = {
   update_in_flight: 409,
   version_mismatch: 409,
   no_prior_version: 409,
+  way_back_changed: 409,
   unknown_harness: 404,
   invalid_version: 400,
   binary_not_found: 500,
   exec_failed: 500,
+  newer_installed: 409,
+  cannot_record: 500,
+  not_changed: 500,
+  other_version: 500,
+  not_readable: 500,
+  timed_out: 500,
+  no_permission: 500,
+  disk_full: 500,
+  no_network: 500,
 };
 
 /** Generic, command-free client messages (R11 — never echo the command/stderr). */
@@ -67,13 +89,34 @@ const MESSAGE_BY_CODE: Record<UpdateErrorCode, string> = {
   update_in_flight:
     "An update or rollback is already in progress for this harness.",
   version_mismatch:
-    "The requested version does not match the latest detected version.",
+    "This version is not the newest one this machine knows now, or it has had no answer about that for a day. Nothing was changed.",
   no_prior_version: "No prior version is available to roll back to.",
+  way_back_changed:
+    "Nothing was changed: the version on the button is not the one this machine goes back to now, or this page is older than the hub. Reload the page, then look at the button again.",
   unknown_harness: "Unknown harness.",
   invalid_version: "The requested version is invalid.",
   binary_not_found: "The harness binary could not be located on this node.",
   exec_failed:
     "The update command failed. See the server audit log for details.",
+  // #6553: what happened, for an update and for a way back.
+  newer_installed:
+    "A newer version is installed on this machine already. Nothing was changed.",
+  cannot_record:
+    "This machine could not write down what it was about to install (its disk may be full), so nothing was installed.",
+  not_changed:
+    "The install command ended without an error, but the installed version did not change.",
+  other_version:
+    "The install command ended, but another version than the requested one is installed now.",
+  not_readable:
+    "After the install command the program does not answer when it is asked for its version. Go back to the version before, or update again.",
+  timed_out:
+    "The install command took too long and was stopped. The installed version did not change.",
+  no_permission:
+    "Hapimatic was not allowed to write a file this install needs. The installed version did not change.",
+  disk_full:
+    "The disk of this machine is full. Free some space, then try again.",
+  no_network:
+    "This machine could not reach the download server. The installed version did not change.",
 };
 
 export function createHarnessUpdateRoutes(opts: {
@@ -133,6 +176,7 @@ export function createHarnessUpdateRoutes(opts: {
         probe: "skip",
       })
     ),
+    ownerOnly(PROGRAMS_OWNER_ONLY),
     limiter,
     async c => {
       const harnessId = c.req.param("harnessId");
@@ -179,7 +223,7 @@ export function createHarnessUpdateRoutes(opts: {
           actor
         );
         if (result.ok) {
-          return c.json({ ok: true, new_version: result.newVersion });
+          return c.json(okBody(result));
         }
         // R11: never echo the command/args/stderr — log the detail, return generic.
         errorLogger?.warn(
@@ -217,6 +261,7 @@ export function createHarnessUpdateRoutes(opts: {
         probe: "skip",
       })
     ),
+    ownerOnly(PROGRAMS_OWNER_ONLY),
     limiter,
     async c => {
       const harnessId = c.req.param("harnessId");
@@ -229,7 +274,7 @@ export function createHarnessUpdateRoutes(opts: {
           400
         );
       }
-      const { node_id } = parsed.data;
+      const { version, node_id } = parsed.data;
 
       if (node_id && isRemoteNode(node_id)) {
         return c.json(
@@ -256,9 +301,14 @@ export function createHarnessUpdateRoutes(opts: {
 
       const actor = c.get("namespace") ?? null;
       try {
-        const result = await svc.runRollback(svc.nodeId, harnessId, actor);
+        const result = await svc.runRollback(
+          svc.nodeId,
+          harnessId,
+          actor,
+          version ?? null
+        );
         if (result.ok) {
-          return c.json({ ok: true, new_version: result.newVersion });
+          return c.json(okBody(result));
         }
         errorLogger?.warn(
           `[harness-update] rollback ${harnessId} ${result.code}: ${result.detail ?? ""}`,
@@ -275,6 +325,15 @@ export function createHarnessUpdateRoutes(opts: {
   );
 
   return app;
+}
+
+/** The answer to a good end; `already` (#6553) says that nothing ran. */
+function okBody(result: Extract<UpdateResult, { ok: true }>) {
+  return {
+    ok: true as const,
+    new_version: result.newVersion,
+    ...(result.already ? { already: true as const } : {}),
+  };
 }
 
 /** A 500 fallback that logs the raw error server-side and returns a generic body

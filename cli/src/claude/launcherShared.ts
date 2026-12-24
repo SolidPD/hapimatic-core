@@ -14,6 +14,8 @@
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import {
+  CLAUDE_AUTO_COMPACT_WINDOW_ENV,
+  HAPI_AUTO_COMPACT_WINDOW_ENV,
   HAPI_COMPACT_AT_CLAUDE_VALUE_ENV,
   HAPI_COMPACT_AT_PCT_ENV,
 } from "@hapi/protocol";
@@ -34,6 +36,7 @@ import {
   type RecordedIdentity,
 } from "@/utils/processIdentity";
 import { assertTestInstanceChildEnv } from "./testInstanceConfigDir";
+import { dropTranscriptLocalGcWhileHeld } from "./utils/transcriptRetention";
 
 /**
  * Environment variables that signal "Agent SDK invocation" to Anthropic's
@@ -120,6 +123,26 @@ export const COMPACT_AT_INHERITED_ENV_VARS: ReadonlySet<string> = new Set([
   HAPI_COMPACT_AT_PCT_ENV,
   HAPI_COMPACT_AT_CLAUDE_VALUE_ENV,
 ]);
+
+/**
+ * Issue #7428: Claude Code's compaction-window variable and the marker that says
+ * the value is Hapimatic's. A start adds both for the model of THAT child
+ * (`modelLaunch.ts`), so a child of the child must not inherit them, while a
+ * value an operator set is passed on. The two env builders below drop the pair
+ * only when it is ours ({@link isInheritedOwnWindow}). A tmux pane cannot
+ * compare, so it unsets both names always and the env file writes the real
+ * value back.
+ */
+export const MODEL_WINDOW_ENV_VARS: ReadonlySet<string> = new Set([
+  CLAUDE_AUTO_COMPACT_WINDOW_ENV,
+  HAPI_AUTO_COMPACT_WINDOW_ENV,
+]);
+
+/** Issue #7428: the window in `env` is one Hapimatic set, by its marker. */
+export function isInheritedOwnWindow(env: Record<string, unknown>): boolean {
+  const value = env[CLAUDE_AUTO_COMPACT_WINDOW_ENV];
+  return value !== undefined && value === env[HAPI_AUTO_COMPACT_WINDOW_ENV];
+}
 
 /**
  * Issue #6547: the Claude Code variable that turns off its unknown-model window
@@ -235,10 +258,17 @@ export const FORBIDDEN_CLAUDE_ARGS = new Set([
  *    `ANTHROPIC_BASE_URL`, stripped from ambient ONLY. These launchers run only
  *    subscription sessions, which talk to Anthropic directly.
  *
+ * Issue #7428: an ambient {@link MODEL_WINDOW_ENV_VARS} pair Hapimatic set for
+ * a parent session is dropped too, from ambient ONLY; an operator's is kept.
+ *
  * Issue #6547: after the `extra` layer, {@link UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV}
  * is set to `"1"` when absent and the switch ({@link unknownModelWindowBackstopOn})
  * is on, and kept when present (ambient or `extra`, the empty string included). It
  * is never stripped.
+ *
+ * Issue #7056 (7056-14): while the transcript archive holds the retention
+ * (`resolveTranscriptRetentionDays`), `CLAUDE_CODE_TRANSCRIPT_LOCAL_GC` is removed
+ * after every layer; with no hold the map is unchanged.
  *
  * Returns a plain string-to-string map suitable for `Bun.spawn({env})` or for
  * use as a shell-command env prefix (after escaping).
@@ -253,6 +283,7 @@ export function buildLauncherEnv(
   // (R6). SDK_SIGNAL + BINDING keep their own ambient strip below; the #2383
   // re-strip after `extra` is retained at the function tail.
   const ambient = buildHarnessChildEnv("claude", process.env);
+  const ownWindow = isInheritedOwnWindow(ambient);
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(ambient)) {
     if (value === undefined) continue;
@@ -270,6 +301,8 @@ export function buildLauncherEnv(
     // #6570: a parent session's compact-at keys; this session's come from its
     // own --settings file.
     if (COMPACT_AT_INHERITED_ENV_VARS.has(key)) continue;
+    // #7428: the window of a parent session's model; an operator's own stays.
+    if (ownWindow && MODEL_WINDOW_ENV_VARS.has(key)) continue;
     env[key] = value;
   }
   env.DISABLE_AUTOUPDATER = "1";
@@ -302,6 +335,10 @@ export function buildLauncherEnv(
   for (const key of AGENT_FORBIDDEN_ENV_VARS) {
     delete env[key];
   }
+  // Issue #7056 (7056-14): while the transcript archive holds the retention,
+  // the child runs without the vendor's live-transcript trim (ambient or
+  // explicit). With no hold the env is unchanged.
+  dropTranscriptLocalGcWhileHeld(env);
   // Issue #6980 (R4): on a test instance, never a Claude child on the node's own login.
   assertTestInstanceChildEnv(env);
   return env;
@@ -352,6 +389,10 @@ export function buildLauncherEnv(
  * already present (ambient or explicit, the empty string included). It is never
  * stripped, and never set on the wrapper env (`wrapperEnv`).
  *
+ * Issue #7056 (7056-14): a Claude child's env (not `wrapperEnv`) loses
+ * `CLAUDE_CODE_TRANSCRIPT_LOCAL_GC` while the transcript archive holds the
+ * retention; with no hold it is unchanged.
+ *
  * `HAPI_ACCOUNT_UUID` is stripped too — the child never reads it. Returns a NEW
  * record; the input is never mutated (it may BE `process.env`, which
  * `withBunRuntimeEnv` returns unchanged outside a compiled binary). Generic over the
@@ -364,6 +405,7 @@ export function buildSdkSpawnEnv<V>(
   options: { apiKeyHelperSession?: boolean; wrapperEnv?: boolean } = {}
 ): Record<string, V | string> {
   const subscriptionChild = !options.apiKeyHelperSession && !options.wrapperEnv;
+  const ownWindow = isInheritedOwnWindow(env);
   const result: Record<string, V | string> = {};
   for (const [key, value] of Object.entries(env)) {
     if (BINDING_ENV_VARS.has(key)) continue;
@@ -378,6 +420,8 @@ export function buildSdkSpawnEnv<V>(
     // Issue #6570: a parent session's compact-at keys; this session's come from
     // its own --settings file.
     if (COMPACT_AT_INHERITED_ENV_VARS.has(key)) continue;
+    // Issue #7428: the window of a parent session's model; an operator's stays.
+    if (ownWindow && MODEL_WINDOW_ENV_VARS.has(key)) continue;
     result[key] = value;
   }
   if (explicit) {
@@ -394,6 +438,9 @@ export function buildSdkSpawnEnv<V>(
     // wrapper's own env, so no downstream builder reads Hapimatic's "1" as an
     // operator value. An API-key session's child gets it too.
     applyUnknownModelWindowDefault(result);
+    // Issue #7056 (7056-14): a Claude child (never the wrapper's env) runs
+    // without the vendor's live-transcript trim while the retention is held.
+    dropTranscriptLocalGcWhileHeld(result);
   }
   // Issue #4568 (F1): an API-key session's ONLY credential is its `apiKeyHelper`.
   // Drop, after the explicit layer too, every env credential Claude Code ranks
@@ -645,6 +692,11 @@ export function paneEnvUnsetNames(
   // HAPI_COMPACT_AT_* in its global table, and every pane would inherit them. A
   // session's own values reach Claude Code through its --settings env block,
   // never through the pane environment, so nothing re-applies one here.
+  //
+  // #7428: the unset ALSO covers MODEL_WINDOW_ENV_VARS, for both consumers: a
+  // tmux server created from inside a session holds that session's window. The
+  // env file exports the right value again: the tmux launcher's from
+  // buildLauncherEnv, the daemon's own from buildModelWindowEnv.
   return [
     ...new Set([
       ...SDK_SIGNAL_ENV_VARS,
@@ -652,6 +704,7 @@ export function paneEnvUnsetNames(
       ...API_KEY_HELPER_OUTRANKING_ENV_VARS,
       ...AGENT_FORBIDDEN_ENV_VARS,
       ...COMPACT_AT_INHERITED_ENV_VARS,
+      ...MODEL_WINDOW_ENV_VARS,
       ...(opts.subscriptionClaudePane
         ? SUBSCRIPTION_SESSION_STRIP_ENV_VARS
         : []),

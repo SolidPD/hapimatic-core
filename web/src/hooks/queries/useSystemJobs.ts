@@ -22,6 +22,8 @@ export function useSystemJobs(api: ApiClient | null): {
   nodes: SystemJobsNode[];
   isLoading: boolean;
   error: string | null;
+  /** The hub's sentence for somebody who is not its owner, else null (#7690). */
+  ownerOnly: string | null;
   refetch: () => Promise<unknown>;
 } {
   const query = useQuery({
@@ -43,6 +45,7 @@ export function useSystemJobs(api: ApiClient | null): {
         : query.error
           ? "Failed to load system jobs"
           : null,
+    ownerOnly: query.data?.ownerOnly ?? null,
     refetch: query.refetch,
   };
 }

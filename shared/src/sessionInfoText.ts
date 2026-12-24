@@ -27,6 +27,7 @@
  */
 import { displayNodeLabel } from "./federation";
 import { scrubTranscriptSecrets } from "./sentryScrub";
+import { contextMeter } from "./sessionSummary";
 
 export const SESSION_INFO_HEADER = "HAPImatic Session Info v1";
 
@@ -253,20 +254,12 @@ function modelValue(src: SessionInfoSource): string {
 }
 
 function contextValue(src: SessionInfoSource): string {
-  const window = src.contextWindowTokens;
-  if (!window) return UNKNOWN;
-  let used: number | undefined;
-  if (typeof src.contextUsedTokens === "number") {
-    used = src.contextUsedTokens;
-  } else if (typeof src.contextPercentage === "number") {
-    used = Math.round((src.contextPercentage / 100) * window);
+  const { usedTokens, windowTokens, percentage } = contextMeter(src);
+  if (usedTokens === undefined) return UNKNOWN;
+  if (windowTokens === undefined || percentage === undefined) {
+    return `${formatCount(usedTokens)} tokens`;
   }
-  if (used === undefined) return UNKNOWN;
-  const pct =
-    typeof src.contextPercentage === "number"
-      ? src.contextPercentage
-      : (used / window) * 100;
-  return `${formatCount(used)} / ${formatCount(window)} tokens (${Math.round(pct)}%)`;
+  return `${formatCount(usedTokens)} / ${formatCount(windowTokens)} tokens (${Math.round(percentage)}%)`;
 }
 
 function branchValue(branch: SessionInfoBranch): string {

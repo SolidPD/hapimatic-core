@@ -4,6 +4,7 @@ import { logger } from "@/ui/logger";
 import { claudeCheckSession } from "./utils/claudeCheckSession";
 import { getProjectPath } from "./utils/path";
 import { appendMcpConfigArg } from "./utils/mcpConfig";
+import { appendSafeModeRetentionSettingsArg } from "./utils/generateHookSettings";
 import {
   applyPreTrustShim,
   preTrustConfigPath,
@@ -140,6 +141,10 @@ export async function claudePty(
 
   if (!safeMode) {
     args.push("--settings", opts.hookSettingsPath);
+  } else {
+    // Issue #7056 (R9): safe mode drops the hook file; while the transcript
+    // archive holds the retention, that key alone goes inline instead.
+    appendSafeModeRetentionSettingsArg(args);
   }
 
   const finalEnv = withBunRuntimeEnv(baseEnv, { allowBunBeBun: false });

@@ -12,6 +12,7 @@ import type { SyncEngine } from "../../sync/syncEngine";
 import type { NodeRegistry } from "../../federation/nodeRegistry";
 import { cataloged } from "../../capabilities/cataloged";
 import { createRateLimiter } from "../middleware/rateLimit";
+import { mayReadMcpList } from "./guards";
 import { expandTilde, isTildePath } from "../../utils/expandTilde";
 import { isSafeMachinePath } from "../../utils/pathSecurity";
 
@@ -67,6 +68,19 @@ export function createMcpCatalogRoutes(options: {
     ),
     async c => {
       const dir = c.req.query("directory")?.trim() ?? "";
+      const nodeId = c.req.query("nodeId");
+      // #7534: a session of this node says nothing about a peer's list, so a peer's
+      // is for the full token's namespace only.
+      const ownFolder = nodeId ? undefined : expandTilde(dir);
+      if (!mayReadMcpList(c, options.getSyncEngine(), ownFolder)) {
+        return c.json(
+          {
+            success: false,
+            error: "Access denied",
+          } satisfies McpCatalogRouteResponse,
+          403
+        );
+      }
       if (dir && !usableDirectory(dir)) {
         return c.json(
           {
@@ -77,7 +91,6 @@ export function createMcpCatalogRoutes(options: {
         );
       }
 
-      const nodeId = c.req.query("nodeId");
       if (nodeId) {
         const registry = options.getNodeRegistry?.();
         if (!registry) {

@@ -25,6 +25,45 @@ import { isQuestionToolName } from "./questionTools";
  */
 export type RecoveryStatus = "none" | "recovering" | "recovered" | "failed";
 
+/** What a surface may show of a session's context; an absent part is not shown. */
+export interface ContextMeter {
+  usedTokens?: number;
+  windowTokens?: number;
+  /** 0 to 100, unrounded. Only ever beside a window. */
+  percentage?: number;
+}
+
+/**
+ * The one rule for every meter and percentage (issue #7428, D-6): used tokens
+ * alone when the window is not known, or when more is used than it holds, because
+ * then it is an assumption (a session of a node not yet updated can carry one).
+ */
+export function contextMeter(src: {
+  contextWindowTokens?: number;
+  contextUsedTokens?: number;
+  contextPercentage?: number;
+}): ContextMeter {
+  const { contextUsedTokens: reported, contextPercentage } = src;
+  const windowTokens = src.contextWindowTokens || undefined;
+  const alone = reported === undefined ? {} : { usedTokens: reported };
+  if (windowTokens === undefined) return alone;
+  const usedTokens =
+    reported ??
+    (contextPercentage === undefined
+      ? undefined
+      : Math.round((contextPercentage / 100) * windowTokens));
+  if (usedTokens === undefined) return { windowTokens };
+  if (usedTokens > windowTokens) return alone;
+  return {
+    usedTokens,
+    windowTokens,
+    percentage: Math.min(
+      100,
+      contextPercentage ?? (usedTokens / windowTokens) * 100
+    ),
+  };
+}
+
 /**
  * Check if any pending request is a question tool (AskUserQuestion, its
  * Codex/ACP name, or an MCP server's form or link request, #6606). This
@@ -254,6 +293,9 @@ export type SessionSummary = {
   contextUsedTokens?: number;
   /** Issue #1469: live context usage percentage (0-100). */
   contextPercentage?: number;
+  /** Issue #7428: `catalog` (the model list's window, not Claude Code's own) or
+   *  `unknown` (no window and no percentage); absent otherwise. */
+  contextWindowSource?: Session["contextWindowSource"];
   /** Recovery status for tmux-backed persistent sessions */
   recoveryStatus?: RecoveryStatus;
   /**
@@ -436,6 +478,7 @@ export function toSessionSummary(
     contextWindowTokens: session.contextWindowTokens,
     contextUsedTokens: session.contextUsedTokens,
     contextPercentage: session.contextPercentage,
+    contextWindowSource: session.contextWindowSource,
     emoji: session.emoji ?? null,
     messageCount,
     isWaitingForUserQuestion,

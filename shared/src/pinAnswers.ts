@@ -556,11 +556,15 @@ export function parsePinAnswersMessage(text: string): PinAnswersParse {
     : { ok: false, reason: "invalid_block" };
 }
 
-// ## The operator's own message, riding along
+// ## What stands after the block
 //
-// A Submit may carry what the operator typed in the prompt field, so the answers
-// and the words about them reach the agent as ONE user message instead of two
-// turns. The words go AFTER the block, under one fixed line, never before it:
+// What the operator types with his answers goes in one of two forms, and the
+// session's program decides which (`pinOwnMessage.ts` on the hub, #7440, #7754).
+//
+// 1. As a chat message of its own, right after the answers message, so it counts
+// like any line he types: only when the program keeps a message that waits in
+// it. The answers message then ends with one fixed line, written by the app,
+// that says so:
 //
 //     Pins answers, <time>: …
 //
@@ -568,22 +572,29 @@ export function parsePinAnswersMessage(text: string): PinAnswersParse {
 //     { … }
 //     ```
 //
-//     The operator's message, sent with these answers:
+//     The operator also typed a message with these answers. …
 //
-//     <their words>
+// 2. Inside the answers message, in the same place, under a heading
+// (`appendOperatorMessage`), as before #7440. There they approve nothing and
+// start no workflow, and codes are taken out of them.
 //
-// The order is a security rule, not a taste. The prompt-reading hooks treat a
-// prompt that BEGINS with a Pins answers message as machine text in full, and a
-// prompt with other text first as the operator's own typing in full (rp1-home
-// `orchestration_markers.is_pins_answers_message`, #3226). Words placed first
-// would make every hook read the block's agent-written labels and titles as
-// typed by the operator. Words placed after ride inside the machine-text
-// message, so nothing in it, theirs included, starts a workflow or counts as an
-// approval; an approval is sent by itself. Their words pass through
-// `neutralizeApprovalTokens` like everything else in the message, so the rule
-// "a Pins answers message never carries a live approval token" has no exception.
+// Either goes AFTER the block, never before it. That order is a security
+// rule, not a taste: the prompt-reading hooks treat a prompt that BEGINS with a
+// Pins answers message as machine text in full (rp1-home
+// `orchestration_markers.is_pins_answers_message`, #3226), and any text between
+// the heading and the block hides the block from them, so they would read its
+// agent-written labels and titles as typed by the operator.
 
-/** The line that opens the operator's own message after the answers block. */
+/**
+ * #7440 (R11): how the answers message ends when the operator's own message
+ * follows it. It holds none of his words and approves nothing. It asks the
+ * agent to read his message before anything it cannot undo, because an agent
+ * takes one message per turn.
+ */
+export const PIN_ANSWERS_MESSAGE_FOLLOWS_LINE =
+  "The operator also typed a message with these answers. It is sent next, by itself. Before anything you cannot undo, end this turn and read it. If it does not come, ask first.";
+
+/** The line that opens the operator's words inside the answers message. */
 export const PIN_ANSWERS_OPERATOR_MESSAGE_HEADING =
   "The operator's message, sent with these answers:";
 
@@ -591,7 +602,7 @@ export const PIN_ANSWERS_OPERATOR_MESSAGE_HEADING =
  * Where the answers end and the operator's message begins: the block's closing
  * fence, a blank line, the heading, a blank line. The pretty-printed block
  * cannot hold a bare fence line (every JSON line is indented or starts `{`/`}`),
- * so the first match is the boundary the composer wrote.
+ * so the first match is the boundary the hub wrote.
  */
 const OPERATOR_MESSAGE_BOUNDARY = `\n\`\`\`\n\n${PIN_ANSWERS_OPERATOR_MESSAGE_HEADING}\n\n`;
 
@@ -608,7 +619,8 @@ export function appendOperatorMessage(text: string, message: string): string {
 /**
  * A Pins answers message as its two parts: the answers (the heading line and
  * the block, as `formatPinAnswersMessage` wrote them) and the operator's own
- * message after it, undefined when the message carries none.
+ * words after it, undefined when the message carries none. The fixed line that
+ * says his own message follows stays with the answers.
  */
 export function splitOperatorMessage(text: string): {
   answers: string;

@@ -12,6 +12,8 @@ import {
   NotesEditorBody,
 } from "@/components/NotesEditorBody";
 import { usePopOutWindow } from "@/hooks/usePopOutWindow";
+import type { KeptWords } from "@/hooks/notesKeeper";
+import type { NotesTyping } from "@/hooks/useSessionNotesAutosave";
 import { type Attachment } from "@/lib/attachment-store";
 
 /**
@@ -52,6 +54,9 @@ type UseNotesPopOutParams = {
   onChange: (value: string) => void;
   maxLength: number;
   disabled?: boolean;
+  typing?: NotesTyping;
+  error?: string | null;
+  kept?: KeptWords[];
   attachments?: Attachment[];
   onRemoveAttachment?: (id: string) => void;
   onPaste?: (e: React.ClipboardEvent<HTMLTextAreaElement>) => void;
@@ -106,6 +111,7 @@ export function useNotesPopOut(params: UseNotesPopOutParams) {
     maxLength: params.maxLength,
     disabled: params.disabled,
     onRequestClose,
+    typing: params.typing,
   });
 
   const title = (
@@ -119,7 +125,7 @@ export function useNotesPopOut(params: UseNotesPopOutParams) {
       </h2>
       <EditorSessionName name={params.sessionName} />
       <span className="shrink-0 text-xs text-[var(--app-hint)]">
-        ({editor.localNotes.length}/{params.maxLength})
+        ({params.notes.length}/{params.maxLength})
       </span>
     </>
   );
@@ -140,6 +146,8 @@ export function useNotesPopOut(params: UseNotesPopOutParams) {
     >
       <NotesEditorBody
         controller={editor}
+        error={params.error}
+        kept={params.kept}
         attachments={params.attachments}
         onRemoveAttachment={params.onRemoveAttachment}
         onPaste={params.onPaste}

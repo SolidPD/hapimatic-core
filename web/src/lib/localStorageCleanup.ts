@@ -10,14 +10,20 @@
  */
 
 import { pruneBranchCache } from "@/hooks/useBranchCache";
-import { prunePromptDrafts } from "@/hooks/usePromptDraft";
+import { pruneStalePromptDrafts } from "@/hooks/usePromptDraft";
 import {
   pruneMutedSessions,
   syncPreferencesToCache,
 } from "@/lib/notificationPreferences";
 import { pruneSessionOrder } from "@/lib/sessionListManualOrder";
 import { pruneAttachedToPrompt } from "@/lib/pins/promptAttach";
-import { pruneStaging } from "@/lib/pins/staging";
+import {
+  flushStaging,
+  PENDING_KEY_PREFIX,
+  pruneStaging,
+  STAGING_KEY_PREFIX,
+  stagingOnlyInMemory,
+} from "@/lib/pins/staging";
 import { prunePinsView } from "@/lib/pins/viewState";
 import { pruneHeldPicks } from "@/lib/pins/wordsGuard";
 
@@ -75,11 +81,18 @@ export function cleanupStaleEntries(
 /**
  * Prune all session-scoped localStorage keys against a set of valid session IDs.
  * Centralizes orphan cleanup so callers only need a single function call.
+ *
+ * #6253: a session missing from the list is no proof that it was deleted: the
+ * hub's list can lack a node it has not polled yet or has evicted, and a delete
+ * can fail. So what the operator typed (drafts, staged pin answers) goes by
+ * age, never by absence. A new store of typed words belongs with those.
  */
 export function pruneOrphanedSessions(validIds: Set<string>): void {
-  // Branch cache and prompt drafts have existing prune functions
   pruneBranchCache(validIds);
-  prunePromptDrafts(validIds);
+
+  // #6253: typed words, by age.
+  pruneStalePromptDrafts();
+  prunePinAnswers(validIds);
 
   // Expanded sessions stored as string[] — filter in-place
   pruneExpandedSessions(validIds);
@@ -87,14 +100,6 @@ export function pruneOrphanedSessions(validIds: Set<string>): void {
   // Issue #466: prune the manual reorder store's per-group root-session order
   // (root ids are a subset of session ids; drop entries for deleted sessions).
   pruneSessionOrder(validIds);
-
-  // Issue #6450: staged pin answers, one key per session.
-  pruneStaging(validIds);
-  // #6994 (PR-A2, types-F1): the held pick times kept in memory while storage
-  // refused them; pruneStaging forgets only the stored ones.
-  pruneHeldPicks(validIds);
-  // #7266: a gone session's answers are attached to no prompt field either.
-  pruneAttachedToPrompt(validIds);
 
   // Issue #6451: each session's Pins view (filters, sort, grouping).
   prunePinsView(validIds);
@@ -104,6 +109,61 @@ export function pruneOrphanedSessions(validIds: Set<string>): void {
   // service worker sees the pruned set (it never reads localStorage).
   if (pruneMutedSessions(validIds)) {
     void syncPreferencesToCache();
+  }
+}
+
+/**
+ * Prune staged pin answers (#6450) and what goes with them. #6253: a session
+ * missing from the list keeps them until {@link DEFAULT_TTL_MS} after its
+ * answers, or its unfinished Submit, were last saved.
+ */
+function prunePinAnswers(validIds: ReadonlySet<string>): void {
+  // An answer staged a moment ago is in no record yet, so staging saves it
+  // first. While storage refuses answers, memory holds the only copy, and
+  // `pruneStaging` would drop it: prune nothing until they are saved.
+  if (!stagingOnlyInMemory()) flushStaging();
+  if (stagingOnlyInMemory()) return;
+
+  const kept = new Set(validIds);
+  const cutoff = Date.now() - DEFAULT_TTL_MS;
+  try {
+    for (const key of Object.keys(localStorage)) {
+      const prefix = [STAGING_KEY_PREFIX, PENDING_KEY_PREFIX].find(p =>
+        key.startsWith(p)
+      );
+      if (!prefix) continue;
+      const sessionId = key.slice(prefix.length);
+      if (!kept.has(sessionId) && pinRecordSavedAt(key) >= cutoff) {
+        kept.add(sessionId);
+      }
+    }
+  } catch {
+    return; // Storage disabled: nothing stored to prune.
+  }
+  pruneStaging(kept);
+  // #6994 (PR-A2, types-F1): the held pick times kept in memory while storage
+  // refused them; pruneStaging forgets only the stored ones.
+  pruneHeldPicks(kept);
+  // #7266: a gone session's answers are attached to no prompt field either.
+  pruneAttachedToPrompt(kept);
+}
+
+/**
+ * When a stored pins record was last saved, by its own stamp: `updatedAt` on a
+ * session's staged answers, `at` on its unfinished Submit. Only the stamp is
+ * read and the record is never written back, so fields that other code adds to
+ * it stay as they are. An unreadable record was last saved at no time.
+ */
+function pinRecordSavedAt(key: string): number {
+  try {
+    const { updatedAt, at } = JSON.parse(localStorage.getItem(key) ?? "") as {
+      updatedAt?: unknown;
+      at?: unknown;
+    };
+    const stamp = updatedAt ?? at;
+    return typeof stamp === "number" ? stamp : -Infinity;
+  } catch {
+    return -Infinity;
   }
 }
 

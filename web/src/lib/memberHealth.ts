@@ -180,6 +180,8 @@ export function heldSignInHint(
     if (sub === "local-unreadable") return unreadable;
   }
   if (cause === "local-unreadable") return unreadable;
+  if (cause === "login-lock")
+    return "This node cannot take this account's login lock right now; a sign-in here does not change that.";
   if (cause.startsWith("degraded")) {
     // #7206 R8 (fix round 1, finding B): each lost view in the words
     // holdCausePlain gives the tooltip, never a federation view the hold
@@ -555,6 +557,7 @@ export function holdWords(
   }
   if (cause === "local-unreadable")
     return "held: this node's copy is unreadable";
+  if (cause === "login-lock") return "held: its login lock is taken";
   if (cause === "lease-held") return "another node holds the lease";
   return "held";
 }
@@ -585,6 +588,8 @@ export function holdCausePlain(
   if (cause.startsWith("degraded"))
     return `this node ${joinPhrases(degradedAxisWords(cause).map(a => a.detail))}`;
   if (cause === "local-unreadable") return "this node's copy cannot be read";
+  if (cause === "login-lock")
+    return "this account's login lock cannot be taken on this node";
   if (cause === "lease-held") return "another node holds the refresh lease";
   return "a hold this version does not recognize";
 }
@@ -617,6 +622,7 @@ export function faultPhrase(cause: string): string | undefined {
     cause === "remote-session:local-unreadable"
   )
     return "this node's copy cannot be read";
+  if (cause === "login-lock") return holdCausePlain(cause);
   if (cause.startsWith("degraded"))
     return `${holdCausePlain(cause)} for over an hour`;
   return undefined;

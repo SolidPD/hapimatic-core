@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useMemo, useState, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
-import type { ContextUsageDetail } from "@hapi/protocol";
+import {
+  contextMeter,
+  PUBLISHED_1M_MODEL_IDS,
+  resolveReportedWindow,
+  splitModelPin,
+  undatedModelId,
+  type ContextUsageDetail,
+} from "@hapi/protocol";
 import { useAppContext } from "@/lib/app-context";
 import { useSession } from "@/hooks/queries/useSession";
 import { useSessionTokenStats } from "@/hooks/queries/useSessionTokenStats";
@@ -11,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { BareButton } from "@/components/ui/BareButton";
 import { tokens } from "@/design/tokens";
 import { formatTokens } from "@/lib/formatTokens";
+import type { Session } from "@/types/api";
 import {
   buildContextSections,
   buildContextTrend,
@@ -20,6 +28,7 @@ import {
   mcpServerRowLabel,
   mcpSharedKeyNote,
   unitemizedMcpTokens,
+  withSessionWindow,
   type ContextSection,
   type ContextSectionKey,
   type ContextTrend,
@@ -80,14 +89,31 @@ export function ContextBreakdownModal({
   // TanStack Query still returns an earlier read for a disabled query, so a
   // breakdown is shown only while one can be read; otherwise the session's own
   // last totals stand.
-  const detail =
+  const reply =
     breakdownPossible && breakdown.data?.kind === "ok"
       ? breakdown.data.detail
       : undefined;
-  const readTime = detail ? breakdown.dataUpdatedAt : 0;
-  const windowTokens = detail?.maxTokens ?? session?.contextWindowTokens;
-  const usedTokens = detail?.totalTokens ?? session?.contextUsedTokens;
-  const percent = detail?.percentage ?? session?.contextPercentage;
+  const readTime = reply ? breakdown.dataUpdatedAt : 0;
+  // Issue #7428: the session's window goes before the one in the reply, which is
+  // an assumption for a model Claude Code does not know; a window nobody knows
+  // is not taken from the reply either. After a switch the session's window is
+  // the former model's until the next answer, so there it does not count.
+  const answered = modelId(session?.resolvedModel);
+  const sized =
+    reply && answered && modelId(reply.model) !== answered ? null : session;
+  const windowSource = sized?.contextWindowSource;
+  const { usedTokens, windowTokens, percentage } = contextMeter({
+    contextWindowTokens:
+      windowSource === "unknown"
+        ? undefined
+        : (sized?.contextWindowTokens ?? (reply && ownWindow(reply))),
+    contextUsedTokens: reply?.totalTokens ?? session?.contextUsedTokens,
+    contextPercentage: reply ? undefined : session?.contextPercentage,
+  });
+  const detail = useMemo(
+    () => reply && withSessionWindow(reply, windowTokens),
+    [reply, windowTokens]
+  );
 
   const trend = useMemo(
     () =>
@@ -130,12 +156,12 @@ export function ContextBreakdownModal({
             data-testid="context-breakdown-totals"
             className="text-[length:var(--text-caption)] tabular-nums text-[var(--app-hint)]"
           >
-            {typeof usedTokens === "number" && windowTokens
-              ? `${formatTokens(usedTokens)} / ${formatTokens(windowTokens)}`
+            {usedTokens !== undefined
+              ? contextTotals(usedTokens, windowTokens)
               : "—"}
-            {typeof percent === "number"
-              ? ` · ${Math.max(0, 100 - Math.round(percent))}% left`
-              : ""}
+            {percentage === undefined
+              ? ""
+              : ` · ${100 - Math.round(percentage)}% left`}
             {detail?.model ? ` · ${detail.model}` : ""}
             {readAt ? (
               <span data-testid="context-breakdown-read-at">
@@ -162,6 +188,15 @@ export function ContextBreakdownModal({
           {breakdown.isFetching && !breakdown.data ? (
             <p className="px-1 py-6 text-center text-[length:var(--text-body-dense)] text-[var(--app-hint)]">
               Reading the context…
+            </p>
+          ) : null}
+
+          {compactsLate(sized) ? (
+            <p
+              data-testid="context-breakdown-window-line"
+              className="mb-2 px-1 text-[length:var(--text-caption)] text-[var(--app-hint)]"
+            >
+              {COMPACTS_LATE_LINE}
             </p>
           ) : null}
 
@@ -200,7 +235,12 @@ export function ContextBreakdownModal({
           <TrendChart
             trend={trend}
             windowTokens={windowTokens}
-            compactAt={detail?.autoCompactThreshold}
+            // The point Claude Code names belongs to the window it works with.
+            compactAt={
+              windowSource || windowTokens === undefined
+                ? undefined
+                : detail?.autoCompactThreshold
+            }
           />
 
           {detail ? (
@@ -213,6 +253,41 @@ export function ContextBreakdownModal({
       </DialogContent>
     </Dialog>
   );
+}
+
+function contextTotals(used: number, windowTokens?: number): string {
+  return windowTokens === undefined
+    ? `${formatTokens(used)} used`
+    : `${formatTokens(used)} / ${formatTokens(windowTokens)}`;
+}
+
+const modelId = (model?: string): string =>
+  undatedModelId(splitModelPin(model)?.id ?? "");
+/** The window of the reply itself, or none when it looks like an assumption. */
+const ownWindow = (reply: ContextUsageDetail): number | undefined => {
+  const { windowTokens, source } = resolveReportedWindow(
+    { model: reply.model, windowTokens: reply.maxTokens },
+    null
+  );
+  return source ? undefined : windowTokens;
+};
+
+/** Issue #7428 (D-6). */
+const COMPACTS_LATE_LINE =
+  "Claude Code does not know this model yet, so this session can compact later than your setting.";
+
+/**
+ * Whether {@link COMPACTS_LATE_LINE} is true: the window came from the model
+ * list. A tmux or pty wrapper cannot say what Claude Code itself works with, so
+ * its window comes from there for every model, and for the published 1M models the
+ * line would mostly be wrong. An sdk wrapper reads it from Claude Code's replies.
+ */
+function compactsLate(session: Session | null): boolean {
+  if (session?.contextWindowSource !== "catalog") return false;
+  const launcher = session.metadata?.launcherKind;
+  if (launcher !== "tmux" && launcher !== "pty") return true;
+  const id = splitModelPin(session.resolvedModel)?.id;
+  return !id || !PUBLISHED_1M_MODEL_IDS.includes(undatedModelId(id));
 }
 
 type Notice = { message: string; detail?: string; retry: boolean } | null;
@@ -397,18 +472,20 @@ function SectionRow({
 }) {
   const [expanded, setExpanded] = useState(false);
   const expandable = children !== null && hasDetail(section.key);
-  const bar = (
-    <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[var(--app-hover)]">
-      <div
-        className="h-full rounded-full"
-        style={{
-          width: `${Math.min(100, section.shareOfWindow * 100)}%`,
-          minWidth: section.tokens > 0 ? "2px" : 0,
-          backgroundColor: SECTION_COLOR[section.key],
-        }}
-      />
-    </div>
-  );
+  const share = section.shareOfWindow;
+  const bar =
+    share === null ? null : (
+      <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[var(--app-hover)]">
+        <div
+          className="h-full rounded-full"
+          style={{
+            width: `${share * 100}%`,
+            minWidth: section.tokens > 0 ? "2px" : 0,
+            backgroundColor: SECTION_COLOR[section.key],
+          }}
+        />
+      </div>
+    );
   const heading = (
     <div className="flex w-full items-center gap-2">
       <span
@@ -422,9 +499,11 @@ function SectionRow({
       <span className="shrink-0 tabular-nums text-[length:var(--text-body-dense)] text-[var(--app-fg)]">
         {formatTokens(section.tokens)}
       </span>
-      <span className="w-9 shrink-0 text-right tabular-nums text-[length:var(--text-caption)] text-[var(--app-hint)]">
-        {percentText(section.shareOfWindow)}
-      </span>
+      {share === null ? null : (
+        <span className="w-9 shrink-0 text-right tabular-nums text-[length:var(--text-caption)] text-[var(--app-hint)]">
+          {percentText(share)}
+        </span>
+      )}
       {expandable ? (
         <ChevronRight
           aria-hidden

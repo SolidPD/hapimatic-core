@@ -3333,7 +3333,7 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "operator"
     },
-    "description": "Create and start an admin provisioning job (provision, health-check, reconcile) from a validated kind, positionals, and allowlisted flags.",
+    "description": "Create and start an admin provisioning job (provision, health-check, reconcile-detect) from a validated kind, positionals, and allowlisted flags.",
     "domain": "harness-admin",
     "id": "harness-admin.api-admin-vms-create-job",
     "invocation": {
@@ -7981,6 +7981,26 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "whenToUse": "When the UI shows selectable Claude models."
   },
   {
+    "auth": "cli-token",
+    "availability": {
+      "scope": "user"
+    },
+    "description": "Return this node's Claude model catalog over the CLI-token surface; for a named model the list lacks, after one live read.",
+    "domain": "model-permission",
+    "id": "model-permission.cli-claude-models",
+    "invocation": {
+      "kind": "rest",
+      "method": "GET",
+      "path": "/cli/claude/models"
+    },
+    "probe": "safe",
+    "riskTier": "readonly",
+    "surface": "rest",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "When a session's wrapper needs the context window of the model it starts Claude Code with."
+  },
+  {
     "auth": "jwt",
     "availability": {
       "scope": "user"
@@ -8817,7 +8837,7 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "surface": "rest",
     "telemetry": "sampled",
     "trusted": true,
-    "whenToUse": "When the user starts a one-liner config export."
+    "whenToUse": "When the hub's owner starts a one-liner config export."
   },
   {
     "auth": "none",
@@ -14697,7 +14717,7 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "user"
     },
-    "description": "Record that the user skipped (or un-skipped) this instance's first-run backup-key step. Never acknowledges or touches the backup key itself.",
+    "description": "Record that the hub's owner skipped (or un-skipped) this instance's first-run backup-key step. Never acknowledges or touches the backup key itself.",
     "domain": "ui",
     "id": "ui.set-backup-prompt-preference",
     "invocation": {
@@ -14710,7 +14730,7 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "surface": "rest",
     "telemetry": "sampled",
     "trusted": true,
-    "whenToUse": "When the user skips the first-run backup-key step, so it is not presented again."
+    "whenToUse": "When the hub's owner skips the first-run backup-key step, so it is not presented again."
   },
   {
     "auth": "jwt",

@@ -19,6 +19,9 @@ export type StoredSession = {
   activeAt: number | null;
   seq: number;
   notes: string | null;
+  /** Issue #7742: how often the stored notes have changed; absent when the
+   *  database could not be given the count. */
+  notesRev?: number;
   /** Issue #3286 (View Picker): server-persisted selected view (TEXT column). */
   persistedView: SessionView | null;
   promptDraft: string | null;

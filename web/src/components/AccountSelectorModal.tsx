@@ -656,8 +656,8 @@ export function AccountSelectorModal({
   const relUpdated =
     dataUpdatedAt > 0 ? formatRelativeTime(dataUpdatedAt) : null;
 
-  // R12 (per-node): resolve the node's active account. The endpoint is owned by
-  // Sub-Issue F (#1452) and 404s/501s until it ships — degrade to "none".
+  // R12 (per-node): resolve the node's active account. After a failed read no
+  // account is marked (`activeUuid` below); picking one still works.
   // #3982: a provider-scoped selector reads that provider's node default.
   const nodeActiveProvider =
     targetProvider === "anthropic" ? undefined : targetProvider;
@@ -667,15 +667,15 @@ export function AccountSelectorModal({
       if (!api || !nodeId) {
         return { activeAccount: null };
       }
-      try {
-        return nodeActiveProvider
-          ? await api.getNodeActiveAccount(nodeId, nodeActiveProvider)
-          : await api.getNodeActiveAccount(nodeId);
-      } catch {
-        return { activeAccount: null };
-      }
+      return nodeActiveProvider
+        ? await api.getNodeActiveAccount(nodeId, nodeActiveProvider)
+        : await api.getNodeActiveAccount(nodeId);
     },
     enabled: Boolean(api && isOpen && scope === "per-node" && nodeId),
+    // #7563: the machine's card shows this same stored answer. A failure must
+    // reach it as one ("Unavailable", never "no account"), and at once: the
+    // page's default retry would hold the card on its loading bar.
+    retry: false,
   });
 
   const [pendingAction, setPendingAction] = useState<PendingAction>(null);
@@ -797,10 +797,14 @@ export function AccountSelectorModal({
 
   // #3982: the current/default marker matches by accountUuid — email-less
   // OpenAI/Google accounts all share "" and would mark each other. A session
-  // scope knows only its email, so resolve that to the uuid it names.
+  // scope knows only its email, so resolve that to the uuid it names. After a
+  // failed node read the page may still hold the account from before a switch
+  // (#7563), so none is marked, as the card names none.
   const activeUuid =
     scope === "per-node"
-      ? (nodeActiveQuery.data?.activeAccount?.accountUuid ?? null)
+      ? nodeActiveQuery.isError
+        ? null
+        : (nodeActiveQuery.data?.activeAccount?.accountUuid ?? null)
       : scope === "spawn"
         ? (selectedAccountUuid ?? null)
         : currentAccountEmail
@@ -1384,7 +1388,13 @@ export function AccountSelectorModal({
         isOpen={pendingAction?.kind === "select"}
         onClose={() => setPendingAction(null)}
         title="Switch account?"
-        description="Switching restarts your Claude session — your conversation is preserved via --resume."
+        // #7544: a machine's switch moves its default account and restarts nothing.
+        // "By default": an account at its limit is passed over for a new session.
+        description={
+          scope === "per-node"
+            ? "New sessions on this machine use this account by default. Running sessions keep theirs."
+            : "Switching restarts your Claude session — your conversation is preserved via --resume."
+        }
         confirmLabel="Switch account"
         confirmingLabel="Switching…"
         onConfirm={handleConfirmSelect}

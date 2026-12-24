@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useState } from "react";
 import { Copy, Check, ChevronDown, Download, Terminal, X } from "lucide-react";
+import { ownerRefusal } from "@/lib/apiErrorMessage";
 import { useAppContext } from "@/lib/app-context";
 import { usePorterRecipient } from "@/hooks/queries/usePorterRecipient";
 import { usePorterToken } from "@/hooks/mutations/usePorterToken";
@@ -519,7 +520,8 @@ export function PorterExtractionPrompt({
               data-testid="oneliner-error"
               className="text-[length:var(--text-body-dense)] text-hot"
             >
-              Failed to generate a link. Try again.
+              {ownerRefusal(mint.error) ??
+                "Failed to generate a link. Try again."}
             </p>
           )}
         </div>

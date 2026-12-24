@@ -45,6 +45,8 @@ export const KEEPALIVE_KEYS: ReadonlySet<string> = new Set([
   "contextWindowTokens",
   "contextUsedTokens",
   "contextPercentage",
+  // Issue #7428: a changed source alone changes the breakdown window's line.
+  "contextWindowSource",
 ]);
 
 /**

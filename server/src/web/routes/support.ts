@@ -41,7 +41,10 @@ import type { SyncEngine } from "../../sync/syncEngine";
 import type { WebAppEnv } from "../middleware/auth";
 import { createRateLimiter } from "../middleware/rateLimit";
 import { cataloged } from "../../capabilities/cataloged";
-import type { FeedbackSenderConfig } from "../../feedback/feedbackSender";
+import {
+  FEEDBACK_MAIL_TIMEOUT_MS,
+  type FeedbackSenderConfig,
+} from "../../feedback/feedbackSender";
 import type { SupportChannelConfig } from "../../config/serverSettings";
 import type { ErrorLogger } from "../../logging/errorLogger";
 import {
@@ -135,7 +138,11 @@ export async function sendTelegramDocument(args: {
     );
     const res = await fetch(
       `https://api.telegram.org/bot${args.botToken}/sendDocument`,
-      { method: "POST", body: form }
+      {
+        method: "POST",
+        body: form,
+        signal: AbortSignal.timeout(FEEDBACK_MAIL_TIMEOUT_MS),
+      }
     );
     if (!res.ok) {
       return { ok: false, error: `Telegram sendDocument: HTTP ${res.status}` };

@@ -5,6 +5,11 @@ import {
   type FetchImpl,
 } from "../../utils/githubRest";
 import type { GhRunner } from "../../utils/githubCli";
+import {
+  hostGitHubOff,
+  logHostGitHubOff,
+  spawnHostGh,
+} from "../../utils/hostGitHub";
 
 /**
  * GitHub REST client for the throughput collector (issue #6164, A1 — R6, R14).
@@ -75,28 +80,22 @@ export interface GithubClientOptions {
 
 /** A `gh` runner whose child is killed after `timeoutMs`. */
 export function ghRunnerWithKillTimer(timeoutMs: number): GhRunner {
-  return async argv => {
-    const proc = Bun.spawn(argv, {
-      stdout: "pipe",
-      stderr: "pipe",
-      timeout: timeoutMs,
-      killSignal: "SIGKILL",
-    });
-    const [code, stdout, stderr] = await Promise.all([
-      proc.exited,
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-    ]);
-    return { code, stdout, stderr };
-  };
+  return argv => spawnHostGh(argv, { timeoutMs });
 }
 
-/** Resolve a token: env first, else `gh auth token` (killed after 10 s). */
+/**
+ * Resolve a token: env first, else `gh auth token` (killed after 10 s). On a test instance
+ * there is none (#7031): either source would be the node's own login.
+ */
 export async function resolveCollectorToken(opts: {
   env?: Record<string, string | undefined>;
   runGh?: GhRunner;
   timeoutMs?: number;
 }): Promise<string | null> {
+  if (hostGitHubOff()) {
+    logHostGitHubOff();
+    return null;
+  }
   const fromEnv = resolveGitHubToken(opts.env ?? process.env);
   if (fromEnv) return fromEnv;
   const timeoutMs = opts.timeoutMs ?? GH_TOKEN_TIMEOUT_MS;

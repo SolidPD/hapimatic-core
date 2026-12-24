@@ -16,8 +16,9 @@ type ActiveAccountRowProps = {
  * a "Switch" button that opens the real per-node `AccountSelectorModal`
  * (`scope="per-node"`) — #1037 is the first mount of that branch. Renders per
  * status (`set`/`expired`/`not-set`/`loading`/`error`) and never crashes the
- * card on a missing/null account. The Switch button + modal calls stop
- * propagation so they do not trigger the enclosing card's navigate (R7).
+ * card on a missing/null account. The Switch button holds its own click back
+ * from the enclosing card (R7). The dialog does not: its clicks reach the card
+ * through React's tree, and the card drops them itself (#7544, `isInOwnBox`).
  */
 export function ActiveAccountRow({ api, nodeId }: ActiveAccountRowProps) {
   const { account, status } = useNodeActiveAccount(api, nodeId);

@@ -32,13 +32,18 @@
  * rest of the account subsystem).
  */
 
-import { readdir, readFile, rm } from "node:fs/promises";
+import { lstat, readdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
   StoredAccount,
   ValidateAccountResult,
 } from "@hapi/protocol/accounts";
+import {
+  handoffEnabled,
+  parseArchiveState,
+  resolveArchiveStatePath,
+} from "@hapi/protocol/transcriptArchive";
 import { configuration } from "@/configuration";
 import { logger } from "@/ui/logger";
 import { UUID_REGEX } from "@/accounts/accountStore";
@@ -101,6 +106,15 @@ export interface LegacyConfigDirMigrationDeps {
    * `~/.claude` login chain is never copied into the machine-global folder.
    */
   skipHead?: (refreshToken: string) => Promise<boolean>;
+  /**
+   * Issue #7056 (R15): the transcript archive's state file. Defaults to
+   * `${XDG_STATE_HOME:-<homeDir>/.local/state}/hapimatic/transcript-archive.json`.
+   */
+  archiveStatePath?: string;
+  /** Clock for the archive state's 24-hour window. Defaults to `Date.now`. */
+  now?: () => number;
+  /** Told of each legacy folder deleted, or kept for its transcripts (#7056). */
+  onLegacyDir?: (what: "deleted" | "kept-transcripts") => void;
 }
 
 /** A legacy candidate that read + probed successfully. */
@@ -259,7 +273,10 @@ export async function migrateLegacyIsolatedDir(
         if (await hasIsolatedConfigDir(accountUuid)) return "skipped";
         const wrote = await seed(merged, { overwrite: false });
         if (wrote && deps.deleteLegacyAfterMigrate) {
-          await deleteLegacyAccountDirs(heads.map(h => h.credPath));
+          await deleteLegacyAccountDirs(
+            heads.map(h => h.credPath),
+            deps
+          );
         }
         return wrote ? "migrated" : "skipped";
       }
@@ -280,20 +297,92 @@ export async function migrateLegacyIsolatedDir(
 }
 
 /**
+ * Issue #7056 (R15): whether the transcript archive's state file says enabled
+ * and was written or marked within the last 24 hours (`handoffEnabled`, the
+ * R10 rule), so a sweep run while the server restarts is still guarded.
+ * Absent, unreadable or malformed: false. Never throws.
+ */
+async function transcriptArchiveGuardActive(
+  deps: LegacyConfigDirMigrationDeps
+): Promise<boolean> {
+  const statePath =
+    deps.archiveStatePath ??
+    resolveArchiveStatePath(process.env, deps.homeDir ?? homedir());
+  try {
+    const state = parseArchiveState(await readFile(statePath, "utf-8"));
+    return handoffEnabled(state, (deps.now ?? Date.now)());
+  } catch {
+    return false;
+  }
+}
+
+/** A transcript, or one set aside: `*.jsonl`, `*.jsonl.superseded-*`, `*.orphaned-*`. */
+const TRANSCRIPT_NAME_RE = /\.jsonl$|\.jsonl\.superseded-|\.orphaned-/;
+
+/**
+ * Issue #7056 (R15): whether a legacy account folder's OWN `projects` entry is
+ * a real directory holding a transcript at any depth (a sub-agent's file may be
+ * all that is left of a session). No link is followed: a `projects` that is one
+ * (the usual link to the host tree) and a link inside the tree are not counted,
+ * because the delete removes only the link. A folder that cannot be read counts
+ * as holding transcripts. Never throws.
+ */
+async function legacyProjectsHoldTranscripts(
+  accountDir: string
+): Promise<boolean> {
+  const projects = join(accountDir, "projects");
+  try {
+    if (!(await lstat(projects)).isDirectory()) return false;
+  } catch (err) {
+    return (err as { code?: unknown } | null)?.code !== "ENOENT";
+  }
+  try {
+    const dirs = [projects];
+    for (let dir = dirs.pop(); dir !== undefined; dir = dirs.pop()) {
+      for (const entry of await readdir(dir, { withFileTypes: true })) {
+        if (entry.isFile() && TRANSCRIPT_NAME_RE.test(entry.name)) return true;
+        if (entry.isDirectory()) dirs.push(join(dir, entry.name));
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/**
  * Conservatively delete the legacy per-account dirs whose head was migrated
  * (the dir CONTAINING each `.credentials.json`). Only called when
  * `deleteLegacyAfterMigrate` is set (Task 9 sweep). Best-effort — a failed
  * delete leaves a benign orphan (over-deferral self-heals per #1635); never
  * throws.
+ *
+ * Issue #7056 (R15): while the transcript archive is on (its state file says
+ * enabled within the last 24 hours), a folder whose own `projects` tree holds
+ * transcripts is kept and named, so the sweep never deletes transcripts the
+ * archive may not hold (it does not read another instance's legacy tree).
+ * Otherwise unchanged.
  */
-async function deleteLegacyAccountDirs(credPaths: string[]): Promise<void> {
+async function deleteLegacyAccountDirs(
+  credPaths: string[],
+  deps: LegacyConfigDirMigrationDeps
+): Promise<void> {
+  const archiveOn = await transcriptArchiveGuardActive(deps);
   for (const credPath of credPaths) {
     const accountDir = dirname(credPath);
+    if (archiveOn && (await legacyProjectsHoldTranscripts(accountDir))) {
+      logger.warn(
+        `[LEGACY_MIGRATION] kept legacy dir ${accountDir}: its projects tree holds transcripts and the transcript archive is on (#7056)`
+      );
+      deps.onLegacyDir?.("kept-transcripts");
+      continue;
+    }
     try {
       await rm(accountDir, { recursive: true, force: true });
       logger.info(
         `[LEGACY_MIGRATION] removed migrated legacy dir ${accountDir}`
       );
+      deps.onLegacyDir?.("deleted");
     } catch (err) {
       logger.warn(
         `[LEGACY_MIGRATION] could not remove legacy dir ${accountDir} (benign orphan): ${err instanceof Error ? err.message : String(err)}`
@@ -351,6 +440,10 @@ export interface LegacySweepResult {
    * scan from `isIsolatedAccountAnywhere`.
    */
   legacyRemaining: number;
+  /** Legacy folders this sweep deleted (`deleteLegacy`). */
+  legacyDeleted: number;
+  /** Legacy folders `deleteLegacy` kept because they hold transcripts (#7056). */
+  legacyKeptForTranscripts: number;
   entries: LegacySweepEntry[];
 }
 
@@ -389,6 +482,8 @@ export async function sweepLegacyConfigDirs(
   let migrated = 0;
   let none = 0;
   let skipped = 0;
+  let legacyDeleted = 0;
+  let legacyKeptForTranscripts = 0;
 
   for (const { accountUuid } of accounts) {
     if (dryRun) {
@@ -407,6 +502,10 @@ export async function sweepLegacyConfigDirs(
     const outcome = await migrate(accountUuid, {
       ...deps,
       deleteLegacyAfterMigrate: deleteLegacy,
+      onLegacyDir: what => {
+        if (what === "deleted") legacyDeleted++;
+        else legacyKeptForTranscripts++;
+      },
     });
     if (outcome === "migrated") migrated++;
     else if (outcome === "none") none++;
@@ -426,6 +525,8 @@ export async function sweepLegacyConfigDirs(
     none,
     skipped,
     legacyRemaining: entries.filter(e => e.legacyStillPresent).length,
+    legacyDeleted,
+    legacyKeptForTranscripts,
     entries,
   };
 }

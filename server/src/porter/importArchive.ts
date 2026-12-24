@@ -5,6 +5,13 @@ import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import {
+  inOwnFolder,
+  NotOwnPlaceError,
+  type OwnFolder,
+  removeOwnEntryInTurns,
+  ToldPlaces,
+} from "@hapi/protocol/ownFolder";
+import {
   parsePorterManifest,
   PORTABLE_SETTINGS_KEYS,
   SECRETS_MEMBER_ENCRYPTED,
@@ -15,6 +22,13 @@ import {
   type Omission,
   type ConfigEntry,
 } from "@hapi/protocol/porter";
+import {
+  accountConfigsSharedFromEnvValue,
+  accountFoldersOffLimits,
+} from "@hapi/protocol/accountConfigLayout";
+import type { InstanceKind } from "@hapi/protocol/instanceKind";
+import { isTenantVm } from "@hapi/protocol/tenantMode";
+import { getServerInstanceKind } from "../services/serverInstanceKind";
 import { decryptPorterArchive } from "../config/porterAgeKeys";
 import { parseTarGzAsync } from "./tarArchive";
 import { assertNoLinkMembers } from "./archiveContainment";
@@ -52,6 +66,8 @@ import {
   assertMcpConfigComplete,
   SecretInjectionError,
   resolveMcpCommand,
+  type McpCommandResolution,
+  type McpImportResult,
   importMcpServers,
   resolveAccountConfigBases,
   enumerateAccountConfigFiles,
@@ -226,6 +242,8 @@ function warnStagingCleanup(stagingDir: string): (err: unknown) => void {
 
 /** Full internal plan (server-side). Held in a {@link PlanStore} keyed by handle. */
 export interface ImportPlan {
+  /** Set by a PARTIAL rollback: the plan's copies may be all there is of a file (#7627). */
+  closed?: boolean;
   stagingHandle: string;
   stagingDir: string;
   claudeDir: string;
@@ -233,6 +251,12 @@ export interface ImportPlan {
   dataDir: string;
   settingsFile: string;
   accountConfigBases: string[];
+  /**
+   * #7030: on a test instance, with no destination named, `hostConfigPath` is the node's own
+   * file: it is not read, backed up or written, and each MCP server is excluded, with why,
+   * so no account's config file gets one either.
+   */
+  hostConfigOffLimits?: boolean;
   manifest: PorterManifest;
   files: PlannedFileItem[];
   fileConflicts: Conflict[];
@@ -316,6 +340,9 @@ export interface PlanImportOptions {
    * deterministically (a real cross-fs, non-denylisted path is environment-coupled).
    */
   statDev?: (path: string) => number;
+  /** #7030 test/DI seams: this server's kind (the boot's reading), and whether it is a tenant VM. */
+  instanceKind?: () => InstanceKind;
+  tenantVm?: () => boolean;
   /** #4173 test/DI seam: the destination `$HOME` (defaults to `homedir()`). */
   homeDir?: string;
 }
@@ -390,6 +417,14 @@ export const PORTER_STAGING_TTL_MS = 30 * 60 * 1000; // an uncommitted plan's li
 
 /* ── findEntry moved to ./planHooks (#3590, #2077 max-lines) — imported above. ── */
 
+/** #7030: every MCP server's verdict when the host config file is off limits. */
+const HOST_CONFIG_OFF_LIMITS: McpCommandResolution = {
+  resolvable: false,
+  nonPortable: true,
+  reason:
+    "a test instance does not write the node's own Claude config file (#7030); import it on the node's own instance",
+};
+
 /* ── Plan ── */
 
 export async function planImport(
@@ -400,8 +435,26 @@ export async function planImport(
   // #2806: resolve the effective destination. An `isolatedDest` funnels through
   // the SAME seam after the A7/RC-4/RC-6 guards; unset ⇒ byte-identical legacy path.
   const { claudeDir, hostConfigPath } = resolveImportDestination(opts);
+  // #7030: a test instance leaves the node's config files alone, unless the caller names
+  // them. The layout switch moves the account folders; the host file is the node's either way.
+  const offLimits = (shared: boolean): boolean =>
+    accountFoldersOffLimits(
+      (opts.instanceKind ?? getServerInstanceKind)(),
+      shared,
+      (opts.tenantVm ?? isTenantVm)()
+    );
   const accountConfigBases =
-    opts.accountConfigBases ?? resolveAccountConfigBases(opts.dataDir);
+    opts.accountConfigBases ??
+    (offLimits(
+      accountConfigsSharedFromEnvValue(process.env.HAPI_ACCOUNT_CONFIG_SHARED)
+    )
+      ? []
+      : resolveAccountConfigBases(opts.dataDir));
+  const hostConfigOffLimits =
+    opts.hostConfigPath === undefined &&
+    opts.claudeDir === undefined &&
+    opts.isolatedDest === undefined &&
+    offLimits(true);
   // Destination home for source-home command/hook path translation. Hoisted here
   // (#2640) so the MCP plan loop below can resolve each `command` — the hooks
   // section (step 9) reuses the same value.
@@ -504,7 +557,9 @@ export async function planImport(
   // 5. Build MCP merge items (validates blank-secret refusal via buildMcpServerConfig).
   const mcpItems: McpMergeItem[] = [];
   const plannedMcp: PlannedMcpServer[] = [];
-  const hostMcp = await readMcpServers(hostConfigPath);
+  const hostMcp = hostConfigOffLimits
+    ? {}
+    : await readMcpServers(hostConfigPath);
   for (const server of manifest.mcpServers) {
     const secretsForServer = secretBundle?.[server.name];
     // #2640: resolve the command against the destination (F13 runtime probe /
@@ -513,7 +568,9 @@ export async function planImport(
     // is reflected in the plan's conflict hash, and the commit writes exactly
     // the command this plan reviewed, or excludes the server when the command
     // it would build differs (#5192, ./mcpRebuild commandDriftExclusion).
-    const resolution = resolveMcpCommand(server, { destHome });
+    const resolution = hostConfigOffLimits
+      ? HOST_CONFIG_OFF_LIMITS
+      : resolveMcpCommand(server, { destHome });
     // #2638 (R2/R3/KD-2): buildMcpServerConfig throws SecretInjectionError when a
     // declared secret slot (env / header / url) is blank/missing — it NEVER writes
     // a blank. Pre-#2638 that throw aborted the WHOLE import; per R3 we CATCH it
@@ -591,7 +648,12 @@ export async function planImport(
   // 7. Create the staging dir and materialise the file tree (no writes to ~/.claude).
   const stagingHandle = randomUUID();
   const stagingDir = join(opts.dataDir, "porter-staging", stagingHandle);
-  await mkdir(stagingDir, { recursive: true, mode: 0o700 });
+  await inPorterFolder(
+    { dataDir: opts.dataDir, stagingHandle },
+    "porter-staging",
+    async () => undefined,
+    true
+  );
 
   try {
     // Plan + stage every file-tree item, capturing content for conflict detection.
@@ -792,6 +854,7 @@ export async function planImport(
       dataDir: opts.dataDir,
       settingsFile: opts.settingsFile,
       accountConfigBases,
+      hostConfigOffLimits,
       manifest: tenant.manifest,
       files,
       fileConflicts,
@@ -920,6 +983,31 @@ export async function commitImport(
   );
 }
 
+/**
+ * Act in this import's own folder below `sub`, opened below the data folder (#7627). A
+ * commit that was rolled back left its backups, and its plan may be committed again. Where
+ * something else stands, the log names it, and the error has a code and no path: the texts
+ * of a failed commit never name this place (#5787).
+ */
+async function inPorterFolder<T>(
+  plan: Pick<ImportPlan, "dataDir" | "stagingHandle">,
+  sub: "porter-staging" | "porter-backup",
+  act: (folder: OwnFolder) => Promise<T>,
+  make = false
+): Promise<T> {
+  const names = [sub, plan.stagingHandle];
+  try {
+    return await inOwnFolder(plan.dataDir, names, act, make);
+  } catch (error) {
+    if (!(error instanceof NotOwnPlaceError)) throw error;
+    console.warn(`[porter] ${error.message}`);
+    throw Object.assign(new Error("ENOTDIR: a link, or not a folder, mkdir"), {
+      code: "ENOTDIR",
+      syscall: "mkdir",
+    });
+  }
+}
+
 async function runCommit(
   plan: ImportPlan,
   overwrite: ReadonlySet<string>,
@@ -931,6 +1019,8 @@ async function runCommit(
   keepModes: ReadonlySet<string> = new Set<string>(),
   acknowledgeSymlinkedSettings?: string
 ): Promise<EmittedImportResult> {
+  // Asked under the lock: this commit may have waited for the one that closed the plan.
+  if (plan.closed) throw new StagingExpiredError(plan.stagingDir);
   // #3247: resolve the operator's selection ONCE — drives the writable filter,
   // the settings-backup precondition + merge, the hooks.imported count, validator
   // attribution, and MCP exclusion (folded in from the #2640/#2638 loop).
@@ -962,7 +1052,7 @@ async function runCommit(
   );
   const heldNotices: Omission[] = [];
   const backupDir = join(plan.dataDir, "porter-backup", plan.stagingHandle);
-  await mkdir(backupDir, { recursive: true, mode: 0o700 });
+  await inPorterFolder(plan, "porter-backup", async () => undefined, true);
 
   const backups: BackupRecord[] = [];
   const appliedModes: AppliedModeFix[] = []; // #4129: the mode-only undo for the rollback
@@ -1000,9 +1090,13 @@ async function runCommit(
   let backupIndex = 0;
   // #4146: link-aware capture (./commitFs); the rollback skips records the commit never wrote.
   const backupOf = async (origPath: string): Promise<BackupRecord> => {
-    const b = await captureBackup(
-      origPath,
-      join(backupDir, String(backupIndex++))
+    const backupPath = join(backupDir, String(backupIndex++));
+    // Opened again for each copy, so what was put in its place meanwhile is refused (#7627).
+    const b = await inPorterFolder(plan, "porter-backup", folder =>
+      captureBackup(origPath, backupPath, {
+        folder,
+        unlink: restoreFileOps?.unlink,
+      })
     );
     backups.push(b);
     return b;
@@ -1014,10 +1108,11 @@ async function runCommit(
     const settingsBackup = mergesSettings
       ? await backupOf(settingsPath)
       : undefined;
-    await backupOf(plan.hostConfigPath);
-    const accountFiles = await enumerateAccountConfigFiles(
-      plan.accountConfigBases
-    );
+    if (!plan.hostConfigOffLimits) await backupOf(plan.hostConfigPath);
+    // #7030: off limits, no server is merged anywhere, so no account's file is copied.
+    const accountFiles = plan.hostConfigOffLimits
+      ? []
+      : await enumerateAccountConfigFiles(plan.accountConfigBases);
     for (const f of accountFiles) await backupOf(f);
 
     // a. Write file-tree items (dest-dir tmp + atomic rename).
@@ -1081,16 +1176,23 @@ async function runCommit(
       excluded,
       secretOverlay
     );
-    // #4146: touched until the merge reports what it wrote (./commitFs settleMcpTouched).
-    const mcpPaths = [plan.hostConfigPath, ...accountFiles];
-    markTouched(backups, mcpPaths);
-    const mcp = await importMcpServers({
-      items: mcpItems,
-      hostConfigPath: plan.hostConfigPath,
-      accountConfigBases: plan.accountConfigBases,
-      overwrite: new Set([...overwrite]),
-    });
-    settleMcpTouched(backups, mcpPaths, mcp);
+    let mcp: McpImportResult = {
+      host: { configPath: plan.hostConfigPath, imported: [], skipped: [] },
+      perAccount: [],
+    };
+    // #7030: off limits, every server is excluded above and no file is opened.
+    if (!plan.hostConfigOffLimits) {
+      // #4146: touched until the merge reports what it wrote (./commitFs settleMcpTouched).
+      const mcpPaths = [plan.hostConfigPath, ...accountFiles];
+      markTouched(backups, mcpPaths);
+      mcp = await importMcpServers({
+        items: mcpItems,
+        hostConfigPath: plan.hostConfigPath,
+        accountConfigBases: plan.accountConfigBases,
+        overwrite: new Set([...overwrite]),
+      });
+      settleMcpTouched(backups, mcpPaths, mcp);
+    }
 
     // d. Hook validator — presence/registration/import-resolvability (#2639 F9,
     //    the third check). Reports drift; never rolls back. The validator call +
@@ -1215,10 +1317,12 @@ async function runCommit(
     const reason = commitFailureText(err, plan);
     // #4177 (L4) + #4246: typed wrap; `cause` = original failure (or applyOne's chmod error).
     if (restoreFailures.length > 0) {
+      plan.closed = true;
       throw new CommitRollbackError(
         `Import failed and rollback was PARTIAL — ${restoreFailures.length} file(s) ` +
           `could not be restored and may be in an inconsistent state: ` +
           `${restoreFailures.map(f => `${f.path} (${f.cause})`).join(", ")}. ` +
+          `This plan is closed: review the archive again before another import. ` +
           `Original failure: ${reason}`,
         { cause: err, partial: true }
       );
@@ -1236,10 +1340,14 @@ async function runCommit(
 
 /* ── TTL sweep (Task 6) ── */
 
+/** The folders no sweep could clean up, each told once. */
+const unsweptPorterDirs = new ToldPlaces();
+
 /**
  * Remove staging/backup dirs older than `ttlMs`. Called by the staging sweeper
  * (`./porterStagingSweeper`) so an abandoned plan does not accumulate. Best-effort.
- * Names in `keep` (live plans' staging handles, #5170) are never removed.
+ * Names in `keep` (live plans' staging handles, #5170) are never removed. Only
+ * what really lies in the two folders goes (#7627).
  */
 export async function sweepExpiredPorterDirs(
   dataDir: string,
@@ -1247,26 +1355,42 @@ export async function sweepExpiredPorterDirs(
   now: number = Date.now(),
   keep: ReadonlySet<string> = new Set()
 ): Promise<void> {
-  const { readdir, stat } = await import("node:fs/promises");
+  unsweptPorterDirs.nextRound();
   for (const sub of ["porter-staging", "porter-backup"]) {
-    const base = join(dataDir, sub);
-    let entries: string[];
     try {
-      entries = await readdir(base);
-    } catch {
-      continue;
-    }
-    for (const name of entries) {
-      if (keep.has(name)) continue;
-      const p = join(base, name);
-      try {
-        const s = await stat(p);
-        if (now - s.mtimeMs > ttlMs) {
-          await rm(p, { recursive: true, force: true });
-        }
-      } catch {
-        // ignore
-      }
+      await inOwnFolder(dataDir, [sub], folder =>
+        sweepPorterDir(folder, ttlMs, now, keep)
+      );
+    } catch (error) {
+      // Nothing was ever planned: nothing to sweep.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      const base = join(dataDir, sub);
+      if (!unsweptPorterDirs.isNew(base)) continue;
+      const why = error instanceof Error ? error.message : String(error);
+      console.warn(`[porter] did not clean up ${base}: ${why}`);
     }
   }
+}
+
+/** Sweep one of the two folders; throws the first failure once it has tried every entry. */
+async function sweepPorterDir(
+  folder: OwnFolder,
+  ttlMs: number,
+  now: number,
+  keep: ReadonlySet<string>
+): Promise<void> {
+  const { lstat, readdir } = await import("node:fs/promises");
+  const failures: unknown[] = [];
+  for (const name of await readdir(folder.inside)) {
+    if (keep.has(name)) continue;
+    // The age of the entry itself, not of what a link leads to.
+    const info = await lstat(folder.at(name)).catch(() => null);
+    if (info === null || now - info.mtimeMs <= ttlMs) continue;
+    try {
+      await removeOwnEntryInTurns(folder, name);
+    } catch (error) {
+      failures.push(error); // the next sweep tries again
+    }
+  }
+  if (failures.length > 0) throw failures[0];
 }

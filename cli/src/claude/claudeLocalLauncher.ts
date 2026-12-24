@@ -18,6 +18,7 @@ import {
   buildRefusalUserMessage,
 } from "./utils/refusalDetector";
 import { createSessionRateLimitDetector } from "./services/sessionRateLimitDetector";
+import { readAbortOrigin } from "./utils/abortNotice";
 import { getLocalLaunchExitReason } from "@/agent/localLaunchPolicy";
 import {
   appendEffortArg,
@@ -214,16 +215,24 @@ export async function claudeLocalLauncher(
       await exitFuture.promise;
     }
 
-    async function doAbort() {
-      logger.debug("[local]: doAbort");
+    async function doAbort(params?: unknown) {
+      logger.debug("[local]: doAbort", params);
 
       // Switching to remote mode
       if (!exitReason) {
         exitReason = "switch";
       }
 
-      // Reset sent messages
-      session.queue.reset();
+      // Issue #7449 (R6): a message that has just arrived ends local mode, and a
+      // Stop can come before Claude has ended. The message stays: remote mode
+      // runs it. The hub's interrupt before it kills this wrapper (the same call)
+      // clears the queue, as before: nothing in it was reported, so the next
+      // wrapper gets it (#4194). The latch holds the next launcher here, so a
+      // message that comes after the interrupt is not taken either. If the hub
+      // dies before its kill, a message cleared here is gone (sessions.md, Limits).
+      if (session.restartLatch.arm(readAbortOrigin(params))) {
+        session.queue.reset();
+      }
 
       // Abort
       await abort();
@@ -246,7 +255,7 @@ export async function claudeLocalLauncher(
       "abort",
       doAbort,
       ABORT_META
-    ); // Abort current process, clean queue and switch to remote mode
+    ); // Abort current process and switch to remote mode
     session.client.rpcHandlerManager.registerHandler(
       "switch",
       doSwitch,
@@ -275,7 +284,7 @@ export async function claudeLocalLauncher(
     session.queue.setOnMessage((message: string, mode) => {
       // Switch to remote mode when message received
       doSwitch();
-    }); // When any message is received, abort current process, clean queue and switch to remote mode
+    }); // When any message is received, abort current process and switch to remote mode, which runs it
 
     // Exit if there are messages in the queue
     if (session.queue.size() > 0) {
@@ -409,10 +418,13 @@ export async function claudeLocalLauncher(
     // Issue #5348 F2: leaving local mode with the prompt after -- undelivered.
     reportUndeliveredPrompt(session, exitReason);
 
-    // Set handlers to no-op
+    // Set handlers to no-op. Issue #7449: an interrupt before the hub's kill that
+    // lands here, between the two modes, still holds the next launcher.
     session.client.rpcHandlerManager.registerHandler(
       "abort",
-      async () => {},
+      async (params?: unknown) => {
+        session.restartLatch.arm(readAbortOrigin(params));
+      },
       NO_META_TEARDOWN
     );
     session.client.rpcHandlerManager.registerHandler(

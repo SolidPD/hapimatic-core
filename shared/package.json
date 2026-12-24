@@ -19,6 +19,7 @@
     "./apiErrorClasses": "./src/apiErrorClasses.ts",
     "./bulkSessionResult": "./src/bulkSessionResult.ts",
     "./sessionBusy": "./src/sessionBusy.ts",
+    "./standingOrders": "./src/standingOrders.ts",
     "./effort": "./src/effort.ts",
     "./modelCatalog": "./src/modelCatalog.ts",
     "./geminiModelCatalog": "./src/geminiModelCatalog.ts",
@@ -62,6 +63,7 @@
     "./systemJobs": "./src/systemJobs.ts",
     "./instanceKind": "./src/instanceKind.ts",
     "./instanceKindReader": "./src/instanceKindReader.ts",
+    "./ownFolder": "./src/ownFolder.ts",
     "./tenantMode": "./src/tenantMode.ts",
     "./tokenUsageAggregation": "./src/tokenUsageAggregation.ts",
     "./trimChars": "./src/trimChars.ts",
@@ -69,6 +71,7 @@
     "./usage": "./src/usage.ts",
     "./workflowPhases": "./src/workflowPhases.ts",
     "./worktreeMeta": "./src/worktreeMeta.ts",
+    "./transcriptArchive": "./src/transcriptArchive.ts",
     "./gitBranches": "./src/gitBranches.ts",
     "./voice": "./src/voice.ts",
     "./vmClass": "./src/vmClass.ts"

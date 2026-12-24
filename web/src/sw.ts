@@ -10,6 +10,7 @@ import { PUSH_BADGE, applyBadge, onNotificationTap } from "@/lib/pushBadge";
 import { withoutWebManifest } from "@/lib/precacheEntries";
 import {
   boundedFetchPlugin,
+  isLiveRead,
   unlessReplacementWaiting,
 } from "@/lib/swRouteGuards";
 import { handleActivate, handleInstall } from "@/lib/swTakeover";
@@ -183,8 +184,9 @@ registerRoute(
 const SESSION_DETAIL_NETWORK_TIMEOUT_SECONDS = 28;
 
 registerRoute(
-  whileCurrent(({ url }: { url: URL }) =>
-    /^\/api\/sessions\/[^/]+$/.test(url.pathname)
+  whileCurrent(
+    ({ url }: { url: URL }) =>
+      /^\/api\/sessions\/[^/]+$/.test(url.pathname) && !isLiveRead(url)
   ),
   new NetworkFirst({
     cacheName: "api-session-detail",

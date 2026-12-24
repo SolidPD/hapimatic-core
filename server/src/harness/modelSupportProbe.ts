@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import {
+  inOwnFolder,
+  NotOwnPlaceError,
+  type OwnFolder,
+  removeOwnEntryInTurns,
+} from "@hapi/protocol/ownFolder";
 import {
   HARNESS_MODEL_PROBE_POSITIVE_CONTROL_ID,
   normalizeGatedClaudeModelId,
@@ -303,6 +309,14 @@ function runToEnd(
   });
 }
 
+/** Make this server's probe folder; a link at a level of it is refused (#7627). */
+function makeProbeRoot(probeRoot: string): void {
+  const parent = dirname(probeRoot);
+  const above = dirname(parent);
+  const names = [above, parent, probeRoot].map(path => basename(path));
+  inOwnFolder(dirname(above), names, () => undefined, true);
+}
+
 /** Run `binary` in a folder of its own, which is gone again afterwards. */
 async function runContained(
   opts: ProbeRunArgs & {
@@ -313,7 +327,7 @@ async function runContained(
   }
 ): Promise<CollectedRun & { debugText: string | null }> {
   if (refusingNew) throw new Error("the server is shutting down");
-  await mkdir(opts.probeRoot, { recursive: true, mode: 0o700 });
+  makeProbeRoot(opts.probeRoot);
   const dir = await mkdtemp(join(opts.probeRoot, "probe-"));
   try {
     for (const name of ["home", "cfg", "cwd"]) {
@@ -422,16 +436,29 @@ export async function runVersionRead(
  * Remove the folders that dead server processes left under
  * {@link modelProbeParent} (a crash, or an exit in the middle of a probe).
  * Called once at server start. Never touches this process's folder or that of a
- * live process. Total; returns how many it removed.
+ * live process, and nothing outside the parent: where the parent, or the folder
+ * above it, is something else, it is left alone with one line (#7627). Total;
+ * returns how many it removed.
  */
 export async function sweepDeadProbeFolders(
   probeParent: string
 ): Promise<number> {
+  const above = dirname(probeParent);
+  const names = [basename(above), basename(probeParent)];
+  try {
+    return await inOwnFolder(dirname(above), names, removeDeadProbeFolders);
+  } catch (error) {
+    // None was ever made, or it cannot be read: nothing to sweep.
+    if (error instanceof NotOwnPlaceError) {
+      console.warn(`[model-probe] ${error.message}`);
+    }
+    return 0;
+  }
+}
+
+async function removeDeadProbeFolders(parent: OwnFolder): Promise<number> {
   let removed = 0;
-  const entries = await readdir(probeParent, { withFileTypes: true }).catch(
-    () => []
-  );
-  for (const entry of entries) {
+  for (const entry of await readdir(parent.inside, { withFileTypes: true })) {
     const pid = Number(PROBE_ROOT_NAME.exec(entry.name)?.[1]);
     if (!entry.isDirectory() || !(pid > 1) || pid === process.pid) continue;
     try {
@@ -441,10 +468,14 @@ export async function sweepDeadProbeFolders(
       if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue;
     }
     try {
-      await rm(join(probeParent, entry.name), { recursive: true, force: true });
+      // A probe of the dead server may still run, and write here.
+      await removeOwnEntryInTurns(parent, entry.name);
       removed++;
-    } catch {
+    } catch (error) {
       // Left for the next start.
+      const why = error instanceof Error ? error.message : String(error);
+      const place = join(parent.path, entry.name);
+      console.warn(`[model-probe] could not remove ${place}: ${why}`);
     }
   }
   return removed;

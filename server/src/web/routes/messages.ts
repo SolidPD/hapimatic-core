@@ -160,7 +160,10 @@ export function createMessagesRoutes(
         const sessionId = c.req.param("id");
         const node = registry.findNodeForSession(sessionId);
         if (node) {
-          const headers: Record<string, string> = {};
+          const headers: Record<string, string> = {
+            // #7676 (#1097): the node re-asserts the caller's namespace.
+            "X-Hapi-Caller-Namespace": c.get("namespace"),
+          };
           if (options?.federationApiToken) {
             headers["Authorization"] = `Bearer ${options.federationApiToken}`;
           }

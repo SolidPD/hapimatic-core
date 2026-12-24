@@ -14,7 +14,10 @@ import { queryClient } from "./lib/query-client";
 import { createAppRouter } from "./router";
 import { errorReporter } from "./lib/error-reporter";
 import { registerServiceWorker, reloadWhenPinsSaved } from "./lib/sw-update";
-import { restoreUnsentBubbles } from "./lib/unsentBubbles";
+import {
+  restoreUnsentBubbles,
+  saveUnsentBubblesAtPageHide,
+} from "./lib/unsentBubbles";
 import { getLastRoute, saveLastRoute } from "./lib/route-persistence";
 import { SplitViewProvider } from "./lib/split-view-context";
 import { ThemeProvider } from "./design/ThemeProvider";
@@ -67,6 +70,14 @@ async function bootstrap() {
   if (isTelegram) {
     await loadTelegramSdk();
   }
+
+  // #7310 Task 12 (PP-1), #7363: messages an earlier page saved (failed, or
+  // still being sent) come back as failed bubbles with Retry. In this order: the
+  // registration below reloads at once when it finds a missed takeover, and that
+  // reload saves what is in memory; and a page end before the restore would
+  // erase the saved record.
+  restoreUnsentBubbles(queryClient);
+  saveUnsentBubblesAtPageHide(queryClient);
 
   // Issue #1793 (R1/R2/R8): manual SW registration — virtual:pwa-register is
   // deliberately NOT imported. The plugin's prompt-mode registerSW() attaches a
@@ -159,11 +170,6 @@ async function bootstrap() {
   // BEFORE the first paint — no flash of the default mint theme. `undefined` (no
   // stored choice / storage unavailable) makes C1 fall back to DEFAULT_THEME_ID.
   const initialThemeId = getStoredThemeId();
-
-  // #7310 Task 12 (PP-1): message bubbles a worker swap's reload saved (failed,
-  // or never accepted by the server) come back as failed bubbles with Retry,
-  // before the first render. One-shot: the saved record is deleted at once.
-  restoreUnsentBubbles(queryClient);
 
   ReactDOM.createRoot(document.getElementById("root")!).render(
     <React.StrictMode>

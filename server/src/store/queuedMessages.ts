@@ -94,6 +94,10 @@ export function enqueueQueuedMessage(
     body: string;
     clientGeneratedId?: string | null;
     origin?: MessageOrigin;
+    // #7669 (R3): the times of a message that is put back after a failed send.
+    // Only the two put-backs pass them; no route does.
+    createdAt?: number;
+    updatedAt?: number;
   }
 ): EnqueueResult {
   const txn = db.transaction((): EnqueueResult => {
@@ -118,6 +122,7 @@ export function enqueueQueuedMessage(
     const position = nextPosRow?.next ?? 0;
 
     const now = Date.now();
+    const createdAt = args.createdAt ?? now;
     const id = randomUUID();
 
     db.prepare(
@@ -130,8 +135,8 @@ export function enqueueQueuedMessage(
       args.namespace,
       args.body,
       position,
-      now,
-      now,
+      createdAt,
+      args.updatedAt ?? createdAt,
       args.clientGeneratedId ?? null,
       args.origin ? JSON.stringify(args.origin) : null
     );
@@ -199,6 +204,11 @@ export function takeQueuedMessageById(
   return txn();
 }
 
+// #7669: all that JS's `trim` takes off; SQLite's own takes off the space alone.
+const JS_WHITE_SPACE =
+  "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007" +
+  "\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+
 export function updateQueuedMessageAt(
   db: Database,
   sessionId: string,
@@ -210,14 +220,22 @@ export function updateQueuedMessageAt(
   const txn = db.transaction((): StoredQueuedMessage | null => {
     const now = Date.now();
     // #6715 (R11): an edit records its caller origin; none keeps the old one.
+    // #7669: an edit that changes no word keeps the time, because `updated_at`
+    // is read as the age of the words. The page's editor trims what it saves, so
+    // white space at the ends is no change. SQLite reads the old `body` in a SET.
     const result = db
       .prepare(
         `UPDATE queued_messages
-         SET body = ?, updated_at = ?, origin_json = COALESCE(?, origin_json)
+         SET body = ?,
+             updated_at = CASE WHEN trim(body, ?) = ?
+                               THEN updated_at ELSE ? END,
+             origin_json = COALESCE(?, origin_json)
          WHERE session_id = ? AND namespace = ? AND position = ?`
       )
       .run(
         body,
+        JS_WHITE_SPACE,
+        body.trim(),
         now,
         origin ? JSON.stringify(origin) : null,
         sessionId,

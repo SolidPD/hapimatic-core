@@ -20,6 +20,16 @@ const PINNED_TIMEZONES = [
   "Australia/Sydney",
 ] as const;
 
+/** The browser knows more names than it lists: older ones such as US/Pacific. */
+function isKnownTimezone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function TimezoneSelect(props: {
   value: string;
   onChange: (tz: string) => void;
@@ -42,6 +52,13 @@ export function TimezoneSelect(props: {
     [allTimezones]
   );
 
+  // A select shows its first option for a value it lacks, while the form still
+  // holds that value (#7487). So a stored zone that is not listed gets its own.
+  const isUnlisted =
+    value !== "" &&
+    !PINNED_TIMEZONES.includes(value as never) &&
+    !allTimezones.includes(value);
+
   return (
     <UiSelect
       value={value}
@@ -49,6 +66,12 @@ export function TimezoneSelect(props: {
       disabled={disabled}
       className={className}
     >
+      {isUnlisted && (
+        <option value={value}>
+          {value.replace(/_/g, " ")}
+          {isKnownTimezone(value) ? "" : " (does not exist)"}
+        </option>
+      )}
       <optgroup label="Common">
         {PINNED_TIMEZONES.map(tz => (
           <option key={tz} value={tz}>

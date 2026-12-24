@@ -25,6 +25,7 @@ import { FileClaimSyncSnapshotSchema } from "./fileClaims";
 import { hookCoverageRecordSchema } from "./messageHookConfig";
 import { SPEND_LIMIT_VARIANTS } from "./apiErrorClasses";
 import { AccountMonogramSchema } from "./accountMonogram";
+import { TranscriptArchiveStatusSchema } from "./transcriptArchive";
 import { StoredNotificationSchema } from "./notifications";
 import { ProviderIdSchema } from "./providerAuthState";
 import { PromptCacheStateSchema } from "./cacheKeepalive";
@@ -514,6 +515,11 @@ export const MetadataSchema = z
      * legacy/in-flight sessions and non-Claude flavors won't have it.
      */
     launcherKind: ClaudeRemoteLauncherKindSchema.optional(),
+    /** Issue #7428: the account and model (without `[1m]`) for which the API
+     *  refused the 1M option, so the next start of this session goes without. */
+    windowRefusal: z
+      .object({ accountUuid: z.string().nullable(), model: z.string() })
+      .optional(),
     /**
      * Issue #6918 (R10): the wrapper sets HAPI_AGENT_CALLER=1 in its agent
      * child, so the agent's spawns send the caller header. Absent on a wrapper
@@ -986,6 +992,11 @@ export const SessionSchema = z
     contextWindowTokens: z.number().optional(),
     contextUsedTokens: z.number().optional(),
     contextPercentage: z.number().optional(),
+    /** Issue #7428: where the window comes from when it is not Claude Code's own
+     *  number. `catalog`: the live list's, while the running Claude Code still
+     *  works with an assumed one. `unknown`: nobody knows it (no window, no
+     *  percentage). Absent otherwise. */
+    contextWindowSource: z.enum(["catalog", "unknown"]).optional(),
     /**
      * Opaque notes payload: a JSON-serialized `NotesContent` envelope
      * (`{ text, attachments }`, issue #1075) OR a legacy plain string. The
@@ -993,6 +1004,9 @@ export const SessionSchema = z
      * `@hapi/protocol` on read.
      */
     notes: z.string().optional(),
+    /** Issue #7742: how often the stored notes have changed; absent on a node of
+     *  an older release, or on one that could not add the column. */
+    notesRev: z.number().optional(),
     promptDraft: z.string().nullable().optional(),
     emoji: z.string().optional(),
     timerData: z.string().optional(),
@@ -3856,8 +3870,16 @@ export const FeedbackRequestSchema = z.object({
 });
 export type FeedbackRequest = z.infer<typeof FeedbackRequestSchema>;
 
-/** Response body for POST /api/feedback — the persisted row id. */
-export const FeedbackResponseSchema = z.object({ id: z.string() });
+/**
+ * Response body for POST /api/feedback: the persisted row id, and whether the
+ * email went out (issue #7645). `delivered` is about the email alone, not about
+ * the forward to the central inbox. Optional, because a page can meet an older
+ * hub that sends the id alone.
+ */
+export const FeedbackResponseSchema = z.object({
+  id: z.string(),
+  delivered: z.boolean().optional(),
+});
 export type FeedbackResponse = z.infer<typeof FeedbackResponseSchema>;
 
 /**
@@ -3967,6 +3989,11 @@ export const TranscriptIndexStatusSchema = z.object({
    * last index, or nothing when none was ever built. Optional for older nodes.
    */
   disabled: z.boolean().optional(),
+  /**
+   * The transcript archive's status (#7056), present only while the archive is
+   * switched on and only for the owner namespace: counts and codes, no paths.
+   */
+  archive: TranscriptArchiveStatusSchema.optional(),
 });
 export type TranscriptIndexStatus = z.infer<typeof TranscriptIndexStatusSchema>;
 

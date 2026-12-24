@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { defineCapability } from "@hapi/protocol";
 import { cataloged } from "../../capabilities/cataloged";
 import type { WebAppEnv } from "../middleware/auth";
+import { ownerOnly } from "../middleware/ownerOnly";
 import {
   acknowledgeBackupIdentity,
   defaultBackupIdentityPaths,
@@ -14,7 +15,7 @@ import {
 /**
  * Per-VM backup age identity routes (issue #2507, epic #2493).
  *
- * The data layer for the admin "Backup Key" page: the authenticated user reveals
+ * The data layer for the admin "Backup Key" page: the hub's owner reveals
  * the VM-born backup identity exactly once, saves it, and acknowledges — after
  * which it is shredded from the VM. See `config/backupAgeIdentity.ts` for the
  * lifecycle + the custody rationale (user-held, must escape the VM before VM loss).
@@ -25,8 +26,9 @@ import {
  *   `POST /acknowledge` returns nothing, and `backupAgeIdentity.ts` never logs it.
  *   `backupIdentity.test.ts` asserts `status`/post-ack responses contain no
  *   `AGE-SECRET-KEY` substring — a regression guard.
- * - 🔴 The MOUNT POSITION *is* the auth mechanism. This factory applies no inline
- *   auth; it MUST be mounted in `server.ts` AFTER the global JWT middleware
+ * - 🔴 The MOUNT POSITION *is* the sign-in. The two POST routes answer the hub's
+ *   owner (`ownerOnly`, #7666), but a request with no sign-in has no namespace and
+ *   would pass that; the factory MUST be mounted in `buildWebApp.ts` AFTER the JWT gate
  *   (`app.use("/api/*", createAuthMiddleware(...))`), beside `createPorterKeyRoutes`.
  *   Mounting it before the gate would expose the reveal unauthenticated.
  *
@@ -100,6 +102,7 @@ export function createBackupIdentityRoutes(
         probe: "skip",
       })
     ),
+    ownerOnly("Only the owner of this hub can reveal its backup key."),
     async c => {
       const result = await revealBackupIdentityOnce(paths);
       if (result.status === "revealed") {
@@ -144,6 +147,9 @@ export function createBackupIdentityRoutes(
         availability: { scope: "user" },
         probe: "skip",
       })
+    ),
+    ownerOnly(
+      "Only the owner of this hub can confirm that its backup key is saved."
     ),
     async c => {
       await acknowledgeBackupIdentity(paths);

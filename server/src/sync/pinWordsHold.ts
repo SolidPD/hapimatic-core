@@ -111,3 +111,17 @@ export function wordsHoldOf(
     wordsChars: holding.reduce((sum, m) => sum + m.chars, 0),
   };
 }
+
+/** The Submit window: whether a mark that landed since refuses or holds it. */
+export function marksHold(
+  pins: PinMarkReader,
+  sessionId: string,
+  keys: Iterable<string>,
+  settling: readonly PinSubmissionEntry[],
+  { now = Date.now(), ...submitter }: PinsSubmitter & { now?: number }
+): boolean {
+  return (
+    (!namesBothIds(submitter) && anyMarked(pins, sessionId, keys, now)) ||
+    settling.some(entry => wordsHoldOf(pins, sessionId, entry, now, submitter))
+  );
+}

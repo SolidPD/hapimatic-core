@@ -20,6 +20,7 @@ import {
   publishPinChange,
   removePinQueries,
 } from "@/lib/pinEvents";
+import { dropKeptNotes } from "@/lib/notesKept";
 import { notePinChange, noteSessionUpdate } from "@/lib/pins/dashboardEvents";
 import { upsertMessagesInCache } from "@/lib/messages";
 import { parseSseStream } from "@/lib/sse-stream";
@@ -392,6 +393,8 @@ export function useSSE(options: {
             // #6449: and its pins list and evidence.
             pinRefetch.cancel(event.sessionId);
             removePinQueries(queryClient, event.sessionId);
+            // #3636: and its unsaved notes; nothing else ever drops them.
+            dropKeptNotes(event.sessionId);
           } else {
             // Use refetchQueries instead of invalidateQueries to force immediate
             // refetch. This ensures session.thinking state updates propagate
