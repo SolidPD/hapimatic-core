@@ -17,7 +17,7 @@ export function isUserMessage(msg: DecryptedMessage): boolean {
   return false;
 }
 
-function extractUserText(msg: DecryptedMessage): string | null {
+export function extractUserText(msg: DecryptedMessage): string | null {
   const c = msg.content;
   if (!c || typeof c !== "object" || !("content" in c)) return null;
   const content = (c as Record<string, unknown>).content;

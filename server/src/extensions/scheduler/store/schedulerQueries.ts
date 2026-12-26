@@ -93,6 +93,13 @@ type DbTaskExecutionRow = {
   quiet_report: string | null;
 };
 
+/**
+ * `delete_after_run` holds two things. Its first bit is what the owner wants;
+ * this one says that a run by hand came after the job's last own run (#7789).
+ * The clean-up asks for 1, so with this bit no job is deleted.
+ */
+const RUN_BY_HAND = 2;
+
 // ── Row mappers ────────────────────────────────────────────────────────
 
 function toScheduledTask(row: DbScheduledTaskRow): ScheduledTask {
@@ -108,7 +115,7 @@ function toScheduledTask(row: DbScheduledTaskRow): ScheduledTask {
     intervalMs: row.interval_ms,
     timezone: row.timezone,
     enabled: row.enabled === 1,
-    deleteAfterRun: row.delete_after_run === 1,
+    deleteAfterRun: (row.delete_after_run & 1) === 1,
     maxRuntimeMs: row.max_runtime_ms,
     notifyOn: row.notify_on as ScheduledTask["notifyOn"],
     overlapPolicy: row.overlap_policy as ScheduledTask["overlapPolicy"],
@@ -326,7 +333,9 @@ export function updateTask(
     params.enabled = input.enabled ? 1 : 0;
   }
   if (input.deleteAfterRun !== undefined) {
-    setClauses.push("delete_after_run = @delete_after_run");
+    setClauses.push(
+      `delete_after_run = (delete_after_run & ${RUN_BY_HAND}) | @delete_after_run`
+    );
     params.delete_after_run = input.deleteAfterRun ? 1 : 0;
   }
   if (input.maxRuntimeMs !== undefined) {
@@ -450,6 +459,25 @@ export function toggleTask(
   ).run({ id, namespace, enabled: newEnabled, updated_at: now });
 
   return getTask(db, id, namespace);
+}
+
+/** True when a run by hand came after the job's last own run (#7789). */
+export function wasRunByHand(db: Database, id: string): boolean {
+  const row = db
+    .prepare(
+      `SELECT 1 FROM ${SCHEDULER_TASKS_TABLE}
+        WHERE id = ? AND (delete_after_run & ${RUN_BY_HAND}) != 0`
+    )
+    .get(id);
+  return row !== null;
+}
+
+export function noteRunByHand(db: Database, id: string, was: boolean): void {
+  const noted = was ? `| ${RUN_BY_HAND}` : `& ~${RUN_BY_HAND}`;
+  db.prepare(
+    `UPDATE ${SCHEDULER_TASKS_TABLE}
+        SET delete_after_run = delete_after_run ${noted} WHERE id = ?`
+  ).run(id);
 }
 
 export function updateNextExecution(

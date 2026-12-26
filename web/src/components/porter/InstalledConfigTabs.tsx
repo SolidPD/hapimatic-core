@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { flushSync } from "react-dom";
 import { AlertTriangle, Check, CheckCircle2, Copy, X } from "lucide-react";
 import { useAppContext } from "@/lib/app-context";
 import { ApiError, type ApiClient } from "@/api/client";
@@ -374,6 +375,38 @@ function McpView({
 }
 
 /**
+ * The Agents tab (#7597). A list that ended early says so, above the list because
+ * that scrolls in a box of its own, and then never says that none are installed.
+ */
+function AgentsView({
+  names,
+  isCut,
+  ...rows
+}: {
+  names: string[];
+  isCut: boolean;
+  onSelect: (name: string) => void;
+  selectedName: string | null;
+}) {
+  return (
+    <>
+      {isCut && (
+        <p
+          className="py-2 text-[length:var(--text-caption)] text-[var(--app-hint)]"
+          data-testid="agents-cut"
+        >
+          This list may not be complete: the agents folder holds more than this
+          page could read.
+        </p>
+      )}
+      {(names.length > 0 || !isCut) && (
+        <NameList names={names} kind="agents" {...rows} />
+      )}
+    </>
+  );
+}
+
+/**
  * Preview pane (#3116 R1/R2). Reads the selected item's file text and shows the
  * exact absolute host path with a click-to-copy affordance. Handles the loading,
  * error, binary, oversized, and friendly-404 (MCP not in `~/.claude.json`) states.
@@ -392,19 +425,32 @@ function PreviewPane({
   const { data, isLoading, isError, error } = usePorterContent(api, selected);
   const [copied, setCopied] = useState(false);
 
+  // The timer belongs to an effect, so it ends with the pane, and a clipboard
+  // that answers after the unmount arms none (issue #4069).
+  useEffect(() => {
+    if (!copied) return;
+    const end = () => flushSync(() => setCopied(false)); // so no press is lost
+    const timer = window.setTimeout(end, 2000);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
   const handleCopy = async (): Promise<void> => {
     if (!data?.path) return;
     try {
       await navigator.clipboard.writeText(data.path);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
     } catch {
       // Clipboard denied (insecure context / permissions) — the path stays
       // visible so the user can select-and-copy manually.
     }
   };
 
-  const notFound = isError && error instanceof ApiError && error.status === 404;
+  const status = isError && error instanceof ApiError ? error.status : null;
+  const notFound = status === 404;
+  // #7597: the agents list names hidden files, and those behind a linked folder,
+  // too, because Claude Code loads them; the server does not show them. It shows no
+  // file at all of a config folder below `~/.config` or `/root`.
+  const withheld = status === 403 && selected.dimension === "agents";
 
   return (
     <section
@@ -472,7 +518,16 @@ function PreviewPane({
             : "This item was not found on the host."}
         </p>
       )}
-      {isError && !notFound && (
+      {withheld && (
+        <p
+          data-testid="preview-withheld"
+          className="py-2 text-[length:var(--text-body)] text-[var(--app-hint)]"
+        >
+          This is hidden, lies behind a link or stands in a place this page
+          never opens, so it is not shown here.
+        </p>
+      )}
+      {isError && !notFound && !withheld && (
         <p
           data-testid="preview-error"
           className="py-2 text-[length:var(--text-body)] text-hot"
@@ -669,9 +724,9 @@ export function InstalledConfigTabs() {
               />
             )}
             {active === "agents" && (
-              <NameList
+              <AgentsView
                 names={filterSortNames(data.agents, query, sortDir)}
-                kind="agents"
+                isCut={data.agentsCut === true}
                 onSelect={name => setSelected({ dimension: "agents", name })}
                 selectedName={selectedFor("agents")}
               />

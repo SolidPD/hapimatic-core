@@ -10,7 +10,14 @@
 import fs from "fs/promises";
 import { realpathSync } from "fs";
 import os from "os";
-import { join, resolve as resolvePath, sep, dirname, isAbsolute } from "path";
+import {
+  join,
+  resolve as resolvePath,
+  relative,
+  sep,
+  dirname,
+  isAbsolute,
+} from "path";
 
 import { configuration } from "@/configuration";
 import { TmuxManager } from "@/tmux";
@@ -31,6 +38,7 @@ import type {
   OwnershipResult,
 } from "@/tmux/windowOwnership";
 import { readWindowState } from "@/tmux/ownWindowState";
+import { isTmuxNameOf } from "@/tmux/tmuxArgEscape";
 import { sessionRunsBelowTmux } from "@/tmux/sessionProcess";
 import { createSessionStore } from "@/sessionPersistence";
 import type { PersistedSession } from "@/sessionPersistence";
@@ -49,6 +57,7 @@ import {
   UNKNOWN_MODEL_WINDOW_BACKSTOP_ENV,
   UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV,
 } from "@/claude/launcherShared";
+import { ACCOUNT_DIALOG_ENV } from "@/claude/testInstanceConfigDir";
 import {
   TMUX_READ_TIMEOUT_MS,
   buildPaneEnvFilter,
@@ -58,13 +67,18 @@ import {
 } from "@/tmux/TmuxManager";
 import {
   buildSessionScopeSnippet,
+  instanceSliceFor,
   probeSliceProvisionedCached,
   resolveSessionMemoryCeilingPct,
   resolveSessionSliceConfig,
+  resolveSessionTaskLimit,
   sessionMemoryCeiling,
+  TASKS_SLICE,
   type SliceProbe,
 } from "@/tmux/sessionSlice";
+import { isTenantVm } from "@/accounts/tenantMode";
 import {
+  placeHasMemoryLimit,
   resolveSessionSliceLimit,
   type SessionSliceLimit,
 } from "./sessionCapacity";
@@ -250,7 +264,8 @@ export interface TmuxSpawnResult {
   /**
    * Which refusal an error is: for a caller that shows its text (#7522), and so
    * that the hub does not take {@link WindowUnreadError} for a failed session
-   * (#4453).
+   * (#4453). `account_folders_not_kept`: the sandbox could not keep something it
+   * keeps (the account folders; since #7607 the hidden file too).
    */
   code?: string;
 }
@@ -260,8 +275,10 @@ export interface TmuxSpawnResult {
  * if the desired name is already taken. Follows OS-style deduplication:
  * "test" → "test 1" → "test 2" (finds lowest available number).
  *
- * Fetches the window list ONCE and checks against a Set — avoids the
- * repeated tmux subprocess calls that windowExists() would incur in a loop.
+ * Checks against one listing — avoids the repeated tmux subprocess calls that
+ * windowExists() would incur in a loop. tmux can hold a title changed, so a
+ * listed name counts as taken when it is what tmux makes of the title
+ * (`isTmuxNameOf`, #4313).
  *
  * `reserved` (#4443) holds names that in-flight spawns have claimed but not
  * yet created; they count as taken. The listing is strict: a tmux fault is
@@ -292,11 +309,14 @@ async function dedupWindowName(
   // immediately reflect a just-created window. 100ms × 5 covers the
   // observed race on GitHub Actions CI where 50ms × 3 was insufficient.
   // (#945, #959)
-  let listedNames: Set<string> | null = null;
+  let listedNames: string[] | null = null;
+  const isTaken = (name: string): boolean =>
+    reserved.has(name) ||
+    (listedNames ?? []).some(held => isTmuxNameOf(held, name));
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
       const windows = await tmux.listWindows(true);
-      listedNames = new Set(windows.map(w => w.name));
+      listedNames = windows.map(w => w.name);
     } catch (error) {
       if (attempt === 4) throw error;
       logger.warn(
@@ -305,32 +325,28 @@ async function dedupWindowName(
     }
     // Only a successful listing may end the loop: after a fault `listedNames`
     // is null, and a pick from `reserved` alone ignores live windows.
-    if (
-      listedNames !== null &&
-      (listedNames.has(baseName) || reserved.has(baseName))
-    )
-      break;
+    if (listedNames !== null && isTaken(baseName)) break;
     if (attempt < 4) {
       await new Promise(resolve => setTimeout(resolve, 100));
     }
   }
 
-  const name = pickUniqueWindowName(
-    baseName,
-    new Set([...(listedNames ?? []), ...reserved])
-  );
+  const name = pickUniqueWindowName(baseName, isTaken);
   claim?.add(name);
   return name;
 }
 
-/** Lowest free OS-style name ("x", "x 1", "x 2", …) against `taken`. */
-function pickUniqueWindowName(baseName: string, taken: Set<string>): string {
-  if (!taken.has(baseName)) {
+/** Lowest name ("x", "x 1", "x 2", …) that is not taken. */
+function pickUniqueWindowName(
+  baseName: string,
+  isTaken: (name: string) => boolean
+): string {
+  if (!isTaken(baseName)) {
     return baseName;
   }
 
   let suffix = 1;
-  while (taken.has(`${baseName} ${suffix}`)) {
+  while (isTaken(`${baseName} ${suffix}`)) {
     suffix++;
   }
 
@@ -451,6 +467,17 @@ export function buildPermissionNarrowingEnv(
 }
 
 /**
+ * Issue #7942: forward its switch (`personAsksOn` owns the parse) on the same
+ * channel and for the same reason as {@link buildPermissionNarrowingEnv}: always
+ * with a value, `"1"` when the daemon has none.
+ */
+export function buildPersonAsksEnv(
+  env: NodeJS.ProcessEnv = process.env
+): Record<string, string> {
+  return { HAPI_YOLO_PERSON_ASKS: env.HAPI_YOLO_PERSON_ASKS ?? "1" };
+}
+
+/**
  * Issue #6547 (R4): forward the unknown-model window switch, and the operator's
  * own value of the Claude variable, into the tmux-persisted worker, which
  * inherits the tmux server's frozen environment, not the daemon's (#1575). The
@@ -464,7 +491,8 @@ export function buildPermissionNarrowingEnv(
  * the tmux server, so the wrapper never treats that copy as an operator value.
  * The switch also reaches the Claude child env as an ordinary `HAPI_*` key, like
  * `HAPI_PERMISSION_NARROWING_HOLDS`; the wrapper's builders own the parse
- * (`unknownModelWindowBackstopOn`).
+ * (`unknownModelWindowBackstopOn`). The person's own value of the account question's
+ * variable ({@link ACCOUNT_DIALOG_ENV}, #7988) is forwarded the same way.
  */
 export function buildUnknownModelWindowEnv(
   env: NodeJS.ProcessEnv = process.env
@@ -475,6 +503,8 @@ export function buildUnknownModelWindowEnv(
   };
   const value = env[UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV];
   if (value !== undefined) out[UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV] = value;
+  const dialog = env[ACCOUNT_DIALOG_ENV]; // #7988: his own value, the same way
+  if (dialog !== undefined) out[ACCOUNT_DIALOG_ENV] = dialog;
   return out;
 }
 
@@ -507,8 +537,8 @@ export function buildModelWindowEnv(
  * file (the `extraUnsetNames` of `buildTmuxEnvFileCommand`).
  *
  * {@link UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV} is always unset (#6547 R4); the
- * env file re-exports the daemon's own value when it has one. So is
- * `CLAUDE_CODE_DISABLE_1M_CONTEXT` (#7428).
+ * env file re-exports the daemon's own value when it has one. So are
+ * `CLAUDE_CODE_DISABLE_1M_CONTEXT` (#7428) and {@link ACCOUNT_DIALOG_ENV} (#7988).
  *
  * Issue #7251 (R10, ruling XR-7251-A2): `HAPI_ACCOUNT_CONFIG_SHARED` is unset
  * when the daemon's own env lacks it. {@link buildAccountConfigIsolationEnv}
@@ -525,6 +555,7 @@ export function buildSpawnExtraUnsetNames(
   const names = [
     UNKNOWN_MODEL_WINDOW_ENFORCEMENT_ENV,
     CLAUDE_DISABLE_1M_CONTEXT_ENV,
+    ACCOUNT_DIALOG_ENV,
   ];
   if (env.HAPI_ACCOUNT_CONFIG_SHARED === undefined) {
     names.push("HAPI_ACCOUNT_CONFIG_SHARED");
@@ -639,6 +670,11 @@ export function buildCodexSwitchEnv(
 export const OMNIBOX_CWD_MASK_WARNING =
   "[OMNIBOX] cwd covers the $HOME mask — cwd bind skipped, session cwd is an ephemeral tmpfs (#3179)";
 
+/** The daemon's sign-in file, which the jail hides (#3179). */
+function hiddenSignInFile(homeDir: string): string {
+  return join(resolvePath(homeDir), ".config", "hapimatic", "env");
+}
+
 /**
  * Issue #3179: true when binding `cwd` AFTER `--tmpfs $HOME` would re-expose
  * the at-rest credential file, i.e. `cwd` is an ancestor-or-equal of
@@ -647,7 +683,7 @@ export const OMNIBOX_CWD_MASK_WARNING =
  * symlinks are resolved by `resolveCwdCoversHomeMask` at the call site.
  */
 export function cwdCoversHomeMask(cwd: string, homeDir: string): boolean {
-  const credential = join(resolvePath(homeDir), ".config", "hapimatic", "env");
+  const credential = hiddenSignInFile(homeDir);
   const c = resolvePath(cwd);
   return (
     credential === c ||
@@ -668,7 +704,7 @@ export async function resolveCwdCoversHomeMask(
   );
 }
 
-/** The options {@link jailWritablePaths} reads. */
+/** The options {@link jailShownPaths} reads. */
 export interface JailPathOptions {
   cwd: string;
   homeDir: string;
@@ -688,6 +724,11 @@ export interface JailPathOptions {
   //    tree.
   reexposeHomeDirs?: readonly string[];
   codexHome?: string;
+  claudePath?: string;
+  execPath: string;
+  // Issue #3813: an install prefix (nvm node version dir) RO-bound so a
+  // non-self-contained flavor binary (codex + its `node`) resolves in the jail.
+  harnessBinPrefix?: string;
 }
 
 /**
@@ -734,6 +775,69 @@ export function jailWritablePaths(opts: JailPathOptions): string[] {
     // #7030: not in this list on a test instance, where the builder mounts them read-only.
     ...(opts.accountConfigsReadOnly ? [] : [opts.accountConfigsDir]),
   ];
+}
+
+/**
+ * The host's system folders, which the jail mounts first, read-only. Only `/usr` has to be
+ * there: a usrmerge layout (Ubuntu 24 / Debian 12: /bin,/lib → /usr/*) or a missing /lib64
+ * (arm64) never hard-fails the jail.
+ */
+export const JAIL_SYSTEM_PATHS: readonly string[] = [
+  "/usr",
+  "/etc",
+  "/bin",
+  "/sbin",
+  "/lib",
+  "/lib64",
+  "/opt",
+];
+
+/**
+ * Every other host path the jail mounts read-only, in the order it mounts them. Without the
+ * mounts of the account guard, whose sources stand in {@link jailWritablePaths}.
+ */
+export function jailReadOnlyPaths(opts: JailPathOptions): string[] {
+  return [
+    // #7030: read-only on a test instance, where they are the node's logins and a session
+    // writes nothing in them. Not masked: the wrapper runs in here and compares its record
+    // with the folder's login.
+    ...(opts.accountConfigsReadOnly ? [opts.accountConfigsDir] : []),
+    // Git identity.
+    join(opts.homeDir, ".gitconfig"),
+    join(opts.homeDir, ".ssh"),
+    // #3813: on nvm hosts a non-self-contained flavor binary (codex + its `node`
+    // runtime + lib/node_modules) lives under ~/.nvm/... — masked by --tmpfs $HOME.
+    // RO-bind the resolved install prefix so `codex`/`node` resolve inside the jail.
+    // /usr-layout hosts resolve outside $HOME (already covered by --ro-bind /usr,…)
+    // and pass nothing (undefined). Claude is self-contained → its claudePath below
+    // suffices; no prefix.
+    ...(opts.harnessBinPrefix ? [opts.harnessBinPrefix] : []),
+    // The claude + hapi binaries must be reachable inside the jail. A node's own setting for
+    // claude may be no absolute path (`~/...`): bwrap found nothing there, so it is left out.
+    ...(opts.claudePath && isAbsolute(opts.claudePath)
+      ? [opts.claudePath]
+      : []),
+    opts.execPath,
+  ];
+}
+
+/** Every host path the jail shows, by how it shows it. */
+export interface JailShownPaths {
+  system: readonly string[];
+  writable: readonly string[];
+  readOnly: readonly string[];
+}
+
+/**
+ * Issue #7607: the one list of what the jail shows. The builder mounts it and
+ * {@link guardHiddenFile} checks it, so a path added to one of the three is under both.
+ */
+export function jailShownPaths(opts: JailPathOptions): JailShownPaths {
+  return {
+    system: JAIL_SYSTEM_PATHS,
+    writable: jailWritablePaths(opts),
+    readOnly: jailReadOnlyPaths(opts),
+  };
 }
 
 /** One mount of the jail: the host path it shows, and where the jail shows it. */
@@ -898,6 +1002,104 @@ export async function guardAccountFolders(
 }
 
 /**
+ * Issue #7607: keep `file`, which the jail hides by the empty folder over the home, hidden
+ * at every path the jail shows. The answer is a refusal, in words for the person who started
+ * the session, or null.
+ *
+ * It refuses when a shown path holds the file, when a path the session writes holds anything
+ * on the way to it, and when the file has a second name, because that name cannot be looked
+ * up. It reads names, links and file status, and opens nothing. An error other than a missing
+ * name is thrown, so the spawn fails, and so is a relative path: the jail would start from
+ * another folder than this look.
+ */
+export async function guardHiddenFile(
+  shown: JailShownPaths,
+  homeDir: string,
+  file: string
+): Promise<string | null> {
+  const { passed, secondName } = await walkName(file);
+  if (secondName !== undefined) {
+    return `Session cannot start with the sandbox on: ${secondName} has a second name on this machine, so it could not be kept hidden. Replace it with a copy of its own (#7607).`;
+  }
+  // A link in a read-only place stays as it is, so only the last place counts there.
+  const last = passed.slice(-1);
+  for (const [paths, places] of [
+    [shown.system, last],
+    [shown.writable, passed],
+    [shown.readOnly, last],
+  ] as const) {
+    for (const path of paths) {
+      if (!isAbsolute(path)) throw new Error(`Not an absolute path: ${path}`);
+      const source = await ifThere(fs.realpath(path));
+      if (source === null) continue;
+      const kept = places.filter(place => isAtOrBelow(place, source)).at(-1);
+      if (kept === undefined) continue;
+      // The empty folder comes after the system folders, so it covers what they show there.
+      const inside = join(resolvePath(path), relative(source, kept));
+      if (paths === shown.system && isAtOrBelow(inside, resolvePath(homeDir))) {
+        continue;
+      }
+      return `Session cannot start with the sandbox on: ${file} could not be kept hidden, because ${kept} lies in ${path}, which the sandbox shows to the session. Start the session in another folder, or move one of the two (#7607).`;
+    }
+  }
+  return null;
+}
+
+// The parts of a seccomp filter that TERMINAL_FILTER is made of.
+const LOAD = 0x20;
+const IF_EQUAL = 0x15;
+const ANSWER = 0x06;
+const ALLOW = 0x7fff0000;
+const REFUSE_EPERM = 0x00050001;
+
+/**
+ * Issue #7607: the filter a jailed session runs under. It refuses one call with EPERM, the
+ * one that puts input into a terminal (`ioctl` with TIOCSTI), and allows every other one, so
+ * a session keeps its window's size, Ctrl-C, job control and /dev/tty (`--new-session` takes
+ * all four). The kernel has a setting for the same call, which differs from machine to
+ * machine; this holds whatever it says. Before 5.4 a kernel built with x32 took the numbers
+ * of x86_64 and x32 with and without the bit that tells them apart, so all four are named.
+ *
+ * One instruction a row: `[code, rows to skip if equal, rows to skip if not, value]`.
+ */
+const TERMINAL_FILTER: readonly (readonly [number, number, number, number])[] =
+  [
+    [LOAD, 0, 0, 4], //                 0: the call table
+    [IF_EQUAL, 4, 0, 0xc000003e], //    1: x86_64, to 6
+    [IF_EQUAL, 8, 0, 0xc00000b7], //    2: aarch64, to 11
+    [IF_EQUAL, 9, 0, 0x40000003], //    3: i386, to 13
+    [IF_EQUAL, 8, 0, 0x40000028], //    4: arm, to 13
+    [ANSWER, 0, 0, ALLOW], //           5: no table of the machines we run on
+    [LOAD, 0, 0, 0], //                 6: the call's number (x86_64)
+    [IF_EQUAL, 7, 0, 16], //            7: ioctl, to 15
+    [IF_EQUAL, 6, 0, 0x40000202], //    8: ioctl of x32, to 15
+    [IF_EQUAL, 5, 0, 0x40000010], //    9: the first with x32's bit, to 15
+    [IF_EQUAL, 4, 7, 0x202], //        10: the second without it, to 15; else to 18
+    [LOAD, 0, 0, 0], //                11: the call's number (aarch64)
+    [IF_EQUAL, 2, 5, 29], //           12: ioctl, to 15; else to 18
+    [LOAD, 0, 0, 0], //                13: the call's number (32 bit)
+    [IF_EQUAL, 0, 3, 54], //           14: ioctl, to 15; else to 18
+    [LOAD, 0, 0, 24], //               15: the request's low half, all the kernel reads
+    [IF_EQUAL, 0, 1, 0x5412], //       16: TIOCSTI, to 17; else to 18
+    [ANSWER, 0, 0, REFUSE_EPERM], //   17
+    [ANSWER, 0, 0, ALLOW], //          18
+  ];
+
+/** The filter's bytes, 8 a row and little-endian, in the form bash's `printf` writes them. */
+function terminalFilterForPrintf(): string {
+  const program = Buffer.alloc(TERMINAL_FILTER.length * 8);
+  TERMINAL_FILTER.forEach(([code, ifEqual, ifNot, value], row) => {
+    program.writeUInt16LE(code, row * 8);
+    program.writeUInt8(ifEqual, row * 8 + 2);
+    program.writeUInt8(ifNot, row * 8 + 3);
+    program.writeUInt32LE(value, row * 8 + 4);
+  });
+  return [...program]
+    .map(byte => `\\${byte.toString(8).padStart(3, "0")}`)
+    .join("");
+}
+
+/**
  * Issue #2646 (OmniBox Phase-1): wrap the inner agent-launch command in a
  * bubblewrap (`bwrap`) filesystem + PID-namespace jail, closing the two at-rest
  * credential read paths ADR-0004 ratified against:
@@ -945,27 +1147,23 @@ export function buildBwrapJailCommand(
   opts: JailPathOptions & {
     /** #7522: with the account folders read-only, the mounts that keep them so. */
     accountGuard?: AccountGuard;
-    claudePath?: string;
-    execPath: string;
-    // Issue #3813: an install prefix (nvm node version dir) RO-bound so a
-    // non-self-contained flavor binary (codex + its `node`) resolves in the jail.
-    harnessBinPrefix?: string;
+    /**
+     * #7607: run the session under {@link TERMINAL_FILTER}. The command then needs bash,
+     * which runs the pane's script; Debian's /bin/sh has no process substitution. When the
+     * filter cannot be read or loaded, bwrap stops and the session does not start.
+     */
+    terminalFilter?: boolean;
   }
 ): string {
   const q = escapeShellArg;
   const roBind = (p: string) => `--ro-bind-try ${q(p)} ${q(p)}`;
   const rwBind = (p: string) => `--bind-try ${q(p)} ${q(p)}`;
+  const shown = jailShownPaths(opts);
   const args = [
-    // Read-only OS. `--ro-bind /usr` is required; the rest are `-try` so a
-    // usrmerge layout (Ubuntu 24 / Debian 12: /bin,/lib → /usr/*) or a missing
-    // /lib64 (arm64) never hard-fails the jail.
-    `--ro-bind ${q("/usr")} ${q("/usr")}`,
-    roBind("/etc"),
-    roBind("/bin"),
-    roBind("/sbin"),
-    roBind("/lib"),
-    roBind("/lib64"),
-    roBind("/opt"),
+    // Read-only OS. `--ro-bind /usr` is required; the rest are `-try`.
+    ...shown.system.map(path =>
+      path === "/usr" ? `--ro-bind ${q(path)} ${q(path)}` : roBind(path)
+    ),
     // Fresh /dev + fresh /proc (R2) + fresh /tmp (delivery files already
     // consumed host-side, so the jail never needs them).
     "--dev /dev",
@@ -976,35 +1174,26 @@ export function buildBwrapJailCommand(
     // precede the re-expose binds so the later binds win.
     `--tmpfs ${q(opts.homeDir)}`,
     // The paths the session writes: each one's reason stands in `jailWritablePaths`.
-    ...jailWritablePaths(opts).map(rwBind),
+    ...shown.writable.map(rwBind),
     // #7522: after every writable mount, because a later mount covers an earlier one below
     // it. Not `-try`: when a source is gone by now, bwrap stops and the session does not start.
     ...(opts.accountGuard?.readOnly ?? []).map(
       mount => `--ro-bind ${q(mount.source)} ${q(mount.dest)}`
     ),
-    // #7030: read-only on a test instance, where they are the node's logins and a session
-    // writes nothing in them. Not masked: the wrapper runs in here and compares its record
-    // with the folder's login.
-    ...(opts.accountConfigsReadOnly ? [roBind(opts.accountConfigsDir)] : []),
-    // Git identity — RO.
-    roBind(join(opts.homeDir, ".gitconfig")),
-    roBind(join(opts.homeDir, ".ssh")),
-    // #3813: on nvm hosts a non-self-contained flavor binary (codex + its `node`
-    // runtime + lib/node_modules) lives under ~/.nvm/... — masked by --tmpfs $HOME.
-    // RO-bind the resolved install prefix so `codex`/`node` resolve inside the jail.
-    // /usr-layout hosts resolve outside $HOME (already covered by --ro-bind /usr,…)
-    // and pass nothing (undefined). Claude is self-contained → its claudePath below
-    // suffices; no prefix.
-    ...(opts.harnessBinPrefix ? [roBind(opts.harnessBinPrefix)] : []),
-    // The claude + hapi binaries must be reachable inside the jail.
-    ...(opts.claudePath ? [roBind(opts.claudePath)] : []),
-    roBind(opts.execPath),
+    // The paths it only reads: each one's reason stands in `jailReadOnlyPaths`.
+    ...shown.readOnly.map(roBind),
+    ...(opts.terminalFilter ? ["--seccomp 9"] : []),
     // Start in the session cwd; propagate signals; unshare a PID namespace (R2).
     `--chdir ${q(opts.cwd)}`,
     "--die-with-parent",
     "--unshare-pid",
   ];
-  return `bwrap ${args.join(" ")} -- ${innerCommand}`;
+  // The filter comes on a descriptor of its own. Its bytes stand in the pane's script, in
+  // /tmp, which the jail covers. `builtin`: an exported function may be called printf too.
+  const filter = opts.terminalFilter
+    ? ` 9< <(builtin printf '${terminalFilterForPrintf()}')`
+    : "";
+  return `bwrap ${args.join(" ")} -- ${innerCommand}${filter}`;
 }
 
 /**
@@ -1361,27 +1550,56 @@ function isUnreadableProcess(error: unknown): boolean {
 }
 
 /**
- * #6156: why the per-session scope was skipped while it is on, logged once each until
- * a scope is next applied (so the same skip returning days later is logged again).
+ * Why a limit of the per-session scope was skipped while it is on, logged once each until
+ * that limit is next applied (so the same skip returning days later is logged again). The
+ * two limits keep their own lists: a machine without the sessions slice applies the task
+ * limit at every spawn, which must not make the memory reason news again.
  */
-const scopeSkipWarned = new Set<string>();
-function skipSessionScope(reason: string): null {
-  if (!scopeSkipWarned.has(reason)) {
-    scopeSkipWarned.add(reason);
-    logger.warn(
-      `[TMUX SPAWN] Per-session memory ceiling skipped: ${reason}. New sessions start without their own memory cap (#6156)`
-    );
-  }
-  return null;
+const memorySkipWarned = new Set<string>();
+const taskSkipWarned = new Set<string>();
+
+function warnSkipOnce(warned: Set<string>, reason: string, line: string): void {
+  if (warned.has(reason)) return;
+  warned.add(reason);
+  logger.warn(`[TMUX SPAWN] ${line}`);
+}
+
+function warnMemorySkip(reason: string): void {
+  warnSkipOnce(
+    memorySkipWarned,
+    reason,
+    `Per-session memory ceiling skipped: ${reason}. New sessions start without their own memory cap (#6156)`
+  );
+}
+
+function warnTaskSkip(reason: string): void {
+  warnSkipOnce(
+    taskSkipWarned,
+    reason,
+    `Per-session task limit skipped: ${reason}. New sessions start without their own limit on processes and threads (#7623)`
+  );
+}
+
+/** Test seam: forget the logged skips. */
+export function resetScopeSkipWarningsForTest(): void {
+  memorySkipWarned.clear();
+  taskSkipWarned.clear();
 }
 
 /**
- * Issue #6156 (S3): the shell block that moves a new session into its own scope with a
- * memory ceiling (`buildSessionScopeSnippet`), or `null` — leaving the launch command
- * byte-identical — when session containment is off or unprovisioned, the ceiling is
- * turned off (`HAPI_SESSION_MEMORY_CEILING_PCT=off`), or this instance's slice does not
- * exist yet (its tmux server is not contained, so its limit is unknown). With both
- * switches on, a skip is logged once per reason.
+ * The shell block that moves a new session into a scope of its own
+ * (`buildSessionScopeSnippet`) with a memory ceiling (#6156), a limit on its tasks
+ * (#7623), or both. `null`, which leaves the launch command byte-identical, when neither
+ * applies. The two are worked out side by side and switch off one by one:
+ * `HAPI_SESSION_MEMORY_CEILING_PCT=off`, `HAPI_SESSION_TASKS_MAX=off`.
+ *
+ * - The memory ceiling needs this instance's sessions slice with a limit; a skip is logged
+ *   once per reason.
+ * - The task limit needs no slice. Without this instance's slice the scope stands in the
+ *   tasks slice, unless the place the session is born in has a memory limit: the tasks
+ *   slice has none, so the session would lose the one it has.
+ * - When systemd could not be asked, there is no scope: on a machine that has the slice,
+ *   any other place would take the session out of its memory limit.
  */
 export async function buildSessionScopePrefix(
   sessionTag: string,
@@ -1390,39 +1608,129 @@ export async function buildSessionScopePrefix(
     probe?: (slice: string) => Promise<SliceProbe>;
     limit?: () => SessionSliceLimit;
     nonce?: () => string;
+    tenant?: () => boolean;
+    totalMemMiB?: number;
+    /** The process the session is born under: the tmux server, or the daemon itself. */
+    placePid?: () => Promise<number | null>;
+    placeLimited?: () => Promise<boolean>;
   } = {}
 ): Promise<string | null> {
   const env = deps.env ?? process.env;
+  const tasksMax = resolveTaskLimit(deps);
   const config = resolveSessionSliceConfig(env);
-  if (!config.enabled) return null;
-  const pct = resolveSessionMemoryCeilingPct(env);
-  if (pct === null) return null;
-  const probe = await (deps.probe ?? probeSliceProvisionedCached)(config.slice);
-  if (!probe.ok) {
-    return skipSessionScope(
-      `${config.slice} is not provisioned (${probe.reason ?? "no reason given"})`
+  const pct = config.enabled ? resolveSessionMemoryCeilingPct(env) : null;
+  if (pct === null && tasksMax === null) return null;
+
+  const socketName =
+    env.HAPI_TMUX_SESSION_NAME || configuration.tmuxSessionName;
+  let slice: string | null = null;
+  let memory: ReturnType<typeof sessionMemoryCeiling> | undefined;
+  let noSlice = "the sessions slice is switched off";
+  // Without a limit on this instance's slice (or without the slice) a scope elsewhere than
+  // where the session is born could take it out of a memory limit.
+  let asksPlace = true;
+  if (config.enabled) {
+    const probe = await (deps.probe ?? probeSliceProvisionedCached)(
+      config.slice
     );
+    if (!probe.ok) {
+      noSlice = `${config.slice} is not provisioned (${probe.reason ?? "no reason given"})`;
+      if (!probe.missing) {
+        if (pct === null) warnTaskSkip(noSlice);
+        else if (tasksMax === null) warnMemorySkip(noSlice);
+        else {
+          // On the task limit's list: without the slice the memory list is never cleared,
+          // and a later start without any limit would pass unseen.
+          warnSkipOnce(
+            taskSkipWarned,
+            noSlice,
+            `Per-session memory ceiling skipped, and the task limit with it: ${noSlice}. New sessions start without either (#6156, #7623)`
+          );
+        }
+        return null;
+      }
+    } else {
+      const limit = (deps.limit ?? (() => resolveSessionSliceLimit({ env })))();
+      if (!limit.present) {
+        noSlice = "this instance's slice does not exist yet";
+      } else {
+        slice = instanceSliceFor(socketName, config.slice);
+        asksPlace = limit.limitBytes === null;
+        if (asksPlace) noSlice = "this instance's slice has no memory limit";
+        if (pct !== null && limit.limitBytes === null) {
+          warnMemorySkip(noSlice);
+        } else if (pct !== null && limit.limitBytes !== null) {
+          memorySkipWarned.clear();
+          memory = sessionMemoryCeiling(limit.limitBytes, pct);
+        }
+      }
+    }
+    if (slice === null && pct !== null) warnMemorySkip(noSlice);
   }
-  const limit = (deps.limit ?? (() => resolveSessionSliceLimit({ env })))();
-  if (!limit.present) {
-    return skipSessionScope("this instance's slice does not exist yet");
+
+  if (tasksMax !== null) {
+    if (
+      asksPlace &&
+      (await (deps.placeLimited ?? (() => placeLimited(deps.placePid)))())
+    ) {
+      warnTaskSkip(
+        `${noSlice}, and the place the session starts in has a memory limit (or one that could not be read), which a scope of its own would take it out of`
+      );
+      return null;
+    }
+    slice ??= instanceSliceFor(socketName, TASKS_SLICE);
+    taskSkipWarned.clear();
   }
-  if (limit.limitBytes === null) {
-    return skipSessionScope("this instance's slice has no memory limit");
+  if (slice === null || (memory === undefined && tasksMax === null)) {
+    return null;
   }
-  scopeSkipWarned.clear();
-  const { memoryMaxBytes, swapMaxBytes } = sessionMemoryCeiling(
-    limit.limitBytes,
-    pct
-  );
   return buildSessionScopeSnippet({
-    nodeSlice: config.slice,
-    socketName: env.HAPI_TMUX_SESSION_NAME || configuration.tmuxSessionName,
+    slice,
     sessionTag,
-    memoryMaxBytes,
-    swapMaxBytes,
     nonce: (deps.nonce ?? (() => generateShortId().slice(0, 8)))(),
+    memory,
+    tasksMax: tasksMax ?? undefined,
   });
+}
+
+/**
+ * {@link buildSessionScopePrefix} for a session the daemon starts directly, without tmux
+ * (#7623): it is born under the daemon itself. `null` without a task number (switched off,
+ * or a customer's machine), so that such a start stays exactly as it was; the memory
+ * ceiling goes along only where this instance's sessions slice exists.
+ */
+export async function buildDirectSessionScope(
+  sessionTag: string,
+  deps: Parameters<typeof buildSessionScopePrefix>[1] = {}
+): Promise<string | null> {
+  if (resolveTaskLimit(deps) === null) return null;
+  return buildSessionScopePrefix(sessionTag, {
+    placePid: async () => process.pid,
+    ...deps,
+  });
+}
+
+/** This machine's task limit for a new session, or `null` for none. */
+function resolveTaskLimit(
+  deps: NonNullable<Parameters<typeof buildSessionScopePrefix>[1]>
+): number | null {
+  return resolveSessionTaskLimit({
+    env: deps.env ?? process.env,
+    totalMemMiB: deps.totalMemMiB ?? os.totalmem() / (1024 * 1024),
+    tenant: (deps.tenant ?? isTenantVm)(),
+  });
+}
+
+/** {@link placeHasMemoryLimit} for the process `placePid` names; true when it names none. */
+async function placeLimited(
+  placePid: (() => Promise<number | null>) | undefined
+): Promise<boolean> {
+  try {
+    return placeHasMemoryLimit(placePid ? await placePid() : null);
+  } catch (error) {
+    logger.debug(`[TMUX SPAWN] could not read the session's place: ${error}`);
+    return true;
+  }
 }
 
 export async function spawnSessionInTmux(
@@ -1687,7 +1995,9 @@ export async function spawnSessionInTmux(
       HAPI_SESSION_ID: hapiSessionId,
       // Pass tmux window name so spawned CLI can use it as the default session name
       // This enables name synchronization between Hapimatic sessions and tmux windows
-      HAPI_TMUX_WINDOW: tmuxWindowName,
+      // #4313: the session's own name, not the form tmux holds after a rename.
+      HAPI_TMUX_WINDOW:
+        name && isTmuxNameOf(tmuxWindowName, name) ? name : tmuxWindowName,
       // Resolve the path to the vanilla claude CLI binary and pass it so the
       // spawned process can find claude without relying on PATH (which may be
       // incomplete if bash hasn't finished sourcing .bashrc).
@@ -1743,6 +2053,9 @@ export async function spawnSessionInTmux(
     // over the tmux server's frozen one.
     Object.assign(envVars, buildPermissionNarrowingEnv());
 
+    // Issue #7942: its switch, ALWAYS with a value, for the same reason.
+    Object.assign(envVars, buildPersonAsksEnv());
+
     // Issue #6547 (R4): the unknown-model window switch, ALWAYS with a value, and
     // the daemon's own value of the Claude variable when it has one; after the
     // extraEnv merge for the same reason as the narrowing switch above.
@@ -1795,6 +2108,20 @@ export async function spawnSessionInTmux(
         // `.codex`) and the session's own CODEX_HOME (set only for codex, :829).
         reexposeHomeDirs: hostJail.reexposeHomeDirs,
         codexHome: envVars.CODEX_HOME,
+        claudePath: envVars.HAPI_CLAUDE_PATH,
+        execPath: process.execPath,
+        // Issue #3813: the nvm install prefix, so `codex`/`node` resolve inside the jail.
+        harnessBinPrefix: resolveHarnessBinPrefix(agent, os.homedir()),
+      };
+      const notKept = (text: string): TmuxSpawnResult => {
+        // A session may have chosen a name in it, and this goes into the log: one line.
+        const refusal = text.replace(/\p{Cc}/gu, "?");
+        logger.warn(`[OMNIBOX] ${refusal}`);
+        return {
+          type: "error",
+          code: "account_folders_not_kept",
+          errorMessage: refusal,
+        };
       };
       // Issue #7522: the root's read-only mount holds at its own path; this keeps the
       // account folders read-only at every other path the jail shows them, or refuses.
@@ -1805,26 +2132,27 @@ export async function spawnSessionInTmux(
           )
         : undefined;
       if (accountGuard && "refusal" in accountGuard) {
-        logger.warn(`[OMNIBOX] ${accountGuard.refusal}`);
-        return {
-          type: "error",
-          code: "account_folders_not_kept",
-          errorMessage: accountGuard.refusal,
-        };
+        return notKept(accountGuard.refusal);
       }
+      // Issue #7607: on every kind of instance, because the file is hidden on every kind.
+      const notHidden = await guardHiddenFile(
+        jailShownPaths(jailPaths),
+        jailPaths.homeDir,
+        hiddenSignInFile(jailPaths.homeDir)
+      );
+      if (notHidden !== null) return notKept(notHidden);
       spawnCommand = buildBwrapJailCommand(spawnCommand, {
         ...jailPaths,
         accountGuard,
-        claudePath: envVars.HAPI_CLAUDE_PATH,
-        execPath: process.execPath,
-        // Issue #3813: the nvm install prefix, so `codex`/`node` resolve inside the jail.
-        harnessBinPrefix: resolveHarnessBinPrefix(agent, os.homedir()),
+        terminalFilter: true,
       });
     }
-    // Issue #6156 (S3): run the session in its own memory-capped scope. Wraps the
-    // jail (never the reverse); fails open, and off/uncontained leaves the command
-    // byte-identical (buildSessionScopePrefix returns null).
-    const scopePrefix = await buildSessionScopePrefix(hapiSessionId);
+    // Issues #6156 (S3), #7623: run the session in its own scope, with a memory ceiling
+    // and a limit on its tasks. Wraps the jail (never the reverse); fails open, and with
+    // neither limit the command is byte-identical (buildSessionScopePrefix returns null).
+    const scopePrefix = await buildSessionScopePrefix(hapiSessionId, {
+      placePid: () => tmux.readServerPid(),
+    });
     if (scopePrefix !== null) {
       spawnCommand = `${scopePrefix} && ${spawnCommand}`;
     }
@@ -3435,7 +3763,8 @@ export function decideTrackedWindowRoute(input: {
 
 /**
  * The rename detector's verdict for one id-tracked session: a rename is pushed
- * ONLY for a window the session owns whose name differs from the stored one.
+ * ONLY for a window the session owns whose name is not the stored one, as tmux
+ * writes it (`isTmuxNameOf`, #4313).
  * Anything else (stale, foreign, faulted) pushes nothing.
  */
 export function decideDetectorAction(input: {
@@ -3444,7 +3773,7 @@ export function decideDetectorAction(input: {
   storedName: string;
 }): "rename" | "none" {
   if (input.route.kind !== "use") return "none";
-  return input.currentName && input.currentName !== input.storedName
+  return input.currentName && !isTmuxNameOf(input.currentName, input.storedName)
     ? "rename"
     : "none";
 }
@@ -3677,7 +4006,9 @@ export async function renameTmuxWindow(
   if (success) {
     // Update the session store with the new window name (and the adopted @N
     // when the persisted one was stale).
-    session.tmuxWindow = newName;
+    // #4313: as tmux holds it (a rename stores a `\` doubled), so that the record
+    // still finds the window and the rename poll sees no change.
+    session.tmuxWindow = (await tmux.getWindowName(owned.target)) ?? newName;
     if (adoptId) session.tmuxWindowId = adoptId;
     // #4453: the record was read before the tmux calls above, so it may have been
     // removed or marked since: never put it back, never drop the mark.
@@ -3962,7 +4293,7 @@ export async function detectTmuxNameChanges(
     // #3734 (secondary Task-3 site): for an id-tracked session, resolve the
     // rename against THIS window by its @N — never by the stored name, which can
     // first-match a same-titled sibling. Read the window's CURRENT name: if it
-    // differs from the stored name it was renamed out-of-band → sync it; if the
+    // is not the stored one (`isTmuxNameOf`) it was renamed out-of-band → sync it; if the
     // window is gone (@N absent → null) leave it to recovery, don't misclassify
     // a disappearance as a rename.
     //
@@ -4010,7 +4341,7 @@ export async function detectTmuxNameChanges(
       continue;
     }
 
-    // Legacy session (no persisted @N): name-based detection (unchanged).
+    // Legacy session (no persisted @N): name-based detection.
     // Check if the stored window name still exists in tmux
     if (windowNames.has(storedName)) {
       // Window still exists with same name - no change
@@ -4031,19 +4362,23 @@ export async function detectTmuxNameChanges(
       }
     }
 
-    if (foundWindowName && foundWindowName !== storedName) {
-      // Record the change
-      changes.push({
-        hapiSessionId: session.hapiSessionId,
-        oldName: storedName,
-        newName: foundWindowName,
-      });
+    if (foundWindowName) {
+      // #4313: the name as tmux writes it is no rename, so the hub is not told.
+      if (!isTmuxNameOf(foundWindowName, storedName)) {
+        // Record the change
+        changes.push({
+          hapiSessionId: session.hapiSessionId,
+          oldName: storedName,
+          newName: foundWindowName,
+        });
 
-      logger.info(
-        `[TmuxSpawnAdapter] Detected tmux rename: "${storedName}" → "${foundWindowName}" for session ${session.hapiSessionId}`
-      );
+        logger.info(
+          `[TmuxSpawnAdapter] Detected tmux rename: "${storedName}" → "${foundWindowName}" for session ${session.hapiSessionId}`
+        );
+      }
 
-      // Update the local session store immediately
+      // Update the local session store immediately: without an `@N`, the window
+      // is looked up by the name that tmux holds.
       session.tmuxWindow = foundWindowName;
       sessionsToUpdate.push(session);
     }
@@ -4119,6 +4454,9 @@ export async function cleanupGhostWindows(): Promise<number> {
       legacyClaimedNames.add(s.tmuxWindow);
     }
   }
+  // #4313: a record can hold the title as it was given, and tmux holds it changed.
+  const isClaimedByName = (held: string): boolean =>
+    [...legacyClaimedNames].some(name => isTmuxNameOf(held, name));
 
   // #4320 R9: spare a window whose `@hapi_identity` names a record still in
   // the store, and every `@hapi_archive` window. Until now a dead record's
@@ -4146,7 +4484,7 @@ export async function cleanupGhostWindows(): Promise<number> {
     // Skip windows that are claimed by a persisted session (by index; legacy
     // sessions without an index are spared by name).
     if (claimedWindowIndexes.has(window.index)) continue;
-    if (legacyClaimedNames.has(window.name)) continue;
+    if (isClaimedByName(window.name)) continue;
 
     // #4320 R9: an archive-for-reconnect window is never a ghost.
     if (window.archiveTag) {

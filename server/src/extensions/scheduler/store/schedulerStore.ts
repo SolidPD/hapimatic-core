@@ -47,6 +47,7 @@ import {
   getUnreapedConsumedOneShotExecutions,
   markBroken,
   markExecutionReaped,
+  noteRunByHand,
   toggleTask,
   updateConsecutiveErrors,
   updateEventCount,
@@ -55,6 +56,7 @@ import {
   updateLastSessionId,
   updateNextExecution,
   updateTask,
+  wasRunByHand,
 } from "./schedulerQueries";
 
 export class SchedulerStore {
@@ -107,6 +109,14 @@ export class SchedulerStore {
 
   toggleTask(id: string, namespace: string): ScheduledTask | null {
     return toggleTask(this.db, id, namespace);
+  }
+
+  wasRunByHand(id: string): boolean {
+    return wasRunByHand(this.db, id);
+  }
+
+  noteRunByHand(id: string, was: boolean): void {
+    noteRunByHand(this.db, id, was);
   }
 
   updateNextExecution(id: string, nextExecutionAt: number | null): void {

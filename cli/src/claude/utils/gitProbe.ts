@@ -16,11 +16,55 @@
  */
 
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 import type { GitProbe, GitSnapshot } from "./turnReporter";
 
 /** Hard ceiling for the probe subprocess — a hung git must never stall a turn. */
 const GIT_PROBE_TIMEOUT_MS = 2000;
+
+/** No folder has a longer name. */
+const PATH_MAX = 4096;
+
+const runGit = (args: string[], cwd: string): string =>
+  execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    timeout: GIT_PROBE_TIMEOUT_MS,
+    // ignore stdin/stderr; only stdout is parsed. A non-git dir exits 128
+    // → execFileSync throws → caught by the caller.
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+
+/**
+ * #7854: a turn's folder, and the one git runs in for it: the session's `own`, or the
+ * worktree of its repository that Claude has moved to. Git is asked in `own` alone, and
+ * the folder is out of its answer; what a message `named` is only compared with it, and
+ * looked at for a `.git` of its own below that worktree: another repository's. When
+ * `own` is no repository, a folder below it is a plain name to record, and git runs nowhere.
+ */
+export function turnFolder(own: string, named: unknown): [string, string] {
+  if (typeof named !== "string" || named === own) return [own, own];
+  try {
+    const list = runGit(["worktree", "list", "--porcelain", "-z"], own);
+    const trees = list.match(/(?<=(^|\0)worktree )[^\0]+/g) ?? [];
+    trees.sort((a, b) => b.length - a.length); // the innermost first
+    const treeOf = (path: string): string | undefined =>
+      trees.find(tree => `${path}/`.startsWith(`${tree}/`));
+    const at = resolve(named);
+    const tree = at.length > PATH_MAX ? undefined : treeOf(at);
+    if (!tree || tree === treeOf(own)) return [own, own];
+    for (let dir = at; dir.length > tree.length; dir = dirname(dir)) {
+      if (existsSync(join(dir, ".git"))) return [own, own];
+    }
+    return [tree, tree];
+  } catch (error) {
+    const bare = (error as { status?: number }).status === 128;
+    const below = named.startsWith(`${own}/`) && !/\/\.{0,2}(\/|$)/.test(named);
+    return bare && below ? [named, ""] : [own, own];
+  }
+}
 
 /**
  * Parse `git status --porcelain=v2 --branch` stdout into a `GitSnapshot`.
@@ -64,19 +108,8 @@ export function makeGitProbe(): GitProbe {
   return (cwd: string | undefined): GitSnapshot | null => {
     if (!cwd) return null;
     try {
-      const stdout = execFileSync(
-        "git",
-        ["status", "--porcelain=v2", "--branch", "--untracked-files=all"],
-        {
-          cwd,
-          encoding: "utf8",
-          timeout: GIT_PROBE_TIMEOUT_MS,
-          // ignore stdin/stderr; only stdout is parsed. A non-git dir exits 128
-          // → execFileSync throws → caught below → null.
-          stdio: ["ignore", "pipe", "ignore"],
-        }
-      );
-      return parseGitStatusPorcelainV2(stdout);
+      const args = ["--porcelain=v2", "--branch", "--untracked-files=all"];
+      return parseGitStatusPorcelainV2(runGit(["status", ...args], cwd));
     } catch {
       return null;
     }

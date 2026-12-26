@@ -15,12 +15,14 @@ export const RECORD_CHANGED_CODE = "record_changed";
  * not show that the session's process has ended. So the session may still work,
  * and a caller must not start a fresh one beside it.
  * `WINDOW_UNREAD_CODE`: its tmux window could not be read; the next try can.
- * `WINDOW_UNCLEAR_CODE`: something runs in that window and nothing shows what, or
- * another session does, and the message says which of the two. It lasts until
- * somebody ends that, so the person has to read the message.
+ * `WINDOW_UNCLEAR_CODE`: something runs in that window and nothing shows what. It
+ * lasts until somebody ends that, so the person has to read the message.
+ * `WINDOW_TAKEN_CODE` (#7755): the same, but another session is proven to run
+ * there. A job may then start a fresh one, at the second refusal in a row.
  */
 export const WINDOW_UNREAD_CODE = "window_unread";
 export const WINDOW_UNCLEAR_CODE = "window_unclear";
+export const WINDOW_TAKEN_CODE = "window_taken";
 
 /**
  * Issue #6171: the per-session pins EVERY respawn and inheriting spawn carries

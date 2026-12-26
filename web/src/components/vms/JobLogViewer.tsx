@@ -69,7 +69,7 @@ function stateStyle(state: JobState): StateStyle {
       return {
         label: "Capacity-waiting",
         className: "border-amber-500/40 bg-amber-500/10 text-amber-300",
-        note: "OCI capacity is exhausted right now — the retry-cron will pick this up automatically. This is a waiting state, not a failure.",
+        note: "OCI capacity is exhausted right now. Install the retry-cron line that this log prints on the operator host. It makes the machine only: finish its set-up there, with the --ip command in the retry's own log. This is a waiting state, not a failure.",
       };
     case "running":
       return {

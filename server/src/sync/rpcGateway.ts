@@ -17,6 +17,8 @@ import {
 } from "@hapi/protocol";
 import { cacheKeepaliveRpc } from "./cacheKeepaliveRpc";
 import type { GatewaySpawnOptions } from "./syncEngine";
+import { toWindowRead, type WindowRead } from "./disconnectCleanup";
+import type { KnownToHub } from "./disconnectCleanup";
 import type { ErrorLogger } from "../logging/errorLogger";
 // #3632, #6458: value imports, CALLED at spawn to stamp this server's gates.
 import { messageHooksEnabled } from "./messageHooks";
@@ -570,24 +572,25 @@ export class RpcGateway {
     }
   }
 
+  /** #7582: what runs in the session's window. Null: no answer. */
+  readSessionWindow(
+    machineId: string,
+    sessionTag: string,
+    known: KnownToHub
+  ): Promise<WindowRead | null> {
+    const params = { sessionTag, known };
+    return this.machineRpc(machineId, "read-session-window", params).then(
+      toWindowRead,
+      () => null
+    );
+  }
+
   /**
-   * Issue #1661: ask the daemon whether a tmux-launcher session's launcher
-   * wrapper AND tmux pane are actually alive. Used by reconnectSession's
-   * re-attach gate and the 5-min force-kill watchdog to avoid respawn-killing
-   * (SIGTERM 143) a live, busy Claude that was only falsely flagged inactive by
-   * the server's 10s `expireInactive` trip-wire. The daemon holds the
-   * authoritative signal (`pidToTrackedSession` + `tmux.isPaneDead`); the
-   * server's `active` flag is exactly the unreliable signal that caused the bug.
-   *
-   * Three-valued (mirrors hasClaudeConversation's #1396 null-tolerance):
-   *   - `true`  — wrapper tracked AND pane not dead → re-attach; do NOT respawn.
-   *   - `false` — untracked OR pane dead → caller may respawn (the bash-occupied
-   *               pane must be forcibly respawned, since `; exec bash` keeps the
-   *               pane non-dead after Claude exits).
-   *   - `null`  — UNCERTAIN (RPC error, daemon offline, malformed/absent
-   *               response). Caller MUST NOT block recovery; it falls through to
-   *               respawn with a fresh daemon-local re-check (Fallback
-   *               Preservation Rule — same #370/#494/#1396 reasoning).
+   * Issue #1661: ask the daemon, which holds the authoritative signal, whether a
+   * session's wrapper AND tmux pane are alive, because the server's `active` flag
+   * can be falsely off for a busy Claude. `true`: re-attach, do NOT respawn.
+   * `false`: untracked or dead, the caller may respawn. `null`: unsure (fault,
+   * offline, malformed): never block recovery, respawn after a re-check.
    */
   async isSessionAlive(
     machineId: string,

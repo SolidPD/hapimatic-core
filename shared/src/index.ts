@@ -21,6 +21,7 @@ export * from "./federationTelemetry";
 export * from "./turnMirror";
 export * from "./intervalMirror";
 export * from "./throughput";
+export * from "./backgroundClear";
 export * from "./cacheKeepalive";
 export * from "./aboutInfo";
 export * from "./sessionMetadata";

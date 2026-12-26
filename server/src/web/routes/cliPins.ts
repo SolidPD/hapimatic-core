@@ -24,6 +24,7 @@ import type { NodeRegistry } from "../../federation/nodeRegistry";
 import type { ErrorLogger } from "../../logging/errorLogger";
 import type { SessionService } from "../../services/sessionService";
 import { enginePinByIdDeps, lookupPinById } from "../../sync/pinById";
+import { pagesOf, sayPagesNotShown } from "../../sync/pinPages";
 import type { PinSessionRef, PinService } from "../../sync/pinService";
 import type { SyncEngine } from "../../sync/syncEngine";
 import { parseAccessToken } from "../../utils/accessToken";
@@ -396,10 +397,15 @@ export function createCliPinRoutes(
           c.get("namespace"),
           { ...parsed.content, ...(parsed.reopen ? { reopen: true } : {}) }
         );
+        // #7726: an owner on an older release says nothing of a page the operator
+        // cannot see, so this hub does; one that said it is not said again.
+        const pages = pagesOf(parsed.content);
         return proxiedPinResponse(
           c,
           result,
-          PinMutationResponseSchema,
+          PinMutationResponseSchema.transform(answer =>
+            sayPagesNotShown(answer, pages)
+          ),
           followCount(target.sessionId)
         );
       })

@@ -125,7 +125,11 @@ import {
   serializeNotes,
   type ParsedContextUsageDetail,
 } from "@hapi/protocol";
-import { PINS_TAB_HEADER } from "@hapi/protocol";
+import {
+  isBackgroundClearCode,
+  PINS_TAB_HEADER,
+  type BackgroundClearResult,
+} from "@hapi/protocol";
 import {
   BillingCategoryHistorySchema,
   BillingCategoryListSchema,
@@ -472,6 +476,24 @@ const TRACKING_REPORT_OPTS: RequestReportOptions = {
 };
 
 /**
+ * Issue #7694: a change of the hub's own things by somebody who is not its owner.
+ * The refusal is a designed answer that the page shows, so it is not reported.
+ */
+const OWNER_ONLY_REPORT_OPTS: RequestReportOptions = {
+  expectedStatuses: [403],
+};
+
+/**
+ * Issue #7694: every 409 of a start on another machine is a designed refusal (no
+ * machine of the caller's name online there, an account at its limit, a machine
+ * too old for a choice, an MCP server or a shared key that is off), so none is an
+ * error report. A fault is a 5xx and still reported.
+ */
+const REMOTE_START_REPORT_OPTS: RequestReportOptions = {
+  expectedStatuses: [409],
+};
+
+/**
  * Issue #6780: a tracked start's designed answers (a missing note, a target
  * that cannot take it, a category that left the list) are the page's to show,
  * so they are not error reports; an untracked spawn reports as before. The
@@ -762,6 +784,11 @@ export type SpawnParentOptions = {
 export interface SendMessageResult {
   ok: boolean;
   denied?: SendMessageDenial;
+  /**
+   * #7749: what the hub has to say beside an `ok`, for example that a code met an
+   * overlap and nothing was approved. An older hub sends none.
+   */
+  notice?: { code: string; outcome: GateDenialOutcome };
 }
 
 /**
@@ -1701,7 +1728,11 @@ export class ApiClient {
       typeof result === "object" &&
       typeof result.ok === "boolean"
     ) {
-      return { ok: result.ok, denied: result.denied };
+      return {
+        ok: result.ok,
+        denied: result.denied,
+        ...(result.notice ? { notice: result.notice } : {}),
+      };
     }
     return { ok: true };
   }
@@ -2047,10 +2078,10 @@ export class ApiClient {
     );
   }
 
-  // Issue #3839: transcript browser (namespace-scoped archive of every
-  // Claude transcript on the node).
+  // Issue #3839: transcript browser (the Claude Code transcripts
+  // on the node, namespace-scoped).
 
-  /** List + full-text search the transcript archive. */
+  /** List + full-text search the transcripts on the node. */
   async getTranscripts(
     query: Partial<TranscriptListQuery>
   ): Promise<TranscriptListResponse> {
@@ -2548,7 +2579,11 @@ export class ApiClient {
   }): Promise<OpenAiLoginStartResponse> {
     return await this.request<OpenAiLoginStartResponse>(
       "/api/accounts/openai/login/start",
-      { method: "POST", body: JSON.stringify(body) }
+      { method: "POST", body: JSON.stringify(body) },
+      0,
+      undefined,
+      undefined,
+      OWNER_ONLY_REPORT_OPTS
     );
   }
 
@@ -2839,7 +2874,7 @@ export class ApiClient {
       0,
       undefined,
       ApiClient.SPAWN_TIMEOUT_MS,
-      trackedStartReportOpts(parent)
+      trackedStartReportOpts(parent) ?? REMOTE_START_REPORT_OPTS
     );
   }
 
@@ -3824,14 +3859,22 @@ export class ApiClient {
     set: McpSet | null,
     nodeId?: string | null
   ): Promise<void> {
-    await this.request("/api/mcp-project-default", {
-      method: "PUT",
-      body: JSON.stringify({
-        directory,
-        set,
-        ...(nodeId ? { nodeId } : {}),
-      }),
-    });
+    await this.request(
+      "/api/mcp-project-default",
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          directory,
+          set,
+          ...(nodeId ? { nodeId } : {}),
+        }),
+      },
+      0,
+      undefined,
+      undefined,
+      // Only the full token's own namespace saves one (#7611): a DESIGNED answer.
+      { expectedStatuses: [403] }
+    );
   }
 
   /**
@@ -4092,25 +4135,38 @@ export class ApiClient {
   }
 
   async installVoiceEngine(model?: VoiceModelId): Promise<void> {
-    await this.request<{ ok: true }>("/api/voice/engine/install", {
-      method: "POST",
-      body: JSON.stringify(model ? { model } : {}),
-    });
+    await this.request<{ ok: true }>(
+      "/api/voice/engine/install",
+      { method: "POST", body: JSON.stringify(model ? { model } : {}) },
+      0,
+      undefined,
+      undefined,
+      OWNER_ONLY_REPORT_OPTS
+    );
   }
 
   async removeVoiceEngine(): Promise<void> {
-    await this.request<{ ok: true }>("/api/voice/engine", {
-      method: "DELETE",
-    });
+    await this.request<{ ok: true }>(
+      "/api/voice/engine",
+      { method: "DELETE" },
+      0,
+      undefined,
+      undefined,
+      OWNER_ONLY_REPORT_OPTS
+    );
   }
 
   async updateVoiceSettings(
     update: VoiceSettingsUpdate
   ): Promise<VoiceStatusResponse> {
-    return await this.request<VoiceStatusResponse>("/api/voice/settings", {
-      method: "PUT",
-      body: JSON.stringify(update),
-    });
+    return await this.request<VoiceStatusResponse>(
+      "/api/voice/settings",
+      { method: "PUT", body: JSON.stringify(update) },
+      0,
+      undefined,
+      undefined,
+      OWNER_ONLY_REPORT_OPTS
+    );
   }
 
   /**
@@ -4835,6 +4891,8 @@ export class ApiClient {
   }
 
   // ==================== Error Logs API ====================
+  // The error log is for the full token's own namespace (#7611): a 403 is a DESIGNED
+  // answer, so none of its three calls reports it (#2362).
 
   async getErrorLogs(
     filters?: ErrorLogFiltersParam
@@ -4853,12 +4911,24 @@ export class ApiClient {
       params.set("offset", `${filters.offset}`);
     const qs = params.toString();
     return await this.request<ErrorLogListResponse>(
-      `/api/error-logs${qs ? `?${qs}` : ""}`
+      `/api/error-logs${qs ? `?${qs}` : ""}`,
+      undefined,
+      0,
+      undefined,
+      undefined,
+      { expectedStatuses: [403] }
     );
   }
 
   async getErrorLogStats(): Promise<ErrorLogStatsResponse> {
-    return await this.request<ErrorLogStatsResponse>("/api/error-logs/stats");
+    return await this.request<ErrorLogStatsResponse>(
+      "/api/error-logs/stats",
+      undefined,
+      0,
+      undefined,
+      undefined,
+      { expectedStatuses: [403] }
+    );
   }
 
   /**
@@ -5073,9 +5143,14 @@ export class ApiClient {
   }
 
   async deleteErrorLog(id: string): Promise<void> {
-    await this.request(`/api/error-logs/${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    });
+    await this.request(
+      `/api/error-logs/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+      0,
+      undefined,
+      undefined,
+      { expectedStatuses: [403] }
+    );
   }
 
   // ── Search/Filter preferences ────────────────────────────────────────
@@ -5322,7 +5397,11 @@ export class ApiClient {
   }): Promise<WatermarkConfigUpdateResult> {
     return await this.request<WatermarkConfigUpdateResult>(
       "/api/watermark/config",
-      { method: "PUT", body: JSON.stringify(body) }
+      { method: "PUT", body: JSON.stringify(body) },
+      0,
+      undefined,
+      undefined,
+      OWNER_ONLY_REPORT_OPTS
     );
   }
 
@@ -5333,7 +5412,11 @@ export class ApiClient {
   }): Promise<WatermarkConfigUpdateResult> {
     return await this.request<WatermarkConfigUpdateResult>(
       "/api/watermark/config",
-      { method: "PUT", body: JSON.stringify(body) }
+      { method: "PUT", body: JSON.stringify(body) },
+      0,
+      undefined,
+      undefined,
+      OWNER_ONLY_REPORT_OPTS
     );
   }
 
@@ -5529,6 +5612,31 @@ export class ApiClient {
       undefined,
       { expectedStatuses: [403] }
     );
+  }
+
+  /**
+   * Issue #7774: "Clear finished". The session's own program drops what has ended
+   * from its background list. A refusal with a code comes back as a result; a 409
+   * is an answer here, not a fault. Anything else throws.
+   */
+  async clearFinishedBackground(
+    sessionId: string
+  ): Promise<BackgroundClearResult> {
+    try {
+      return await this.request<BackgroundClearResult>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/background/clear-finished`,
+        { method: "POST" },
+        0,
+        undefined,
+        undefined,
+        { expectedStatuses: [409] }
+      );
+    } catch (err) {
+      if (err instanceof ApiError && isBackgroundClearCode(err.code)) {
+        return { ok: false, error: err.message, code: err.code };
+      }
+      throw err;
+    }
   }
 
   /**

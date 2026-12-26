@@ -17,6 +17,7 @@ import { buildSessionPushPayload } from "../push/sessionPushPayload";
 import type { NotificationStore } from "../store/notificationStore";
 import type { NotificationListOptions } from "../store/notifications";
 import type { SyncEngine, SyncEvent } from "../sync/syncEngine";
+import { MAX_REMOTE_SPAWN_TITLE } from "./producerNotifications";
 import {
   salvageFields,
   SERIALIZATION_ERROR_KEY,
@@ -49,6 +50,13 @@ export type NotificationServiceDeps = {
 
 function truncate(value: string, max: number): string {
   return value.length <= max ? value : value.slice(0, max - 3) + "...";
+}
+
+/** The title as a row keeps it; only a start another node refused has more room (#7085). */
+function clipTitle(input: NotifyInput): string {
+  const remote = input.kind === "spawn-failed" && input.context?.nodeLabel;
+  const max = remote ? MAX_REMOTE_SPAWN_TITLE : MAX_TITLE_LENGTH;
+  return truncate(input.title, max);
 }
 
 function serializedLength(value: unknown): number {
@@ -211,7 +219,7 @@ export class NotificationService {
       namespace: input.namespace,
       kind: input.kind,
       severity,
-      title: truncate(input.title, MAX_TITLE_LENGTH),
+      title: clipTitle(input),
       body: input.body != null ? truncate(input.body, MAX_BODY_LENGTH) : null,
       sessionId,
       sessionTitle: this.snapshotSessionTitle(sessionId, input.namespace),
@@ -419,7 +427,7 @@ export class NotificationService {
     persist: boolean
   ): void {
     try {
-      this.errorLogger.log(severity, truncate(input.title, MAX_TITLE_LENGTH), {
+      this.errorLogger.log(severity, clipTitle(input), {
         category: `notification:${notification.kind}`,
         sessionId: notification.sessionId,
         namespace: notification.namespace,

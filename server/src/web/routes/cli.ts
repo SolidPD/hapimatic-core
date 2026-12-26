@@ -33,6 +33,7 @@ import {
 } from "./cliMessageDelivery";
 import { logAndJson } from "./routeErrorHelper";
 import { stampOAuthDeathNode, type LocalNodeRef } from "./cliErrorNodeStamp";
+import { postTaskLimitNotice } from "./cliTaskLimitNotice";
 import {
   attachOrRefuse,
   registerCliRunnerIdentityRoute,
@@ -880,7 +881,7 @@ export function createCliRoutes(
       if (!engine) {
         return c.json({ ok: false, error: "Sync engine not available" }, 503);
       }
-      engine.updateMcpStatus(parsed.data);
+      engine.updateMcpStatus(parsed.data, { namespace: c.get("namespace") });
       return c.json({ ok: true });
     }
   );
@@ -942,11 +943,15 @@ export function createCliRoutes(
           context: stamped.context,
         });
 
-        // Issue #1078 (extended in #1107, #4914): a notification category
-        // (ERROR_REPORT_NOTIFICATION_KINDS) tied to a session raises a user
-        // notification (#4914) and the legacy toast SyncEvent. The entry above
-        // is in error_logs, so each notify() below passes mirror:false (no
-        // second row). Object.hasOwn: "toString" must never match a category.
+        postTaskLimitNotice({
+          engine: getSyncEngine(),
+          namespace,
+          report: data,
+          resolveSession: resolveSessionForNamespace,
+        }); // #7623
+        // #1078, #1107, #4914: a notification category tied to a session raises a user
+        // notification and the legacy toast. The entry above is in error_logs, so each
+        // notify() passes mirror:false. Object.hasOwn: "toString" is no category.
         if (
           Object.hasOwn(ERROR_REPORT_NOTIFICATION_KINDS, data.category) &&
           data.sessionId
@@ -958,10 +963,8 @@ export function createCliRoutes(
               { sessionId: data.sessionId, namespace }
             );
           } else {
-            // Hardening: check the supplied sessionId is in the caller's
-            // namespace before broadcasting a tool-error toast that claims to
-            // come from it; otherwise a CLI token could spoof such toasts for
-            // arbitrary sessions in its namespace (UI-spoofing surface).
+            // Hardening: only a session of the caller's namespace; otherwise a CLI
+            // token could spoof toasts for arbitrary sessions (UI-spoofing surface).
             const resolved = resolveSessionForNamespace(
               engine,
               data.sessionId,
@@ -977,11 +980,8 @@ export function createCliRoutes(
                 }
               );
             } else if (data.category === "prompt-blocked") {
-              // Issue #1348: synthesize prompt-blocked SyncEvent. UserPromptSubmit
-              // hook blocks use a different context schema than tool-error
-              // ({hookEvent, blockedReason, originalPrompt}) so they get their
-              // own SyncEvent variant and toast surface. See #1078 / cli/src/
-              // claude/utils/userPromptBlockDetector.ts for the producer side.
+              // Issue #1348: a UserPromptSubmit block has its own context schema and
+              // SyncEvent (producer: cli/src/claude/utils/userPromptBlockDetector.ts).
               let blockedReason = data.message;
               let originalPrompt: string | undefined;
 

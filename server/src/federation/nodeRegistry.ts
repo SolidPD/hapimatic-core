@@ -24,6 +24,7 @@ import type {
   StoredNotification,
   UiCollapseState,
 } from "@hapi/protocol";
+import { withCleanRepoLink } from "@hapi/protocol";
 import type { SyncEvent } from "@hapi/protocol/types";
 import type { GitBranchListing } from "@hapi/protocol/gitBranches";
 import type { McpCatalogResponse } from "@hapi/protocol/schemas";
@@ -598,6 +599,21 @@ export function fieldBridgedMcpStatusEvent(event: SyncEvent): SyncEvent {
 }
 
 /**
+ * Issue #7812: another machine's event with the repository link of its session's
+ * record in the one form (`withCleanRepoLink`), because an older machine keeps
+ * more in it. For the bridge below and for the stream of one session
+ * (`web/routes/events.ts`). Every other event comes back as it is.
+ */
+export function cleanBridgedSessionEvent(event: SyncEvent): SyncEvent {
+  const data = (event as { data?: unknown } | null)?.data;
+  if (typeof data !== "object" || data === null) return event;
+  const { metadata: held } = data as { metadata?: unknown };
+  const metadata = withCleanRepoLink(held);
+  if (metadata === held) return event;
+  return { ...event, data: { ...data, metadata } } as SyncEvent;
+}
+
+/**
  * NodeRegistry polls remote federation nodes and caches their session lists.
  * Runs on hub and peer roles (any node with `role !== "node"`).
  */
@@ -1072,7 +1088,9 @@ export class NodeRegistry {
         for (const line of lines) {
           if (line.startsWith("data: ") && this.eventBridgeSseManager) {
             try {
-              const event = JSON.parse(line.slice(6)) as SyncEvent;
+              const event = cleanBridgedSessionEvent(
+                JSON.parse(line.slice(6)) as SyncEvent
+              );
               // #6210: the peer deleted this session. Evict it from THIS node's
               // cached list before the event is rebroadcast, so a browser
               // refetch triggered by it no longer sees the row. Done whether
@@ -4189,6 +4207,8 @@ export class NodeRegistry {
         .filter(s => !this.evictedSince(s.id, nodeConfig.id, startSeq))
         .map(s => ({
           ...s,
+          // #7812: an older machine keeps more in its session's link.
+          metadata: withCleanRepoLink(s.metadata),
           // #6447 (R15): with this hub's gate closed, the only path that still
           // brings a peer's count in (the bridged event is dropped and no proxied
           // pin write can reach a 404 route), so the list and the cached detail

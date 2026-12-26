@@ -29,6 +29,7 @@ import {
 } from "../../../accounts/accountHeadroom";
 import { cataloged } from "../../../capabilities/cataloged";
 import { errorClass } from "../apiKeys";
+import { answerClear, clearFinishedOnOwner } from "../backgroundAgents";
 import { logAndJson } from "../routeErrorHelper";
 import { runCapabilityInvoke } from "../capabilityPolicy";
 import {
@@ -452,6 +453,51 @@ export function createSessionMutationRoutes(
       checkCallerNamespace
     );
   }
+
+  // ─── Node-to-node endpoint: POST /federation/sessions/:id/background/clear-finished ─
+  // (issue #7774: "Clear finished" for a session this node owns)
+  app.post(
+    "/federation/sessions/:id/background/clear-finished",
+    cataloged(
+      defineCapability({
+        id: "session-lifecycle.api-federation-background-clear-finished",
+        domain: "session-lifecycle",
+        surface: "rest",
+        description:
+          "Drop what has ended from the background list of a session this node owns. Peer-incoming receiver; the hub proxies here for a remote-owned session.",
+        whenToUse:
+          "When Clear finished is pressed for a session whose program runs on another node.",
+        invocation: {
+          kind: "rest",
+          method: "POST",
+          path: "/api/federation/sessions/:id/background/clear-finished",
+        },
+        auth: "federation-token",
+        riskTier: "mutating",
+        availability: { scope: "operator" },
+      })
+    ),
+    async c => {
+      if (!checkFederationToken(deps, c.req.header("authorization"))) {
+        return c.json({ error: "Unauthorized" }, 401);
+      }
+      const engine = deps.getSyncEngine();
+      if (!engine) {
+        return c.json({ error: "Not connected" }, 503);
+      }
+      const sessionId = c.req.param("id");
+      const session = engine.getSession(sessionId);
+      if (!session) {
+        return c.json(
+          { ok: false, error: "Session not found", code: "session_not_found" },
+          404
+        );
+      }
+      const nsCheck = checkCallerNamespace(c, session, true);
+      if (nsCheck) return nsCheck;
+      return answerClear(c, await clearFinishedOnOwner(engine, sessionId));
+    }
+  );
 
   // ─── Node-to-node endpoint: POST /federation/sessions/:id/mcp-toggle ─
   // (closes the federation gap left by issue #1077 — the route was

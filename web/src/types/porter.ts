@@ -151,7 +151,10 @@ export interface RegisteredHook {
 export interface InstalledConfigResponse {
   claudeDir: string;
   skills: string[];
+  /** #7597: paths below `agents/`, such as `review/deep.md`. */
   agents: string[];
+  /** #7597: the agents list ended early or left out a folder: some may be missing. */
+  agentsCut?: true;
   hooks: {
     /** Hook script files present on disk. */
     files: string[];

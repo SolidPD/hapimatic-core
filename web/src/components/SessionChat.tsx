@@ -37,6 +37,7 @@ import {
   type ScrollState,
 } from "@/components/AssistantChat/HappyThread";
 import { useHappyRuntime } from "@/lib/assistant-runtime";
+import { useKeptWords } from "@/hooks/useKeptWords";
 import { SessionHeader } from "@/components/SessionHeader";
 import { SessionOfflineBar } from "@/components/session/SessionOfflineBar";
 import { useToast } from "@/components/Toast";
@@ -283,6 +284,7 @@ export function SessionChat(props: {
         clearTimeout(collapseDebounceRef.current);
       }
       collapseDebounceRef.current = setTimeout(() => {
+        collapseDebounceRef.current = null;
         props.api
           .updateSessionUiCollapseState(
             props.session.id,
@@ -294,12 +296,20 @@ export function SessionChat(props: {
     [props.api, props.session.id]
   );
 
-  // Cleanup debounce timer on unmount
+  // Unmount: send a pending fold now (#7464, a page is built anew per session).
+  const apiRef = useRef(props.api);
+  apiRef.current = props.api;
   useEffect(() => {
     return () => {
-      if (collapseDebounceRef.current) {
-        clearTimeout(collapseDebounceRef.current);
-      }
+      if (!collapseDebounceRef.current) return;
+      clearTimeout(collapseDebounceRef.current);
+      collapseDebounceRef.current = null;
+      apiRef.current
+        .updateSessionUiCollapseState(
+          prevSessionIdRef.current,
+          latestCollapseRef.current
+        )
+        .catch(e => console.error("Failed to flush collapse state:", e));
     };
   }, []);
 
@@ -725,6 +735,8 @@ export function SessionChat(props: {
       turnBreakdown: tokenStats.data?.turns,
       turnWorkflow: workflowState.data?.turns,
     });
+  const hubDraft = props.session.promptDraft;
+  const promptDraft = useKeptWords(runtime, props.session.id, hubDraft);
 
   // Issue #1671: prefer the server-authoritative session totals
   // (`v_session_totals`) for the Token Usage widget; fall back to the client
@@ -1356,7 +1368,7 @@ export function SessionChat(props: {
               // Prompt is always first in source order, so this fixed position is
               // correct in all 8 permutations.
               suppressCollapsedHeading={promptCollapsed}
-              serverPromptDraft={props.session.promptDraft}
+              serverPromptDraft={promptDraft}
               // Issue #3289 (S4): Account chip source + Config Cluster tap target.
               accountEmail={accountEmail}
               // Issue #4568: an API-key session's chip names its key.

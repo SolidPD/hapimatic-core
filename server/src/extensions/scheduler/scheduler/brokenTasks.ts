@@ -9,6 +9,8 @@
  */
 import type { ErrorLogger } from "../../../logging/errorLogger";
 import type { SchedulerStore } from "../store/schedulerStore";
+import type { Armed } from "./limitWarnings";
+import type { ExecutionResult } from "./taskExecutor";
 import { SchedulePlanError } from "./temporalFilter";
 import type { ScheduledTask, TaskExecution } from "./types";
 import {
@@ -71,6 +73,9 @@ type BrokenStep = "run" | "plan" | "failed";
 /** On the row of a recurring run whose hub went down during its start. */
 const STOPPED = "the server stopped while its session was being started";
 
+/** Why a job stands still that nothing is wrong with (#7488). */
+const NO_TIME = "no next run was found within its hours, days and dates";
+
 /**
  * A run is made only when its prompt was delivered, never because a session id
  * stands in its row: the id is stored first, and the prompt can stay out.
@@ -109,11 +114,21 @@ function brokenReasonOf(error: unknown): string {
   return `an unexpected error: ${message.slice(0, 200)}`;
 }
 
+/** The runs by hand of one task that are being started together (#7789). */
+type RunsByHand = {
+  starting: number;
+  /** Those that have a session, may have one, or are still being started. */
+  withSession: number;
+  /** A run by hand was noted before the first of them. */
+  notedBefore: boolean;
+};
+
 /** What the guard needs of the service. */
 export type BrokenTasksDeps = {
   store: SchedulerStore;
   errorLogger?: ErrorLogger | null;
-  planNext: (task: ScheduledTask) => void;
+  /** `armed`: what became of the run that it was armed for. */
+  planNext: (task: ScheduledTask, armed: Armed) => void;
   consumeOneShot: (task: ScheduledTask) => void;
   dropOneShot: (
     task: ScheduledTask,
@@ -126,6 +141,10 @@ export type BrokenTasksDeps = {
   emitExecuted: (task: ScheduledTask) => void;
   /** True when the limits of a one-time task rule its run out, or it was made. */
   isNotOwed: (task: ScheduledTask) => boolean;
+  /** False when the limits of a task exclude this time. */
+  mayBegin: (task: ScheduledTask, now: number) => boolean;
+  /** True for a late one-time run, and for a run at creation. */
+  waitsForStart: (task: ScheduledTask) => boolean;
 };
 
 export class BrokenTasks {
@@ -135,6 +154,12 @@ export class BrokenTasks {
   private readonly passFailures = new Map<string, number>();
   /** Task id → sessions being started: their loop books that run. */
   private readonly inFlight = new Map<string, number>();
+  /**
+   * Task id → its runs by hand, and its own run, while they are being started.
+   * Only to take a note back (#7789): lost with the hub, the job is kept.
+   */
+  private readonly byHand = new Map<string, RunsByHand>();
+  private readonly byClock = new Map<string, { overtaken: boolean }>();
 
   constructor(private readonly deps: BrokenTasksDeps) {}
 
@@ -201,6 +226,40 @@ export class BrokenTasks {
     }
   }
 
+  /**
+   * The one gate before a run of the timer (#7488), whoever armed it: a start of
+   * the hub, a save, a switch-on or a retry. A run at an excluded time is not
+   * made, and its task stands at its next allowed time. A save can have come
+   * since the tick began, so the task is read again.
+   */
+  refuses(due: ScheduledTask, now: number): boolean {
+    const { store, ...deps } = this.deps;
+    const task = store.getTask(due.id, due.namespace);
+    if (task?.enabled === false) return true; // switched off since then
+    if (!task || deps.mayBegin(task, now)) return false;
+    const isOneTime = task.scheduleType === "at";
+    const isAtCreation =
+      !isOneTime && (this.holdsCreationRun(task) || deps.waitsForStart(task));
+    // A run at creation is asked for by hand, for the hour it may wait.
+    const isNew = now < task.createdAt + ONESHOT_DEFER_WINDOW_MS;
+    if (isAtCreation && isNew) return false;
+    const at = isOneTime ? task.scheduledAt! : task.createdAt;
+    if ((isOneTime || isAtCreation) && at <= now) {
+      const lateMin = Math.round((now - at) / 60_000);
+      const message = `Dropped: one-shot run was due ${lateMin}min ago, and its limits exclude this time`;
+      deps.dropOneShot(task, at, message, now, true);
+    } else {
+      const row = store.createExecution(task.id, due.nextExecutionAt!);
+      const errorMessage = "Not run: its hours or days exclude this time";
+      const skipped = { status: "skipped", completedAt: now } as const;
+      store.updateExecution(row.id, { ...skipped, errorMessage });
+    }
+    deps.planNext(task, "refused");
+    this.held.delete(task.id);
+    deps.emitExecuted(task);
+    return true;
+  }
+
   /** Start a task's session. A save meanwhile leaves the run to its loop. */
   async whileStarting<T>(
     task: ScheduledTask,
@@ -213,6 +272,95 @@ export class BrokenTasks {
       const others = this.inFlight.get(task.id)! - 1;
       if (others) this.inFlight.set(task.id, others);
       else this.inFlight.delete(task.id);
+    }
+  }
+
+  /**
+   * Start a session by hand. Such a run never deletes its one-time job (#7789):
+   * the clean-up deletes one that is off, is to be deleted after its run and
+   * has a run with a session, so the run by hand is noted in the store first.
+   * When that write fails nothing is started, and whatever fails, stops or is
+   * saved after it finds the note. A run that got no session takes it back.
+   */
+  async startByHand(
+    task: ScheduledTask,
+    start: () => Promise<ExecutionResult>
+  ): Promise<ExecutionResult> {
+    const { store } = this.deps;
+    const begunAt = Date.now();
+    const notedBefore = store.wasRunByHand(task.id);
+    const canBeDeleted = task.scheduleType === "at" || task.deleteAfterRun;
+    if (canBeDeleted && !notedBefore) store.noteRunByHand(task.id, true);
+
+    const runs = this.byHand.get(task.id) ?? {
+      starting: 0,
+      withSession: 0,
+      notedBefore,
+    };
+    this.byHand.set(task.id, runs);
+    runs.starting++;
+    runs.withSession++;
+    let result: ExecutionResult | null = null;
+    try {
+      result = await this.whileStarting(task, start);
+      return result;
+    } finally {
+      if (--runs.starting === 0) this.byHand.delete(task.id);
+      if (!this.gotSession(task, begunAt, result)) {
+        runs.withSession--;
+      } else if (this.byClock.has(task.id)) {
+        this.byClock.get(task.id)!.overtaken = true;
+      }
+      // The last of them decides: another may have got its session.
+      const isUndone = runs.starting === 0 && runs.withSession === 0;
+      if (canBeDeleted && isUndone && !runs.notedBefore) {
+        store.noteRunByHand(task.id, false);
+      }
+    }
+  }
+
+  /** True when a run by hand has a session, or when nobody can rule it out. */
+  private gotSession(
+    task: ScheduledTask,
+    begunAt: number,
+    result: ExecutionResult | null
+  ): boolean {
+    if (result?.success) return true;
+    try {
+      if (!result) {
+        return this.mayHaveSession({ ...task, nextExecutionAt: begunAt });
+      }
+      const run = this.deps.store.getExecutionWithTask(result.execution.id);
+      return Boolean(run?.execution.sessionId);
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * Start a session at the task's own time. A one-time job is deleted after
+   * this run, also when a run by hand came before it, but not when one came
+   * while it was being started.
+   */
+  async startByClock(
+    task: ScheduledTask,
+    start: () => Promise<ExecutionResult>
+  ): Promise<ExecutionResult> {
+    const { store } = this.deps;
+    const own = { overtaken: false };
+    this.byClock.set(task.id, own);
+    try {
+      const result = await this.whileStarting(task, start);
+      if (result.success && task.scheduleType === "at" && !own.overtaken) {
+        const runs = this.byHand.get(task.id);
+        if (runs) runs.notedBefore = false;
+        else if (store.wasRunByHand(task.id)) {
+          store.noteRunByHand(task.id, false);
+        }
+      }
+      return result;
+    } finally {
+      this.byClock.delete(task.id);
     }
   }
 
@@ -318,8 +466,19 @@ export class BrokenTasks {
     }
   }
 
-  /** Store a run whose session started, whole or not at all, and plan the next. */
-  settleRun(task: ScheduledTask, startedAt: number): void {
+  /**
+   * Store a run whose session started, whole or not at all, and plan the next.
+   * Its pace counts from `startedAt`; `begunAt` is when its start was ordered.
+   */
+  settleRun(
+    given: ScheduledTask,
+    startedAt: number,
+    begunAt = startedAt
+  ): void {
+    // Its owner can have changed it while its session started (#7488).
+    const task = this.deps.store.getTask(given.id, given.namespace) ?? given;
+    const isOneTime = task.scheduleType === "at";
+    const isMoved = (task.scheduledAt ?? 0) > begunAt;
     const count = task.eventCountCurrent + 1;
     const limitReached =
       task.eventCountLimit !== null && count >= task.eventCountLimit;
@@ -329,10 +488,10 @@ export class BrokenTasks {
       if (limitReached) {
         this.deps.store.updateTask(task.id, { enabled: false }, task.namespace);
         this.deps.store.updateNextExecution(task.id, null);
-      } else if (task.scheduleType === "at") {
+      } else if (isOneTime && !isMoved) {
         this.deps.consumeOneShot(task); // disabled now, deleted later
       } else {
-        this.deps.planNext(task);
+        this.deps.planNext(task, isOneTime ? "kept" : "ran");
       }
     });
     this.held.delete(task.id);
@@ -344,26 +503,46 @@ export class BrokenTasks {
   }
 
   /** Store a run that reported a failure, and plan the next. */
-  settleFailedRun(task: ScheduledTask): void {
+  settleFailedRun(task: ScheduledTask, startedAt: number): void {
     try {
-      this.storeFailedRun(task);
+      this.storeFailedRun(task, startedAt);
     } catch (error) {
       this.failStep(task, error, "failed");
     }
   }
 
-  private storeFailedRun(task: ScheduledTask): void {
+  private storeFailedRun(task: ScheduledTask, startedAt?: number): void {
     this.deps.store.transaction(() => {
-      this.noteReportedFailure(task, Date.now());
-      this.deps.planNext(task);
+      this.noteReportedFailure(task, startedAt);
+      this.deps.planNext(task, "ran");
     });
     this.held.delete(task.id);
   }
 
-  private noteReportedFailure(task: ScheduledTask, at: number): void {
+  /**
+   * Returns when that run began: the next one counts from there (#7488). An older
+   * reason goes off the row, before the plan can store a new one (#7755).
+   */
+  private noteReportedFailure(
+    task: ScheduledTask,
+    at = this.rowSince(task)?.createdAt ?? Date.now()
+  ): number {
     const errors = task.consecutiveErrors + 1;
     this.deps.store.updateConsecutiveErrors(task.id, errors);
     this.deps.store.updateLastExecuted(task.id, at);
+    this.deps.store.clearBroken(task.id);
+    return at;
+  }
+
+  /**
+   * A plan found no time for a task: it stands still until its owner changes it,
+   * and nobody would see that (#7488). Said once while it lasts.
+   */
+  tellStill(task: ScheduledTask): void {
+    if (task.brokenReason === NO_TIME) return;
+    this.deps.store.markBroken(task.id, NO_TIME);
+    const word = `${NO_TIME}. It does not run until this is changed on the Schedules page.`;
+    void this.deps.notifyFailure(task, word).catch(() => {});
   }
 
   /** Book the run of a task whose step threw. Never starts a session. */
@@ -382,8 +561,10 @@ export class BrokenTasks {
       this.settleRun(task, started);
       return "settled";
     }
-    if (task.scheduleType === "at" && task.scheduledAt !== null) {
-      const { scheduledAt } = task;
+    const { scheduledAt } = task;
+    // One that was moved while it started has a next run: it is not dropped.
+    const isMoved = (scheduledAt ?? 0) > now && (hold.due ?? now) <= now;
+    if (task.scheduleType === "at" && scheduledAt !== null && !isMoved) {
       if (now < hold.giveUpAt && !this.mayHaveStarted(task)) {
         this.deps.store.markBroken(task.id, reason);
         return "retried"; // settleHeldTasks makes it due again
@@ -400,7 +581,8 @@ export class BrokenTasks {
     this.deps.store.transaction(() => {
       this.noteFailedRun(task, reason, now);
       this.deps.store.markBroken(task.id, reason);
-      this.deps.planNext(task);
+      const isAhead = (task.nextExecutionAt ?? 0) > now;
+      this.deps.planNext(task, isAhead ? "found" : "ran");
     });
     this.held.delete(task.id);
     return "failed";
@@ -599,7 +781,8 @@ export class BrokenTasks {
   }
 
   /**
-   * One push while a reason stands, also when another follows it. A full disk
+   * One push while a reason stands, also when another follows it, unless that
+   * one stops the task: the first said that it goes on (#7488). A full disk
    * is told once in each namespace, by its first task whose own setting lets the
    * push out. A settled run needs none, and dropOneShot tells of a drop.
    */
@@ -626,7 +809,8 @@ export class BrokenTasks {
       }
       return;
     }
-    if (hold.told) return;
+    const isNews = outcome === "stopped" && hold.reason !== task.brokenReason;
+    if (hold.told && !isNews) return;
     hold.told = wants;
     push(
       hold.reason,
@@ -681,7 +865,7 @@ export class BrokenTasks {
       if (hold.replan || hold.due === null) {
         store.transaction(() => {
           this.noteUnstoredRun(task, true);
-          this.deps.planNext(task);
+          this.deps.planNext(task, "found");
           const fresh = store.getTask(task.id, task.namespace);
           if (planned === null && fresh?.nextExecutionAt) {
             store.clearBroken(task.id);
@@ -703,7 +887,7 @@ export class BrokenTasks {
         (isOneShot ? now < hold.giveUpAt : hold.busySince !== null)
       ) {
         if (isOneShot && this.deps.isNotOwed(task)) {
-          this.deps.planNext(task);
+          this.deps.planNext(task, "refused");
           this.held.delete(task.id);
         } else if (isOneShot && planned === null) {
           store.updateNextExecution(task.id, hold.due); // due again
@@ -823,9 +1007,7 @@ export class BrokenTasks {
 
     const newest = interrupted && !isOneShot ? this.rowSince(task) : null;
     if (hold?.failedRun || newest?.status === "failed") {
-      const at = newest?.createdAt ?? Date.now();
-      this.noteReportedFailure(task, at);
-      return at;
+      return this.noteReportedFailure(task);
     }
     const started = this.madeSince(task);
     if (started !== null) {

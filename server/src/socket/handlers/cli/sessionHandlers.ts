@@ -10,6 +10,7 @@ import {
 } from "@hapi/protocol/schemas";
 import type { Store, StoredMessage, StoredSession } from "../../../store";
 import type { SyncEvent } from "../../../sync/syncEngine";
+import { fitTurnTranscript } from "../../../sync/transcript/transcriptFit";
 import type { ErrorLogger } from "../../../logging/errorLogger";
 import type {
   TurnOpenEvent,
@@ -275,10 +276,10 @@ export type SessionHandlersDeps = {
 };
 
 /**
- * #4657: bounds on a `session-alive` `backgroundAgents` snapshot, far above
- * what the CLI tracker sends (a 50-entry list that always keeps every running
- * agent and drops the oldest finished first, so max(50, running) entries;
- * descriptions capped at 200 chars) so a well-formed snapshot always
+ * #4657: bounds on a `session-alive` `backgroundAgents` snapshot, never below
+ * what the CLI tracker sends (a 50-entry list that keeps the newest 500 running
+ * agents and drops the oldest finished first, so max(50, running) entries up to
+ * 500; descriptions capped at 200 chars) so a well-formed snapshot always
  * passes, while an oversized one is dropped before it reaches the cache.
  */
 export const MAX_BACKGROUND_AGENTS = 500;
@@ -345,6 +346,8 @@ const consumedEventSchema = z.object({
   sid: z.string().min(1),
   id: z.string().min(1).max(200).nullable(),
 });
+
+const misfitNoted = new Set<string>(); // #7854: one quiet line for each session
 
 export function registerSessionHandlers(
   socket: SocketWithData,
@@ -538,6 +541,23 @@ export function registerSessionHandlers(
     return true;
   };
 
+  // Issue #7854: a session takes only helper messages that fit it; what an older
+  // session's program sends on is asked once more here. The turn itself is kept.
+  const fitting = (
+    event: string,
+    turn: { sid: string; ccSessionId?: string; transcriptPath?: string }
+  ): { ccSessionId?: string; transcriptPath?: string } => {
+    const { misfit, ...fit } = fitTurnTranscript(turn);
+    if (misfit && !misfitNoted.has(turn.sid)) {
+      misfitNoted.add(turn.sid);
+      errorLogger?.info(`turn socket: ${event} does not fit: ${misfit}`, {
+        category: "turn-socket",
+        sessionId: turn.sid,
+      });
+    }
+    return fit;
+  };
+
   socket.on("turn:open", (data: unknown) => {
     try {
       const parsed = turnOpenSchema.safeParse(data);
@@ -547,14 +567,15 @@ export function registerSessionHandlers(
         dropped();
         return;
       }
+      const fit = fitting("turn:open", parsed.data);
       onTurnOpen?.({
         sid: parsed.data.sid,
         turnLocalId: parsed.data.turnLocalId,
         startedAtMs: parsed.data.startedAtMs,
-        ccSessionId: parsed.data.ccSessionId,
+        ccSessionId: fit.ccSessionId,
         launcher: parsed.data.launcher,
         cwd: parsed.data.cwd,
-        transcriptPath: parsed.data.transcriptPath,
+        transcriptPath: fit.transcriptPath,
         gitShaStart: parsed.data.gitShaStart,
         gitBranch: parsed.data.gitBranch,
         gitDirty: parsed.data.gitDirty,
@@ -573,6 +594,7 @@ export function registerSessionHandlers(
         dropped();
         return;
       }
+      const fit = fitting("turn:finalize", parsed.data);
       onTurnFinalize?.({
         sid: parsed.data.sid,
         turnLocalId: parsed.data.turnLocalId,
@@ -580,8 +602,8 @@ export function registerSessionHandlers(
         endedAtMs: parsed.data.endedAtMs,
         durationMs: parsed.data.durationMs,
         spansSleep: parsed.data.spansSleep,
-        ccSessionId: parsed.data.ccSessionId,
-        transcriptPath: parsed.data.transcriptPath,
+        ccSessionId: fit.ccSessionId,
+        transcriptPath: fit.transcriptPath,
         gitShaEnd: parsed.data.gitShaEnd,
         gitDirty: parsed.data.gitDirty,
         // Issue #3352: forward the optional non-claude usage block (undefined on
@@ -905,7 +927,8 @@ export function registerSessionHandlers(
           body: {
             t: "update-session" as const,
             sid,
-            metadata: { version: result.version, value: metadata },
+            // #7812: the stored value, not the one that came in.
+            metadata: { version: result.version, value: result.value },
             agentState: null,
           },
         };

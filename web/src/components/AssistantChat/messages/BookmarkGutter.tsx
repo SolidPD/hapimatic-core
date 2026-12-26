@@ -284,6 +284,7 @@ export function BookmarkGutter({ messageId }: { messageId: string }) {
             <div
               // content-bounds-allow: invisible click-away layer behind the bookmark menu; it draws nothing
               className="fixed inset-0 z-[70] select-none [-webkit-touch-callout:none]"
+              data-tap-layer=""
               onClick={() => setMenuPos(null)}
               onContextMenu={e => {
                 e.preventDefault();

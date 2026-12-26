@@ -22,7 +22,9 @@ import {
   readReaderIdentity,
   type IdentityProbeResult,
   type IdentityVerdict,
+  type RecordedIdentity,
 } from "@/utils/processIdentity";
+import { readWaiting } from "./waitingNote";
 
 async function daemonPost(
   path: string,
@@ -286,7 +288,8 @@ export interface StopDaemonResult {
     | "force-killed"
     | "stale"
     | "unverifiable"
-    | "not-stopped";
+    | "not-stopped"
+    | "still-waiting";
   message: string;
 }
 
@@ -302,6 +305,13 @@ export interface StopDaemonResult {
  */
 export async function stopDaemon(): Promise<StopDaemonResult> {
   try {
+    const waiting = readWaiting(); // #5369: maybe no record, no control port
+    if (waiting) {
+      await killProcess(waiting.pid);
+      return (await waitForDaemonDeath(waiting, 5000))
+        ? { outcome: "stopped", message: "Daemon stopped" }
+        : { outcome: "still-waiting", message: `not stopped: ${waiting.says}` };
+    }
     const state = await readDaemonState();
     if (!state) {
       logger.debug("No daemon state found");
@@ -374,7 +384,7 @@ export async function stopDaemon(): Promise<StopDaemonResult> {
 
 /** Polls the identity probe until it reads `dead`; true when it did in time. */
 async function waitForDaemonDeath(
-  state: DaemonLocallyPersistedState,
+  state: RecordedIdentity,
   timeout: number
 ): Promise<boolean> {
   const start = Date.now();

@@ -637,7 +637,9 @@ export class TurnLifecycle {
       // zeroing the telemetry. Resilient by construction (R2): the log is try/catch-
       // wrapped (logParseFailure) and the event is a plain push into the fail-open
       // finalize events array — neither can throw out of finalizeTurn.
-      if (parseError != null) {
+      // #7854: an id without its transcript is a turn with nothing to read.
+      const unread = event.ccSessionId && !event.transcriptPath;
+      if (parseError != null && !unread) {
         this.logParseFailure(event.sid, seq, parseError, parseSkipped);
         events.push({
           tsMs: event.endedAtMs,

@@ -19,8 +19,8 @@
  *
  * Issue #6161 NP-1 (extension 3): an account can be on 25 nodes, so the tooltip
  * is bounded too: at most {@link ALERT_TOOLTIP_MAX_LINES} lines, worst first
- * (re-login, then due, then the fewest days left), then "and N more". The
- * accessible name still names every node.
+ * (re-login, then due, then the fewest days left, then an unknown end), then
+ * "and N more". The accessible name still names every node.
  *
  * Issue #6162 (R6): a re-login line names when the login died
  * ("stopped refreshing 04:35Z, 18 h ago") when the node reported a trusted
@@ -37,6 +37,11 @@
  * (`signInMemberState`), so the alert and the node row always agree. A held
  * (`deferred`) copy and the neutral `overdue` copy raise nothing, and no
  * notification is sent for a stall (D3).
+ *
+ * Issue #7029: a sign-in whose end date nobody knows (`undated`) is listed too,
+ * in amber, after the ending ones ("Sign-in on <node> has no known end date; a
+ * new sign-in sets it"), found by the same member rule. A collapsed card shows
+ * row 1 only, and a phone never shows a pill's `title`.
  */
 import { CircleAlert } from "lucide-react";
 import {
@@ -53,8 +58,11 @@ import {
   formatOverdueAge,
   signInMemberState,
   stalledSentence,
+  undatedSentence,
   type OverdueFacts,
   type RefreshHoldInput,
+  type SignInMemberState,
+  type UndatedFacts,
 } from "@/lib/memberHealth";
 import { daysLeftPhrase } from "@/lib/signInAge";
 import { useMinuteNow } from "@/lib/pins/useMinuteNow";
@@ -76,9 +84,12 @@ export type AlertNodeEntry = {
   /**
    * Issue #6161: `ending` for a sign-in inside its warning window. Issue #6162
    * PR 2: `stalled` for a copy past the grace period that nothing holds, or
-   * (#7206) that a fault has held for an hour.
+   * (#7206) that a fault has held for an hour. Issue #7029: `undated` for a
+   * sign-in whose end date nobody knows.
    */
-  kind?: "relogin" | "ending" | "stalled";
+  kind?: "relogin" | "ending" | "stalled" | "undated";
+  /** Issue #7029: whether its age is unknown too (`kind: "undated"`). */
+  undated?: UndatedFacts;
   /** Issue #6162 PR 2: when the stalled copy expired, and for how long. */
   overdue?: OverdueFacts;
   /** Issue #7206 (R2): the fault that stalled the copy (`faultPhrase`). */
@@ -92,8 +103,9 @@ export type AlertNodeEntry = {
 };
 
 /**
- * Issue #6161 (R13): a card node the icon may list as ending. Issue #6162 PR
- * 2: its cached usage status and hold facts let the icon list it as stalled.
+ * Issue #6161 (R13): a card node the icon may list as ending, or (#7029) as
+ * undated. Issue #6162 PR 2: its cached usage status and hold facts let the icon
+ * list it as stalled.
  */
 export type EndingCandidate = {
   nodeLabel: string;
@@ -125,6 +137,11 @@ function stalledLine(entry: AlertNodeEntry): string {
   return `${where}; sign in again if it stays${entry.fault ? ` (${entry.fault})` : ""}`;
 }
 
+/** "Sign-in on <node> has no known end date; a new sign-in sets it" (#7029). */
+function undatedLine(entry: AlertNodeEntry): string {
+  return undatedSentence(entry.undated, entry.nodeLabel ?? "this node");
+}
+
 /**
  * One tooltip line per node: "Re-login required on <node> (stopped refreshing
  * 04:35Z, 18 h ago)" when the entry has a trusted death time and `now` is
@@ -133,6 +150,7 @@ function stalledLine(entry: AlertNodeEntry): string {
 export function alertLine(entry: AlertNodeEntry, now?: number): string {
   if (entry.kind === "ending") return endingLine(entry);
   if (entry.kind === "stalled") return stalledLine(entry);
+  if (entry.kind === "undated") return undatedLine(entry);
   const where = entry.nodeLabel
     ? `Re-login required on ${entry.nodeLabel}`
     : "Re-login required";
@@ -180,6 +198,7 @@ export function alertLabel(entries: AlertNodeEntry[]): string {
   const relogin = entries.filter(isRelogin);
   const stalled = entries.filter(e => e.kind === "stalled");
   const ending = entries.filter(e => e.kind === "ending");
+  const undated = entries.filter(e => e.kind === "undated");
   const parts: string[] = [];
   if (relogin.length > 0) {
     const labels = relogin
@@ -191,8 +210,33 @@ export function alertLabel(entries: AlertNodeEntry[]): string {
         : "Re-login required"
     );
   }
-  parts.push(...stalled.map(stalledLine), ...ending.map(endingLine));
+  parts.push(
+    ...stalled.map(stalledLine),
+    ...ending.map(endingLine),
+    ...undated.map(undatedLine)
+  );
   return parts.join("; ");
+}
+
+/**
+ * A candidate's state at `now`, by the member rule the node row uses; undefined
+ * for a node that needs a re-login (the red line's) or has no record.
+ */
+function candidateState(
+  c: EndingCandidate,
+  now: number
+): SignInMemberState | undefined {
+  if (c.needsRelogin || !c.signIn) return undefined;
+  return signInMemberState(
+    {
+      signIn: c.signIn,
+      needsRelogin: false,
+      usageStatus: c.usageStatus,
+      expiresAt: c.signIn.expiresAt,
+      hold: c.refreshHold,
+    },
+    now
+  );
 }
 
 /**
@@ -206,18 +250,8 @@ export function stalledAlertEntries(
 ): AlertNodeEntry[] {
   const out: AlertNodeEntry[] = [];
   for (const c of candidates) {
-    if (c.needsRelogin || !c.signIn) continue;
-    const s = signInMemberState(
-      {
-        signIn: c.signIn,
-        needsRelogin: false,
-        usageStatus: c.usageStatus,
-        expiresAt: c.signIn.expiresAt,
-        hold: c.refreshHold,
-      },
-      now
-    );
-    if (s.state !== "stalled" || !s.overdue) continue;
+    const s = candidateState(c, now);
+    if (s?.state !== "stalled" || !s.overdue) continue;
     // #7206 (R2): a stall a fault produced names the fault.
     const fault = s.hold ? faultPhrase(s.hold.cause) : undefined;
     out.push({
@@ -226,6 +260,23 @@ export function stalledAlertEntries(
       overdue: s.overdue,
       ...(fault ? { fault } : {}),
     });
+  }
+  return out;
+}
+
+/**
+ * Issue #7029: the undated entries among a card's node items at `now`, by the
+ * member rule, so a sign-in that is also not refreshing is listed once, as that.
+ */
+export function undatedAlertEntries(
+  candidates: EndingCandidate[],
+  now: number
+): AlertNodeEntry[] {
+  const out: AlertNodeEntry[] = [];
+  for (const c of candidates) {
+    const s = candidateState(c, now);
+    if (s?.state !== "undated") continue;
+    out.push({ nodeLabel: c.nodeLabel, kind: "undated", undated: s.undated });
   }
   return out;
 }
@@ -259,8 +310,8 @@ export const ALERT_TOOLTIP_MAX_LINES = 5;
 
 /**
  * The tooltip's lines: worst first (re-login, then stalled (#6162 PR 2), then
- * due, then the fewest days left), at most {@link ALERT_TOOLTIP_MAX_LINES},
- * then "and N more".
+ * due, then the fewest days left, then an unknown end (#7029)), at most
+ * {@link ALERT_TOOLTIP_MAX_LINES}, then "and N more".
  */
 export function alertTooltipLines(
   entries: AlertNodeEntry[],
@@ -269,8 +320,12 @@ export function alertTooltipLines(
   lines: string[];
   more: number;
 } {
-  const rank = (e: AlertNodeEntry) =>
-    isRelogin(e) ? 0 : e.kind === "stalled" ? 1 : e.due ? 2 : 3;
+  const rank = (e: AlertNodeEntry) => {
+    if (isRelogin(e)) return 0;
+    if (e.kind === "stalled") return 1;
+    if (e.kind === "undated") return 4;
+    return e.due ? 2 : 3;
+  };
   const sorted = entries
     .map((e, i) => ({ e, i }))
     .sort(
@@ -290,8 +345,8 @@ export function alertTooltipLines(
 export function AccountAlertIcon(props: {
   nodes: AlertNodeEntry[];
   /**
-   * Issue #6161: the card's node items, checked for an ending sign-in, and
-   * (#6162 PR 2) for a stalled copy.
+   * Issue #6161: the card's node items, checked for an ending sign-in,
+   * (#6162 PR 2) for a stalled copy, and (#7029) for one with no known end.
    */
   endingCandidates?: EndingCandidate[];
 }) {
@@ -301,6 +356,7 @@ export function AccountAlertIcon(props: {
     ...props.nodes,
     ...stalledAlertEntries(candidates, now),
     ...endingAlertEntries(candidates, now),
+    ...undatedAlertEntries(candidates, now),
   ];
   if (nodes.length === 0) return null;
   const stop = (e: React.SyntheticEvent) => e.stopPropagation();

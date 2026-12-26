@@ -24,7 +24,8 @@ import type { ErrorLogger } from "../logging/errorLogger";
  *    archive's end is flagged, and the dying CLI's own unflagged end is matched
  *    to the respawn by a pre-kill mark (#3478, `respawnMarks.ts`). Heartbeat
  *    rotation archives the same way but replaces the session with a NEW id, so
- *    the old session's loops are paused by its 30 s CLI-disconnect grace archive.
+ *    the old session's loops are paused by the archive after its connection is
+ *    lost, once its window was found ended (#7582), else by the 5-min watchdog's.
  *  - **Resume on any return** (#3478). Resume fires on `reconnectSession`
  *    success, on the session's inactive→active edge (the first heartbeat after
  *    an end), and when the force-kill watchdog finds a "dead" session alive, so

@@ -49,6 +49,7 @@ import { isEffortLevel } from "@hapi/protocol/effort";
 import type { ClaudePermissionMode } from "@hapi/protocol/types";
 import { logger } from "@/ui/logger";
 import { appendMcpConfigArg } from "../utils/mcpConfig";
+import { readAskFacts } from "../utils/personAsks";
 import {
   groupMcpServers,
   type McpServerStatus,
@@ -1008,6 +1009,7 @@ export class Query implements AsyncIterableIterator<SDKMessage> {
         request.request.input,
         {
           signal,
+          ask: readAskFacts(request.request),
         }
       );
     }

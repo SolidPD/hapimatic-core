@@ -13,6 +13,16 @@ export function isOwnerNamespace(namespace: string | undefined): boolean {
 }
 
 /**
+ * #7611: who may use what a node keeps for everyone who works on it: the error log
+ * (read and clear), and a project's default MCP set (save and clear). The full
+ * token's namespace. It asks `isOwnerNamespace`, as `ownerOnly` does for the
+ * settings pages (#7566); both routes ask it here.
+ */
+export function mayUseNodeWideData(namespace: string | undefined): boolean {
+  return isOwnerNamespace(namespace);
+}
+
+/**
  * #7534: who is answered with this node's MCP server list: the full token's
  * namespace, or a caller who asks about the folder of a session of their own, running
  * or ended (that session's status view).

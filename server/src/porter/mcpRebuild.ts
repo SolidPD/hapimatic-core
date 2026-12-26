@@ -121,6 +121,7 @@ type PlanForRebuild = Pick<
   | "settingsFile"
   | "claudeDir"
   | "mcpServers"
+  | "commandPaths"
 >;
 
 /** {@link rebuildMcpItems} result: the servers to write + any late soft-exclusions. */
@@ -189,10 +190,10 @@ export async function rebuildMcpItems(
     if (!parsed.ok) throw new Error(parsed.reason);
     secretBundle = parsed.bundle;
   }
-  // #2640: thread the same destHome as the plan loop so a source-home command is
+  // #2640: thread the same paths as the plan loop so a source-home command is
   // written TRANSLATED at commit. This builder is what commit ACTUALLY writes —
   // the plan-summary rewrite alone never reaches the on-disk config ([1B-1]).
-  const destHome = dirname(plan.claudeDir);
+  const paths = plan.commandPaths ?? { destHome: dirname(plan.claudeDir) };
   // #5192: the translation each server's review showed, from the plan.
   const reviewedTranslation = new Map(
     plan.mcpServers.map(s => [s.name, s.commandTranslation?.to])
@@ -213,9 +214,7 @@ export async function rebuildMcpItems(
     let config: Record<string, unknown>;
     if (overlayForServer) {
       try {
-        config = buildMcpServerConfig(server, secretsForServer, {
-          destHome,
-        });
+        config = buildMcpServerConfig(server, secretsForServer, paths);
         assertMcpConfigComplete(server, config);
       } catch (err) {
         if (err instanceof SecretInjectionError) {
@@ -230,9 +229,7 @@ export async function rebuildMcpItems(
         throw err;
       }
     } else {
-      config = buildMcpServerConfig(server, secretsForServer, {
-        destHome,
-      });
+      config = buildMcpServerConfig(server, secretsForServer, paths);
       // #2638 (R4): final write-time completeness guard on the config actually
       // committed. A plan-approved server whose slot vanished at commit is a
       // genuine anomaly, so the throw here folds into the outer rollback.

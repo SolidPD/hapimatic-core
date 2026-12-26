@@ -163,6 +163,18 @@ export class IsolatedDestUnsafeError extends Error {
 }
 
 /**
+ * #7502 — on a test instance the import's destination cannot be used or told, or, on every
+ * instance, the instance kind itself cannot be told. The message is what the operator reads:
+ * what was refused, the path, why, and how to put it right.
+ */
+export class TestInstanceDestinationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TestInstanceDestinationError";
+  }
+}
+
+/**
  * RC-6 (#2806) — an `isolatedDest` inside `dataDir/porter-staging` or
  * `dataDir/porter-backup`. Those subtrees are reaped by `sweepExpiredPorterDirs`
  * on a 30-minute TTL, so an isolated destination placed there would be silently

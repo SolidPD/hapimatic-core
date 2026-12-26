@@ -38,7 +38,11 @@ import {
   dismissPendingSpawn,
   markSpawnFailed,
 } from "@/lib/pending-spawns";
-import { apiErrorMessage, apiErrorServerMessage } from "@/lib/apiErrorMessage";
+import {
+  apiErrorMessage,
+  apiErrorServerMessage,
+  namespaceMismatchMessage,
+} from "@/lib/apiErrorMessage";
 import { randomUuid } from "@/lib/randomUuid";
 import { exhaustedLimitText, readAccountExhausted } from "@/lib/accountLimit";
 import { beginSpawnHandover, takeRetryForm } from "@/lib/spawn-draft";
@@ -1661,9 +1665,10 @@ export const NewSession = forwardRef<
       const exhausted = readAccountExhausted(e);
       const msg = exhausted
         ? `${exhaustedLimitText(exhausted.exhaustion)} Pick another account, or pick this one again and choose Use anyway.`
-        : e instanceof Error
-          ? apiErrorMessage(e)
-          : "Failed to create session";
+        : (namespaceMismatchMessage(e) ??
+          (e instanceof Error
+            ? apiErrorMessage(e)
+            : "Failed to create session"));
       setError(msg);
       // Mark stub as failed on network/unexpected errors
       if (pendingSpawnId) {

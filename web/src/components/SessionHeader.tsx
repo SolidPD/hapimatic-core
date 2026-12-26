@@ -655,6 +655,8 @@ export function SessionHeader(props: {
                       row's `pl-5` keeps a wrapped line where it was). */}
                   <SessionTimer
                     sessionId={session.id}
+                    nodeId={props.nodeId}
+                    nodeLabel={props.nodeLabel}
                     thinking={effectiveThinking}
                     serverAccumulatedMs={session.serverAccumulatedMs}
                     serverThinkingStartedAt={session.thinkingStartedAt}

@@ -69,11 +69,26 @@ export function tenantBootLine(removed: readonly string[]): string {
   );
 }
 
-/** The error a tenant spawn raises for a bound account whose own config dir is not signed in. */
-export function tenantSignInRequiredMessage(accountUuid: string): string {
+/**
+ * The error a tenant spawn raises for a bound account whose own config dir is not signed in
+ * (#4349). The in-app sign-in is the only user path (#5354 M-SIGNIN, #7085): it names the
+ * account's email when the account index has one, so the user picks "Sign in again to" that
+ * account in the Add dialog; with no email on record it names the uuid and the new-account step.
+ * The dialog has that row only for an account stored as native, the one kind a tenant VM stores;
+ * the index holds no kind, so a record from before #4349 gets the same words.
+ */
+export function tenantSignInRequiredMessage(
+  accountUuid: string,
+  emailAddress?: string
+): string {
+  if (emailAddress) {
+    return (
+      `Account ${emailAddress} is not signed in on this VM. Open ` +
+      `Settings → Provider Accounts: in Anthropic, choose Add, then Sign in again to ${emailAddress}.`
+    );
+  }
   return (
-    `Account ${accountUuid} is not signed in on this VM. Open Settings → Provider Accounts, ` +
-    "choose Add account under Anthropic, run the command it shows in a session's Terminal tab, " +
-    "and type /login (#4349)."
+    `Account ${accountUuid} is not signed in on this VM. Open ` +
+    "Settings → Provider Accounts: in Anthropic, choose Add, then Sign in to Claude Code."
   );
 }

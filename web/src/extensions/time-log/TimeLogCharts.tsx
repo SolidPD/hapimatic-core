@@ -777,6 +777,9 @@ function getMonthBounds(
 
 interface MonthViewProps {
   summary: TimeLogProjectGroupedSummary | null;
+  /** The month's corrected total (#4437). `summary` keeps its own sum for the
+   *  shares of its projects, which a manual adjustment does not change. */
+  totalMs: number;
   isLoading: boolean;
   year: number;
   month: number;
@@ -789,6 +792,7 @@ interface MonthViewProps {
 
 export function MonthView({
   summary,
+  totalMs,
   isLoading,
   year,
   month,
@@ -822,6 +826,12 @@ export function MonthView({
   const [currentYear, currentMonth] = nowET.split("-").map(Number);
   const isCurrentMonth = year === currentYear && month === currentMonth;
 
+  // Until #4437 the total was the list's own sum, shown when it was above 0.
+  const before =
+    summary && summary.totalMs > 0
+      ? formatDurationShort(summary.totalMs)
+      : null;
+
   return (
     <div className="space-y-3">
       {/* Month header with navigation */}
@@ -854,11 +864,16 @@ export function MonthView({
       </div>
 
       {/* Total */}
-      {summary && summary.totalMs > 0 && (
+      {(totalMs !== 0 || (summary && summary.projects.length > 0)) && (
         <div className="text-right">
           <span className="text-sm font-semibold text-[var(--app-fg)] tabular-nums">
-            {formatDurationShort(summary.totalMs)}
+            {formatDurationShort(totalMs)}
           </span>
+          {before && before !== formatDurationShort(totalMs) && (
+            <div className="text-xs text-[var(--app-hint)] tabular-nums">
+              {before} before corrections
+            </div>
+          )}
         </div>
       )}
 

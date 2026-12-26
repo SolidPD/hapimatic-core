@@ -2,7 +2,7 @@
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { z } from "zod";
-import { defineCapability } from "@hapi/protocol";
+import { cleanRemoteAddress, defineCapability } from "@hapi/protocol";
 import type { SyncEngine } from "../../../sync/syncEngine";
 import type { NodeRegistry } from "../../../federation/nodeRegistry";
 import {
@@ -307,7 +307,8 @@ export function createGitRoutes(
         });
         const stdout = proc.stdout.toString().trim();
         if (proc.exitCode === 0 && stdout) {
-          return c.json({ success: true, stdout });
+          // #7812: host and name only, or the shape of one without a link.
+          return c.json({ success: true, stdout: cleanRemoteAddress(stdout) });
         }
         return c.json({
           success: false,
@@ -321,13 +322,19 @@ export function createGitRoutes(
         const sessionId = c.req.param("id");
         const node = registry.findNodeForSession(sessionId);
         if (node) {
-          return federationGetProxy(
+          const answer = await federationGetProxy(
             c,
             node.url,
             `/api/federation/sessions/${encodeURIComponent(sessionId)}/git-remote-url`,
             options?.federationApiToken,
             { errorLogger, nodeId: node.nodeId }
           );
+          // #7812: an older machine answers the address as git keeps it.
+          const body = (await answer.json()) as { stdout?: unknown };
+          if (typeof body.stdout === "string") {
+            body.stdout = cleanRemoteAddress(body.stdout);
+          }
+          return c.json(body, answer.status as 200);
         }
       }
 

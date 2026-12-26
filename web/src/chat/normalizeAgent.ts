@@ -531,6 +531,7 @@ export function normalizeAgentRecord(
             name: asString(data.name) ?? "unknown",
             input: data.input,
             description: null,
+            otherShape: true,
             uuid,
             parentUUID: null,
           },

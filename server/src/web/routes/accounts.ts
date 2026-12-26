@@ -29,6 +29,7 @@ import {
 } from "../../config/settings";
 import type { ProviderAuthFacts } from "../../services/providerAuthState";
 import type { WebAppEnv } from "../middleware/auth";
+import { ownerOnly } from "../middleware/ownerOnly";
 import { createRateLimiter } from "../middleware/rateLimit";
 import { cataloged } from "../../capabilities/cataloged";
 import { logAndJson } from "./routeErrorHelper";
@@ -667,6 +668,7 @@ export function createAccountsRoutes(opts: {
         probe: "skip",
       })
     ),
+    ownerOnly("Only the owner of this hub can change its accounts."),
     openAiLoginLimiter,
     async c => {
       const body = await c.req.json().catch(() => null);

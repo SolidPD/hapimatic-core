@@ -8,12 +8,15 @@
 
 import { logger } from "@/lib";
 import { SDKAssistantMessage, SDKMessage, SDKUserMessage } from "../sdk";
-import { PermissionResult } from "../sdk/types";
+import { type AskFacts, PermissionResult } from "../sdk/types";
 import { PLAN_FAKE_REJECT, PLAN_FAKE_RESTART } from "../sdk/prompts";
 import { Session } from "../session";
 import { deepEqual } from "@/utils/deepEqual";
 import { EnhancedMode, PermissionMode } from "../loop";
+import { isWiderPermissionMode } from "../applyPermissionModeInPlace";
 import { getToolDescriptor } from "./getToolDescriptor";
+import { isOneBashCommand } from "./bashOneCommand";
+import { type AskKind, askKind, asksAPerson, personAsksOn } from "./personAsks";
 import { delay } from "@/utils/time";
 import { isClaudePermissionMode } from "@hapi/protocol/modes";
 import {
@@ -32,6 +35,7 @@ interface PermissionResponse {
   reason?: string;
   mode?: PermissionMode;
   allowTools?: string[];
+  decision?: string;
   answers?: Record<string, string[]>;
   receivedAt?: number;
 }
@@ -42,12 +46,47 @@ const PLAN_EXIT_MODES: PermissionMode[] = [
   "bypassPermissions",
 ];
 
+/** How long a card of a person stands in YOLO before it ends as a No (#7942). */
+export const YOLO_ASK_LIMIT_MS = 30 * 60_000;
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object";
 }
 
+/** True for a No, whichever way the answer came in. */
+function saysNo(answer: PermissionResponse, toolName = ""): boolean {
+  return (
+    !answer.approved ||
+    answer.decision === "denied" ||
+    answer.decision === "abort" ||
+    // A question with no answer in it is denied below
+    (isAskUserQuestionToolName(toolName) &&
+      Object.keys(answer.answers ?? {}).length === 0)
+  );
+}
+
+/** What a saved yes names: the tool, or the command that the card shows. */
+function savedName(toolName: string, input: unknown): string {
+  if (toolName !== "Monitor" && toolName !== "PowerShell") return toolName;
+  const command = isObject(input) ? input.command : "";
+  return `${toolName}(${typeof command === "string" ? command : ""})`;
+}
+
+/** True when `command` begins with `prefix` and a word ends there. */
+function beginsWithWords(command: string, prefix: string): boolean {
+  return (
+    command.startsWith(prefix) &&
+    (/[ \t]$/.test(prefix) ||
+      /^(?:$|[ \t\n])/.test(command.slice(prefix.length)))
+  );
+}
+
 function isAskUserQuestionToolName(toolName: string): boolean {
   return toolName === "AskUserQuestion" || toolName === "ask_user_question";
+}
+
+function isPlanToolName(toolName: string): boolean {
+  return toolName === "ExitPlanMode" || toolName === "exit_plan_mode";
 }
 
 function formatAskUserQuestionAnswers(
@@ -134,6 +173,9 @@ export class PermissionHandler extends BasePermissionHandler<
   // Issue #6617: the narrowing switch, read once per handler (one per launcher
   // entry, as the launcher reads it). Off, every decision below is today's.
   private readonly narrowingHolds = permissionNarrowingHolds();
+  // Issue #7942: its switch, read once per handler too.
+  private readonly personAsks = personAsksOn();
+  private readonly answeredByItself = new Map<AskKind, number>();
   private onPermissionRequestCallback?: (toolCallId: string) => void;
 
   constructor(session: Session) {
@@ -177,13 +219,56 @@ export class PermissionHandler extends BasePermissionHandler<
     }
   }
 
+  /** The session's mode of now, as {@link handleToolCall} reads it. */
+  private modeOfNow(): PermissionMode {
+    return this.narrowingHolds
+      ? liveChildMode(this.session.getPermissionMode())
+      : this.permissionMode;
+  }
+
+  /** Whether `mode` lets the session do more than its mode of now. */
+  private isWiderThanNow(mode: PermissionMode | undefined): boolean {
+    return mode !== undefined && isWiderPermissionMode(mode, this.modeOfNow());
+  }
+
+  /**
+   * The answer as it is kept. On the card of a call for a person a yes counts
+   * once (#7942): it saves no tool, and in YOLO "Allow all edits" leaves the
+   * session in YOLO, where its mode would narrow the session and end the turn.
+   */
+  private asKept(
+    answer: PermissionResponse,
+    pending: PendingPermissionRequest<PermissionResult> | undefined
+  ): PermissionResponse {
+    if (!pending?.person) return answer;
+    const once =
+      answer.mode === "acceptEdits" &&
+      !saysNo(answer, pending.toolName) &&
+      this.modeOfNow() === "bypassPermissions";
+    return {
+      ...answer,
+      allowTools: undefined,
+      mode: once ? undefined : answer.mode,
+    };
+  }
+
   /**
    * Handler response
    */
   protected handlePermissionResponse(
-    response: PermissionResponse,
+    answer: PermissionResponse,
     pending: PendingPermissionRequest<PermissionResult>
   ): PermissionCompletion {
+    // Nothing is saved at a No (#7921): no command, no tool and no wider mode.
+    // A narrower mode chosen with a No holds, as before (#6617).
+    const response = saysNo(answer, pending.toolName)
+      ? {
+          ...answer,
+          approved: false,
+          allowTools: undefined,
+          mode: this.isWiderThanNow(answer.mode) ? undefined : answer.mode,
+        }
+      : this.asKept(answer, pending);
     const completion: PermissionCompletion = {
       status: response.approved ? "approved" : "denied",
       reason: response.reason,
@@ -199,8 +284,9 @@ export class PermissionHandler extends BasePermissionHandler<
           return;
         }
         if (tool.startsWith("Bash(") || tool === "Bash") {
-          this.parseBashPermission(tool);
-        } else {
+          this.parseBashPermission(tool, pending);
+        } else if (!/^(Monitor|PowerShell)\(\)$/.test(tool)) {
+          // A saved name without a command saves nothing
           this.allowedTools.add(tool);
         }
       });
@@ -227,7 +313,7 @@ export class PermissionHandler extends BasePermissionHandler<
     // Handle ask_user_question
     if (isAskUserQuestionToolName(pending.toolName)) {
       const answers = response.answers ?? {};
-      if (Object.keys(answers).length === 0) {
+      if (!response.approved) {
         pending.resolve({
           behavior: "deny",
           message: "No answers were provided.",
@@ -246,10 +332,7 @@ export class PermissionHandler extends BasePermissionHandler<
       return completion;
     }
 
-    if (
-      pending.toolName === "exit_plan_mode" ||
-      pending.toolName === "ExitPlanMode"
-    ) {
+    if (isPlanToolName(pending.toolName)) {
       // Handle exit_plan_mode specially
       logger.debug("Plan mode result received", response);
       if (response.approved) {
@@ -322,36 +405,47 @@ export class PermissionHandler extends BasePermissionHandler<
     toolName: string,
     input: unknown,
     mode: EnhancedMode,
-    options: { signal: AbortSignal }
+    options: { signal: AbortSignal; ask?: AskFacts }
   ): Promise<PermissionResult> => {
     const isAskUserQuestion = isAskUserQuestionToolName(toolName);
 
+    // Issue #7942: a call that Claude Code sends to a person gets its card in
+    // every mode, before any saved yes and any answer by the mode. The question
+    // and the plan have ways of their own and keep them.
+    const kind =
+      this.personAsks && !isAskUserQuestion && !isPlanToolName(toolName)
+        ? askKind(options.ask)
+        : null;
+    const person = kind !== null && asksAPerson(kind);
+
     // Check if tool is explicitly allowed
-    if (!isAskUserQuestion && toolName === "Bash") {
-      const inputObj = input as { command?: string };
+    if (!person && !isAskUserQuestion && toolName === "Bash") {
+      const inputObj = input as {
+        command?: string;
+        dangerouslyDisableSandbox?: unknown;
+      };
       if (inputObj?.command) {
         // Check literal matches
         if (this.allowedBashLiterals.has(inputObj.command)) {
-          return {
-            behavior: "allow",
-            updatedInput: input as Record<string, unknown>,
-          };
+          return this.allowByItself("a saved yes", kind, input);
         }
-        // Check prefix matches
+        // Check prefix matches: a beginning answers for a single command (#7921)
         for (const prefix of this.allowedBashPrefixes) {
-          if (inputObj.command.startsWith(prefix)) {
-            return {
-              behavior: "allow",
-              updatedInput: input as Record<string, unknown>,
-            };
+          if (
+            !inputObj.dangerouslyDisableSandbox &&
+            beginsWithWords(inputObj.command, prefix) &&
+            isOneBashCommand(inputObj.command)
+          ) {
+            return this.allowByItself("a saved yes", kind, input);
           }
         }
       }
-    } else if (!isAskUserQuestion && this.allowedTools.has(toolName)) {
-      return {
-        behavior: "allow",
-        updatedInput: input as Record<string, unknown>,
-      };
+    } else if (
+      !person &&
+      !isAskUserQuestion &&
+      this.allowedTools.has(savedName(toolName, input))
+    ) {
+      return this.allowByItself("a saved yes", kind, input);
     }
 
     // Calculate descriptor
@@ -366,33 +460,30 @@ export class PermissionHandler extends BasePermissionHandler<
     // narrowing inside a running turn stops them at once. The handler's copy is
     // updated only by handleModeChange and a card answer, which a UI change
     // never reaches; it stays the switch-off path.
-    const decisionMode: PermissionMode = this.narrowingHolds
-      ? liveChildMode(this.session.getPermissionMode())
-      : this.permissionMode;
+    const decisionMode = this.modeOfNow();
 
-    if (!isAskUserQuestion && decisionMode === "bypassPermissions") {
-      return {
-        behavior: "allow",
-        updatedInput: input as Record<string, unknown>,
-      };
+    if (!person && !isAskUserQuestion && decisionMode === "bypassPermissions") {
+      return this.allowByItself("YOLO", kind, input);
     }
 
     if (
+      !person &&
       !isAskUserQuestion &&
       decisionMode === "acceptEdits" &&
       descriptor.edit
     ) {
-      return {
-        behavior: "allow",
-        updatedInput: input as Record<string, unknown>,
-      };
+      return this.allowByItself("accept edits", kind, input);
     }
 
     //
     // Approval flow
     //
 
-    let toolCallId = this.resolveToolCallId(toolName, input);
+    // The request names its own call. The search below goes by the input, which
+    // a hook may have changed on the way (#7942).
+    let toolCallId =
+      (person && options.ask?.toolUseId) ||
+      this.resolveToolCallId(toolName, input);
     if (!toolCallId) {
       // What if we got permission before tool call
       await delay(1000);
@@ -405,9 +496,68 @@ export class PermissionHandler extends BasePermissionHandler<
       toolCallId,
       toolName,
       input,
-      options.signal
+      options.signal,
+      person,
+      person && decisionMode === "bypassPermissions"
     );
   };
+
+  /**
+   * The yes that is given without a card. Its log line holds what gave it, the
+   * call's kind and a number (#7942), never a word of the call.
+   */
+  private allowByItself(
+    by: "a saved yes" | "accept edits" | "YOLO",
+    kind: AskKind | null,
+    input: unknown
+  ): PermissionResult {
+    if (kind) {
+      const n = (this.answeredByItself.get(kind) ?? 0) + 1;
+      this.answeredByItself.set(kind, n);
+      // Most calls are "other"
+      if (kind !== "other" || /^10*$/.test(String(n))) {
+        logger.debug(
+          `[permission] ${by} answered by itself: kind=${kind} n=${n}`
+        );
+      }
+    }
+    return {
+      behavior: "allow",
+      updatedInput: input as Record<string, unknown>,
+    };
+  }
+
+  /**
+   * Issue #7942: a card that nobody answered ends as a No, and the session goes
+   * on. It is not kept as a response, because a person's No ends the turn
+   * ({@link isAborted}). Runs from a timer, so nothing may be thrown.
+   */
+  private endUnanswered(
+    id: string,
+    pending: PendingPermissionRequest<PermissionResult>
+  ): void {
+    if (this.pendingRequests.get(id) !== pending) return;
+    this.pendingRequests.delete(id);
+    const limit = `within ${YOLO_ASK_LIMIT_MS / 60_000} minutes`;
+    pending.resolve({
+      behavior: "deny",
+      message: `Nobody answered ${limit}, so this call did not run. Do not try it again in another way. Go on with what does not need it, and say at the end what was left out.`,
+    });
+    try {
+      this.finalizeRequest(id, {
+        // Nobody refused it: "denied" would stand in the Pins tab as the
+        // operator's own answer
+        status: "canceled",
+        reason: `no answer ${limit}`,
+      });
+      this.session.client.sendSessionEvent({
+        type: "message",
+        message: `Nobody answered the card for ${pending.toolName} ${limit}. The call did not run.`,
+      });
+    } catch (error) {
+      logger.debug("[permission] the end of an unanswered card", error);
+    }
+  }
 
   /**
    * Handles individual permission requests
@@ -416,11 +566,16 @@ export class PermissionHandler extends BasePermissionHandler<
     id: string,
     toolName: string,
     input: unknown,
-    signal: AbortSignal
+    signal: AbortSignal,
+    person: boolean,
+    limited: boolean
   ): Promise<PermissionResult> {
     return new Promise<PermissionResult>((resolve, reject) => {
+      let limit: ReturnType<typeof setTimeout> | undefined;
+
       // Set up abort signal handling
       const abortHandler = () => {
+        clearTimeout(limit);
         this.pendingRequests.delete(id);
         this.finalizeRequest(id, {
           status: "canceled",
@@ -433,14 +588,25 @@ export class PermissionHandler extends BasePermissionHandler<
       // Store the pending request
       this.addPendingRequest(id, toolName, input, {
         resolve: (result: PermissionResult) => {
+          clearTimeout(limit);
           signal.removeEventListener("abort", abortHandler);
           resolve(result);
         },
         reject: (error: Error) => {
+          clearTimeout(limit);
           signal.removeEventListener("abort", abortHandler);
           reject(error);
         },
+        person,
       });
+
+      const pending = this.pendingRequests.get(id);
+      if (limited && pending) {
+        limit = setTimeout(
+          () => this.endUnanswered(id, pending),
+          YOLO_ASK_LIMIT_MS
+        );
+      }
 
       logger.debug(`Permission request sent for tool call ${id}: ${toolName}`);
     });
@@ -449,7 +615,10 @@ export class PermissionHandler extends BasePermissionHandler<
   /**
    * Parses Bash permission strings into literal and prefix sets
    */
-  private parseBashPermission(permission: string): void {
+  private parseBashPermission(
+    permission: string,
+    pending: PendingPermissionRequest<PermissionResult>
+  ): void {
     // Ignore plain "Bash"
     if (permission === "Bash") {
       return;
@@ -465,10 +634,13 @@ export class PermissionHandler extends BasePermissionHandler<
 
     const command = match[1];
 
-    // Check if it's a prefix pattern (ends with :*)
-    if (command.endsWith(":*")) {
+    // Check if it's a prefix pattern (ends with :*). The command on the card
+    // itself is saved whole, whatever it ends in (#7921).
+    const shown = isObject(pending.input) ? pending.input.command : undefined;
+    if (command.endsWith(":*") && command !== shown) {
       const prefix = command.slice(0, -2); // Remove :*
-      this.allowedBashPrefixes.add(prefix);
+      // A saved beginning holds a word (#7921)
+      if (prefix.trim()) this.allowedBashPrefixes.add(prefix);
     } else {
       // Literal match
       this.allowedBashLiterals.add(command);
@@ -584,9 +756,11 @@ export class PermissionHandler extends BasePermissionHandler<
     logger.debug("Permission request not found or already resolved");
   }
 
-  protected onResponseReceived(response: PermissionResponse): void {
+  protected onResponseReceived(answer: PermissionResponse): void {
+    const response = this.asKept(answer, this.pendingRequests.get(answer.id));
     logger.debug(`Permission response: ${JSON.stringify(response)}`);
-    this.responses.set(response.id, { ...response, receivedAt: Date.now() });
+    const read = { approved: !saysNo(response), receivedAt: Date.now() };
+    this.responses.set(response.id, { ...response, ...read });
   }
 
   protected onRequestRegistered(toolCallId: string): void {

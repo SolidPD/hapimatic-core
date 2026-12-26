@@ -48,12 +48,7 @@ import {
   type LaneModel,
   type LaneSessionModel,
 } from "@/lib/pins/dashboards";
-import {
-  formatPinAge,
-  formatPinTime,
-  PIN_SORTS,
-  toPinViewModel,
-} from "@/lib/pins/ledger";
+import { pinAge, PIN_SORTS, toPinViewModel } from "@/lib/pins/ledger";
 import { resolvePinZone } from "@/lib/pins/zoneTime";
 import { formatRelativeTimeCompact } from "@/lib/sessionHelpers";
 
@@ -236,8 +231,7 @@ function LaneSessionPins(props: {
             rowId={rowId(model.pin.key)}
             model={model}
             expanded={expanded.has(model.pin.key)}
-            ageLabel={formatPinAge(model.pin.createdAt, now)}
-            ageTooltip={`Raised ${formatPinTime(model.pin.createdAt, zone)}`}
+            {...pinAge(model.pin, now, zone)}
             armed={armed.has(model.pin.key)}
             onToggle={toggle}
             onStar={starPin}

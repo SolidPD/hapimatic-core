@@ -21,6 +21,7 @@ import {
   buildSystemPrompt,
   resolveSdkSystemPrompts,
 } from "./utils/systemPrompt";
+import type { AskFacts } from "./sdk/types";
 import { PermissionResult } from "./sdk/types";
 import { getDefaultClaudeCodePath } from "./sdk/utils";
 import { buildImageContent } from "./utils/parseImageAttachments";
@@ -54,7 +55,10 @@ import {
   CompactOutcomeReader,
 } from "./utils/compactOutcome";
 import { UnansweredMessages } from "./utils/unansweredMessages";
-import { sessionConfigDirOverride } from "./testInstanceConfigDir";
+import {
+  ACCOUNT_DIALOG_ENV,
+  sessionConfigDirOverride,
+} from "./testInstanceConfigDir";
 import type { ClaudePermissionMode } from "@hapi/protocol/modes";
 import type { EffortLevel } from "@hapi/protocol/effort";
 import type { McpServerUsage } from "@hapi/protocol";
@@ -118,7 +122,7 @@ export async function claudeRemote(opts: {
     toolName: string,
     input: unknown,
     mode: EnhancedMode,
-    options: { signal: AbortSignal }
+    options: { signal: AbortSignal; ask?: AskFacts }
   ) => Promise<PermissionResult>;
 
   // Dynamic parameters
@@ -333,7 +337,9 @@ export async function claudeRemote(opts: {
           key !== "ANTHROPIC_API_KEY" &&
           key !== "HAPI_SESSION_ID" &&
           // Issue #6918: the agent marker belongs to the agent child only.
-          key !== "HAPI_AGENT_CALLER"
+          key !== "HAPI_AGENT_CALLER" &&
+          // Issue #7988: a start after a reset would inherit it from here.
+          key !== ACCOUNT_DIALOG_ENV
       );
       for (const [key] of mirrored) {
         claudeEnvVarsPrior.set(key, process.env[key]);
@@ -394,6 +400,7 @@ export async function claudeRemote(opts: {
       opts.onCompletionEvent?.("Context was reset");
       opts.onSessionReset?.();
       startFrom = null;
+      delete opts.claudeEnvVars?.[ACCOUNT_DIALOG_ENV]; // #7988: a new conversation
     }
 
     // Handle special commands
@@ -522,7 +529,7 @@ export async function claudeRemote(opts: {
       canCallTool: (
         toolName: string,
         input: unknown,
-        options: { signal: AbortSignal }
+        options: { signal: AbortSignal; ask?: AskFacts }
       ) => opts.canCallTool(toolName, input, mode, options),
       abort: opts.signal,
       pathToClaudeCodeExecutable: claudePath,

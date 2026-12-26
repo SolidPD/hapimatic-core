@@ -82,8 +82,10 @@ export type TurnEventKind =
  * Append-only manual time-ledger adjustment type. Plain TEXT — no CHECK (K1).
  *
  * The six clock controls (Sub H / #1670) map to these types:
- *   - Adjust (relative)  → `delta`   (signed `deltaMs` added to the bucket)
- *   - Set (absolute)     → `set`     (`toMs` absolute checkpoint; `fromMs` audit)
+ *   - Adjust (relative)  → `delta`   (signed `deltaMs` added to its session's day)
+ *   - Set (absolute)     → `set`     (`toMs` absolute checkpoint of its session's day;
+ *                                     of the whole day in a row without the hub's
+ *                                     mark, #4437; `fromMs` audit)
  *   - Reset              → `reset`   (`set` to 0)
  *   - Undo               → `undo`    (reversing entry referencing `targetAdjustmentId`; never deletes)
  *   - Disable            → `disable` (`[fromMs, toMs]` aggregation-exclusion range)

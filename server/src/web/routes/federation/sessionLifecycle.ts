@@ -21,6 +21,7 @@ import {
 } from "../../../sync/protectedSeat";
 import {
   RECORD_CHANGED_CODE,
+  WINDOW_TAKEN_CODE,
   WINDOW_UNCLEAR_CODE,
   WINDOW_UNREAD_CODE,
 } from "../../../sync/respawnBase";
@@ -55,6 +56,8 @@ const EARLY_REFUSALS = new Set<string | undefined>([
   RECORD_CHANGED_CODE,
   WINDOW_UNREAD_CODE,
   WINDOW_UNCLEAR_CODE,
+  "account_folders_not_kept", // #7522, #7607: the sandbox's refusal
+  WINDOW_TAKEN_CODE,
 ]);
 /** The asking node gives up after 10 s (`NodeRegistry`). */
 const EARLY_REFUSAL_WAIT_MS = 5_000;
@@ -543,7 +546,12 @@ export function createSessionLifecycleRoutes(
       const refusal = await Promise.race([reconnect, goesOn]);
       clearTimeout(timer);
       if (refusal) {
-        return c.json({ error: refusal.message, code: refusal.code }, 409);
+        // Issue #7755: only a job tells the two apart; the page reads the sentence.
+        const code =
+          refusal.code === WINDOW_TAKEN_CODE
+            ? WINDOW_UNCLEAR_CODE
+            : refusal.code;
+        return c.json({ error: refusal.message, code }, 409);
       }
 
       // The session ID stays the same on reconnect.

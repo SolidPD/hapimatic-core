@@ -3,6 +3,7 @@ import { readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
+  INSTANCE_KIND_FILE,
   TEST_STORE_BOOKKEEPING_FILES,
   TEST_STORE_MARKER,
   describeInstanceKind,
@@ -44,12 +45,14 @@ export const ANTHROPIC_LOGIN_INHERITED_STORE_MESSAGE =
   "Anthropic sign-in is off on this test instance (#6756): its account store predates the test-store marker, so a new sign-in would be saved and then hidden";
 
 let bootReading: InstanceKindReading | null = null;
+let bootDataDir = "";
 
 /** Read and remember the server's kind; returns the reading for the boot log. */
 export function initServerInstanceKind(opts: {
   dataDir: string;
   serverPort: number;
 }): InstanceKindReading {
+  bootDataDir = opts.dataDir;
   bootReading = readInstanceKind({
     dataDir: opts.dataDir,
     serverPort: opts.serverPort,
@@ -65,6 +68,30 @@ export function getServerInstanceKind(): InstanceKind {
 /** The boot reading's log line body, or `null` before the boot ran. */
 export function describeServerInstanceKind(): string | null {
   return bootReading ? describeInstanceKind(bootReading) : null;
+}
+
+/**
+ * #7502 (rulings Q1, D1): why the boot reading cannot be trusted, or `null`. Asked whatever
+ * the kind reads as: a real install in an unusual data dir that declares `real` reads as
+ * `test` once its file cannot be read. A missing or empty file is ordinary.
+ */
+export function serverInstanceKindDoubt():
+  | { why: "unreadable"; file: string }
+  | { why: "unknown-word"; file: string; word: string }
+  | { why: "classifier" }
+  | null {
+  if (bootReading === null) return null;
+  const file = join(bootDataDir, INSTANCE_KIND_FILE);
+  const { unreadable, unknownFileWord } = bootReading;
+  if (unreadable.some(u => u.startsWith(`${INSTANCE_KIND_FILE} file (`))) {
+    return { why: "unreadable", file };
+  }
+  if (unknownFileWord !== undefined) {
+    return { why: "unknown-word", file, word: unknownFileWord };
+  }
+  return unreadable.some(u => u.startsWith("classifier ("))
+    ? { why: "classifier" }
+    : null;
 }
 
 /** Test seam: forget the boot reading. */

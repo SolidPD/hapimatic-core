@@ -140,7 +140,7 @@ interface OpenTurnState {
   turnLocalId: string;
   wallStartMs: number;
   monoStartNs: bigint;
-  meta: { ccSessionId?: string; cwd?: string; transcriptPath?: string };
+  meta: NonNullable<Parameters<TurnReporter["open"]>[0]>;
   finalized: boolean;
 }
 
@@ -200,6 +200,8 @@ export class TurnReporter {
   open(meta?: {
     ccSessionId?: string;
     cwd?: string;
+    /** #7854: where git runs; empty when `cwd` is only a name to record. */
+    gitCwd?: string;
     transcriptPath?: string;
   }): void {
     try {
@@ -213,7 +215,7 @@ export class TurnReporter {
         finalized: false,
       };
       // Sub D (#1666, R2): snapshot the working-tree git state at turn-open.
-      const git = this.safeProbe(meta?.cwd);
+      const git = this.safeProbe(meta?.gitCwd ?? meta?.cwd);
       this.emit({
         kind: "open",
         turnLocalId,
@@ -265,8 +267,9 @@ export class TurnReporter {
         monoDeltaMs >= 0 ? monoDeltaMs : Math.max(wallDeltaMs, 0);
 
       // Sub D (#1666, R3): snapshot the working-tree git state at turn-finalize,
-      // probing the same cwd recorded at open.
-      const git = this.safeProbe(turn.meta.cwd);
+      // where it was probed at open.
+      const git = this.safeProbe(turn.meta.gitCwd ?? turn.meta.cwd);
+      const named = meta?.transcriptPath ? meta : turn.meta; // #7854: one pair
       this.emit({
         kind: "finalize",
         turnLocalId: turn.turnLocalId,
@@ -274,8 +277,8 @@ export class TurnReporter {
         endedAtMs,
         durationMs,
         spansSleep: spansSleep || undefined,
-        ccSessionId: meta?.ccSessionId ?? turn.meta.ccSessionId,
-        transcriptPath: meta?.transcriptPath ?? turn.meta.transcriptPath,
+        ccSessionId: named.ccSessionId ?? meta?.ccSessionId,
+        transcriptPath: named.transcriptPath,
         gitShaEnd: git?.sha ?? undefined,
         gitDirty: git?.dirty,
         ...(meta?.interruptOrigin

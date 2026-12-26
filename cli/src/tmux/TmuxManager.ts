@@ -37,6 +37,7 @@ import {
   startTmuxServerInSlice,
   type ContainmentOutcome,
 } from "./sessionSlice";
+import { escapeTmuxArgs, tmuxText, tmuxTimeText } from "./tmuxArgEscape";
 import {
   TMUX_REMOTE_WINDOW_PREFIX,
   TMUX_IDENTITY_USER_OPTION,
@@ -858,11 +859,11 @@ export class TmuxManager {
       "new-session",
       "-d",
       "-s",
-      this.sessionName,
+      tmuxText(this.sessionName),
       "-n",
       "control",
       "-c",
-      this.defaultCwd,
+      tmuxText(this.defaultCwd),
       buildFilteredLoginShellCommand(configuration.omniboxSandboxEnabled),
     ];
   }
@@ -1020,14 +1021,17 @@ export class TmuxManager {
       // index and never moves existing windows, so captured indices stay
       // stable for the window's lifetime (paired with `renumber-windows off`
       // set in ensureSession, which covers the window-close renumber case).
+      // #4313: the `:` makes the target the session. Without it tmux looks for a
+      // window first, and a window whose name starts with the session's name
+      // makes every later new-window fail with "index in use".
       const args = [
         "new-window",
         "-t",
-        this.sessionName,
+        `${this.sessionName}:`,
         "-n",
-        options.name,
+        tmuxText(options.name),
         "-c",
-        options.cwd,
+        tmuxText(options.cwd),
         "-d", // Don't switch to the new window
       ];
 
@@ -1317,7 +1321,14 @@ export class TmuxManager {
     }
 
     try {
-      await this.runTmux(["rename-window", "-t", target, newName]);
+      // #4313: `--` keeps a name that starts with `-` a name.
+      await this.runTmux([
+        "rename-window",
+        "-t",
+        target,
+        "--",
+        tmuxText(newName),
+      ]);
       logger.info(`[TmuxManager] Renamed window "${oldName}" to "${newName}"`);
       return true;
     } catch (error) {
@@ -1776,13 +1787,13 @@ export class TmuxManager {
         // Consolidated single-quote escaper (issue #3748, Sub H) — wrapping in
         // single quotes neutralizes spaces, $, backticks; the shared impl
         // handles any embedded single quote in the path.
-        const escapedPath = shellEscape(outputPath);
+        const command = `cat >> ${shellEscape(outputPath)}`;
         await this.runTmux([
           "pipe-pane",
           "-t",
           target,
           "-O",
-          `cat >> ${escapedPath}`,
+          tmuxTimeText(command),
         ]);
       } else {
         // pipe-pane with no shell-command closes the existing pipe.
@@ -2079,7 +2090,7 @@ export class TmuxManager {
         "-k", // kill any existing (dead) process first
       ];
       if (cwd) {
-        args.push("-c", cwd);
+        args.push("-c", tmuxText(cwd));
       }
       args.push(command);
 
@@ -2140,8 +2151,9 @@ export class TmuxManager {
         "-p",
         "#{window_name}",
       ]);
-      const name = out.trim();
-      return name.length > 0 ? name : null;
+      // #4313: only the line's end goes; a space at the end is the name's own.
+      const name = out.replace(/\r?\n$/, "");
+      return name.trim().length > 0 ? name : null;
     } catch {
       return null;
     }
@@ -2601,7 +2613,9 @@ export class TmuxManager {
         "-p",
         "#{window_name}",
       ]);
-      return { ok: true, name: output.trim() || null };
+      // #4313: only the line's end goes; a space at the end is the name's own.
+      const name = output.replace(/\r?\n$/, "");
+      return { ok: true, name: name.trim() ? name : null };
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
       logger.warn(
@@ -2973,7 +2987,10 @@ export class TmuxManager {
       : this.socketName
         ? ["-L", this.socketName]
         : [];
-    const fullArgs = [...socketArgs, ...args];
+    // #4313: no caller ends a command with a trailing `;`, so every argument is
+    // escaped (tmuxArgEscape.ts). The socket prefix is not: tmux reads it as its
+    // own option, before it splits the rest into commands.
+    const fullArgs = [...socketArgs, ...escapeTmuxArgs(args)];
     const diagnostic = process.env.HAPI_TMUX_DIAGNOSTIC === "1";
     // #3731 (F6): an env dump's stdout can hold a credential — keep it out of the
     // diagnostic log AND out of every error message a caller might log.

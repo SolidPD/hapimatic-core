@@ -1,15 +1,31 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import { useAppContext } from "@/lib/app-context";
 import { useSession } from "@/hooks/queries/useSession";
 import { useSessionTokenStats } from "@/hooks/queries/useSessionTokenStats";
 import { RobotIcon } from "@/components/icons";
 import { BareButton } from "@/components/ui/BareButton";
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
+import { CollapsibleSection } from "@/components/ui/CollapsibleSection";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { HoverTooltip } from "@/components/ui/tooltip";
 import { AgentPeek } from "@/components/AgentPeek";
+import type { Session } from "@/types/api";
 import { formatTokens } from "@/lib/formatTokens";
 import { rawTokenTotal } from "@/lib/weightedQuota";
+
+type BackgroundAgentsModalProps = {
+  sessionId: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  initialAgentId?: string;
+};
 
 /**
  * BackgroundAgentsModal — the centered, READ-ONLY modal listing a session's
@@ -33,29 +49,34 @@ import { rawTokenTotal } from "@/lib/weightedQuota";
  * DD11/DD12). `initialAgentId` opens straight into the peek (so #4385's usage
  * rows can deep-link an agent).
  *
- * #4385 (DD18 Option C, T27): the live snapshot clears at the first turn end after
- * the agents' results are consumed (DD14 T1), but their stored rows persist. A
- * stored agent the live list no longer carries is merged into the list as a
- * finished card and stays peekable, so a finished agent's transcript remains
- * reachable from the Token Usage breakdown after the badge is gone.
+ * #4385 (DD18 Option C, T27) and #7774: an agent leaves the live list a short time
+ * after its end, but its stored row persists. It then stands in ONE folded row at
+ * the foot, "Finished agents", as a finished card that stays peekable, so its
+ * transcript and tokens remain one tap away. A foreground agent has no stored row
+ * and leaves no card.
+ *
+ * #7774: "Clear finished" in the header's own line asks the session's program to
+ * drop what has ended; what runs stays. The figures count the live list only.
  */
-export function BackgroundAgentsModal({
+export function BackgroundAgentsModal(props: BackgroundAgentsModalProps) {
+  // #7774: a window of its own for each session. The places that open it stay when
+  // Back leads from one session to another, and it keeps a view, a last agent and an
+  // error line that belong to one session only.
+  return <SessionAgentsWindow key={props.sessionId} {...props} />;
+}
+
+function SessionAgentsWindow({
   sessionId,
   open,
   onOpenChange,
   initialAgentId,
-}: {
-  sessionId: string;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  initialAgentId?: string;
-}) {
+}: BackgroundAgentsModalProps) {
   const { api } = useAppContext();
   const { session } = useSession(api, sessionId, true);
   const snapshot = session?.backgroundAgents ?? null;
   const liveAgents = snapshot?.agents ?? [];
   // #4385: stored per-agent usage — the authoritative figure for a finished agent.
-  const { data: tokenStats } = useSessionTokenStats(
+  const { data: tokenStats, refetch: refetchTokenStats } = useSessionTokenStats(
     open ? api : null,
     sessionId
   );
@@ -65,31 +86,71 @@ export function BackgroundAgentsModal({
     storedTokensById.set(a.agentId, rawTokenTotal(a));
   }
   const addedToSession = storedUsage ? rawTokenTotal(storedUsage) : 0;
-  // #4385 (T27): stored agents the live snapshot no longer carries (it clears at
-  // DD14 T1) become finished cards, so the list and the peek outlive the badge.
+  // #4385 (T27): stored agents the live snapshot no longer carries become finished
+  // cards, so the list and the peek outlive the badge.
   const liveIds = new Set(liveAgents.map(a => a.id));
+  const mayRun = listUnknown(session);
   const storedOnly = (storedUsage?.agents ?? [])
     .filter(a => !liveIds.has(a.agentId))
-    .map(storedRowToAgent);
-  const agents = [...liveAgents, ...storedOnly];
-  // #4388 (R2, B1 pick): order the merged agents parent-before-child with a
+    .map(row => storedRowToAgent(row, mayRun));
+  const leftAgents = storedOnly.filter(a => a.status !== "running");
+  // #7774: when the live list changes, the stored rows are read again, so an agent
+  // that has just left stands in the folded row at once.
+  const liveKey = liveAgents.map(a => a.id).join(" ");
+  const readKey = useRef(liveKey);
+  useEffect(() => {
+    if (readKey.current === liveKey) return;
+    readKey.current = liveKey;
+    if (open) void refetchTokenStats();
+  }, [liveKey, open, refetchTokenStats]);
+  // #4388 (R2, B1 pick): order the live agents parent-before-child with a
   // render depth so a nested agent renders indented (with a connector rail)
   // under its parent. The summary/badge counts already include every depth (the
   // tracker counts the whole map); foreground children never reach the snapshot
-  // (#4599). A stored-only finished card has no parentAgentId → rendered flat.
-  const agentRows = useMemo(() => buildAgentRows(agents), [agents]);
+  // (#4599).
+  const agentRows = useMemo(
+    () => buildAgentRows(snapshot?.agents ?? []),
+    [snapshot]
+  );
 
   // #4386: which view the modal shows. Reset each time the modal opens (or the
   // deep-link target changes) so a stale peek never lingers across reopens.
   const [view, setView] = useState<"list" | { agentId: string }>(
     initialAgentId ? { agentId: initialAgentId } : "list"
   );
+  const [foldOpen, setFoldOpen] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [clearError, setClearError] = useState<string | null>(null);
   useEffect(() => {
-    if (open) setView(initialAgentId ? { agentId: initialAgentId } : "list");
+    if (!open) return;
+    setView(initialAgentId ? { agentId: initialAgentId } : "list");
+    setFoldOpen(false);
+    setClearError(null);
   }, [open, initialAgentId]);
 
+  const clearFinished = async (): Promise<void> => {
+    if (!api || clearing) return;
+    // An answer that comes when nothing is left to clear has nothing to say, and
+    // it must not wait for the next end.
+    const say = (line: string) => {
+      if (stillEnded.current) setClearError(line);
+    };
+    setClearing(true);
+    setClearError(null);
+    try {
+      const result = await api.clearFinishedBackground(sessionId);
+      if (!result.ok) {
+        say(result.code === "unsupported" ? CLEAR_UNSUPPORTED : CLEAR_FAILED);
+      }
+    } catch {
+      say(CLEAR_FAILED);
+    } finally {
+      setClearing(false);
+    }
+  };
+
   // Live clock for the elapsed display — ticks only while a card is running.
-  const hasRunning = agents.some(a => a.status === "running");
+  const hasRunning = liveAgents.some(a => a.status === "running");
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!hasRunning) return;
@@ -98,17 +159,43 @@ export function BackgroundAgentsModal({
   }, [hasRunning]);
 
   const running = snapshot?.running ?? 0;
-  const done =
-    (snapshot?.done ?? 0) + storedOnly.filter(a => a.status !== "error").length;
-  const error =
-    (snapshot?.error ?? 0) +
-    storedOnly.filter(a => a.status === "error").length;
+  const done = snapshot?.done ?? 0;
+  const error = snapshot?.error ?? 0;
   // #4388 R3: background Bash shell counts (shown in the summary so the badge's
   // degraded "dot" form still has its count visible — the C1→C3 fallback).
   const shells = snapshot?.shells;
+  const endedShells = shells ? shells.total - shells.running : 0;
+  const hasEnded = done + error + endedShells > 0;
 
+  // The line about a press that failed goes when nothing is left to clear.
+  const stillEnded = useRef(hasEnded);
+  useEffect(() => {
+    stillEnded.current = hasEnded;
+    if (!hasEnded) setClearError(null);
+  }, [hasEnded]);
+
+  const listed =
+    view === "list"
+      ? undefined
+      : (liveAgents.find(a => a.id === view.agentId) ??
+        storedOnly.find(a => a.id === view.agentId));
+  // #7774: the agent as it was last listed, because some leave the live list
+  // without a stored row (a foreground agent) or before it is read. The transcript
+  // then stays open, with the last state, and never closes under a reader. A state
+  // "running" ends with the list that gave it.
+  const lastListed = useRef<AgentCardProps["agent"] | undefined>(undefined);
+  useEffect(() => {
+    if (listed) lastListed.current = listed;
+  });
+  const last =
+    view !== "list" && lastListed.current?.id === view.agentId
+      ? lastListed.current
+      : undefined;
   const peekAgent =
-    view !== "list" ? agents.find(a => a.id === view.agentId) : undefined;
+    listed ??
+    (last?.status === "running" && !mayRun
+      ? { ...last, status: "done" as const }
+      : last);
 
   // Peek view: swap AgentPeek into the SAME dialog at threeQuarter height.
   if (peekAgent) {
@@ -142,15 +229,41 @@ export function BackgroundAgentsModal({
         description="Background agents launched by this session"
         className="flex flex-col overflow-hidden p-0"
         style={{ maxHeight: "85vh" }}
+        // #7774: the window takes the first focus. On the button it would open the
+        // button's hint, unasked.
+        onOpenAutoFocus={event => {
+          event.preventDefault();
+          (event.currentTarget as HTMLElement).focus();
+        }}
+        hideCloseButton
       >
         {/* Header — `pr-12` clears the primitive's absolute close button. */}
         <div className="flex items-center gap-2 border-b border-[var(--app-border)] px-4 py-3 pr-12">
-          <DialogTitle className="text-[length:var(--text-body)] font-semibold leading-tight tracking-normal text-[var(--app-fg)]">
+          <DialogTitle className="min-w-0 flex-1 truncate text-[length:var(--text-body)] font-semibold leading-tight tracking-normal text-[var(--app-fg)]">
             Background Agents{" "}
-            <span className="text-[length:var(--text-caption)] font-medium text-[var(--app-hint)]">
+            {/* #7774: beside the button it would be cut on a phone, so it goes whole. */}
+            <span
+              className={`text-[length:var(--text-caption)] font-medium text-[var(--app-hint)] ${hasEnded ? "hidden sm:inline" : ""}`}
+            >
               · this session
             </span>
           </DialogTitle>
+          {/* #7774: `-my-2` keeps the header as tall as without the button. */}
+          {hasEnded ? (
+            <HoverTooltip content={CLEAR_HINT} side="top" align="end">
+              <Button
+                type="button"
+                variant="ghost"
+                size="dense"
+                className="-my-2 h-8 shrink-0"
+                disabled={clearing}
+                onClick={() => void clearFinished()}
+                data-testid={`background-agents-clear-${sessionId}`}
+              >
+                Clear finished
+              </Button>
+            </HoverTooltip>
+          ) : null}
         </div>
 
         {/* Summary line. */}
@@ -185,16 +298,24 @@ export function BackgroundAgentsModal({
                   shells.error > 0 ? "text-[var(--app-badge-error-text)]" : ""
                 }
               >
-                {shells.running}/{shells.total} background shell
-                {shells.total === 1 ? "" : "s"}
+                Shells: {shells.running} running · {endedShells} ended
               </span>
             </>
           ) : null}
+          {clearError && hasEnded ? (
+            <p
+              role="status"
+              className="mt-1 text-[var(--app-badge-error-text)]"
+            >
+              {clearError}
+            </p>
+          ) : null}
         </div>
 
-        {/* Body: one card per agent, or the empty state. */}
+        {/* Body: one card per agent in the live list, then the folded row of those
+            that have left it (#7774), or the empty state. */}
         <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
-          {agents.length === 0 ? (
+          {liveAgents.length === 0 && leftAgents.length === 0 ? (
             <p
               data-testid={`background-agents-empty-${sessionId}`}
               className="px-1 py-6 text-center text-[length:var(--text-body-dense)] text-[var(--app-hint)]"
@@ -202,24 +323,56 @@ export function BackgroundAgentsModal({
               No background agents.
             </p>
           ) : (
-            <ul className="flex flex-col gap-2">
-              {agentRows.map(({ agent, depth }) => (
-                <AgentCard
-                  key={agent.id}
-                  agent={agent}
-                  depth={depth}
-                  now={now}
-                  storedTokens={storedTokensById.get(agent.id)}
-                  onPeek={() => setView({ agentId: agent.id })}
-                />
-              ))}
-            </ul>
+            <div className="flex flex-col gap-2">
+              {agentRows.length > 0 ? (
+                <ul className="flex flex-col gap-2">
+                  {agentRows.map(({ agent, depth }) => (
+                    <AgentCard
+                      key={agent.id}
+                      agent={agent}
+                      depth={depth}
+                      now={now}
+                      storedTokens={storedTokensById.get(agent.id)}
+                      onPeek={() => setView({ agentId: agent.id })}
+                    />
+                  ))}
+                </ul>
+              ) : null}
+              {leftAgents.length > 0 ? (
+                <CollapsibleSection
+                  title={`Finished agents · ${leftAgents.length}`}
+                  open={foldOpen}
+                  onOpenChange={setFoldOpen}
+                  data-testid={`background-agents-left-${sessionId}`}
+                >
+                  <ul className="flex flex-col gap-2">
+                    {leftAgents.map(agent => (
+                      <AgentCard
+                        key={agent.id}
+                        agent={agent}
+                        now={now}
+                        storedTokens={storedTokensById.get(agent.id)}
+                        onPeek={() => setView({ agentId: agent.id })}
+                      />
+                    ))}
+                  </ul>
+                </CollapsibleSection>
+              ) : null}
+            </div>
           )}
         </div>
+        {/* #7774: on the title's line, 6 px higher than the dialog's own place. */}
+        <DialogClose className="top-1.5" />
       </DialogContent>
     </Dialog>
   );
 }
+
+const CLEAR_HINT =
+  "Takes what has finished or failed out of this list. What still runs stays.";
+const CLEAR_UNSUPPORTED =
+  "This session's program or node is older than this button. Nothing was changed.";
+const CLEAR_FAILED = "Could not clear. Try again.";
 
 type AgentCardProps = {
   agent: {
@@ -291,8 +444,12 @@ function AgentCard({
       : agent.status === "error"
         ? "text-[var(--app-badge-error-text)]"
         : "text-[var(--app-hint)]";
-  const end = agent.status === "running" ? now : (agent.endedAt ?? now);
-  const elapsed = formatElapsed(Math.max(0, end - agent.startedAt));
+  // No end time: nobody saw the end, so nobody knows how long it ran (#7774).
+  const end = agent.status === "running" ? now : agent.endedAt;
+  const elapsed =
+    end === undefined
+      ? ""
+      : ` · ${formatElapsed(Math.max(0, end - agent.startedAt))}`;
   const tok = cardTokens(agent, storedTokens);
 
   return (
@@ -328,7 +485,8 @@ function AgentCard({
             <span
               className={`shrink-0 tabular-nums text-[length:var(--text-caption-xs)] ${color}`}
             >
-              {agent.status} · {elapsed}
+              {agent.status}
+              {elapsed}
             </span>
           </div>
           {agent.description ? (
@@ -351,23 +509,43 @@ function AgentCard({
 }
 
 /**
- * #4385: a stored `backgroundAgentUsage` row as a finished card / peek target.
- * The stored status is "done" or "error" (recorded at completion); anything else
- * reads as done.
+ * #7774: true while nobody can say what runs: the session is not read yet, or it
+ * still shows as connected, its machine does not answer, and the hub gives the last
+ * counts without the agents. Else the live list says it, and no list means that
+ * nothing runs: a session gets its list with the message that connects it (after a
+ * re-attach with the next one, about 2 seconds later).
  */
-function storedRowToAgent(row: {
-  agentId: string;
-  agentType: string | null;
-  description: string | null;
-  status: string;
-  startedAtMs: number | null;
-  endedAtMs: number | null;
-}): AgentCardProps["agent"] {
+function listUnknown(session: Session | null): boolean {
+  if (!session) return true;
+  const list = session.backgroundAgents;
+  return session.active && !!list && !list.agents;
+}
+
+/**
+ * #4385: a stored `backgroundAgentUsage` row as a finished card / peek target.
+ * The stored status is "done" or "error" (recorded at completion), or "running":
+ * on the partial row written when a turn ended, and for good on the row of an agent
+ * whose session ended, or whose machine went down, while it worked. Only the live
+ * list says that an agent runs (#7774), so such a row reads as running only while
+ * that list is unknown, and never once it has an end time.
+ */
+function storedRowToAgent(
+  row: {
+    agentId: string;
+    agentType: string | null;
+    description: string | null;
+    status: string;
+    startedAtMs: number | null;
+    endedAtMs: number | null;
+  },
+  mayRun: boolean
+): AgentCardProps["agent"] {
+  const runs = row.status === "running" && row.endedAtMs === null && mayRun;
   return {
     id: row.agentId,
     agentType: row.agentType ?? "agent",
     description: row.description ?? "",
-    status: row.status === "error" ? "error" : "done",
+    status: row.status === "error" ? "error" : runs ? "running" : "done",
     startedAt: row.startedAtMs ?? row.endedAtMs ?? 0,
     ...(row.endedAtMs !== null ? { endedAt: row.endedAtMs } : {}),
   };
@@ -393,10 +571,7 @@ type AgentRow<T> = { agent: T; depth: number };
  * Cycle-safe via a visited set; any agent left unreached still renders flat so
  * nothing is ever dropped from the list.
  *
- * Generic over the element type (reads only `id` + optional `parentAgentId`) so
- * it accepts the merged list of live `BackgroundAgentEntry`s (#4388) AND #4385's
- * stored-only finished cards, which carry no `notifications`/`parentAgentId` and
- * so render flat.
+ * Generic over the element type (reads only `id` + optional `parentAgentId`).
  */
 function buildAgentRows<T extends { id: string; parentAgentId?: string }>(
   agents: readonly T[]

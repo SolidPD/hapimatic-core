@@ -11,7 +11,9 @@ import {
 import { useAppContext } from "@/lib/app-context";
 import { useTimelogControls } from "@/hooks/mutations/useTimelogControls";
 import { useToast } from "@/components/Toast";
-import type { ApiClient } from "@/api/client";
+import { ApiError, type ApiClient } from "@/api/client";
+import { LOCAL_NODE_ID } from "@hapi/protocol";
+import { useFederationLocalNode } from "@/hooks/queries/useFederatedSessions";
 import type { TimelogAdjustmentRequest } from "@/types/api";
 import { Button } from "@/components/ui/button";
 import { BareButton } from "@/components/ui/BareButton";
@@ -37,6 +39,35 @@ interface TimelogControlMenuProps {
   anchorRef: React.RefObject<HTMLElement | null>;
   /** #6646: the billable block above the clock controls; absent renders none. */
   billable?: BillableTimerBlock;
+  nodeId?: string;
+  nodeLabel?: string;
+}
+
+/** The hub's refusal; it cannot tell another machine's session from one still starting. */
+const REFUSED =
+  "This session does not run on this machine, or it has not started yet. Correct its time on the page of the machine where it runs.";
+
+const elsewhereSentence = (machine = "") =>
+  machine
+    ? `This session runs on ${machine}. Open ${machine}'s own page to correct its time.`
+    : "This session runs on another machine. Open that machine's own page to correct its time.";
+
+/**
+ * #4437: Adjust, Set and Reset act only on the machine where the session runs.
+ * Mounted while the menu is open, so a closed menu does not watch the nodes.
+ */
+function ElsewhereGate(props: {
+  api: ApiClient | null;
+  nodeId: string;
+  children: (elsewhere: boolean) => ReactNode;
+}) {
+  const { localNode } = useFederationLocalNode(props.api);
+  const { nodeId } = props;
+  return props.children(
+    localNode !== null &&
+      nodeId !== LOCAL_NODE_ID &&
+      nodeId !== localNode.nodeId
+  );
 }
 
 /** One line of the timer menu: Adjust, Set, Reset, Undo and the billable Keep and Reverse. */
@@ -150,7 +181,9 @@ function BillableMenuBlock({
 /**
  * Issue #1670 (Sub H1, PR-2): the six clock controls (Adjust / Set / Reset /
  * Disable / Enable / Undo) wired to the append-only timelog_adjustments ledger.
- * Scoped to the user's namespace (server-derived) + the current local day.
+ * Adjust, Set and Reset change this session's time of the day (#4437), and are off
+ * for a session of another machine. Disable and Enable act on the whole local day of
+ * the user's namespace, Undo on its newest row.
  * Issue #1892 (Sub H2): this is now the sole per-session timer menu — the legacy
  * TimerMenu (Clear/Restore/Edit of the free-running client timer) was deleted.
  */
@@ -161,6 +194,8 @@ function TimelogControlMenu({
   api,
   anchorRef,
   billable,
+  nodeId,
+  nodeLabel,
 }: TimelogControlMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -210,7 +245,11 @@ function TimelogControlMenu({
       try {
         await submit(req);
       } catch (err) {
-        showToast("Failed to apply clock adjustment", { type: "error" });
+        const refused =
+          err instanceof ApiError && err.code === "session_elsewhere";
+        showToast(refused ? REFUSED : "Failed to apply clock adjustment", {
+          type: "error",
+        });
         console.error("[SessionTimer] timelog adjustment failed", err);
       } finally {
         onClose();
@@ -285,6 +324,48 @@ function TimelogControlMenu({
   if (!isOpen) return null;
 
   const itemClass = MENU_ITEM_CLASS;
+  const sessionControls = (elsewhere: boolean) => (
+    <>
+      {elsewhere ? (
+        <div className="w-52 break-words px-3 py-1 text-[length:var(--text-caption-xs)] text-[var(--app-hint)]">
+          {elsewhereSentence(nodeLabel)}
+        </div>
+      ) : null}
+      <Button
+        type="button"
+        variant="ghost"
+        disabled={isPending || elsewhere}
+        onClick={e => {
+          e.stopPropagation();
+          setMode("adjust");
+        }}
+        className={itemClass}
+      >
+        Adjust
+      </Button>
+      <Button
+        type="button"
+        variant="ghost"
+        disabled={isPending || elsewhere}
+        onClick={e => {
+          e.stopPropagation();
+          setMode("set");
+        }}
+        className={itemClass}
+      >
+        Set
+      </Button>
+      <Button
+        type="button"
+        variant="ghost"
+        disabled={isPending || elsewhere}
+        onClick={() => void run({ type: "reset", hapiSessionId: sessionId })}
+        className={itemClass}
+      >
+        Reset
+      </Button>
+    </>
+  );
 
   return (
     <div
@@ -335,41 +416,13 @@ function TimelogControlMenu({
           {billable ? (
             <BillableMenuBlock block={billable} onClose={onClose} />
           ) : null}
-          <Button
-            type="button"
-            variant="ghost"
-            disabled={isPending}
-            onClick={e => {
-              e.stopPropagation();
-              setMode("adjust");
-            }}
-            className={itemClass}
-          >
-            Adjust
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            disabled={isPending}
-            onClick={e => {
-              e.stopPropagation();
-              setMode("set");
-            }}
-            className={itemClass}
-          >
-            Set
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            disabled={isPending}
-            onClick={() =>
-              void run({ type: "reset", hapiSessionId: sessionId })
-            }
-            className={itemClass}
-          >
-            Reset
-          </Button>
+          {nodeId ? (
+            <ElsewhereGate api={api} nodeId={nodeId}>
+              {sessionControls}
+            </ElsewhereGate>
+          ) : (
+            sessionControls(false)
+          )}
           <Button
             type="button"
             variant="ghost"
@@ -532,6 +585,9 @@ function toBillableBlock(
 
 interface SessionTimerProps extends SessionTimerBillableProps {
   sessionId: string;
+  /** The machine the session runs on (#4437); absent reads as this one. */
+  nodeId?: string;
+  nodeLabel?: string;
   thinking: boolean;
   /** Server-tracked accumulated thinking time in ms */
   serverAccumulatedMs?: number;
@@ -561,6 +617,8 @@ interface SessionTimerProps extends SessionTimerBillableProps {
  */
 export function SessionTimer({
   sessionId,
+  nodeId,
+  nodeLabel,
   thinking,
   serverAccumulatedMs,
   serverThinkingStartedAt,
@@ -634,6 +692,8 @@ export function SessionTimer({
           api={api}
           anchorRef={timerRef}
           billable={billable}
+          nodeId={nodeId}
+          nodeLabel={nodeLabel}
         />
       </div>
     );
@@ -660,6 +720,8 @@ export function SessionTimer({
         api={api}
         anchorRef={timerRef}
         billable={billable}
+        nodeId={nodeId}
+        nodeLabel={nodeLabel}
       />
     </div>
   );

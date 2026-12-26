@@ -23,7 +23,7 @@ import { Hono } from "hono";
 import { defineCapability } from "@hapi/protocol";
 import { cataloged } from "../capabilities/cataloged";
 import { cors } from "hono/cors";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { Database } from "bun:sqlite";
@@ -143,7 +143,10 @@ import { createPushRoutes } from "./routes/push";
 import { createTimeLogRoutes } from "./routes/timeLog";
 import { createBillableTimeRoutes } from "./routes/billableTime";
 import { createGitBranchesRoutes } from "./routes/gitBranches";
-import { createMcpCatalogRoutes } from "./routes/mcpCatalog";
+import { createMcpCatalogRoutes, usableDirectory } from "./routes/mcpCatalog";
+import { createRateLimiter } from "./middleware/rateLimit";
+import { expandTilde } from "../utils/expandTilde";
+import { isSafeMachinePath } from "../utils/pathSecurity";
 import { mayReadMcpList } from "./routes/guards";
 import { createWorktreeRemovalRoutes } from "./routes/worktreeRemoval";
 import { createSessionMetadataRoutes } from "./routes/sessionMetadata";
@@ -2208,7 +2211,10 @@ export function buildWebApp(options: {
   );
   app.route(
     "/api",
-    createPorterInstalledRoutes({ lastImport: porterLastImport })
+    createPorterInstalledRoutes({
+      lastImport: porterLastImport,
+      dataDir: configuration.dataDir,
+    })
   );
   // Mint/status (/api, JWT by mount position) + public /p/* (root, token-auth,
   // registered before the SPA catch-all). See docs/internal/architecture/auth.md.
@@ -2277,7 +2283,8 @@ export function buildWebApp(options: {
       if (!mayReadMcpList(c, engine, projectDir)) {
         return c.json({ error: "forbidden" }, 403);
       }
-      const status = engine?.getMcpStatus(projectDir) ?? null;
+      const status =
+        engine?.getMcpStatus(projectDir, c.get("namespace")) ?? null;
       if (!status) {
         return c.json({ servers: [], checkedAt: null });
       }
@@ -2342,6 +2349,7 @@ export function buildWebApp(options: {
         availability: { scope: "user" },
       })
     ),
+    createRateLimiter({ name: "mcp-status-refresh" }),
     async c => {
       const engine = options.getSyncEngine();
       const projectDir = c.req.query("projectDir") ?? undefined;
@@ -2349,11 +2357,22 @@ export function buildWebApp(options: {
       if (!mayReadMcpList(c, engine, projectDir)) {
         return c.json({ error: "forbidden" }, 403);
       }
+      // The server picker's own two tests of a folder (#7611). A native Windows folder
+      // seen from another system is not judged here, and nothing starts for it: the last
+      // list answers.
+      const usable = !projectDir || usableDirectory(projectDir);
+      if (projectDir && !usable && !win32.isAbsolute(projectDir)) {
+        return c.json({ error: "Invalid directory" }, 400);
+      }
+      if (projectDir && usable && !isSafeMachinePath(expandTilde(projectDir))) {
+        return c.json({ error: "Access denied" }, 403);
+      }
 
-      const status = await pollMcpStatusOnDemand(projectDir);
+      const status = usable ? await pollMcpStatusOnDemand(projectDir) : null;
       if (!status) {
         // Poll failed or already in progress — return cached data
-        const cached = engine?.getMcpStatus(projectDir) ?? null;
+        const cached =
+          engine?.getMcpStatus(projectDir, c.get("namespace")) ?? null;
         return c.json({
           servers: cached?.servers ?? [],
           checkedAt: cached?.checkedAt ?? null,
@@ -2362,8 +2381,8 @@ export function buildWebApp(options: {
         });
       }
 
-      // Update sync engine cache (also broadcasts SSE event to all clients)
-      engine?.updateMcpStatus(status);
+      // Keep it as this server's own poll, for every reader (#7611), and tell the pages.
+      engine?.updateMcpStatus(status, { manual: true });
 
       return c.json({
         servers: status.servers,

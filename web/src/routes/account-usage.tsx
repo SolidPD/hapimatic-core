@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSearch } from "@tanstack/react-router";
 import { pickUseFirstKeyId } from "@/lib/apiKeyBudget";
 import {
   RefreshCw,
@@ -11,6 +12,7 @@ import {
 } from "lucide-react";
 import { useAppContext } from "@/lib/app-context";
 import { ReloginDeepLink } from "@/components/AccountUsage/ReloginDeepLink";
+import type { ReloginSearch } from "@/lib/reloginLink";
 import { useFederatedSessions } from "@/hooks/queries/useFederatedSessions";
 import { useAppGoBack } from "@/hooks/useAppGoBack";
 import { useDocumentTitle } from "@/hooks/useDocumentTitle";
@@ -522,8 +524,14 @@ export default function AccountUsagePage(props?: { onBack?: () => void }) {
   // #4466 R2: the provider whose "+ Add" pill was tapped (null = closed).
   // #6211: a phone often reloads the PWA while the sign-in page is open, so a
   // pending sign-in reopens its modal here, with the link and the place kept.
+  // #7139 (R8): not when a re-login link opened the page. The link's own modal
+  // goes on with that sign-in on the UI host, and two would lie on each other.
+  const openedWith = useSearch({ strict: false }) as ReloginSearch;
   const [addProvider, setAddProvider] = useState<ProviderId | null>(() =>
-    readPendingSignIn() ? "anthropic" : null
+    readPendingSignIn() &&
+    !(openedWith.relogin === "anthropic" && openedWith.node)
+      ? "anthropic"
+      : null
   );
 
   const [refreshing, setRefreshing] = useState(false);
@@ -1067,14 +1075,6 @@ export default function AccountUsagePage(props?: { onBack?: () => void }) {
               </div>
             )}
 
-            {/* #4461 (R9): the re-login deep link — the "+ Add" modal with the
-              requested node preselected (#4464). */}
-            <ReloginDeepLink
-              api={api}
-              localNode={localNode}
-              localNodeSettled={localNodeSettled}
-            />
-
             {showInitialLoading ? (
               <div
                 className="flex justify-center py-12"
@@ -1265,6 +1265,16 @@ export default function AccountUsagePage(props?: { onBack?: () => void }) {
               the Hapimatic CLIENT identity, absorbed from the removed Profile page.
               Rendered unconditionally so it shows in every page state. */}
           <DeviceConnectionFooter />
+
+          {/* #4461 (R9): the re-login deep link, the "+ Add" modal with the
+            requested node preselected (#4464). #7139: at page level, because the
+            Anthropic section is rebuilt when the usage-view setting arrives and
+            renders no children while collapsed; either would drop the modal. */}
+          <ReloginDeepLink
+            api={api}
+            localNode={localNode}
+            localNodeSettled={localNodeSettled}
+          />
 
           <RemoveAccountsModal
             account={removeTarget}

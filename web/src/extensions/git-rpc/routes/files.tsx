@@ -10,6 +10,7 @@ import { useAppContext } from "@/lib/app-context";
 import { SessionOfflineBar } from "@/components/session/SessionOfflineBar";
 import { useGitStatusFiles } from "@/extensions/git-rpc/hooks/useGitStatusFiles";
 import { useSession } from "@/hooks/queries/useSession";
+import { useSessionDocumentTitle } from "@/hooks/useSessionDocumentTitle";
 import { useSessionFileSearch } from "@/extensions/git-rpc/hooks/useSessionFileSearch";
 import {
   getChangesAvailability,
@@ -298,11 +299,16 @@ function FilesPageContent(props: { sessionId: string }) {
   const { api } = useAppContext();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { session, loadFailure: sessionLoadFailure } = useSession(
+  const {
+    session,
+    openPinCount,
+    loadFailure: sessionLoadFailure,
+  } = useSession(
     api,
     sessionId,
     true // Active session polling
   );
+  useSessionDocumentTitle(session, openPinCount);
   // #6224: the folder and search come from the URL, so Back from the viewer
   // returns to them. The page keeps its own copy of each, because the URL
   // follows a navigation a moment later and typing must not wait on it.

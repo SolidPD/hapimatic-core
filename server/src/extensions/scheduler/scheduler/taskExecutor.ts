@@ -17,6 +17,7 @@ import { promisify } from "node:util";
 import type { SyncEngine, SyncEvent } from "../../../sync/syncEngine";
 import {
   RECORD_CHANGED_CODE,
+  WINDOW_TAKEN_CODE,
   WINDOW_UNCLEAR_CODE,
   WINDOW_UNREAD_CODE,
 } from "../../../sync/respawnBase";
@@ -38,7 +39,7 @@ import {
   turnResult,
   type HeartbeatAnswer,
 } from "./heartbeatIntegration";
-import { assembleScheduledPrompt } from "./promptTemplates";
+import { assembleScheduledPrompt, keepsOwnSignIn } from "./promptTemplates";
 import type { ScheduledTask, TaskExecution } from "./types";
 import { MAX_CONCURRENT_RUNS, THERMAL_THRESHOLD_C } from "./types";
 import type { ErrorLogger } from "../../../logging/errorLogger";
@@ -150,6 +151,9 @@ export type ExecutionResult = {
 export class TaskExecutor {
   /** Sessions whose look-up threw, each logged once (#7487). */
   private readonly unreadableSessions = new Set<string>();
+
+  /** Jobs of which a run is looking for the kept session, until it has it (#7755). */
+  private readonly looking = new Map<string, Promise<void>>();
 
   constructor(
     private readonly syncEngine: SyncEngine,
@@ -333,6 +337,7 @@ export class TaskExecutor {
       startedAt: Date.now(),
     });
 
+    let foundSession = (): void => {};
     try {
       // ── Session reuse for heartbeat tasks ────────────────────────
       // Only heartbeat tasks reuse sessions across ticks. Non-heartbeat
@@ -414,6 +419,22 @@ export class TaskExecutor {
         }
       }
 
+      // One run of a job at a time, because a fresh session has no number until its
+      // start has answered: another run would begin a second one beside it. Its
+      // number is read again, because this run may have been planned before it.
+      if (isRecurring && task.heartbeatMode) {
+        foundSession = await this.lookForSession(task.id);
+        const stored = this.store.getTask(task.id, task.namespace);
+        if (!stored) {
+          return {
+            success: false,
+            execution: { ...execution, status: "skipped" },
+            error: "The schedule was deleted while this run waited",
+          };
+        }
+        task = { ...task, lastSessionId: stored.lastSessionId };
+      }
+
       if (isRecurring && task.heartbeatMode && task.lastSessionId) {
         const existing = this.syncEngine.getSession(task.lastSessionId);
         if (existing?.active && existing.thinking) {
@@ -447,13 +468,8 @@ export class TaskExecutor {
           // session always takes the wait-for-response path. #2701 removed an
           // unreachable non-heartbeat fire-and-forget send that used to follow.
           this.store.updateExecution(execution.id, { sessionId });
-          const result = await this.executeHeartbeatTask(
-            task,
-            sessionId,
-            execution
-          );
-          this.store.updateLastSessionId(task.id, sessionId);
-          return result;
+          foundSession();
+          return await this.executeHeartbeatTask(task, sessionId, execution);
         } else if (existing && !existing.active) {
           this.errorLogger?.info(
             `Task "${task.name}" attempting reconnect to session ${task.lastSessionId}`,
@@ -487,8 +503,16 @@ export class TaskExecutor {
               error,
               skipReason: "session-busy",
             };
-          } else if (reconnect.code === WINDOW_UNCLEAR_CODE) {
+          } else if (
+            reconnect.code === WINDOW_UNCLEAR_CODE ||
+            (reconnect.code === WINDOW_TAKEN_CODE &&
+              this.store.getExecutionHistory(task.id, 2)[1]?.errorMessage !==
+                `Reconnect refused: ${reconnect.message}`)
+          ) {
             // #7546: no later run settles this one, so it fails and is told.
+            // #7755: unless another session is proven to be there and the run
+            // before was refused for it too: then this one starts fresh, below.
+            // Until then he can bring the kept session back.
             throw new Error(`Reconnect refused: ${reconnect.message}`);
           } else {
             this.errorLogger?.info(
@@ -533,6 +557,11 @@ export class TaskExecutor {
         }
 
         sessionId = spawnResult.sessionId;
+        // #7755: now and not at the run's end. A run that fails from here on, or a
+        // hub that begins anew, finds this one again and starts none beside it.
+        if (isRecurring && task.heartbeatMode) {
+          this.store.updateLastSessionId(task.id, sessionId);
+        }
 
         // Set session name, emoji, and source only for fresh sessions
         await this.syncEngine.renameSession(sessionId, task.name);
@@ -553,21 +582,14 @@ export class TaskExecutor {
       }
 
       this.store.updateExecution(execution.id, { sessionId });
+      foundSession();
 
       // ── Wait for session to become active ──────────────────────────
       await this.waitForSessionActive(sessionId);
 
       // ── Heartbeat tasks: wait-for-response path ────────────────────
       if (task.heartbeatMode) {
-        const result = await this.executeHeartbeatTask(
-          task,
-          sessionId,
-          execution
-        );
-        if (isRecurring) {
-          this.store.updateLastSessionId(task.id, sessionId);
-        }
-        return result;
+        return await this.executeHeartbeatTask(task, sessionId, execution);
       }
 
       // ── Send the prompt (fire-and-forget for non-heartbeat) ────────
@@ -581,13 +603,6 @@ export class TaskExecutor {
         `Task "${task.name}" prompt sent to session ${sessionId}`,
         { category: "scheduler" }
       );
-
-      // ── Store session ID for future reuse (heartbeat only) ─────────
-      // Non-heartbeat recurring tasks always spawn fresh, so there's
-      // no session to track for reuse.
-      if (isRecurring && task.heartbeatMode) {
-        this.store.updateLastSessionId(task.id, sessionId);
-      }
 
       // ── Mark execution as delivered (fire-and-forget model) ─────────
       // The session will run autonomously. We don't monitor for
@@ -620,6 +635,7 @@ export class TaskExecutor {
         namespace: task.namespace,
       });
 
+      foundSession(); // The next run does not wait for the push.
       await this.notifyFailure(task, message);
 
       return {
@@ -627,7 +643,22 @@ export class TaskExecutor {
         execution: { ...execution, status: "failed" },
         error: message,
       };
+    } finally {
+      foundSession();
     }
+  }
+
+  /** Waits for the job's other runs; the caller ends its own look with the answer. */
+  private async lookForSession(taskId: string): Promise<() => void> {
+    let others: Promise<void> | undefined;
+    while ((others = this.looking.get(taskId))) await others;
+    let end = (): void => {};
+    const look = new Promise<void>(resolve => (end = resolve));
+    this.looking.set(taskId, look);
+    return () => {
+      if (this.looking.get(taskId) === look) this.looking.delete(taskId);
+      end();
+    };
   }
 
   // ── Heartbeat execution path ──────────────────────────────────────
@@ -813,8 +844,7 @@ export class TaskExecutor {
   }
 
   /**
-   * The job's message was refused, or the session's turn ended in an error. Not
-   * thrown: the caller still has to store the session's number.
+   * The job's message was refused, or the session's turn ended in an error.
    */
   private async failedRun(
     task: ScheduledTask,
@@ -1073,6 +1103,12 @@ export class TaskExecutor {
    * unit-testable without a live executor.
    */
   private buildFullPrompt(task: ScheduledTask, executionId: string): string {
+    if (keepsOwnSignIn(task)) {
+      this.errorLogger?.info(
+        `Task "${task.name}" signs in with its own saved text, sent as it stands`,
+        { category: "scheduler" }
+      );
+    }
     return assembleScheduledPrompt(task, executionId);
   }
 

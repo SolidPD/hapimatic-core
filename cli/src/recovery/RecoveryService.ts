@@ -27,6 +27,7 @@ import {
   windowsRunning,
 } from "@/tmux/ownWindowState";
 import { sessionRunsBelowTmux } from "@/tmux/sessionProcess";
+import { isTmuxNameOf } from "@/tmux/tmuxArgEscape";
 import {
   describeOwnershipFailure,
   resolveOwnedWindow,
@@ -822,14 +823,18 @@ export class RecoveryService {
             return skip("search for its process", byProcess.error);
           }
           const { found, unreadable } = byProcess.value;
-          const named = listing.value.filter(
-            r => r.name === session.tmuxWindow
-          );
+          // #4313: tmux can hold the record's title changed.
+          const hasItsName = (r: { name: string }): boolean =>
+            isTmuxNameOf(r.name, session.tmuxWindow);
+          const named = listing.value.filter(hasItsName);
+          // #7755: a Reconnect is not refused for a window of another name (one
+          // under sudo, whoever has it). /proc is asked before "ended" is said.
+          const mayBeIts = late ? unreadable.filter(hasItsName) : unreadable;
           if (found.length === 1) {
             own = found[0];
             how = "its process";
-          } else if (found.length > 1 || unreadable.length > 0) {
-            const [other] = [...found, ...unreadable];
+          } else if (found.length > 1 || mayBeIts.length > 0) {
+            const [other] = [...found, ...mayBeIts];
             return skip(
               "search for its window",
               new WindowDoubt(
@@ -854,7 +859,8 @@ export class RecoveryService {
           for (const row of own ? [] : named) {
             const state = await strictRead(() => readLateState(tmux, row.id));
             if (state.ok && state.value !== "running") continue;
-            if (state.ok) result.another = true;
+            // Not with a window left unread: the session itself may be in it.
+            if (state.ok && unreadable.length === 0) result.another = true;
             return skip(
               `check of window ${row.id}`,
               state.ok

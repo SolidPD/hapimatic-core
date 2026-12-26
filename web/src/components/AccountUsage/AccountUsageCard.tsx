@@ -11,7 +11,7 @@
  * this account is, and a "set default" caption elsewhere — #2053 re-homed under
  * ruling E-1 A), then the usage region (the section's usage view — Bars, Arcs or
  * Chips, #4467 — or the degraded status line),
- * then "Remove Account" at the lower left when the page passes `onRemove`.
+ * with a trash icon at the node row's right end when the page passes `onRemove`.
  *
  * The node row IS the per-node set-active control; `disableSetActive` suppresses
  * it so the Switch modal (#2056) renders the card display-only. With `onSelect`
@@ -545,12 +545,13 @@ export function AccountUsageCard(props: AccountUsageCardProps) {
 
       {expanded && (
         <>
-          {/* 1. The node row (#4466 R6/R7): the page passes `nodeItems`; the
-              picker has no api and no node row (R13). */}
-          {api != null && nodeItems && nodeItems.length > 0 ? (
+          {/* 1. The node row (#4466 R6/R7), with Remove at its right end (#7763);
+              the page owns the confirm. The page passes `nodeItems`; the picker
+              has no api and no node row (R13). */}
+          {api != null && (nodeItems?.length || onRemove) ? (
             <div className="border-t border-[var(--app-border)] px-3.5 py-2">
               <AccountNodeRow
-                items={nodeItems}
+                items={nodeItems ?? []}
                 accountUuid={account.accountUuid}
                 accountLabel={nickname}
                 provider={provider}
@@ -558,6 +559,17 @@ export function AccountUsageCard(props: AccountUsageCardProps) {
                 disableSetActive={disableSetActive === true}
                 // The old Row-2 chip offered set-default only while usage was ok.
                 canSetDefault={account.status === "ok"}
+                trailing={
+                  onRemove ? (
+                    <CardRemoveButton
+                      label="Remove Account"
+                      testId="account-remove"
+                      onRemove={onRemove}
+                      // The margins let its 44px fill the row's own height.
+                      className="-my-2 -mr-3.5"
+                    />
+                  ) : null
+                }
               />
             </div>
           ) : null}
@@ -608,17 +620,6 @@ export function AccountUsageCard(props: AccountUsageCardProps) {
               )}
             </div>
           )}
-          {/* 3. Remove (#4466 R8, E-3 A): plain-weight deep-red text at the lower
-              left of the expanded card only; the page owns the confirm. */}
-          {onRemove ? (
-            <div className="flex px-3.5 pb-2 pt-1">
-              <CardRemoveButton
-                label="Remove Account"
-                testId="account-remove"
-                onRemove={onRemove}
-              />
-            </div>
-          ) : null}
         </>
       )}
     </div>

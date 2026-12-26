@@ -38,9 +38,9 @@ import {
 } from "./capPressure";
 import { migrateHeartbeatConfig } from "./heartbeatIntegration";
 import { BrokenTasks, isRunMade } from "./brokenTasks";
-import { LimitWarnings } from "./limitWarnings";
+import { LimitWarnings, type Armed } from "./limitWarnings";
 import { RetryQueue } from "./retryQueue";
-import { planOrRefuse, refuseFaults } from "./temporalFilter";
+import { isLastMinute, planOrRefuse, refuseFaults } from "./temporalFilter";
 import type {
   CreateScheduledTask,
   ScheduledTask,
@@ -144,7 +144,7 @@ export class SchedulerService {
     this.broken = new BrokenTasks({
       store,
       errorLogger,
-      planNext: task => this.planNext(task),
+      planNext: (task, armed) => this.planNext(task, armed),
       consumeOneShot: task => this.consumeOneShot(task),
       dropOneShot: (task, anchor, message, now, tell) =>
         this.dropOneShot(task, anchor, message, now, tell),
@@ -158,6 +158,8 @@ export class SchedulerService {
           return false; // a plan that throws rules nothing out
         }
       },
+      mayBegin: (task, now) => this.limits.mayBegin(task, now),
+      waitsForStart: task => this.waitsForStart(task),
     });
     // #2701: the reap action stays the terminal archive (#1603 reap window B).
     this.reaper = new SessionReaper({
@@ -350,6 +352,8 @@ export class SchedulerService {
         `Dropped: no daemon connected within ${LAUNCH_TASK_TIMEOUT_MS / 1000}s, so the run at creation did not start`,
         Date.now()
       );
+      // Without that run nobody has heard yet when it has no other one.
+      if (fresh.scheduleType !== "at") this.planNext(fresh, "kept");
     };
     return this.retries.attempt(`creation:${task.id}`, drop, error =>
       this.logCreationRunFailure(task, error)
@@ -400,11 +404,13 @@ export class SchedulerService {
   }
 
   private async executeAndRecord(task: ScheduledTask): Promise<void> {
+    // Its first regular run is ahead, or was due while this one started.
+    let armed: Armed = "kept";
     try {
       const result = await this.executor.execute(task);
       this.emitScheduleChanged(task, "executed");
       if (result.success) {
-        this.store.updateLastExecuted(task.id, Date.now());
+        this.store.updateLastExecuted(task.id, result.execution.createdAt);
         if (task.eventCountLimit !== null) {
           this.store.updateEventCount(task.id, task.eventCountCurrent + 1);
         }
@@ -416,6 +422,7 @@ export class SchedulerService {
         if (!skipped) return;
         const outcome = this.handleSkippedRun(skipped, result, Date.now());
         if (this.isSkipResolved(outcome, skipped)) return;
+        if (outcome === "dropped") armed = "refused";
       }
     } catch (error) {
       // #4067: a failed write must not cost the task its next run.
@@ -428,8 +435,7 @@ export class SchedulerService {
         );
       }
     }
-    const freshTask = this.store.getTask(task.id, task.namespace);
-    if (freshTask) this.updateNextExecution(freshTask);
+    this.planNext(task, armed);
   }
 
   // ── Tick loop ──────────────────────────────────────────────────────
@@ -552,10 +558,12 @@ export class SchedulerService {
           );
 
           // Advance lastExecutedAt to now so calculateBaseCandidate computes
-          // next = now + intervalMs (in the future), then re-fetch fresh task
-          this.store.updateLastExecuted(task.id, now);
-          const freshTask = this.store.getTask(task.id, task.namespace);
-          if (freshTask) this.updateNextExecution(freshTask);
+          // next = now + intervalMs (in the future), then re-fetch fresh task.
+          // Counted from a time its limits exclude, it could never run (#7488).
+          if (this.limits.mayBegin(task, now)) {
+            this.store.updateLastExecuted(task.id, now);
+          }
+          this.planNext(task, "refused");
         }
       },
       "plan"
@@ -571,8 +579,11 @@ export class SchedulerService {
     await this.broken.forEachTask(activeDueTasks, async task => {
       // Asked again: "Run now" can have come while an earlier task started.
       if (!this.running || this.broken.waits(task, Date.now())) return;
+      // Its limits are asked at the time of this tick, and its pace counts from
+      // there: a slow start before it does not carry it out of its hours.
+      if (this.broken.refuses(task, now)) return;
 
-      const result = await this.broken.whileStarting(task, () =>
+      const result = await this.broken.startByClock(task, () =>
         this.executor.execute(task, { pressure })
       );
       // #2700: one emit per execution, placed BEFORE the result handling below.
@@ -584,24 +595,24 @@ export class SchedulerService {
       // Update task state based on result
       if (result.success) {
         this.loggedRearms.delete(task.id);
-        this.broken.settleRun(task, Date.now());
+        const begunAt = Math.max(now, result.execution.createdAt);
+        this.broken.settleRun(task, now, begunAt);
         return;
       }
       // Increment consecutive errors (skipped executions don't count)
       if (result.execution.status !== "skipped") {
-        this.broken.settleFailedRun(task);
+        this.broken.settleFailedRun(task, now);
         return;
       }
 
       // #4033: a skipped one-shot run must not reach the null-recompute
       // below — that would leave it enabled with next_execution_at = NULL.
       const fresh = this.store.getTask(task.id, task.namespace);
-      if (fresh) {
-        const outcome = this.handleSkippedRun(fresh, result, Date.now());
-        this.broken.forget(task.id);
-        if (this.isSkipResolved(outcome, fresh)) return;
-      }
-      this.planNext(task);
+      if (!fresh) return;
+      const outcome = this.handleSkippedRun(fresh, result, Date.now());
+      this.broken.forget(task.id);
+      if (this.isSkipResolved(outcome, fresh)) return;
+      this.planNext(task, outcome === "dropped" ? "refused" : "found");
     });
   }
 
@@ -618,7 +629,7 @@ export class SchedulerService {
     this.store.updateTask(task.id, { enabled: false }, task.namespace);
     this.store.updateNextExecution(task.id, null);
     this.store.clearBroken(task.id);
-    if (task.deleteAfterRun) {
+    if (task.deleteAfterRun && !this.store.wasRunByHand(task.id)) {
       console.log(
         `[Scheduler] Consumed one-shot task "${task.name}" — deletion deferred until its session is reaped`
       );
@@ -628,8 +639,12 @@ export class SchedulerService {
   /**
    * consumeOneShot for a run made outside the run loop, at the time of its row:
    * a write that fails is made up for later, and the run is not made again.
+   * Read again, because it may have been moved while its session started.
    */
-  private retireOneShot(task: ScheduledTask, result: ExecutionResult): void {
+  private retireOneShot(given: ScheduledTask, result: ExecutionResult): void {
+    const task = this.store.getTask(given.id, given.namespace);
+    if (task?.scheduleType !== "at" || task.scheduledAt === null) return;
+    if (task.scheduledAt > result.execution.createdAt) return;
     try {
       this.store.transaction(() => this.consumeOneShot(task));
       this.broken.forget(task.id);
@@ -641,35 +656,23 @@ export class SchedulerService {
 
   // ── Next execution calculation ─────────────────────────────────────
 
-  /** The next run of a task. Throws when it cannot be planned (#7487). */
-  private calculateNextExecution(task: ScheduledTask): number | null {
-    return this.limits.planRun(task);
-  }
-
-  private updateNextExecution(task: ScheduledTask): void {
-    const nextRaw = this.calculateNextExecution(task);
-    if (nextRaw === null) {
-      this.store.updateNextExecution(task.id, null);
-      return;
+  /** Plan a task, store its next run, and tell its owner when it has none. */
+  private updateNextExecution(
+    task: ScheduledTask,
+    armed: Armed
+  ): number | null {
+    const next = this.limits.plan(task, armed);
+    this.store.updateNextExecution(task.id, next);
+    if (next === null && this.limits.standsStill(task, armed)) {
+      this.broken.tellStill(task);
     }
-
-    // Apply jitter (load-balancing) then backoff (error recovery)
-    const withJitter = this.limits.applyJitter(nextRaw, task.jitterMaxMs);
-    const current = this.store.getTask(task.id, task.namespace);
-    const errors = current?.consecutiveErrors ?? task.consecutiveErrors;
-    const nextFinal = this.limits.applyBackoff(
-      withJitter,
-      errors,
-      task.backoffConfig
-    );
-
-    this.store.updateNextExecution(task.id, nextFinal);
+    return next;
   }
 
   /** Read the task again, so its new last run counts, and plan the next one. */
-  private planNext(task: ScheduledTask): void {
+  private planNext(task: ScheduledTask, armed: Armed): void {
     const fresh = this.store.getTask(task.id, task.namespace);
-    if (fresh) this.updateNextExecution(fresh);
+    if (fresh) this.updateNextExecution(fresh, armed);
   }
 
   // ── Skipped one-shot deferral (#4033) ──────────────────────────────
@@ -846,6 +849,7 @@ export class SchedulerService {
     for (const stored of tasks) {
       if (this.broken.holds(stored.id)) continue; // The catch-up put it on hold
       let task = stored;
+      let armed: Armed = "found";
       let atCreation = false;
       try {
         if (this.owesCatchUp(stored.id)) {
@@ -873,6 +877,7 @@ export class SchedulerService {
           const outcome = this.handleSkippedRun(task, null, nowMs);
           if (outcome === "rearmed") calculated++;
           if (this.isSkipResolved(outcome, task)) continue;
+          if (outcome === "dropped") armed = "refused";
         }
 
         if (this.isCreationRunUntried(task)) {
@@ -882,19 +887,9 @@ export class SchedulerService {
         }
 
         atCreation = false; // Made, or given up just now
-        const next = this.calculateNextExecution(task);
-        if (next !== null) {
-          const withJitter = this.limits.applyJitter(next, task.jitterMaxMs);
-          const withBackoff = this.limits.applyBackoff(
-            withJitter,
-            task.consecutiveErrors,
-            task.backoffConfig
-          );
-          this.store.updateNextExecution(task.id, withBackoff);
+        if (this.updateNextExecution(task, armed) !== null) {
           if (stored.nextExecutionAt === null) this.store.clearBroken(task.id);
           calculated++;
-        } else if (task.nextExecutionAt !== null) {
-          this.store.updateNextExecution(task.id, null);
         }
       } catch (error) {
         if (this.owesCatchUp(task.id)) {
@@ -939,8 +934,7 @@ export class SchedulerService {
       // Whole or not at all (#7487): the old heartbeat goes on without it.
       const task = this.store.transaction(() => {
         const created = this.store.createTask(migrationInput, "default");
-        const next = this.calculateNextExecution(created);
-        this.store.updateNextExecution(created.id, next);
+        this.updateNextExecution({ ...created, jitterMaxMs: null }, "moved");
         return created;
       });
       console.log(
@@ -1140,6 +1134,7 @@ export class SchedulerService {
     const now = Date.now();
     const task = this.store.getTask(stale.id, stale.namespace);
     if (!task?.enabled || !task.scheduledAt || task.scheduledAt > now) return;
+    if (task.scheduleType !== "at") return; // Changed since: the tick's (#7488)
     if (this.broken.waits(task, now)) {
       throw new Error("Its session is being started by hand"); // still owed
     }
@@ -1152,12 +1147,16 @@ export class SchedulerService {
       return;
     }
     if (this.scheduledRunMade(task)) return; // Already ran
-    if (task.scheduledAt < now - MISSED_TASK_GRACE_MS) {
+    const isOver = task.scheduledAt < now - MISSED_TASK_GRACE_MS;
+    if (isOver || isLastMinute(task)) {
       const missedMin = Math.round((now - task.scheduledAt) / 60_000);
+      const why = isOver
+        ? `past the ${MISSED_TASK_GRACE_MS / 60_000}min limit for a late start`
+        : "and one of 23:59 is not started late";
       this.dropOneShot(
         task,
         task.scheduledAt,
-        `Dropped: one-shot run was due ${missedMin}min ago, past the ${MISSED_TASK_GRACE_MS / 60_000}min limit for a late start`,
+        `Dropped: one-shot run was due ${missedMin}min ago, ${why}`,
         now
       );
       return;
@@ -1174,7 +1173,7 @@ export class SchedulerService {
     console.log(`[Scheduler] Catching up missed one-shot task "${task.name}"`);
     let result: ExecutionResult;
     try {
-      result = await this.broken.whileStarting(task, () =>
+      result = await this.broken.startByClock(task, () =>
         this.executor.execute(task)
       );
     } catch (error) {
@@ -1185,7 +1184,8 @@ export class SchedulerService {
     }
     if (result.success) this.retireOneShot(task, result);
     else if (result.execution.status === "skipped") {
-      this.handleSkippedRun(task, result, Date.now());
+      const fresh = this.store.getTask(task.id, task.namespace);
+      if (fresh) this.handleSkippedRun(fresh, result, Date.now());
     }
     this.emitScheduleChanged(task, "executed");
   }
@@ -1203,9 +1203,15 @@ export class SchedulerService {
         this.store.updateTask(task.id, { deleteAfterRun: true }, namespace);
       }
 
-      // Calculate and store initial next execution
-      const next = planOrRefuse(() => this.calculateNextExecution(task));
-      this.store.updateNextExecution(task.id, next);
+      // Its initial next execution, without a spread. The run at creation plans
+      // it again, and tells then that it is the only one.
+      const first = { ...task, jitterMaxMs: null };
+      planOrRefuse(() => {
+        if (task.runOnceAtCreation) {
+          const next = this.limits.plan(first, "moved");
+          this.store.updateNextExecution(task.id, next);
+        } else this.updateNextExecution(first, "moved");
+      });
 
       return this.store.getTask(task.id, namespace)!;
     });
@@ -1254,20 +1260,21 @@ export class SchedulerService {
       input.operatingSchedule !== undefined ||
       input.exclusionSchedule !== undefined ||
       input.lifetimeStart !== undefined ||
-      input.lifetimeEnd !== undefined;
+      input.lifetimeEnd !== undefined ||
+      input.eventCountLimit !== undefined;
     if (!plans) return this.store.updateTask(id, input, namespace);
 
     // The change and its next run are stored together or not at all (#7487).
-    const save = () => this.store.updateTask(id, input, namespace);
-    return this.changeTask(id, namespace, save, input);
+    return this.changeTask(id, namespace, () =>
+      this.store.updateTask(id, input, namespace)
+    );
   }
 
   /** Change a task and plan it anew, both or neither (#7487). */
   private changeTask(
     id: string,
     namespace: string,
-    change: () => ScheduledTask | null,
-    sent: UpdateScheduledTask = { enabled: true }
+    change: () => ScheduledTask | null
   ): ScheduledTask | null {
     let endsHold = true;
     const changed = this.store.transaction(() => {
@@ -1301,11 +1308,19 @@ export class SchedulerService {
         endsHold = !this.broken.mayHaveStarted(before);
         if (endsHold) this.store.clearBroken(id);
       } else {
-        planOrRefuse(() => this.updateNextExecution(task));
-        const next = this.store.getTask(id, namespace)!.nextExecutionAt;
-        const kept = this.limits.keepDueRun(before, task, next, sent);
-        if (started === null) this.store.updateNextExecution(id, kept);
+        // Switched off: its run at creation, or the job while a run started.
+        const isGone =
+          before.runOnceAtCreation &&
+          !task.runOnceAtCreation &&
+          this.waitsForStart(before);
+        if (isGone || !before.enabled) this.store.updateNextExecution(id, null);
+        const armed = isGone
+          ? "refused"
+          : this.limits.armedAfterSave(before, task);
         this.store.clearBroken(id);
+        planOrRefuse(() =>
+          this.planNext(task, started === null ? armed : "ran")
+        );
       }
       return this.store.getTask(id, namespace);
     });
@@ -1453,21 +1468,11 @@ export class SchedulerService {
 
     // #2703 R11: "Run now" is the operator's own interactive intent — it is
     // never deferred by the cap-pressure gate (the daemon hard cap still applies).
-    const result = await this.broken.whileStarting(task, () =>
+    const result = await this.broken.startByHand(task, () =>
       this.executor.execute(task, { bypassCapPressure: true })
     );
-    if (result.success) {
-      // Started after its time, this was the one-time run (see scheduledRunMade).
-      // Read again: it may have been rescheduled while the session started.
-      const fresh = this.store.getTask(id, namespace);
-      if (
-        fresh?.scheduleType === "at" &&
-        fresh.scheduledAt !== null &&
-        fresh.scheduledAt <= result.execution.createdAt
-      ) {
-        this.retireOneShot(fresh, result);
-      }
-    }
+    // Started after its time, this was the one-time run (see scheduledRunMade).
+    if (result.success) this.retireOneShot(task, result);
     this.emitScheduleChanged(task, "executed");
     return result;
   }

@@ -46,6 +46,7 @@ interface DaemonStateFields {
   pid?: number;
   /** #4736: validated with `parseAmbientOnboardingTokenState` before any use. */
   ambientOnboardingToken?: unknown;
+  accountConfigsDir?: string;
 }
 
 /** Result of a capacity read — either the numbers or a diagnostic error.
@@ -92,6 +93,13 @@ function isPidAlive(pid: number | undefined): boolean {
   } catch {
     return false;
   }
+}
+
+/** #7854: the running daemon's folder of accounts, as it has recorded it. */
+export function recordedAccountBases(): string[] {
+  const { pid, accountConfigsDir: dir } = readDaemonState() ?? {};
+  const good = isPidAlive(pid) && /^\/.*\/account-configs$/.test(dir ?? "");
+  return good && dir ? [dir] : [];
 }
 
 /**

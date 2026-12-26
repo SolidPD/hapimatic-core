@@ -4,6 +4,7 @@ import { useParams } from "@tanstack/react-router";
 import type { Terminal } from "@xterm/xterm";
 import { useAppContext } from "@/lib/app-context";
 import { useSession } from "@/hooks/queries/useSession";
+import { useSessionDocumentTitle } from "@/hooks/useSessionDocumentTitle";
 import { useClaudePtySocket } from "@/hooks/useClaudePtySocket";
 import { TerminalView } from "@/components/Terminal/TerminalView";
 import { LoadingState } from "@/components/LoadingState";
@@ -24,7 +25,8 @@ export default function ClaudePtyPage() {
     from: "/sessions/$sessionId/claude-pty",
   });
   const { api, token } = useAppContext();
-  const { session } = useSession(api, sessionId, true);
+  const { session, openPinCount } = useSession(api, sessionId, true);
+  useSessionDocumentTitle(session, openPinCount);
   const terminalRef = useRef<Terminal | null>(null);
   const inputDisposableRef = useRef<{ dispose: () => void } | null>(null);
   const connectOnceRef = useRef(false);

@@ -134,6 +134,11 @@ export interface StartsUnderWay {
    */
   isStarting(tag: string): boolean;
   /**
+   * Issue #7582: the same question without the mark. For whoever only looks: a
+   * start marked by `isStarting` may be ended later (`mustReplace`).
+   */
+  isUnderWay(tag: string): boolean;
+  /**
    * Whether an order of an unsure hub must end what runs, because it has another
    * payer or posture than `request` asks for. A press is compared with the
    * NEWEST start of its session and with no other: a start that was replaced is
@@ -255,6 +260,7 @@ export function createStartsUnderWay(
         ? { ageMs: now() - entry.begunAt, answer: entry.answer }
         : null;
     },
+    isUnderWay: tag => running(tag) !== null,
     isStarting(tag) {
       const entry = running(tag);
       if (entry) entry.toldUncertain = true;

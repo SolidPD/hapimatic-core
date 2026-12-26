@@ -24,7 +24,10 @@ export function InstallPrompt() {
   if (canInstallIOS) {
     if (showIOSGuide) {
       return (
-        <div className="fixed inset-0 bg-black/50 z-50 flex items-end justify-center">
+        <div
+          data-tap-layer=""
+          className="fixed inset-0 bg-black/50 z-50 flex items-end justify-center"
+        >
           <div className="w-full max-w-lg bg-[var(--app-bg)] rounded-t-2xl p-5 pb-8 space-y-4 animate-slide-up">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-[var(--app-fg)]">

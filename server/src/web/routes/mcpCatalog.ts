@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { isAbsolute } from "node:path";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
@@ -12,7 +13,7 @@ import type { SyncEngine } from "../../sync/syncEngine";
 import type { NodeRegistry } from "../../federation/nodeRegistry";
 import { cataloged } from "../../capabilities/cataloged";
 import { createRateLimiter } from "../middleware/rateLimit";
-import { mayReadMcpList } from "./guards";
+import { mayReadMcpList, mayUseNodeWideData } from "./guards";
 import { expandTilde, isTildePath } from "../../utils/expandTilde";
 import { isSafeMachinePath } from "../../utils/pathSecurity";
 
@@ -27,8 +28,9 @@ const projectDefaultBodySchema = z.object({
   set: McpSetSchema.nullable(),
 });
 
-function usableDirectory(dir: string): boolean {
-  return dir.startsWith("/") || isTildePath(dir);
+/** The form of a folder the MCP routes accept: a full path, `~` or `~/...`. */
+export function usableDirectory(dir: string): boolean {
+  return isAbsolute(dir) || isTildePath(dir);
 }
 
 /** The peer's refusal text when it runs a binary older than this feature. */
@@ -170,6 +172,10 @@ export function createMcpCatalogRoutes(options: {
     ),
     defaultLimiter,
     async c => {
+      // Before the peer's branch: the machine that is asked tests its own caller.
+      if (!mayUseNodeWideData(c.get("namespace"))) {
+        return c.json({ ok: false, error: "Access denied" }, 403);
+      }
       const parsed = projectDefaultBodySchema.safeParse(
         await c.req.json().catch(() => null)
       );

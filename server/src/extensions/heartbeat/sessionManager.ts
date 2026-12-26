@@ -15,6 +15,7 @@ import type { ErrorLogger } from "../../logging/errorLogger";
 import { logProtectedSeat, seatIsGuarded } from "../../sync/protectedSeat";
 import {
   RECORD_CHANGED_CODE,
+  WINDOW_TAKEN_CODE,
   WINDOW_UNCLEAR_CODE,
   WINDOW_UNREAD_CODE,
 } from "../../sync/respawnBase";
@@ -29,6 +30,9 @@ const POST_ACTIVATION_BUFFER_MS = 1_000;
 
 export class HeartbeatSessionManager {
   private state: HeartbeatState;
+
+  /** #7755: the last beat was refused, because another session has the window. */
+  private windowTaken = false;
 
   constructor(
     private readonly syncEngine: SyncEngine,
@@ -133,6 +137,9 @@ export class HeartbeatSessionManager {
   async ensureActive(
     config: HeartbeatConfig
   ): Promise<{ ok: true } | { ok: false; error: string }> {
+    const takenBefore = this.windowTaken;
+    this.windowTaken = false;
+
     // No session yet — need to spawn fresh
     if (!this.state.sessionId) {
       return this.spawnFreshSession(config);
@@ -165,13 +172,16 @@ export class HeartbeatSessionManager {
 
     // Issue #7463: someone is changing this session right now. Issue #7546: it may
     // still work. A fresh one beside it would run with bypassed permissions, so
-    // the next beat tries again.
+    // the next beat tries again. #7755: with another session proven to be in its
+    // window, only the first beat fails, and the next one in a row starts fresh.
     if (
       result.type === "error" &&
       (result.code === RECORD_CHANGED_CODE ||
         result.code === WINDOW_UNREAD_CODE ||
-        result.code === WINDOW_UNCLEAR_CODE)
+        result.code === WINDOW_UNCLEAR_CODE ||
+        (result.code === WINDOW_TAKEN_CODE && !takenBefore))
     ) {
+      this.windowTaken = result.code === WINDOW_TAKEN_CODE;
       return { ok: false, error: result.message };
     }
 

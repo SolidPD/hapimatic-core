@@ -88,6 +88,20 @@ export type DenialCatalogue = Record<string, Record<string, GateDenialOutcome>>;
 export const APPROVAL_TOKEN_HOOK_ID = "user-approval-token-gate";
 
 /**
+ * #7749: the token gate's notice code for a code that met an overlap: the message
+ * went through and nothing was approved. The answer to the send carries it beside
+ * its `ok` (rp1-home#2461 reads it there too).
+ */
+export const STATE_OVERLAP_CODE = "state-overlap";
+
+/**
+ * #7749: how the hub's overlap menu begins. The menu stands in front of the stored
+ * message that carried the code, and the approval card reads it there after a
+ * reload. Stored chats and older hubs hold these words too, so they stay.
+ */
+export const APPROVAL_OVERLAP_HEADING = "⚠️ APPROVAL STATE OVERLAP";
+
+/**
  * Issue #7083: the {@link DENIAL_CATALOGUE} key for the server's refusal of a
  * prompt (or a pin answer) to a session whose working folder is gone. The refusal
  * is the #3124 `{ ok: false, denied }` shape with reason `cwd_missing` and
@@ -233,6 +247,16 @@ export const DENIAL_CATALOGUE: DenialCatalogue = {
       explanation:
         "This was already approved (for {issueNumber}), so there's nothing new to send — the agent already has what it needs.",
       nextStep: "You're all set — no need to approve again.",
+    },
+    // #7749: a code that met an overlap. NOTICE kind → NO chip: the next step is
+    // the agent's. `{issueNumber}` is a droppable parenthetical (a scope code has none).
+    [STATE_OVERLAP_CODE]: {
+      kind: "notice",
+      title: "Nothing was approved",
+      explanation:
+        "A file this approval covers was changed on the target branch in the meantime (for {issueNumber}), so the approval did not count.",
+      nextStep:
+        "The agent has to bring the branch up to date and ask you again.",
     },
     // #3563: the PROACTIVE orphaned-grant notice. A grant was approved but this
     // session's turn ended in error/abort before the agent acted on it — so the

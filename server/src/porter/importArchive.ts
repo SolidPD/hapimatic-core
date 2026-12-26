@@ -22,13 +22,7 @@ import {
   type Omission,
   type ConfigEntry,
 } from "@hapi/protocol/porter";
-import {
-  accountConfigsSharedFromEnvValue,
-  accountFoldersOffLimits,
-} from "@hapi/protocol/accountConfigLayout";
 import type { InstanceKind } from "@hapi/protocol/instanceKind";
-import { isTenantVm } from "@hapi/protocol/tenantMode";
-import { getServerInstanceKind } from "../services/serverInstanceKind";
 import { decryptPorterArchive } from "../config/porterAgeKeys";
 import { parseTarGzAsync } from "./tarArchive";
 import { assertNoLinkMembers } from "./archiveContainment";
@@ -66,8 +60,6 @@ import {
   assertMcpConfigComplete,
   SecretInjectionError,
   resolveMcpCommand,
-  type McpCommandResolution,
-  type McpImportResult,
   importMcpServers,
   resolveAccountConfigBases,
   enumerateAccountConfigFiles,
@@ -92,6 +84,17 @@ import {
   resolveHostConfigPath,
   resolveImportDestination,
 } from "./importDestination";
+import {
+  assertNoWayOut,
+  holdNodeSettings,
+  isTestCopy,
+  prepareTestInstanceCommit,
+  refuseUnknownInstanceKind,
+  resolvePlanDestination,
+  testInstanceNotice,
+  type CommandPaths,
+  type TestInstanceTarget,
+} from "./testInstanceDestination";
 import {
   deriveImportedBridgeDims,
   probeAccountVisibility,
@@ -251,12 +254,10 @@ export interface ImportPlan {
   dataDir: string;
   settingsFile: string;
   accountConfigBases: string[];
-  /**
-   * #7030: on a test instance, with no destination named, `hostConfigPath` is the node's own
-   * file: it is not read, backed up or written, and each MCP server is excluded, with why,
-   * so no account's config file gets one either.
-   */
-  hostConfigOffLimits?: boolean;
+  /** #7502: set when this import is a test instance's own; `null` keeps every older rule. */
+  testInstance: TestInstanceTarget | null;
+  /** What an MCP `command` is mapped with, for the plan and the commit alike (#5192). */
+  commandPaths?: CommandPaths;
   manifest: PorterManifest;
   files: PlannedFileItem[];
   fileConflicts: Conflict[];
@@ -313,7 +314,10 @@ export interface ImportPlan {
 export interface PlanImportOptions {
   dataDir: string;
   settingsFile: string;
-  /** Destination config root. Defaults to `CLAUDE_CONFIG_DIR || ~/.claude`. */
+  /**
+   * Destination config root. Defaults to `CLAUDE_CONFIG_DIR || ~/.claude`; on a test
+   * instance to its own folder, with `.claude.json` in it (#7502).
+   */
   claudeDir?: string;
   /** Host `~/.claude.json` for MCP servers. Defaults to `~/.claude.json`. */
   hostConfigPath?: string;
@@ -417,14 +421,6 @@ export const PORTER_STAGING_TTL_MS = 30 * 60 * 1000; // an uncommitted plan's li
 
 /* ── findEntry moved to ./planHooks (#3590, #2077 max-lines) — imported above. ── */
 
-/** #7030: every MCP server's verdict when the host config file is off limits. */
-const HOST_CONFIG_OFF_LIMITS: McpCommandResolution = {
-  resolvable: false,
-  nonPortable: true,
-  reason:
-    "a test instance does not write the node's own Claude config file (#7030); import it on the node's own instance",
-};
-
 /* ── Plan ── */
 
 export async function planImport(
@@ -432,33 +428,26 @@ export async function planImport(
   opts: PlanImportOptions
 ): Promise<ImportPlan> {
   const now = opts.now ?? Date.now();
+  // #7502: refuse before anything else when the instance kind cannot be told.
+  refuseUnknownInstanceKind();
   // #2806: resolve the effective destination. An `isolatedDest` funnels through
   // the SAME seam after the A7/RC-4/RC-6 guards; unset ⇒ byte-identical legacy path.
-  const { claudeDir, hostConfigPath } = resolveImportDestination(opts);
-  // #7030: a test instance leaves the node's config files alone, unless the caller names
-  // them. The layout switch moves the account folders; the host file is the node's either way.
-  const offLimits = (shared: boolean): boolean =>
-    accountFoldersOffLimits(
-      (opts.instanceKind ?? getServerInstanceKind)(),
-      shared,
-      (opts.tenantVm ?? isTenantVm)()
-    );
+  // #7502: on a test instance it is that instance's own folder.
+  const { claudeDir, hostConfigPath, testInstance } =
+    resolvePlanDestination(opts);
+  // #7030, #7502: a test instance merges into no account folder, whatever their layout.
   const accountConfigBases =
     opts.accountConfigBases ??
-    (offLimits(
-      accountConfigsSharedFromEnvValue(process.env.HAPI_ACCOUNT_CONFIG_SHARED)
-    )
-      ? []
-      : resolveAccountConfigBases(opts.dataDir));
-  const hostConfigOffLimits =
-    opts.hostConfigPath === undefined &&
-    opts.claudeDir === undefined &&
-    opts.isolatedDest === undefined &&
-    offLimits(true);
+    (isTestCopy(opts) ? [] : resolveAccountConfigBases(opts.dataDir));
   // Destination home for source-home command/hook path translation. Hoisted here
   // (#2640) so the MCP plan loop below can resolve each `command` — the hooks
   // section (step 9) reuses the same value.
   const destHome = dirname(claudeDir);
+  const homeDir = opts.homeDir ?? homedir();
+  // #7502: a test instance's folder is not `<home>/.claude`, so the home is named apart.
+  const commandPaths: CommandPaths = testInstance
+    ? { destHome: homeDir, configRoot: claudeDir }
+    : { destHome };
 
   // 1. Decompress + parse (F9 caps enforced inside parseTarGzAsync, inflated
   //    off the event loop one archive at a time, #5228). Nothing on disk.
@@ -557,20 +546,16 @@ export async function planImport(
   // 5. Build MCP merge items (validates blank-secret refusal via buildMcpServerConfig).
   const mcpItems: McpMergeItem[] = [];
   const plannedMcp: PlannedMcpServer[] = [];
-  const hostMcp = hostConfigOffLimits
-    ? {}
-    : await readMcpServers(hostConfigPath);
+  const hostMcp = await readMcpServers(hostConfigPath);
   for (const server of manifest.mcpServers) {
     const secretsForServer = secretBundle?.[server.name];
     // #2640: resolve the command against the destination (F13 runtime probe /
     // F14 source-home path). The verdict drives the plan flags below; the SAME
-    // { destHome } is threaded into buildMcpServerConfig so a translated command
+    // paths are threaded into buildMcpServerConfig so a translated command
     // is reflected in the plan's conflict hash, and the commit writes exactly
     // the command this plan reviewed, or excludes the server when the command
     // it would build differs (#5192, ./mcpRebuild commandDriftExclusion).
-    const resolution = hostConfigOffLimits
-      ? HOST_CONFIG_OFF_LIMITS
-      : resolveMcpCommand(server, { destHome });
+    const resolution = resolveMcpCommand(server, commandPaths);
     // #2638 (R2/R3/KD-2): buildMcpServerConfig throws SecretInjectionError when a
     // declared secret slot (env / header / url) is blank/missing — it NEVER writes
     // a blank. Pre-#2638 that throw aborted the WHOLE import; per R3 we CATCH it
@@ -583,7 +568,7 @@ export async function planImport(
     let secretRestorable = true;
     let secretFailureKey: string | undefined;
     try {
-      config = buildMcpServerConfig(server, secretsForServer, { destHome });
+      config = buildMcpServerConfig(server, secretsForServer, commandPaths);
       assertMcpConfigComplete(server, config);
     } catch (err) {
       if (err instanceof SecretInjectionError) {
@@ -748,7 +733,6 @@ export async function planImport(
       if (v !== undefined) settingsToMerge[key] = v;
     }
     // #4173: the scripts the values run; #5178 holds a value whose file is unwritten.
-    const homeDir = opts.homeDir ?? homedir();
     const scriptPlan = planSettingsScripts(
       entries,
       manifest,
@@ -762,6 +746,9 @@ export async function planImport(
       homeDir,
       files,
     });
+    if (testInstance) {
+      scriptPlan.skipped.push(...holdNodeSettings(settingsToMerge, claudeDir));
+    }
     await stageSettingsScripts(scriptPlans, files, stagedItems);
     // #4373: the memory section and the premium refusal (./planTenant).
     const tenant = await planTenant(entries, manifest, files, stagedItems, {
@@ -778,6 +765,13 @@ export async function planImport(
         homeDir
       ),
     });
+    // #7502: no folder link below a test instance's root leads out of it.
+    if (testInstance) {
+      assertNoWayOut(
+        testInstance,
+        files.map(f => f.destPath)
+      );
+    }
 
     // Stage the ENCRYPTED secrets member (never the plaintext).
     let encryptedSecretsStagedPath: string | null = null;
@@ -801,7 +795,8 @@ export async function planImport(
         manifest.hooks,
         destHome,
         claudeDir,
-        new Set(files.map(f => f.destPath))
+        new Set(files.map(f => f.destPath)),
+        testInstance !== null
       );
 
     // #3590 (K4/D9): plan-time fail-loud belt — registry-referenced hook names
@@ -846,6 +841,8 @@ export async function planImport(
     // 11. F12 plugin remediation (import execution is #2465; we only emit commands).
     const pluginRemediation = buildPluginRemediation(tenant.manifest);
 
+    const copyNotices = testInstance ? [testInstanceNotice(testInstance)] : [];
+
     const plan: ImportPlan = {
       stagingHandle,
       stagingDir,
@@ -854,7 +851,8 @@ export async function planImport(
       dataDir: opts.dataDir,
       settingsFile: opts.settingsFile,
       accountConfigBases,
-      hostConfigOffLimits,
+      testInstance,
+      commandPaths,
       manifest: tenant.manifest,
       files,
       fileConflicts,
@@ -873,6 +871,7 @@ export async function planImport(
       encryptedSecretsStagedPath,
       omissions: [
         ...manifest.omissions,
+        ...copyNotices,
         ...sectionOmissions,
         ...sectionUnmatched,
         ...claudeMdOmissions,
@@ -893,7 +892,11 @@ export async function planImport(
         ...hookHolds,
         ...tenant.skipped,
       ],
-      notices: [...(claudeMdPlan?.notices ?? []), ...scriptPlan.notImported],
+      notices: [
+        ...copyNotices,
+        ...(claudeMdPlan?.notices ?? []),
+        ...scriptPlan.notImported,
+      ],
       notImported: [...scriptPlan.notImported],
       claudeMdRewrite: claudeMdPlan?.rewrite,
       pluginRemediation,
@@ -968,8 +971,18 @@ export async function commitImport(
     runClaude: opts.pluginClaudeRunner,
     secretResolutionEnv: opts.pluginSecretResolutionEnv,
   };
-  return await withFileLock({ lockPath }, async () =>
-    runCommit(
+  return await withFileLock({ lockPath }, async () => {
+    // Asked under the lock: this commit may have waited for the one that closed the plan
+    // (#7627). Before the preparation, which writes: a closed plan writes nothing.
+    if (plan.closed) throw new StagingExpiredError(plan.stagingDir);
+    // #7502: before the first write, and outside runCommit's rollback.
+    if (plan.testInstance) {
+      prepareTestInstanceCommit(
+        plan.testInstance,
+        plan.files.map(f => f.destPath)
+      );
+    }
+    return await runCommit(
       plan,
       overwrite,
       excluded,
@@ -979,8 +992,8 @@ export async function commitImport(
       opts.acknowledgeMissingHooks ?? [],
       opts.keepModes ?? new Set<string>(),
       opts.acknowledgeSymlinkedSettings
-    )
-  );
+    );
+  });
 }
 
 /**
@@ -1019,8 +1032,6 @@ async function runCommit(
   keepModes: ReadonlySet<string> = new Set<string>(),
   acknowledgeSymlinkedSettings?: string
 ): Promise<EmittedImportResult> {
-  // Asked under the lock: this commit may have waited for the one that closed the plan.
-  if (plan.closed) throw new StagingExpiredError(plan.stagingDir);
   // #3247: resolve the operator's selection ONCE — drives the writable filter,
   // the settings-backup precondition + merge, the hooks.imported count, validator
   // attribution, and MCP exclusion (folded in from the #2640/#2638 loop).
@@ -1108,11 +1119,10 @@ async function runCommit(
     const settingsBackup = mergesSettings
       ? await backupOf(settingsPath)
       : undefined;
-    if (!plan.hostConfigOffLimits) await backupOf(plan.hostConfigPath);
-    // #7030: off limits, no server is merged anywhere, so no account's file is copied.
-    const accountFiles = plan.hostConfigOffLimits
-      ? []
-      : await enumerateAccountConfigFiles(plan.accountConfigBases);
+    await backupOf(plan.hostConfigPath);
+    const accountFiles = await enumerateAccountConfigFiles(
+      plan.accountConfigBases
+    );
     for (const f of accountFiles) await backupOf(f);
 
     // a. Write file-tree items (dest-dir tmp + atomic rename).
@@ -1176,23 +1186,16 @@ async function runCommit(
       excluded,
       secretOverlay
     );
-    let mcp: McpImportResult = {
-      host: { configPath: plan.hostConfigPath, imported: [], skipped: [] },
-      perAccount: [],
-    };
-    // #7030: off limits, every server is excluded above and no file is opened.
-    if (!plan.hostConfigOffLimits) {
-      // #4146: touched until the merge reports what it wrote (./commitFs settleMcpTouched).
-      const mcpPaths = [plan.hostConfigPath, ...accountFiles];
-      markTouched(backups, mcpPaths);
-      mcp = await importMcpServers({
-        items: mcpItems,
-        hostConfigPath: plan.hostConfigPath,
-        accountConfigBases: plan.accountConfigBases,
-        overwrite: new Set([...overwrite]),
-      });
-      settleMcpTouched(backups, mcpPaths, mcp);
-    }
+    // #4146: touched until the merge reports what it wrote (./commitFs settleMcpTouched).
+    const mcpPaths = [plan.hostConfigPath, ...accountFiles];
+    markTouched(backups, mcpPaths);
+    const mcp = await importMcpServers({
+      items: mcpItems,
+      hostConfigPath: plan.hostConfigPath,
+      accountConfigBases: plan.accountConfigBases,
+      overwrite: new Set([...overwrite]),
+    });
+    settleMcpTouched(backups, mcpPaths, mcp);
 
     // d. Hook validator — presence/registration/import-resolvability (#2639 F9,
     //    the third check). Reports drift; never rolls back. The validator call +

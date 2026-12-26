@@ -191,6 +191,7 @@ function areToolCallsEqual(
     left.tool.input === right.tool.input &&
     left.tool.result === right.tool.result &&
     left.tool.description === right.tool.description &&
+    left.tool.changedByHook === right.tool.changedByHook &&
     left.tool.createdAt === right.tool.createdAt &&
     left.tool.startedAt === right.tool.startedAt &&
     left.tool.completedAt === right.tool.completedAt &&

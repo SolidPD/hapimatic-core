@@ -8,10 +8,13 @@
  * the same one-line summary.
  *
  * Worst first: re-login, then stalled, then due, then ending (fewest days
- * first), then quarantined, then deferred, then overdue, then running, then not
- * read. `unread` is a member whose health this page has not read (an offline
- * node, or the read still loading): it is never painted as running, because
- * nothing says it runs. Past the `refreshing` grace period
+ * first), then quarantined, then undated, then deferred, then overdue, then
+ * running, then not read. `unread` is a member whose health this page has not
+ * read (an offline node, or the read still loading): it is never painted as
+ * running, because nothing says it runs. `undated` (#7029) is a sign-in whose
+ * end date nobody knows: it works, but no warning can come before it ends, so
+ * it asks for a new sign-in, which sets the date. It stands after quarantined,
+ * whose sessions are refused. Past the `refreshing` grace period
  * (`classifyRefreshingState`, #6162) a copy is `deferred` when the node's idle
  * backstop holds it for a recorded cause (shown, never alarmed on; its tile
  * offers the in-app sign-in, #6997 PR 3), `stalled`
@@ -28,6 +31,8 @@
 import {
   classifyRefreshingState,
   computeSignInEnding,
+  resolveEntryDeadline,
+  resolveEntrySignInTime,
   type AccountUsageStatus,
   type RefreshingStateInput,
   type SignInAgeInput,
@@ -42,6 +47,7 @@ export type MemberHealthState =
   | "due"
   | "ending"
   | "quarantined"
+  | "undated"
   | "deferred"
   | "overdue"
   | "running"
@@ -54,10 +60,11 @@ export const MEMBER_HEALTH_SEVERITY: Record<MemberHealthState, number> = {
   due: 2,
   ending: 3,
   quarantined: 4,
-  deferred: 5,
-  overdue: 6,
-  running: 7,
-  unread: 8,
+  undated: 5,
+  deferred: 6,
+  overdue: 7,
+  running: 8,
+  unread: 9,
 };
 
 /** The strip tone each state paints. */
@@ -68,6 +75,7 @@ export function memberHealthTone(state: MemberHealthState): HealthTone {
     case "stalled":
     case "due":
     case "ending":
+    case "undated":
       return "warn";
     case "quarantined":
     case "deferred":
@@ -90,7 +98,8 @@ export function isAttentionState(state: MemberHealthState): boolean {
     state === "stalled" ||
     state === "due" ||
     state === "ending" ||
-    state === "quarantined"
+    state === "quarantined" ||
+    state === "undated"
   );
 }
 
@@ -256,12 +265,41 @@ export function pickRefreshHold(entry: {
   };
 }
 
+/**
+ * What an `undated` sign-in lacks beside its end date (#7029): `ageUnknown` when
+ * nobody knows when it was signed in either.
+ */
+export type UndatedFacts = { ageUnknown: boolean };
+
+/**
+ * Whether a sign-in's end date is unknown at `now` (#7029), so no warning can
+ * come before it ends, and one new sign-in would set it. Null for a sign-in that
+ * needs nothing: one with a known or estimated end (even when its age is
+ * unknown, ruling Q1), and one a new sign-in would not change: not Anthropic
+ * `oauth` (a Cloud VM's own sign-in included, ruling Q2), or on a node too old
+ * to send the date facts (`unreported`). A refused or quarantined one has a
+ * state of its own.
+ */
+export function undatedSignIn(
+  signIn: SignInAgeInput,
+  now: number
+): UndatedFacts | null {
+  if (signIn.provider !== "anthropic" || signIn.authKind !== "oauth")
+    return null;
+  if (signIn.unrefreshable || signIn.quarantined === true) return null;
+  const end = resolveEntryDeadline(signIn, now);
+  if (end.at !== null || end.source === "unreported") return null;
+  return { ageUnknown: resolveEntrySignInTime(signIn, now).at === null };
+}
+
 /** A read member's state (never `unread`), with its window facts. */
 export type SignInMemberState = {
   state: Exclude<MemberHealthState, "unread">;
   /** Whole days left, for a `due` or `ending` member. */
   daysLeft?: number;
   ending: SignInEnding | null;
+  /** For an `undated` member only (#7029). */
+  undated?: UndatedFacts;
   /** For an `overdue`, `deferred` or `stalled` member only. */
   overdue?: OverdueFacts;
   /**
@@ -289,6 +327,11 @@ export type SignInMemberState = {
  * the fault limit (#7206 R1, carrying the fault as `hold`), the neutral
  * `overdue` when the entry sends no hold facts); else running. The caller
  * decides `unread` first (a member it has not read).
+ *
+ * A sign-in with no known end is `undated` (#7029, `undatedSignIn`), after
+ * `stalled`, a present fault with the same button, and before `deferred` and
+ * `overdue`: its consequence is bigger, and a held copy leaves and enters that
+ * state at each token expiry, so the cue would blink.
  */
 export function signInMemberState(
   input: {
@@ -331,6 +374,13 @@ export function signInMemberState(
     },
     now
   );
+  const undated =
+    signIn && refreshing?.state !== "stalled"
+      ? undatedSignIn(signIn, now)
+      : null;
+  if (undated) {
+    return { state: "undated", undated, ending: null, canRelogin: true };
+  }
   if (refreshing && refreshing.state !== "transient") {
     const overdue = {
       expiredAt: refreshing.expiredAt,
@@ -658,10 +708,31 @@ export function deferredSentence(
 }
 
 /**
+ * What an undated sign-in lacks, and what sets it (#7029): the one wording the
+ * account card's sentence (`undatedSentence`) and the node card's share.
+ */
+export function undatedPhrase(undated: UndatedFacts | undefined): string {
+  return undated?.ageUnknown
+    ? "has no known age or end date; one new sign-in sets both"
+    : "has no known end date; a new sign-in sets it";
+}
+
+/**
+ * The undated sentence (#7029): "Sign-in on RP2 has no known end date; a new
+ * sign-in sets it".
+ */
+export function undatedSentence(
+  undated: UndatedFacts | undefined,
+  nodeLabel: string
+): string {
+  return `Sign-in on ${nodeLabel} ${undatedPhrase(undated)}`;
+}
+
+/**
  * A member's attention ring (#7206 R11, ruling A8): red for re-login, amber for
- * stalled, due and ending, grey for quarantined, else none. ONE mapping for the
- * account card's node pill and the node card's account chip, so the two cannot
- * drift; each row adds its own "default" ring.
+ * stalled, due, ending and undated, grey for quarantined, else none. ONE mapping
+ * for the account card's node pill and the node card's account chip, so the two
+ * cannot drift; each row adds its own "default" ring.
  */
 export function attentionRingFor(
   state: MemberHealthState
@@ -672,6 +743,7 @@ export function attentionRingFor(
     case "stalled":
     case "due":
     case "ending":
+    case "undated":
       return "warn";
     case "quarantined":
       return "held";
@@ -684,8 +756,9 @@ export function attentionRingFor(
  * A tile's state words. For re-login, due and ending they repeat the token
  * ("died 30d", "due", "2d left") and the ring, so a phone hides them
  * (`phoneHidden`) to keep the tile's controls on the line; "quarantined"
- * always shows, because its token is only an age, and so does "not refreshed"
- * (#6162), with how long ago when the member's `overdue` facts are passed.
+ * and "end unknown" (#7029) always show, because their token is only an age, and
+ * so does "not refreshed" (#6162), with how long ago when the member's `overdue`
+ * facts are passed.
  * Every state has its own case: a state that fell through to "running" would
  * paint a stale copy as healthy (the #6884 trap #6162 closes).
  */
@@ -728,6 +801,12 @@ export function memberStateWords(
       return {
         text: "quarantined",
         className: "text-[var(--app-hint)]",
+        phoneHidden: false,
+      };
+    case "undated":
+      return {
+        text: "end unknown",
+        className: "text-[var(--status-warn)]",
         phoneHidden: false,
       };
     case "deferred":
@@ -786,6 +865,7 @@ export type MemberHealthBucketKey =
   | "stalled"
   | "ending"
   | "quarantined"
+  | "undated"
   | "deferred"
   | "overdue"
   | "running"
@@ -840,6 +920,15 @@ const BUCKETS: {
     title: "quarantined",
   },
   {
+    // #7029: the line follows this array, so its place is after quarantined.
+    // The title is what a count's name and the strip say, so it asks too.
+    key: "undated",
+    states: ["undated"],
+    one: "sign in again",
+    many: "to sign in again",
+    title: "to sign in again, end unknown",
+  },
+  {
     // #6162 PR 2: the backstop holds it for a recorded cause.
     key: "deferred",
     states: ["deferred"],
@@ -891,6 +980,7 @@ export const MEMBER_BUCKET_TEXT_CLASS: Record<MemberHealthBucketKey, string> = {
   stalled: "text-[var(--status-warn)]",
   ending: "text-[var(--status-warn)]",
   quarantined: "text-[var(--app-hint)]",
+  undated: "text-[var(--status-warn)]",
   deferred: "text-[var(--app-hint)]",
   overdue: "text-[var(--app-hint)]",
   running: "text-[var(--app-hint)]",
@@ -898,10 +988,11 @@ export const MEMBER_BUCKET_TEXT_CLASS: Record<MemberHealthBucketKey, string> = {
 };
 
 /**
- * The buckets that need attention (re-login, stalled, ending, quarantined).
- * `deferred` and the neutral `overdue` (#6162) are deliberately not: a copy
- * held for a recorded cause, or one whose node sends no hold facts, is shown,
- * not alarmed on (R9); only `stalled` alerts, and it sends nothing (D3).
+ * The buckets that need attention (re-login, stalled, ending, quarantined,
+ * undated). `deferred` and the neutral `overdue` (#6162) are deliberately not: a
+ * copy held for a recorded cause, or one whose node sends no hold facts, is
+ * shown, not alarmed on (R9); of the past-grace states only `stalled` alerts, and
+ * it sends nothing (D3).
  */
 export function attentionBuckets<T extends HealthMember>(
   members: T[]
@@ -911,7 +1002,8 @@ export function attentionBuckets<T extends HealthMember>(
       b.key === "relogin" ||
       b.key === "stalled" ||
       b.key === "ending" ||
-      b.key === "quarantined"
+      b.key === "quarantined" ||
+      b.key === "undated"
   );
 }
 

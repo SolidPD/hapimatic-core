@@ -92,16 +92,30 @@ function SignInAgainLabel(props: { email: string }) {
   // which is the name's floor: a long domain stops there and the name takes the
   // rest. The name has no min-width, because one pads a name narrower than its
   // floor and shows a gap before the @ (measured at 393 and 2560 px, PRB-A round 3).
+  // #7139: both boxes grow to the room the line has, because that percentage of a
+  // box shrunk to its own text cut "robin@example.com" with a third of the line free.
   const keep = Math.min(Array.from(local).length, RESIGN_NAME_MIN_CHARS);
+  // #7139: `ch` is a digit's width, so the floor of a name with narrow letters
+  // was wider than the name and cut a domain that had room. With that floor the
+  // name is laid out at its own width, which is then the most the floor may be.
+  const fitFloor = (name: HTMLSpanElement | null): void => {
+    if (!name?.parentElement) return;
+    const { style } = name.parentElement;
+    style.setProperty("--resign-name-min", `${keep}ch`);
+    const { width } = window.getComputedStyle(name);
+    if (!width.endsWith("px")) return;
+    style.setProperty("--resign-name-min", `min(${keep}ch, ${width})`);
+  };
   return (
-    <span className="flex min-w-0 flex-wrap overflow-hidden whitespace-nowrap sm:flex-nowrap">
+    <span className="flex min-w-0 grow flex-wrap overflow-hidden whitespace-nowrap sm:flex-nowrap">
       <span className="shrink-0 whitespace-pre">{"Sign in again to "}</span>
       <span
-        className="flex min-w-0 max-w-full"
+        className="flex min-w-0 max-w-full grow"
         data-testid="resign-email"
         style={{ "--resign-name-min": `${keep}ch` } as CSSProperties}
       >
         <span
+          ref={fitFloor}
           className="min-w-0 shrink-[100] truncate"
           data-testid="resign-email-local"
         >
@@ -187,6 +201,8 @@ export function useAnthropicLoginStep(
   inVmLoginRef.current = inVmLogin;
 
   const [loginToken, setLoginToken] = useState<string | null>(null);
+  // #7139 (W2): the token of a sign-in the main button began in this window.
+  const [ownToken, setOwnToken] = useState<string | null>(null);
   const [authorizeUrl, setAuthorizeUrl] = useState<string | null>(null);
   // #6161 R19: the start answer's older sibling daemons on the node, kept beside
   // the link. `clearLink` clears it, so a node change and a new start do too.
@@ -197,6 +213,8 @@ export function useAnthropicLoginStep(
   const [inVm, setInVm] = useState<InVmLoginStartResponse | null>(null);
   // #6211: an in-VM start waits for the binary to print its link.
   const [inVmStarting, setInVmStarting] = useState(false);
+  // #7139 (W2): that start picks a waiting sign-in up; the answer says whose it is.
+  const [pickingUp, setPickingUp] = useState(false);
   const [inVmSubmitting, setInVmSubmitting] = useState(false);
   // #6211: the exchange outlasted the server's wait; the poll reports its end.
   const [signingIn, setSigningIn] = useState(false);
@@ -350,6 +368,7 @@ export function useAnthropicLoginStep(
     }
     const attempt = ++attemptRef.current;
     setInVmStarting(true);
+    setPickingUp(true);
     // #5354: a re-sign resumes as the re-sign of that account, never as an add.
     inVmLoginRef.current
       .start(
@@ -365,7 +384,10 @@ export function useAnthropicLoginStep(
           if (attempt === attemptRef.current) clearPendingSignIn();
         }
       )
-      .finally(() => setInVmStarting(false));
+      .finally(() => {
+        setInVmStarting(false);
+        setPickingUp(false);
+      });
   }, [isOpen, isUiHost, applyInVmStart]);
 
   useEffect(() => {
@@ -489,6 +511,7 @@ export function useAnthropicLoginStep(
         if (attempt !== attemptRef.current) return;
         const older = olderSiblingNames(res.olderSiblingDaemons);
         setLoginToken(res.loginToken);
+        if (!opts.reSignAccountUuid) setOwnToken(res.loginToken);
         setAuthorizeUrl(res.authorizeUrl);
         setOlderSiblings(older);
         // A remote node's login is not stored: the modal reopens on the UI host.
@@ -861,6 +884,21 @@ export function useAnthropicLoginStep(
   const problemCount =
     (error !== null || hint !== null ? 1 : 0) +
     (leftNodeError !== null ? 1 : 0);
+  // #7139 (R5, R6): the store account a re-login link names, while the selected
+  // node holds it and nothing was saved. Display only: the in-place re-sign is for
+  // native accounts, so this one never reaches begin(). Not while the window goes
+  // on with a sign-in it did not begin: for whom that one was begun is not known
+  // here, and a wrong name is worse than none. An in-VM one never has a token: it
+  // is starting while the server picks it up, and the view looks at `inVm` after.
+  const linkedStoreEmail =
+    (reSignAccountUuid &&
+      savedHere === 0 &&
+      (loginToken === null || loginToken === ownToken) &&
+      !inVmStarting &&
+      node?.accounts.find(
+        a => a.accountUuid === reSignAccountUuid && a.authKind === "oauth"
+      )?.emailAddress) ||
+    null;
   return {
     loginToken,
     authorizeUrl,
@@ -883,7 +921,8 @@ export function useAnthropicLoginStep(
     reSignOffer,
     identityNote,
     renewed,
-    retryReSign,
+    retryReSign: pickingUp ? null : retryReSign,
+    linkedStoreEmail,
     isStarting: isStarting || inVmStarting || inVmChecking !== null,
     isCompleting: isCompleting || inVmSubmitting,
     begin,
@@ -1102,6 +1141,13 @@ export function AnthropicStepView(props: {
             );
           })}
         </ul>
+      )}
+      {!reSignTitle && !step.inVm && step.linkedStoreEmail && (
+        // #7139: directly above the button it speaks of, below the rows that sign
+        // other (native) accounts in.
+        <p className="min-w-0 font-medium" data-testid="anthropic-linked-store">
+          <SignInAgainLabel email={step.linkedStoreEmail} />
+        </p>
       )}
       <Button
         type="button"

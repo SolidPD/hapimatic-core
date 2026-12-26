@@ -387,6 +387,35 @@ export function isPinNew(pin: Pin): boolean {
   return pin.seenRevision === null || pin.seenRevision < pin.revision;
 }
 
+/**
+ * Whether the pin's content changed since it was raised. An identical re-post
+ * keeps the revision, so it is not an update.
+ */
+export function isPinRevised(pin: Pin): boolean {
+  return pin.revision > 1;
+}
+
+/**
+ * An open pin's age and its tooltip. A revised pin counts from its last update,
+ * so one raised an hour ago and changed now reads "now"; the tooltip keeps the
+ * instant it was raised. The operator's own Reopen moves `updatedAt` too
+ * (#6456) and is no update, so such a pin counts from when it was raised until
+ * its content changes again.
+ */
+export function pinAge(
+  pin: Pin,
+  now: number,
+  zone: string
+): { ageLabel: string; ageTooltip: string } {
+  const raised = `Raised ${formatPinTime(pin.createdAt, zone)}`;
+  return isPinRevised(pin) && pin.updatedAt !== pin.reopenedAt
+    ? {
+        ageLabel: formatPinAge(pin.updatedAt, now),
+        ageTooltip: `Updated ${formatPinTime(pin.updatedAt, zone)}. ${raised}`,
+      }
+    : { ageLabel: formatPinAge(pin.createdAt, now), ageTooltip: raised };
+}
+
 /** The recommended option first (Matt's standing rule), then authored order. */
 export function orderedOptions(model: PinViewModel): PinOption[] {
   const recommended = model.pin.recommended;
@@ -884,8 +913,8 @@ export function formatPinInstant(ms: number, zone: string): string {
 }
 
 /** A compact age ("now", "5m", "3h", "2d"), from the Ledger's per-minute clock. */
-export function formatPinAge(createdAt: string, now: number): string {
-  const ms = Date.parse(createdAt);
+export function formatPinAge(at: string, now: number): string {
+  const ms = Date.parse(at);
   if (!Number.isFinite(ms)) return "";
   return formatRelativeTimeCompact(ms, now) ?? "";
 }

@@ -238,6 +238,9 @@ export function useDerivedTimeLog(
       }
       return await api.getDerivedTimeLog(startDate, endDate);
     },
+    // #4437: Day, Week and Month are answers of their own. Each asks again when its
+    // tab is chosen, so that none stays behind another by a turn that ended between.
+    staleTime: 0,
     enabled: Boolean(api) && Boolean(startDate) && Boolean(endDate) && enabled,
   });
 

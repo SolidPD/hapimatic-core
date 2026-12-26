@@ -23,6 +23,7 @@ import type { z } from "zod";
 import type { ErrorLogger } from "../../logging/errorLogger";
 import type { PinDeadlineRefusal } from "../../store/pinStore";
 import { ensurePinFolder, savePinFiles } from "../../sync/pinFiles";
+import { pagesOf, sayPagesNotShown } from "../../sync/pinPages";
 import type {
   PinAnswerResult,
   PinService,
@@ -439,7 +440,9 @@ export function pinUpsertResponse(
       409
     );
   }
-  return c.json(extra ? { ...result, ...extra(result) } : result);
+  // #7726: the operator cannot see a page yet; only this answer says so.
+  const said = sayPagesNotShown(result, pagesOf(result.pin));
+  return c.json(extra ? { ...said, ...extra(result) } : said);
 }
 
 export function pinWriteResponse(

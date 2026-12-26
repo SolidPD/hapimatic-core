@@ -47,6 +47,11 @@ export interface ReadInstanceKindOptions {
 export interface InstanceKindReading extends InstanceKindResult {
   /** Signals that could not be read (each counted as absent), e.g. `instance-kind file (EACCES)`. */
   unreadable: string[];
+  /**
+   * #7502: the declaration file's first line, when it is no word Hapimatic knows. The signal
+   * `declared-invalid` alone does not say whether the file or the environment holds it.
+   */
+  unknownFileWord?: string;
 }
 
 function errorCode(error: unknown): string {
@@ -90,6 +95,18 @@ function readDeclarationFile(
   }
 }
 
+/** True when the classifier does not know `word` as a declaration of the file. */
+function isUnknownWord(word: string | null): word is string {
+  return classifyInstance({
+    hapiHome: null,
+    userHome: "",
+    serverPort: null,
+    unitName: null,
+    declared: { file: word, env: null },
+    wtOwnerWorktree: null,
+  }).signals.includes("declared-invalid");
+}
+
 /** Read and classify this instance. Never throws. */
 export function readInstanceKind(
   opts: ReadInstanceKindOptions
@@ -108,6 +125,7 @@ export function readInstanceKind(
         unreadable.push(`user home (${errorCode(error)})`);
       }
     }
+    const fileWord = readDeclarationFile(opts.dataDir, unreadable);
     const result = classifyInstance({
       hapiHome: opts.dataDir,
       hapiHomeRealpath: realpathOrNull(opts.dataDir, "data dir", unreadable),
@@ -120,13 +138,17 @@ export function readInstanceKind(
       serverPort: opts.serverPort,
       unitName: opts.unitName ?? null,
       declared: {
-        file: readDeclarationFile(opts.dataDir, unreadable),
+        file: fileWord,
         env: env[HAPI_INSTANCE_KIND_ENV] ?? null,
       },
       wtOwnerWorktree: env[HAPI_WT_OWNER_WORKTREE_ENV] ?? null,
       pathStyle,
     });
-    return { ...result, unreadable };
+    return {
+      ...result,
+      unreadable,
+      ...(isUnknownWord(fileWord) && { unknownFileWord: fileWord }),
+    };
   } catch (error) {
     // classifyInstance is pure and should not throw; if anything here does, fall back to the
     // inputs that need no I/O so a boot never fails on the classifier.

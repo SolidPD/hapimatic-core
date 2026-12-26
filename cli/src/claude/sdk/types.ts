@@ -256,6 +256,30 @@ export interface CanUseToolRequest extends ControlRequest {
   subtype: "can_use_tool";
   tool_name: string;
   input: unknown;
+  /** Issue #7942: the call's own id, and why it is asked. Absent on an older
+   *  Claude Code; read through `readAskFacts`, never directly. */
+  tool_use_id?: unknown;
+  matched_ask_rule?: unknown;
+  requires_user_interaction?: unknown;
+  classifier_approvable?: unknown;
+  decision_reason_type?: unknown;
+  decision_reason?: unknown;
+}
+
+/** Issue #7942: why Claude Code asks about a call (`utils/personAsks.ts`). */
+export interface AskFacts {
+  /** `matched_ask_rule` is there. */
+  matchedAskRule: boolean;
+  /** `requires_user_interaction` is true. */
+  needsPerson: boolean;
+  /** `classifier_approvable` is false. */
+  manualCheck: boolean;
+  /** `decision_reason_type`, else empty. */
+  reasonType: string;
+  /** `decision_reason` without colour codes, else empty. */
+  reason: string;
+  /** `tool_use_id`, else empty. */
+  toolUseId: string;
 }
 
 export interface CanUseToolControlRequest {
@@ -305,7 +329,7 @@ export interface CanCallToolCallback {
   (
     toolName: string,
     input: unknown,
-    options: { signal: AbortSignal }
+    options: { signal: AbortSignal; ask?: AskFacts }
   ): Promise<PermissionResult>;
 }
 

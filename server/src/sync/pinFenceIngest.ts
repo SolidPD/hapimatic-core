@@ -37,7 +37,8 @@
  * cannot hide it, and its notice follows after the same delay (a PM ruling on
  * #6448, superseding directive Task 7 steps 6-7). A fence has no tool result,
  * so without that notice the operator would never see the question and the
- * agent would wait for an answer that never comes.
+ * agent would wait for an answer that never comes. A block that was saved with an
+ * HTML page posts one line too, because no pin shows a page yet (#7726).
  */
 import {
   answerOnRecord,
@@ -50,6 +51,7 @@ import {
 import type { ErrorLogger } from "../logging/errorLogger";
 import { isSqliteBusy } from "../socket/handlers/cli/messageWriteRetryQueue";
 import { extractUserFacingAssistantTexts } from "./needsReviewContent";
+import { pagesNotShownNotice, pagesOf } from "./pinPages";
 import type { PinService } from "./pinService";
 import { capPinText } from "./pinText";
 
@@ -458,8 +460,11 @@ export class PinFenceIngest {
           ? "this session has too many open pins; withdraw or resolve some first"
           : "this session has too many pins, and none can be evicted"
       );
+    } else if ("pin" in outcome && outcome.changed) {
+      const pages = pagesOf(outcome.pin);
+      if (pages.length > 0) this.notice(item, pagesNotShownNotice(key, pages));
     }
-    // A write or a no-op is silent. `missing` cannot happen: a fence never sets mustExist.
+    // Any other write, or a no-op, is silent. `missing` cannot happen: a fence never sets mustExist.
   }
 
   /**
@@ -560,12 +565,25 @@ export class PinFenceIngest {
         context: { messageId: origin.messageId, reason, detail },
       });
     }
+    this.notice(
+      origin,
+      `${NOTICE_PREFIX}${detail}`,
+      reason === "busy" ? DROP_LOG_CATEGORY : LOG_CATEGORY
+    );
+  }
+
+  /** Post one line in the chat; one that cannot be posted is only logged. */
+  private notice(
+    origin: Origin,
+    text: string,
+    category: string = LOG_CATEGORY
+  ): void {
     try {
-      this.options.notify(origin.sessionId, `${NOTICE_PREFIX}${detail}`);
+      this.options.notify(origin.sessionId, text);
     } catch (error) {
       const busy = isSqliteBusy(error);
       this.options.errorLogger?.warn("hapi_pin notice not posted", {
-        category: reason === "busy" ? DROP_LOG_CATEGORY : LOG_CATEGORY,
+        category,
         sessionId: origin.sessionId,
         context: {
           messageId: origin.messageId,

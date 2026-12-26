@@ -82,3 +82,20 @@ export function failureSentence(err: unknown, fallback: string): string {
     (err instanceof Error ? err.message : fallback)
   );
 }
+
+/**
+ * #7694: another machine's own sentence when no machine of the caller's name is
+ * online there, verbatim, else `undefined`. A start's refusal carries it as
+ * `message`, not `error`, so {@link apiErrorServerMessage} does not see it.
+ */
+export function namespaceMismatchMessage(err: unknown): string | undefined {
+  if (!(err instanceof ApiError) || err.code !== "namespace_mismatch") {
+    return undefined;
+  }
+  try {
+    const { message } = JSON.parse(err.body ?? "") as { message?: unknown };
+    return typeof message === "string" && message ? message : undefined;
+  } catch {
+    return undefined;
+  }
+}

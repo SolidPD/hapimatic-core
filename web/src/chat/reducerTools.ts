@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { scrubSecretTokens } from "@hapi/protocol";
+import { isObject } from "@/chat/normalizeUtils";
 import type { AgentState } from "@/types/api";
 import type {
   ChatBlock,
@@ -44,6 +46,7 @@ export function getPermissions(
   if (requests) {
     for (const [id, request] of Object.entries(requests)) {
       if (map.has(id)) continue;
+      const asked = request.arguments ?? null;
       map.set(id, {
         toolName: request.tool,
         input: request.arguments,
@@ -51,12 +54,56 @@ export function getPermissions(
           id,
           status: "pending",
           createdAt: request.createdAt ?? null,
+          hidesWords: asKept(asked) !== asked,
         },
       });
     }
   }
 
   return map;
+}
+
+function sameJson(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (!isObject(left) || !isObject(right)) return false;
+  if (Array.isArray(left) !== Array.isArray(right)) return false;
+  const keys = Object.keys(left);
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every(key => key in right && sameJson(left[key], right[key]))
+  );
+}
+
+/** An input as the hub keeps it in a message: masked, or itself if whole. */
+function asKept(input: unknown): unknown {
+  const kept: unknown = JSON.parse(scrubSecretTokens(JSON.stringify(input)));
+  return sameJson(kept, input) ? input : kept;
+}
+
+/**
+ * A card shows the words of the call that it asks for (#7942): the request's,
+ * where it carries any and they mean something else than the message's.
+ */
+export function wordsOfCall(
+  call: { input: unknown; description: string | null; otherShape?: true },
+  asked: unknown
+): { input: unknown; description: string | null; changedByHook?: true } {
+  const { input, description } = call;
+  if (
+    asked == null ||
+    (call.otherShape && input != null) ||
+    sameJson(asked, input) ||
+    sameJson(asKept(asked), input)
+  ) {
+    return { input, description };
+  }
+  const kept = asKept(asked);
+  const named = (kept as { description?: unknown }).description;
+  return {
+    input: kept,
+    description: typeof named === "string" ? named : null,
+    ...(input == null ? {} : { changedByHook: true }),
+  };
 }
 
 export function ensureToolBlock(
@@ -70,6 +117,7 @@ export function ensureToolBlock(
     name: string;
     input: unknown;
     description: string | null;
+    changedByHook?: true;
     permission?: ToolPermission;
   }
 ): ToolCallBlock {
@@ -128,6 +176,7 @@ export function ensureToolBlock(
     if (seed.description !== null) {
       existing.tool.description = seed.description;
     }
+    if (seed.changedByHook) existing.tool.changedByHook = true;
     return existing;
   }
 
@@ -148,6 +197,7 @@ export function ensureToolBlock(
     startedAt: initialState === "running" ? seed.createdAt : null,
     completedAt: null,
     description: seed.description,
+    ...(seed.changedByHook ? { changedByHook: true } : {}),
     permission: seed.permission,
   };
 

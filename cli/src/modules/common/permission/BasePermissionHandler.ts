@@ -28,6 +28,8 @@ export type PendingPermissionRequest<TResult> = {
   reject: (error: Error) => void;
   toolName: string;
   input: unknown;
+  /** Claude Code sent the call to a person (#7942): a yes counts once. */
+  person?: boolean;
 };
 
 export type PermissionCompletion = {
@@ -92,6 +94,7 @@ export abstract class BasePermissionHandler<
     handlers: {
       resolve: (value: TResult) => void;
       reject: (error: Error) => void;
+      person?: boolean;
     }
   ): void {
     this.pendingRequests.set(id, { ...handlers, toolName, input });

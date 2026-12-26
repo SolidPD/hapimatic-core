@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { Hono } from "hono";
-import { readFile, readdir, realpath, stat } from "node:fs/promises";
+import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { extname, join, relative, sep } from "node:path";
+import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { WebAppEnv } from "../middleware/auth";
 import {
   HOOK_SCRIPT_EXTENSIONS,
@@ -10,12 +10,19 @@ import {
   validateHookRegistration,
   listSettingsHookRegistrations,
   collectHookFiles,
+  referencedPaths,
   type RegisteredHook,
 } from "../../porter/hookRegistrationValidator";
 import {
   assertContained,
   PathEscapeError,
 } from "../../porter/archiveContainment";
+import {
+  isNothingThere,
+  isRefusedAgentName,
+  listAgentFiles,
+  MARKDOWN_EXTENSIONS,
+} from "../../porter/agentFiles";
 import {
   resolveHostConfigPath,
   type ImportResult,
@@ -24,6 +31,10 @@ import {
   readDestination,
   type DestinationRead,
 } from "../../porter/regularFile";
+import {
+  isTestCopy,
+  type InstanceSeams,
+} from "../../porter/testInstanceDestination";
 import type { PorterLastImportBox } from "./porterImport";
 import { isOwnerNamespace } from "./guards";
 import {
@@ -32,6 +43,7 @@ import {
 } from "../../utils/pathSecurity";
 import { defineCapability } from "@hapi/protocol";
 import { credentialPathPart } from "@hapi/protocol/porter";
+import { testInstanceFolder } from "@hapi/protocol/testInstanceFolder";
 import { cataloged } from "../../capabilities/cataloged";
 
 /**
@@ -39,7 +51,8 @@ import { cataloged } from "../../capabilities/cataloged";
  * Sub D, Task 11). Consumer: #2344 R1's four tabs.
  *
  * `GET /porter/installed` — returns the currently-installed skills, agents, and
- * hooks read from `CLAUDE_CONFIG_DIR || ~/.claude` (resolution per Task 5). For
+ * hooks read from `CLAUDE_CONFIG_DIR || ~/.claude` (resolution per Task 5), or, on a
+ * test instance, from its own config folder (#7502). For
  * hooks it reports BOTH halves (files on disk + settings.json registrations)
  * plus the orphan states from Task 5's bidirectional validator.
  *
@@ -71,9 +84,72 @@ async function listDimensionEntries(dir: string): Promise<string[]> {
   }
 }
 
+/**
+ * The text of a config file, null when it is absent, or why it is refused.
+ * Never waits (#5759): a pipe, socket or device is not opened, and a folder
+ * fails at once. Any other error is thrown.
+ */
+async function readConfigFile(
+  path: string
+): Promise<{ text: string } | { refused: string } | null> {
+  let read: DestinationRead;
+  try {
+    read = await readDestination(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EISDIR") {
+      return { refused: "is-a-directory" };
+    }
+    throw err;
+  }
+  if (read.kind === "absent") return null;
+  if (read.kind === "special") return { refused: "not-a-file" };
+  return { text: read.content.toString("utf-8") };
+}
+
+/** What stands in place of an address that is not plain. */
+const ADDRESS_NOT_SHOWN = "address not shown";
+
+/**
+ * Where a marketplace comes from, shown only when all of it is plain: a local
+ * path, `owner/repo`, or a scheme, a server and a path of letters, digits and
+ * `. _ ~ -`. Anything else is not shown at all, never in part: a sign-in can stand
+ * in an address in more spellings than a rule that cuts it out can know. The path
+ * of an address is shown only for a git repository, because the path of a direct
+ * link can be the key. The rest of a record can hold request headers.
+ */
+function marketplaceAddress(source: unknown): string {
+  const isText = typeof source === "string";
+  const s = (isText ? { url: source } : source) as {
+    source?: unknown;
+    repo?: unknown;
+    url?: unknown;
+    path?: unknown;
+  } | null;
+  const address = [s?.repo, s?.url].find(v => typeof v === "string") as
+    | string
+    | undefined;
+  if (address === undefined) {
+    if (typeof s?.path !== "string") return "";
+    const isPlain =
+      /^(?:~|\.\.?)?\/(?!\/)/.test(s.path) && !/@|:\//.test(s.path);
+    return isPlain ? s.path : ADDRESS_NOT_SHOWN;
+  }
+  const isGit = s?.source === "git" || s?.source === "github";
+  // An owner has no dot, so a direct link without its scheme is none.
+  if ((isGit || isText) && /^[\w-]+\/[\w.-]+$/.test(address)) return address;
+  const server =
+    /^((?:https?|ssh|git):\/\/[A-Za-z\d.-]+(?::\d+)?)(?:\/[\w.~/-]*)?$/.exec(
+      address
+    )?.[1];
+  if (server === undefined) return ADDRESS_NOT_SHOWN;
+  return isGit ? address : server;
+}
+
 interface InstalledPlugins {
   marketplaces: { name: string; source: string }[];
   plugins: { name: string; marketplace?: string; version?: string }[];
+  /** The plugin files that are there but are no regular file: not read. */
+  notRead?: string[];
 }
 
 /**
@@ -88,11 +164,14 @@ async function readInstalledPlugins(
 ): Promise<InstalledPlugins> {
   const pluginsDir = join(claudeDir, "plugins");
   const out: InstalledPlugins = { marketplaces: [], plugins: [] };
+  const readJson = async (name: string) => {
+    const read = await readConfigFile(join(pluginsDir, name));
+    if (read !== null && "refused" in read) (out.notRead ??= []).push(name);
+    return read !== null && "text" in read ? JSON.parse(read.text) : null;
+  };
 
   try {
-    const raw = JSON.parse(
-      await readFile(join(pluginsDir, "known_marketplaces.json"), "utf-8")
-    );
+    const raw = await readJson("known_marketplaces.json");
     const source = Array.isArray(raw) ? raw : (raw?.marketplaces ?? raw);
     if (source && typeof source === "object") {
       for (const [key, value] of Object.entries(source)) {
@@ -100,21 +179,18 @@ async function readInstalledPlugins(
           typeof (value as { name?: unknown })?.name === "string"
             ? (value as { name: string }).name
             : key;
-        const src = (value as { source?: unknown })?.source;
         out.marketplaces.push({
           name,
-          source: typeof src === "string" ? src : "",
+          source: marketplaceAddress((value as { source?: unknown })?.source),
         });
       }
     }
   } catch {
-    // no marketplaces file — leave empty
+    // broken text, or a file that may not be read: leave empty
   }
 
   try {
-    const raw = JSON.parse(
-      await readFile(join(pluginsDir, "installed_plugins.json"), "utf-8")
-    );
+    const raw = await readJson("installed_plugins.json");
     const source = Array.isArray(raw) ? raw : (raw?.plugins ?? raw);
     if (Array.isArray(source)) {
       for (const p of source) {
@@ -135,22 +211,27 @@ async function readInstalledPlugins(
       }
     } else if (source && typeof source === "object") {
       for (const [key, value] of Object.entries(source)) {
+        // The usual shape: `name@marketplace` → one record per install.
+        const record = (Array.isArray(value) ? value[0] : value) as {
+          marketplace?: unknown;
+          version?: unknown;
+        } | null;
+        const at = key.lastIndexOf("@");
         out.plugins.push({
           name: key,
           marketplace:
-            typeof (value as { marketplace?: unknown })?.marketplace ===
-            "string"
-              ? (value as { marketplace: string }).marketplace
-              : undefined,
+            typeof record?.marketplace === "string"
+              ? record.marketplace
+              : at > 0
+                ? key.slice(at + 1)
+                : undefined,
           version:
-            typeof (value as { version?: unknown })?.version === "string"
-              ? (value as { version: string }).version
-              : undefined,
+            typeof record?.version === "string" ? record.version : undefined,
         });
       }
     }
   } catch {
-    // no installed-plugins file — leave empty
+    // broken text, or a file that may not be read: leave empty
   }
 
   return out;
@@ -159,7 +240,18 @@ async function readInstalledPlugins(
 export interface InstalledConfigResponse {
   claudeDir: string;
   skills: string[];
+  /**
+   * #7597: paths below `agents/`, such as `review/deep.md`, and nothing else about
+   * them. A folder link out of the home folder is not read and stands here as its own
+   * path. Where a link leads is never said.
+   */
   agents: string[];
+  /** #7597: the agents list ended early or left out a folder: some may be missing. */
+  agentsCut?: true;
+  /**
+   * #7515: `command` of a registration, and each of `orphanRegistrations`, is the
+   * label of {@link shownRegistrations}, never the command itself.
+   */
   hooks: {
     files: string[];
     registrations: RegisteredHook[];
@@ -172,6 +264,10 @@ export interface InstalledConfigResponse {
    * "CLI equivalent" of the commit response, exposed here because the commit
    * response is otherwise ephemeral. In-memory only: `null` on a fresh server
    * (never imported) and after any restart.
+   *
+   * #7515: shown through {@link shownLastImport}: labels stand in place of hook
+   * commands, and the hashes over MCP entries are masked. A field added to the
+   * result that can carry a command or a setting's value needs the same there.
    */
   lastImport?: ImportResult | null;
 }
@@ -193,9 +289,14 @@ export interface InstalledConfigResponse {
  * whether or not the tab folder is itself a link:
  *   1. The asked name, before the disk. A credential name
  *      ({@link credentialPathPart}) is refused, and so is a name its tab never
- *      lists: a hook name that does not end like a hook script, an agent name with
- *      a folder in it or a leading dot. Before the disk, so the answer is the same
- *      whether the file exists or not.
+ *      shows: a hook name that does not end like a hook script, an agent name with
+ *      a leading dot in any part, or one below a folder that is not `.md` or lies
+ *      too deep ({@link isRefusedAgentName}). Before the disk, so the answer is the
+ *      same whether the file exists or not.
+ *      (1b) Then an agent's folders (#7597): a linked one is refused before anything
+ *      behind it is asked for. The agents list names hidden files, and those behind
+ *      a linked folder, all the same, because Claude Code loads them; only their
+ *      preview is refused.
  *   2. The real place, when a link below the config folder led there. A
  *      credential name anywhere in the real path is refused. Outside the tab
  *      folder the whole {@link isSafeMachinePath} denylist applies; inside a
@@ -218,8 +319,9 @@ export interface InstalledConfigResponse {
  *
  * RESIDUAL RISK (accepted, must stay documented): a secret written inside an
  * ordinary file of one of these types can still be shown, for example a
- * `secrets.md` or a `settings.py` in a linked project. An optional
- * `followableRoots` allowlist is the recorded future hardening.
+ * `secrets.md` or a `settings.py` in a linked project. If `agents` itself is a link
+ * to a wrong place, that holds for each `.md` file up to 8 folders below it too
+ * (#7597). An optional `followableRoots` allowlist is the recorded future hardening.
  *
  * Last, the content guards: a ~1 MB size cap and a NUL-byte binary guard, so the
  * pane never streams a huge or binary blob as text.
@@ -244,11 +346,6 @@ const STATUS_ERROR: Record<400 | 403 | 404, string> = {
 };
 
 /** The file types each tab shows (step 3 of the rule above). */
-const MARKDOWN_EXTENSIONS: ReadonlySet<string> = new Set([
-  ".md",
-  ".markdown",
-  ".mdc",
-]);
 const SHOWN_EXTENSIONS: Record<FileDimension, ReadonlySet<string>> = {
   skills: MARKDOWN_EXTENSIONS,
   agents: MARKDOWN_EXTENSIONS,
@@ -268,6 +365,16 @@ async function realpathOrNull(path: string): Promise<string | null> {
   }
 }
 
+/** Is there a link at `path`, whatever it leads to? Nothing there is no link. */
+async function isLink(path: string): Promise<boolean> {
+  try {
+    return (await lstat(path)).isSymbolicLink();
+  } catch (err) {
+    if (isNothingThere(err)) return false;
+    throw err;
+  }
+}
+
 /**
  * Decide whether a tab may show `name`, and return the REAL path to read. The
  * rule and its reasons are in the note above {@link MAX_CONTENT_BYTES}, with the
@@ -283,6 +390,8 @@ async function resolveServedConfigFile(opts: {
   name: string;
   /** Login and settings files, refused under any name (step 4). Only `stat`ed. */
   heldBackFiles: readonly string[];
+  /** #7502: on a test instance no link leads out of the config folder. */
+  onlyInside: boolean;
 }): Promise<
   { ok: true; realPath: string } | { ok: false; status: 400 | 403 | 404 }
 > {
@@ -315,12 +424,7 @@ async function resolveServedConfigFile(opts: {
   // Step 1: the asked name, before the disk.
   const asked = relative(root, lexical);
   if (credentialPathPart(asked) !== null) return forbidden;
-  if (
-    dimension === "agents" &&
-    (asked.includes(sep) || asked.startsWith("."))
-  ) {
-    return forbidden;
-  }
+  if (dimension === "agents" && isRefusedAgentName(asked)) return forbidden;
   if (
     dimension === "hooks" &&
     asked !== "" &&
@@ -331,12 +435,28 @@ async function resolveServedConfigFile(opts: {
 
   const realConfigDir = await realpathOrNull(claudeDir);
   const realRoot = await realpathOrNull(root);
+  // Step 1b: no linked folder on the way to an agent. From the top and without
+  // following a link, so the answer does not tell what lies behind one.
+  if (dimension === "agents" && asked.includes(sep) && realRoot !== null) {
+    if (opts.onlyInside && !realRoot.startsWith(realConfigDir + sep)) {
+      return forbidden;
+    }
+    let folder = realRoot;
+    for (const part of asked.split(sep).slice(0, -1)) {
+      folder = join(folder, part);
+      if (await isLink(folder)) return forbidden;
+    }
+  }
   const realPath = await realpathOrNull(lexical);
   if (realConfigDir === null || realRoot === null || realPath === null) {
     return { ok: false, status: 404 };
   }
   // The tab folder itself (e.g. name="./") is a directory read: malformed.
   if (realPath === realRoot) return { ok: false, status: 400 };
+
+  if (opts.onlyInside && !realPath.startsWith(realConfigDir + sep)) {
+    return forbidden;
+  }
 
   // Step 2: the real place, when a link below the config folder led there.
   const direct = realPath === join(realConfigDir, dimension, asked);
@@ -386,7 +506,7 @@ function fileDimensionTarget(
       // the client sends the hooks-root-relative path.
       return { root: join(claudeDir, "hooks"), relativeName: name };
     case "agents":
-      // Agents are plain files (`bot.md`), read as-is.
+      // Agents are plain files, by their path below `agents/` (`review/deep.md`).
       return { root: join(claudeDir, "agents"), relativeName: name };
   }
 }
@@ -395,46 +515,205 @@ function fileDimensionTarget(
 const REDACTED_VALUE = "••••••••";
 
 /**
- * #3546 (R9 / ADR-0006 §Security): redact credential-bearing VALUES from an MCP
- * stanza before it is read back over `GET /porter/content?dimension=mcp`. Keeps
- * every KEY NAME and the non-secret structure (command/args/type — the review
- * value) but replaces each `env` value, each `headers` value, and the `url` with a
- * fixed placeholder — the three fields that carry MCP secrets (a `__url__`-slot
- * credential lives in `url`). Positional `args` secrets cannot be pinpointed
- * without the export-time manifest (this route reads the live `~/.claude.json`,
- * which carries no slot metadata) and are the documented residual accepted under
- * #2600 for this operator-only, JWT-gated surface.
+ * What the view shows for a hook's command (#7515): the files of the config
+ * folder it names, as {@link referencedPaths} reads them. Nothing else of the
+ * command is shown, because any other word of it can be a secret; a name with any
+ * character but letters, digits and `_ . / -` is left out too, because a value can
+ * hang on it (`x.sh?sig=...`).
  */
-function redactMcpStanza(server: unknown): unknown {
-  if (typeof server !== "object" || server === null) return server;
-  const s: Record<string, unknown> = { ...(server as Record<string, unknown>) };
-  for (const field of ["env", "headers"] as const) {
-    const val = s[field];
-    if (val && typeof val === "object" && !Array.isArray(val)) {
-      s[field] = Object.fromEntries(
-        Object.keys(val as Record<string, unknown>).map(k => [
-          k,
-          REDACTED_VALUE,
-        ])
-      );
-    }
-  }
-  if (typeof s.url === "string") s.url = REDACTED_VALUE;
-  return s;
+function hookCommandLabel(command: string, claudeDir: string): string {
+  // Without a slash at its end: `referencedPaths` puts the folder's text in front
+  // of what follows `.claude`, so `.claude-x/` beside it would read as inside.
+  const root = resolve(claudeDir);
+  const names = referencedPaths(command, root)
+    .filter(path => isAbsolute(path))
+    .map(path => relative(root, path))
+    .filter(name => /^[\w./-]+$/.test(name) && !name.startsWith(".."));
+  return names.length > 0
+    ? [...new Set(names)].join(", ")
+    : "command not shown";
 }
 
-export function createPorterInstalledRoutes(opts?: {
-  /** Override the config root (for tests). Defaults to `CLAUDE_CONFIG_DIR || ~/.claude`. */
-  claudeDir?: string;
-  /**
-   * Override the host `.claude.json` path for the MCP dimension (for tests).
-   * Resolved via `resolveHostConfigPath` (#2620/#1551 precedence) otherwise.
-   */
-  hostConfigPath?: string;
-  /** #3590 (K6/D7): shared last-import box; exposes `lastImport` on the response. */
-  lastImport?: PorterLastImportBox;
-}): Hono<WebAppEnv> {
+/**
+ * The registrations as the view shows them (#7515). The place (`Stop 2 of 5`)
+ * makes every label unique: the page finds a dead hook's row, and keys its rows,
+ * by this text. Fields are copied by name, so one added to
+ * {@link RegisteredHook} later is not shown by accident.
+ */
+function shownRegistrations(
+  hooks: readonly RegisteredHook[],
+  orphanCommands: readonly string[],
+  claudeDir: string
+): { registrations: RegisteredHook[]; orphanRegistrations: string[] } {
+  const orphans = new Set(orphanCommands);
+  const totals = new Map<string, number>();
+  for (const { event } of hooks)
+    totals.set(event, (totals.get(event) ?? 0) + 1);
+  const seen = new Map<string, number>();
+  const registrations: RegisteredHook[] = [];
+  const orphanRegistrations: string[] = [];
+  for (const { event, command, matcher } of hooks) {
+    const place = (seen.get(event) ?? 0) + 1;
+    seen.set(event, place);
+    const label = `${hookCommandLabel(command, claudeDir)} (${event} ${place} of ${totals.get(event)})`;
+    registrations.push({
+      event,
+      command: label,
+      ...(matcher === undefined ? {} : { matcher }),
+    });
+    if (orphans.has(command)) orphanRegistrations.push(label);
+  }
+  return { registrations, orphanRegistrations };
+}
+
+/**
+ * A copy of the last import's result for the view (#7515): labels in place of
+ * hook commands, and no hash made over an MCP entry (a short value could be
+ * found from it). The labels name files of the folder that import wrote to, which
+ * an isolated import has of its own. The kept result itself is not changed.
+ */
+function shownLastImport(
+  result: ImportResult | null | undefined
+): ImportResult | null {
+  if (!result) return null;
+  const label = (command: string): string =>
+    hookCommandLabel(command, result.claudeDir);
+  const withoutHashes = (
+    file: ImportResult["mcp"]["host"]
+  ): ImportResult["mcp"]["host"] => ({
+    ...file,
+    skipped: file.skipped.map(conflict => ({
+      ...conflict,
+      incomingHash: REDACTED_VALUE,
+      existingHash: REDACTED_VALUE,
+    })),
+  });
+  return {
+    ...result,
+    hookValidation: {
+      ...result.hookValidation,
+      orphanRegistrations: result.hookValidation.orphanRegistrations.map(label),
+    },
+    // One row can hold several commands, joined with "; " by the settings merge:
+    // the space keeps a file name that ends its command a word of its own.
+    mergedHookRegistrations: result.mergedHookRegistrations.map(merged => ({
+      ...merged,
+      command: label(merged.command.replaceAll("; ", " ; ")),
+    })),
+    mcp: {
+      ...result.mcp,
+      host: withoutHashes(result.mcp.host),
+      perAccount: result.mcp.perAccount.map(withoutHashes),
+    },
+  };
+}
+
+/**
+ * The settings of an MCP server that are masked (#3546, #7515); a `__url__`-slot
+ * credential lives in `url`.
+ */
+const MASKED_MCP_FIELDS: ReadonlySet<string> = new Set([
+  "env",
+  "headers",
+  "url",
+  "headersHelper",
+  "oauth",
+]);
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+/** An object keeps its key names; any other value is masked whole. */
+function maskValue(value: unknown): unknown {
+  if (value === null || value === undefined) return value;
+  if (!isPlainObject(value)) return REDACTED_VALUE;
+  return Object.fromEntries(
+    Object.keys(value).map(key => [key, REDACTED_VALUE])
+  );
+}
+
+/** Masks {@link MASKED_MCP_FIELDS} at every depth; the rest stays as it is. */
+function maskMcpFields(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(maskMcpFields);
+  if (!isPlainObject(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, inner]) => [
+      key,
+      MASKED_MCP_FIELDS.has(key) ? maskValue(inner) : maskMcpFields(inner),
+    ])
+  );
+}
+
+/**
+ * #3546 (R9 / ADR-0006 §Security), #7515: redact credential-bearing VALUES from
+ * an MCP stanza before it is read back over `GET /porter/content?dimension=mcp`.
+ * Keeps every KEY NAME and the non-secret structure (command/args/type, the
+ * review value) but replaces the values of {@link MASKED_MCP_FIELDS} with a fixed
+ * placeholder, whatever their shape and however deep they stand (a hand-written
+ * entry need not have the documented shape). An entry that is no object holds no
+ * key name to keep and is masked whole. Positional `args` secrets cannot be
+ * pinpointed without the export-time manifest (this route reads the live
+ * `~/.claude.json`, which carries no slot metadata) and are the documented
+ * residual accepted under #2600 for this operator-only, JWT-gated surface.
+ */
+function redactMcpStanza(server: unknown): unknown {
+  return isPlainObject(server) ? maskMcpFields(server) : REDACTED_VALUE;
+}
+
+export function createPorterInstalledRoutes(
+  opts?: InstanceSeams & {
+    /** Override the config root (for tests). Defaults to `CLAUDE_CONFIG_DIR || ~/.claude`. */
+    claudeDir?: string;
+    /** #7502: the instance's data dir; a test instance's config root is in it. */
+    dataDir?: string;
+    /**
+     * Override the host `.claude.json` path for the MCP dimension (for tests).
+     * Resolved via `resolveHostConfigPath` (#2620/#1551 precedence) otherwise.
+     */
+    hostConfigPath?: string;
+    /** #3590 (K6/D7): shared last-import box; exposes `lastImport` on the response. */
+    lastImport?: PorterLastImportBox;
+  }
+): Hono<WebAppEnv> {
   const app = new Hono<WebAppEnv>();
+
+  /**
+   * The config folder this view shows (#7502): on a test instance its own, the one its
+   * sessions run on and its imports go to.
+   */
+  const place = (): {
+    claudeDir: string;
+    hostConfigPath: string;
+    onlyInside: boolean;
+  } => {
+    const own =
+      opts?.claudeDir === undefined &&
+      opts?.dataDir !== undefined &&
+      isTestCopy(opts)
+        ? testInstanceFolder(opts.dataDir)
+        : undefined;
+    return {
+      claudeDir: opts?.claudeDir ?? own ?? resolveClaudeConfigDir(),
+      hostConfigPath: resolveHostConfigPath(
+        opts?.hostConfigPath,
+        opts?.claudeDir ?? own
+      ),
+      onlyInside: own !== undefined,
+    };
+  };
+
+  /** Login and settings files, never shown under any name (step 4). */
+  const heldBackFiles = (at: ReturnType<typeof place>): string[] => [
+    at.hostConfigPath,
+    join(homedir(), ".claude.json"),
+    // The default folder too: another one than `claudeDir` on a server with
+    // CLAUDE_CONFIG_DIR set.
+    ...[at.claudeDir, join(homedir(), ".claude")].flatMap(dir => [
+      join(dir, ".credentials.json"),
+      join(dir, "settings.json"),
+      join(dir, "settings.local.json"),
+    ]),
+  ];
 
   app.get(
     "/porter/installed",
@@ -444,7 +723,7 @@ export function createPorterInstalledRoutes(opts?: {
         domain: "porter",
         surface: "rest",
         description:
-          "List the host's installed Claude config inventory (skills, agents, hooks, plugins, registrations) — names and validation status, no secrets.",
+          "List the installed Claude config: skills, agents, plugins, hook files, and hook registrations with the config files each command names (never its text), plus the last import's result.",
         whenToUse:
           "When the user reviews what config is installed on this node.",
         invocation: {
@@ -461,30 +740,60 @@ export function createPorterInstalledRoutes(opts?: {
       if (!isOwnerNamespace(c.get("namespace"))) {
         return c.json({ error: STATUS_ERROR[403] }, 403);
       }
-      const claudeDir = opts?.claudeDir ?? resolveClaudeConfigDir();
+      const at = place();
+      const { claudeDir } = at;
 
-      const [skills, agents, files, registrations, validation, plugins] =
+      const [skills, agents, hookFiles, registrations, validation, plugins] =
         await Promise.all([
           listDimensionEntries(join(claudeDir, "skills")),
-          listDimensionEntries(join(claudeDir, "agents")),
+          // On a test instance no folder link out of its own folder is read (#7502).
+          listAgentFiles(
+            join(claudeDir, "agents"),
+            at.onlyInside ? claudeDir : homedir()
+          ),
           collectHookFiles(join(claudeDir, "hooks")),
           listSettingsHookRegistrations(claudeDir),
           validateHookRegistration(claudeDir),
           readInstalledPlugins(claudeDir),
         ]);
 
+      // A hook file that is a link is listed only when its preview is served.
+      const heldBack = heldBackFiles(at);
+      const served = await Promise.all(
+        hookFiles.map(
+          ({ path, isLink }) =>
+            !isLink ||
+            resolveServedConfigFile({
+              claudeDir,
+              dimension: "hooks",
+              name: relative(join(claudeDir, "hooks"), path),
+              heldBackFiles: heldBack,
+              onlyInside: at.onlyInside,
+            }).then(
+              r => r.ok,
+              () => false
+            )
+        )
+      );
+      const files = hookFiles.filter((_, i) => served[i]).map(f => f.path);
+      const listed = new Set(files);
+
       const response: InstalledConfigResponse = {
         claudeDir,
         skills,
-        agents,
+        agents: agents.names,
+        ...(agents.cut ? { agentsCut: true as const } : {}),
         hooks: {
           files,
-          registrations,
-          orphanFiles: validation.orphanFiles,
-          orphanRegistrations: validation.orphanRegistrations,
+          orphanFiles: validation.orphanFiles.filter(f => listed.has(f)),
+          ...shownRegistrations(
+            registrations,
+            validation.orphanRegistrations,
+            claudeDir
+          ),
         },
         plugins,
-        lastImport: opts?.lastImport?.current ?? null,
+        lastImport: shownLastImport(opts?.lastImport?.current),
       };
       return c.json(response);
     }
@@ -501,7 +810,7 @@ export function createPorterInstalledRoutes(opts?: {
         domain: "porter",
         surface: "rest",
         description:
-          "Return the content of one installed config leaf (a single named MCP stanza, skill, agent or hook); never the whole ~/.claude.json.",
+          "Return one installed item: the text of a skill, agent or hook, or one MCP server's entry (command and args as written; env, headers, url and sign-in values masked). Never the whole ~/.claude.json.",
         whenToUse:
           "When the user inspects one installed config item's contents.",
         invocation: {
@@ -529,39 +838,45 @@ export function createPorterInstalledRoutes(opts?: {
         return c.json({ error: STATUS_ERROR[400] }, 400);
       }
 
-      const claudeDir = opts?.claudeDir ?? resolveClaudeConfigDir();
+      const at = place();
+      const { claudeDir } = at;
 
       // MCP dimension (#3116 Task 3): extract ONLY the requested server's stanza
       // from `~/.claude.json` — NEVER the whole file (it holds OAuth tokens).
       if (dimension === "mcp") {
-        const hostConfigPath = resolveHostConfigPath(
-          opts?.hostConfigPath,
-          opts?.claudeDir
-        );
-        let raw: string;
-        try {
-          raw = await readFile(hostConfigPath, "utf-8");
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-            return c.json({ error: STATUS_ERROR[404] }, 404); // host file absent
+        const { hostConfigPath } = at;
+        if (at.onlyInside) {
+          const real = await realpathOrNull(hostConfigPath);
+          const realDir = await realpathOrNull(claudeDir);
+          if (real !== null && !real.startsWith(`${realDir}${sep}`)) {
+            return c.json({ error: STATUS_ERROR[403] }, 403);
           }
+        }
+        let read: Awaited<ReturnType<typeof readConfigFile>>;
+        try {
+          read = await readConfigFile(hostConfigPath);
+        } catch {
           return c.json({ error: "read-failed" }, 500);
         }
-        let config: Record<string, unknown>;
+        if (read === null) {
+          return c.json({ error: STATUS_ERROR[404] }, 404); // host file absent
+        }
+        if ("refused" in read) return c.json({ error: read.refused }, 400);
+        let config: Record<string, unknown> | null;
         try {
-          config = JSON.parse(raw) as Record<string, unknown>;
+          config = JSON.parse(read.text) as Record<string, unknown> | null;
         } catch {
           return c.json({ error: "invalid-config" }, 500);
         }
-        const servers = (config.mcpServers ?? {}) as Record<string, unknown>;
+        const servers = (config?.mcpServers ?? {}) as Record<string, unknown>;
         // Own-property lookup ONLY — a bare `servers[name]` with name="__proto__"
         // / "constructor" would return inherited junk, never an own stanza.
         if (!Object.hasOwn(servers, name)) {
           return c.json({ error: STATUS_ERROR[404] }, 404);
         }
-        // #3546 (R9 / ADR-0006): redact credential VALUES (env / headers / url)
-        // before read-back — keep the key names + structure for review, never
-        // return a secret value in plaintext.
+        // #3546 (R9 / ADR-0006), #7515: redact the values of MASKED_MCP_FIELDS
+        // before read-back and keep the key names + structure for review. `command`
+        // and `args` stay as written.
         const stanza = JSON.stringify(redactMcpStanza(servers[name]), null, 2);
         return c.json({ path: hostConfigPath, content: stanza });
       }
@@ -578,17 +893,8 @@ export function createPorterInstalledRoutes(opts?: {
         claudeDir,
         dimension,
         name,
-        heldBackFiles: [
-          resolveHostConfigPath(opts?.hostConfigPath, opts?.claudeDir),
-          join(homedir(), ".claude.json"),
-          // The default folder too: another one than `claudeDir` on a server with
-          // CLAUDE_CONFIG_DIR set.
-          ...[claudeDir, join(homedir(), ".claude")].flatMap(dir => [
-            join(dir, ".credentials.json"),
-            join(dir, "settings.json"),
-            join(dir, "settings.local.json"),
-          ]),
-        ],
+        heldBackFiles: heldBackFiles(at),
+        onlyInside: at.onlyInside,
       });
       if (!resolved.ok) {
         // Every refusal is the bare status slug: no path, no target.

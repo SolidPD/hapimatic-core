@@ -72,6 +72,12 @@ type MachineAlivePayload = {
   time: number;
 };
 
+/** #7526: told of a connection, answers what its first heartbeat sets off. */
+export type OnSessionConnected = (
+  sessionId: string,
+  runnerKey?: string
+) => (() => boolean) | undefined;
+
 export type CliHandlersDeps = {
   io: SocketServer;
   store: Store;
@@ -83,6 +89,11 @@ export type CliHandlersDeps = {
   onMachineAlive?: (payload: MachineAlivePayload) => void;
   onWebappEvent?: (event: SyncEvent) => void;
   onArchiveSession?: (sessionId: string) => void;
+  /**
+   * #7526: a session's process connected, and is in its room. What it answers is
+   * run after each heartbeat on this connection, until it returns true.
+   */
+  onSessionConnected?: OnSessionConnected;
   onTurnOpen?: (event: TurnOpenEvent) => void;
   onTurnFinalize?: (event: TurnFinalizeEvent) => void;
   /** Issue #3809: an OpenAI/codex pacing snapshot → ProviderUsageService. */
@@ -101,8 +112,9 @@ export type CliHandlersDeps = {
 
 /**
  * Grace timers for CLI socket disconnects. When a CLI socket disconnects,
- * we wait 30s before archiving the session — the CLI may reconnect (e.g.,
- * during context compaction or brief network drops). (Issue #849)
+ * we wait 30s before the hub asks what runs in the session's window and, when it
+ * has ended, archives it (#7582) — the CLI may reconnect (e.g., during context
+ * compaction or brief network drops). (Issue #849)
  */
 const disconnectGraceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const DISCONNECT_GRACE_MS = 30_000;
@@ -167,6 +179,7 @@ export function registerCliHandlers(
 
   const auth = socket.handshake.auth as Record<string, unknown> | undefined;
   const sessionId = typeof auth?.sessionId === "string" ? auth.sessionId : null;
+  let firstHeartbeat: ReturnType<OnSessionConnected>;
   if (sessionId && resolveSessionAccess(sessionId).ok) {
     socket.join(`session:${sessionId}`);
     // #6559 (binding 3): the handshake session, the only one this socket may
@@ -192,6 +205,10 @@ export function registerCliHandlers(
     } catch {
       // Fail open (R11): nothing on the connection path may throw.
     }
+    firstHeartbeat = deps.onSessionConnected?.(
+      sessionId,
+      socket.data.runnerKey
+    );
   }
 
   const machineId = typeof auth?.machineId === "string" ? auth.machineId : null;
@@ -228,7 +245,11 @@ export function registerCliHandlers(
     store,
     resolveSessionAccess,
     emitAccessError,
-    onSessionAlive,
+    onSessionAlive: payload => {
+      onSessionAlive?.(payload);
+      if (payload.sid !== sessionId) return;
+      if (firstHeartbeat?.()) firstHeartbeat = undefined;
+    },
     onSessionEnd,
     onWebappEvent,
     onTurnOpen: deps.onTurnOpen,
@@ -276,7 +297,8 @@ export function registerCliHandlers(
     });
 
     // Start disconnect grace timer — if the CLI doesn't reconnect within
-    // DISCONNECT_GRACE_MS, archive the session to trigger process cleanup.
+    // DISCONNECT_GRACE_MS, ask what runs in its window, and archive the session
+    // to trigger process cleanup once it is found ended (#7582).
     // This catches tab closes, network drops, and browser crashes that
     // previously left MCP server processes orphaned. (Issue #849)
     // Issue #6647 (Task 12, R5): a socket the identity layer cut off arms no

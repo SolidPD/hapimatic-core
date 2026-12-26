@@ -13,6 +13,11 @@
  *   one rounded row per node (pill, "ends in N days", "Sign in again"), inside
  *   the account's own box (`brand-visual-language.md` R10-a).
  *
+ * When the sign-in ends is the row's primary value (#7134), so that text never
+ * shrinks and never wraps; the account's nickname gives way instead. Below
+ * 640 px it takes a short form ("2d left", "3 nodes · soonest 2d left"), and a
+ * screen reader reads the full sentence at every width.
+ *
  * Every "Sign in again" opens the existing re-login for that node
  * (`requestRelogin`). Nothing renders when nothing is ending.
  *
@@ -21,7 +26,7 @@
  * window is the shared rule (`computeSignInEnding`), so flagged, quarantined,
  * `native`, `env-token`, OpenAI and Google entries never appear (R15).
  */
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import {
   computeSignInEnding,
   type AccountHealthEntry,
@@ -33,7 +38,11 @@ import { ChevronIcon } from "@/components/icons";
 import { NodeBadge } from "@/components/NodeBadge";
 import { Button } from "@/components/ui/button";
 import { useMinuteNow } from "@/lib/pins/useMinuteNow";
-import { daysLeftPhrase, pickSignInAgeInput } from "@/lib/signInAge";
+import {
+  daysLeftPhrase,
+  formatSignInEnding,
+  pickSignInAgeInput,
+} from "@/lib/signInAge";
 import { requestRelogin } from "@/lib/reloginLink";
 import { SignInAgainButton } from "./SignInAgainButton";
 
@@ -102,6 +111,12 @@ export function endingText(ending: SignInEnding): string {
   return `ends in ${daysLeftPhrase(ending.daysLeft, ending.estimated)}`;
 }
 
+/** The phone's form (#7134): the card token's own "2d left", or "ended". */
+export function endingShortText(ending: SignInEnding): string {
+  if (ending.state === "due") return "ended";
+  return formatSignInEnding(ending, "").text;
+}
+
 /** The node's pill: amber ring, and a tap opens the re-login there (R10). */
 function EndingNodePill(props: { row: SignInEndingRow; accountName: string }) {
   const { row, accountName } = props;
@@ -124,16 +139,43 @@ function EndingNodePill(props: { row: SignInEndingRow; accountName: string }) {
   );
 }
 
+/**
+ * One text in two forms (#7134): `long` from 640 px up and, at every width, for
+ * a screen reader; `short` for the eye on a phone. The parent is `relative`, so
+ * the hidden form's box stays inside the row.
+ */
+function WideOrPhone(props: { long: ReactNode; short: ReactNode }) {
+  return (
+    <>
+      <span className="max-sm:sr-only">{props.long}</span>
+      <span className="sm:hidden" aria-hidden="true">
+        {props.short}
+      </span>
+    </>
+  );
+}
+
 function EndingText(props: { row: SignInEndingRow; accountName: string }) {
   const { row, accountName } = props;
-  const text = endingText(row.ending);
+  const long = endingText(row.ending);
+  const short = endingShortText(row.ending);
   return (
     <span
-      className="min-w-0 truncate whitespace-nowrap text-[length:var(--text-caption)] text-[var(--status-warn)]"
-      title={`Sign-in for ${accountName} on ${row.nodeLabel} ${text}`}
+      className="relative shrink-0 whitespace-nowrap text-[length:var(--text-caption)] text-[var(--status-warn)]"
+      title={`Sign-in for ${accountName} on ${row.nodeLabel} ${long}`}
     >
-      {text}
+      {long === short ? long : <WideOrPhone long={long} short={short} />}
     </span>
+  );
+}
+
+/** The amber count, then the soonest end in the hint colour. */
+function EndingCountText(props: { count: string; soonest: string }) {
+  return (
+    <>
+      <span className="text-[var(--status-warn)]">{props.count}</span>
+      <span className="text-[var(--app-hint)]"> · soonest {props.soonest}</span>
+    </>
   );
 }
 
@@ -197,16 +239,23 @@ function EndingAccountRow(props: { group: SignInEndingAccount }) {
             {chip}
             <span
               data-testid="sign-in-ending-count"
-              className="min-w-0 truncate whitespace-nowrap text-[length:var(--text-caption)]"
+              className="relative shrink-0 whitespace-nowrap text-[length:var(--text-caption)]"
               title={`${accountName}: sign-in ending on ${group.rows.map(r => r.nodeLabel).join(", ")}`}
             >
-              <span className="text-[var(--status-warn)]">
-                {group.rows.length} nodes ending
-              </span>
-              <span className="text-[var(--app-hint)]">
-                {" "}
-                · soonest {endingText(first.ending)}
-              </span>
+              <WideOrPhone
+                long={
+                  <EndingCountText
+                    count={`${group.rows.length} nodes ending`}
+                    soonest={endingText(first.ending)}
+                  />
+                }
+                short={
+                  <EndingCountText
+                    count={`${group.rows.length} nodes`}
+                    soonest={endingShortText(first.ending)}
+                  />
+                }
+              />
             </span>
           </div>
           {open ? (

@@ -319,7 +319,7 @@ export const mcpCatalogEntries = [
     surface: "mcp",
     description:
       "Get the folder for one pin's files, kept out of git and deleted with the session, and the GeneratedFiles/pins/ folder Save copies into.",
-    whenToUse: "Before writing pages, images or mockups a pin will show.",
+    whenToUse: "Before writing pictures or diffs a pin will show.",
     invocation: { kind: "mcp", tool: "pin_folder" },
     auth: "cli-token",
     riskTier: "mutating",

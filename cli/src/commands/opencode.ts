@@ -3,6 +3,7 @@ import chalk from "chalk";
 import { authAndSetupMachineIfNeeded } from "@/ui/auth";
 import { initializeToken } from "@/ui/tokenInit";
 import { maybeAutoStartServer } from "@/utils/autoStartServer";
+import { requireStartedBy, type StartedBy } from "./startedBy";
 import type { CommandDefinition } from "./types";
 
 /**
@@ -18,11 +19,11 @@ export const opencodeCommand: CommandDefinition = {
   requiresRuntimeAssets: true,
   run: async ({ commandArgs }) => {
     try {
-      let startedBy: "daemon" | "terminal" | undefined;
+      let startedBy: StartedBy | undefined;
 
       for (let i = 0; i < commandArgs.length; i++) {
         if (commandArgs[i] === "--started-by") {
-          startedBy = commandArgs[++i] as "daemon" | "terminal";
+          startedBy = requireStartedBy(commandArgs, i++);
         }
       }
 

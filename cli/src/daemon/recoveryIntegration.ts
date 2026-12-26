@@ -17,6 +17,7 @@ import {
   resolveOwnedWindow,
 } from "@/tmux/windowOwnership";
 import { readOwnWindowState } from "@/tmux/ownWindowState";
+import { isTmuxNameOf } from "@/tmux/tmuxArgEscape";
 import type { OwnershipResult } from "@/tmux/windowOwnership";
 import { logger } from "@/ui/logger";
 import { existsSync, readFileSync } from "node:fs";
@@ -40,6 +41,22 @@ export interface ServerSession {
  * server/src/sync/archiveHold.ts (the cli package does not import server code).
  */
 const HUB_ARCHIVED_AT_KEY = "hubArchivedAt";
+
+/**
+ * Whether a recovered session's window name is a title the user gave, other than
+ * the hub's (#4313: a backslash that tmux added is no other title).
+ */
+export function isNewerLocalName(
+  localName: string | undefined,
+  serverName: string | undefined
+): boolean {
+  return Boolean(
+    localName &&
+    serverName &&
+    !isTmuxNameOf(localName, serverName) &&
+    !/^hapi-\d+-[a-z0-9]+$/.test(localName)
+  );
+}
 
 /**
  * #6121 (R6): the tags of sessions whose server record carries the hub's
@@ -191,15 +208,8 @@ async function syncRecoveredSessionNames(
     // (format: hapi-<10-digit-timestamp>-<8-char-random>, e.g. hapi-1773248478-cysq6z4z)
     // These are technical IDs, not user-set display names — syncing them
     // would overwrite the user's chosen session name with a technical ID.
-    const isHapiSessionId = /^hapi-\d+-[a-z0-9]+$/.test(localName ?? "");
-
     // If names differ, sync local → server (only for user-set names)
-    if (
-      localName &&
-      serverName &&
-      localName !== serverName &&
-      !isHapiSessionId
-    ) {
+    if (isNewerLocalName(localName, serverName)) {
       logger.info(
         `[RecoveryIntegration] Syncing recovered session name to server: "${serverName}" → "${localName}" for ${localSession.hapiSessionId}`
       );

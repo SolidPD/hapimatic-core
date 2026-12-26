@@ -3,6 +3,7 @@ import chalk from "chalk";
 import { authAndSetupMachineIfNeeded } from "@/ui/auth";
 import { initializeToken } from "@/ui/tokenInit";
 import { maybeAutoStartServer } from "@/utils/autoStartServer";
+import { requireStartedBy, type StartedBy } from "@/commands/startedBy";
 import type { CommandDefinition } from "@/commands/types";
 import type { CodexPermissionMode } from "@hapi/protocol/types";
 import { CODEX_TMUX_RESUME_FLAG } from "./codex/codexTmuxLauncher";
@@ -19,7 +20,7 @@ export function parseCodexPermissionSeed(
 }
 
 export type CodexCommandOptions = {
-  startedBy?: "daemon" | "terminal";
+  startedBy?: StartedBy;
   codexArgs?: string[];
   permissionMode?: CodexPermissionMode;
   /** Issue #1733: the OpenRouter gateway model id ("provider/model"), from
@@ -38,6 +39,8 @@ export type CodexCommandOptions = {
 /**
  * The `hapi codex` arguments: the Hapimatic-internal flags are consumed here
  * (each with its value), and every other argument is kept for the codex binary.
+ * Throws when `--started-by` has another word than `daemon` or `terminal` after it, or
+ * none (#7541); the command's own `catch` prints that and exits 1.
  */
 export function parseCodexCommandArgs(
   commandArgs: readonly string[]
@@ -49,7 +52,7 @@ export function parseCodexCommandArgs(
   for (let i = 0; i < commandArgs.length; i++) {
     const arg = commandArgs[i];
     if (arg === "--started-by") {
-      options.startedBy = commandArgs[++i] as "daemon" | "terminal";
+      options.startedBy = requireStartedBy(commandArgs, i++);
     } else if (arg === "--hapi-permission-mode") {
       // Issue #6218: Hapimatic-internal (NOT forwarded to the codex binary)
       // — the daemon's starting-mode seed; --yolo outranks it below.
@@ -89,9 +92,9 @@ export const codexCommand: CommandDefinition = {
   requiresRuntimeAssets: true,
   run: async ({ commandArgs }) => {
     try {
-      const { runCodex } = await import("./codex/runCodex");
-
       const options = parseCodexCommandArgs(commandArgs);
+
+      const { runCodex } = await import("./codex/runCodex");
 
       await initializeToken();
       await maybeAutoStartServer();

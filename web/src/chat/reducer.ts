@@ -93,7 +93,8 @@ export function reduceChatBlocks(
       name: entry.toolName,
       input: entry.input,
       description: null,
-      permission: entry.permission,
+      // No message yet: these words stand whole
+      permission: { ...entry.permission, hidesWords: false },
     });
   }
 

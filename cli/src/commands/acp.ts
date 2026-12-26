@@ -6,6 +6,7 @@ import { initializeToken } from "@/ui/tokenInit";
 import { maybeAutoStartServer } from "@/utils/autoStartServer";
 import { logger } from "@/ui/logger";
 import { acpOutput } from "./acpOutput";
+import { readStartedBy, STARTED_BY_REFUSAL, type StartedBy } from "./startedBy";
 import type { CommandDefinition } from "./types";
 
 /** An editor that has stopped reading must not keep the process longer than this. */
@@ -55,10 +56,19 @@ export const acpCommand: CommandDefinition = {
   name: "acp",
   requiresRuntimeAssets: true,
   run: async ({ commandArgs }) => {
-    let startedBy: "daemon" | "terminal" | undefined;
+    let startedBy: StartedBy | undefined;
     for (let i = 0; i < commandArgs.length; i++) {
       if (commandArgs[i] === "--started-by") {
-        startedBy = commandArgs[++i] as "daemon" | "terminal";
+        const word = readStartedBy(commandArgs, i++);
+        if (word === null) {
+          // Before the `try`: its `catch` reports to the hub, and a typing mistake is no
+          // fault of Hapimatic (#7541).
+          process.stderr.write(
+            `${chalk.red("Error:")} ${STARTED_BY_REFUSAL}\n`
+          );
+          process.exit(1);
+        }
+        startedBy = word;
       }
     }
 

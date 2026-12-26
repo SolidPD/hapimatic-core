@@ -25,7 +25,12 @@ import { buildReloginToast } from "@/lib/reloginLink";
 /** Long enough to read a node's message and reach the action button. */
 export const REMOTE_SPAWN_FAILED_TOAST_MS = 8000;
 
-const MAX_ERROR_CHARS = 160;
+/**
+ * Room for the whole sign-in refusal of a node, whose last words name the button to press: in
+ * cli/src/daemon/sessionSpawner.ts it is 152 characters plus a host name, which Linux caps at 64
+ * (#7085). A few other refusals are longer and are still cut.
+ */
+const MAX_ERROR_CHARS = 260;
 
 export function buildRemoteSpawnFailedToast(detail: RemoteSpawnFailedDetail): {
   message: string;

@@ -44,8 +44,9 @@ import { TimelogAdjustmentsStore } from "./timelogAdjustmentsStore";
  *      for observability, mirroring the #1122/#1508 precedent.
  *
  * `hapi_session_id`/`node_id` are `NOT NULL` on `timelog_adjustments` but carry no
- * FK and are ignored by the derivation (it buckets by namespace+localDate), so a
- * labeled `migration:1892` sentinel is honest provenance, not a fabricated id.
+ * FK, so a labeled `migration:1892` sentinel is honest provenance, not a fabricated
+ * id. Each row is a whole day's total: it does not carry the hub's per-session mark
+ * (`SESSION_CHECKPOINT_ACTOR`, #4437), so the derivation lets it replace the whole day.
  */
 
 const MIGRATION_ACTOR = "migration:1892";
@@ -53,7 +54,7 @@ const MIGRATION_MARKER_KEY = "legacy-manual-rows-1892-v1";
 
 export interface LegacyManualRowMigrationDeps {
   db: Database;
-  /** Provenance for the created adjustment rows (ignored by the derivation). */
+  /** Provenance for the created adjustment rows (the derivation does not read it). */
   nodeId: string;
   /** Fallback timezone when a namespace has no `midnight_reset_state` row. */
   defaultTimezone: string;

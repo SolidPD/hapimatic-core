@@ -1,9 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { Hono } from "hono";
-import { defineCapability } from "@hapi/protocol";
+import { Hono, type Context } from "hono";
+import {
+  BackgroundClearedSchema,
+  CLEAR_FINISHED_BACKGROUND_METHOD,
+  defineCapability,
+  isBackgroundClearCode,
+  type BackgroundClearCode,
+  type BackgroundClearRefusal,
+  type BackgroundClearResult,
+} from "@hapi/protocol";
 import { AgentTranscriptQuerySchema } from "@hapi/protocol/schemas";
 import type { WebAppEnv } from "../middleware/auth";
+import { createRateLimiter } from "../middleware/rateLimit";
+import { isPeerWithoutBillableSwitch } from "./billableSwitch";
 import { requireSyncEngine } from "./guards";
+import type { ProxyResult } from "./sessionMutationHandlers";
 import { cataloged } from "../../capabilities/cataloged";
 import { getKnownSecretLiterals } from "../../services/knownSecretLiterals";
 import type { SyncEngine } from "../../sync/syncEngine";
@@ -30,6 +41,74 @@ import { agentTranscriptPage } from "../../sync/transcript/agentTranscriptPage";
 /** This node's known instance tokens (cached by the service), as the transcript routes use. */
 const defaultLiterals = (): readonly string[] =>
   getKnownSecretLiterals({ ownToken: null });
+
+// ── "Clear finished" (issue #7774) ────────────────────────────────────────────
+
+const CLEAR_REFUSALS: Record<BackgroundClearCode, string> = {
+  session_not_found: "Session not found",
+  unsupported: "The session's program or node is older than this button",
+  not_connected: "The session's program is not connected",
+  transport_failed: "The session's program did not answer",
+};
+
+function clearRefusal(code: BackgroundClearCode): BackgroundClearRefusal {
+  return { ok: false, error: CLEAR_REFUSALS[code], code };
+}
+
+/**
+ * Ask the program of a session that lives on this node to drop what has ended.
+ * The list is the program's own, so nothing is cleared on the hub. An older
+ * program and a closed session both lack the method: the older program has
+ * registered `set-model`, which every program registers after this one.
+ */
+export async function clearFinishedOnOwner(
+  engine: Pick<SyncEngine, "hasSessionMethod" | "invokeCapability">,
+  sessionId: string
+): Promise<BackgroundClearResult> {
+  if (!engine.hasSessionMethod(sessionId, CLEAR_FINISHED_BACKGROUND_METHOD)) {
+    return clearRefusal(
+      engine.hasSessionMethod(sessionId, "set-model")
+        ? "unsupported"
+        : "not_connected"
+    );
+  }
+  try {
+    const answer = BackgroundClearedSchema.safeParse(
+      await engine.invokeCapability(
+        sessionId,
+        CLEAR_FINISHED_BACKGROUND_METHOD,
+        {}
+      )
+    );
+    return answer.success ? answer.data : clearRefusal("transport_failed");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return clearRefusal(
+      message.includes("RPC handler not registered") ||
+        message.includes("RPC socket disconnected")
+        ? "not_connected"
+        : "transport_failed"
+    );
+  }
+}
+
+/** What the node that owns the session answered, in the same words. */
+function clearResultFromPeer(result: ProxyResult): BackgroundClearResult {
+  if (result.type === "not-found") return clearRefusal("session_not_found");
+  if (result.type === "success") {
+    const answer = BackgroundClearedSchema.safeParse(result.data);
+    return answer.success ? answer.data : clearRefusal("transport_failed");
+  }
+  if (isBackgroundClearCode(result.code)) return clearRefusal(result.code);
+  return clearRefusal(
+    isPeerWithoutBillableSwitch(result) ? "unsupported" : "transport_failed"
+  );
+}
+
+export function answerClear(c: Context, result: BackgroundClearResult) {
+  if (result.ok) return c.json(result, 200);
+  return c.json(result, result.code === "session_not_found" ? 404 : 409);
+}
 
 export function createBackgroundAgentsRoutes(
   getSyncEngine: () => SyncEngine | null,
@@ -151,6 +230,61 @@ export function createBackgroundAgentsRoutes(
         return c.json({ error: result.error }, result.status);
       }
       return c.json(result.page);
+    }
+  );
+
+  const clearLimiter = createRateLimiter({ name: "background-clear" });
+
+  app.post(
+    "/sessions/:id/background/clear-finished",
+    cataloged(
+      defineCapability({
+        id: "session-lifecycle.background-clear-finished",
+        domain: "session-lifecycle",
+        surface: "rest",
+        description:
+          "Drop the finished and failed background agents and shells from a session's list; what runs stays. The session's own program does it, on the node that owns the session.",
+        whenToUse:
+          "When the user presses Clear finished in the Background Agents window.",
+        invocation: {
+          kind: "rest",
+          method: "POST",
+          path: "/api/sessions/:id/background/clear-finished",
+        },
+        auth: "jwt",
+        riskTier: "mutating",
+        availability: { scope: "user" },
+      })
+    ),
+    clearLimiter,
+    async c => {
+      const engine = requireSyncEngine(c, getSyncEngine);
+      if (engine instanceof Response) return engine;
+      const sessionId = c.req.param("id");
+      const namespace = c.get("namespace");
+      const localSession = engine.getSession(sessionId);
+      if (localSession) {
+        // Another namespace's session reads as absent (#1097), and is not proxied.
+        return answerClear(
+          c,
+          localSession.namespace === namespace
+            ? await clearFinishedOnOwner(engine, sessionId)
+            : clearRefusal("session_not_found")
+        );
+      }
+      const service = getSessionService?.();
+      if (!service) return answerClear(c, clearRefusal("session_not_found"));
+      return answerClear(
+        c,
+        clearResultFromPeer(
+          await service.proxyPinRequest(
+            sessionId,
+            "/background/clear-finished",
+            "POST",
+            namespace
+          )
+        )
+      );
     }
   );
 

@@ -28,6 +28,7 @@ import { MAX_CONCURRENCY_DEFAULT } from "@hapi/protocol/schemas";
 import { trimTrailingChars } from "@hapi/protocol/trimChars";
 import {
   instanceSliceFor,
+  parseCgroupV2Path,
   resolveSessionSliceConfig,
   sliceCgroupSegment,
 } from "@/tmux/sessionSlice";
@@ -229,7 +230,8 @@ const warnedUnreadablePaths = new Set<string>();
  * "absent" (#5202 U3): any other error (EACCES, EIO) also yields `null`, so a
  * fault still cannot throw out of the capacity reader, but it warns once per
  * path, because a silent `null` changes the spawn cap's memory input (a failed
- * `memory.max` read) or over-states capacity (a failed ancestor read).
+ * `memory.max` read) or over-states capacity (a failed ancestor read). The
+ * readers of a session's place and of its refused starts use it too (#7623).
  */
 export function readTextOrNull(
   path: string,
@@ -243,7 +245,7 @@ export function readTextOrNull(
     if (!warnedUnreadablePaths.has(path)) {
       warnedUnreadablePaths.add(path);
       logger.warn(
-        `[capacity] could not read ${path} (${code ?? String(err)}); treating it as absent, so the session cap may use the wrong memory input (#5202)`
+        `[capacity] could not read ${path} (${code ?? String(err)}); treating it as absent, so a session cap or a session's limit may rest on a wrong input (#5202)`
       );
     }
     return null;
@@ -257,6 +259,67 @@ export function parseCgroupMemoryLimit(text: string | null): number | null {
   if (!/^\d+$/.test(value)) return null;
   const n = Number(value);
   return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+/**
+ * The smallest `memory.high` / `memory.max` from a cgroup up to (not including) the cgroup
+ * root, which has neither file. `unknown` is true when a level may hold a limit that could
+ * not be read: a file is missing although the level has the memory controller, or holds
+ * neither `max` nor a number. A level whose `cgroup.controllers` lacks `memory` cannot hold
+ * one (a kernel booted with `cgroup_disable=memory` has it nowhere).
+ */
+function walkMemoryLimits(
+  start: string,
+  root: string,
+  read: (path: string) => string | null
+): { limitBytes: number | null; unknown: boolean } {
+  let limitBytes: number | null = null;
+  let unknown = false;
+  // The `dirname(dir) !== dir` guard ends the walk at `/` whatever root a caller passes.
+  for (
+    let dir = start;
+    dir.startsWith(`${root}/`) && dirname(dir) !== dir;
+    dir = dirname(dir)
+  ) {
+    for (const key of ["memory.high", "memory.max"]) {
+      const text = read(`${dir}/${key}`);
+      const v = parseCgroupMemoryLimit(text);
+      if (v !== null) {
+        if (limitBytes === null || v < limitBytes) limitBytes = v;
+      } else if (text === null) {
+        const controllers = read(`${dir}/cgroup.controllers`);
+        if (controllers === null || /\bmemory\b/.test(controllers)) {
+          unknown = true;
+        }
+      } else if (text.trim() !== "max") {
+        unknown = true;
+      }
+    }
+  }
+  return { limitBytes, unknown };
+}
+
+/**
+ * Whether the cgroup a process stands in has a memory limit, its own or an ancestor's
+ * (#7623). A session is born beside its tmux server, or as a child of the daemon; where
+ * that place has a limit, a scope elsewhere would take the session out of it. What cannot
+ * be read counts as a limit.
+ */
+export function placeHasMemoryLimit(
+  pid: number | null,
+  deps: Pick<SessionSliceLimitDeps, "cgroupRoot" | "readText"> = {}
+): boolean {
+  if (pid === null) return true;
+  const root = trimTrailingChars(deps.cgroupRoot ?? DEFAULT_CGROUP_ROOT, "/");
+  const read = deps.readText ?? readTextOrNull;
+  const path = parseCgroupV2Path(read(`/proc/${pid}/cgroup`) ?? "");
+  if (path === null || path === "/") return true;
+  const { limitBytes, unknown } = walkMemoryLimits(
+    `${root}${path}`,
+    root,
+    read
+  );
+  return limitBytes !== null || unknown;
 }
 
 /**
@@ -299,19 +362,7 @@ export function resolveSessionSliceLimit(
   const userManager = `${root}/user.slice/user-${uid}.slice/user@${uid}.service`;
   const start = `${userManager}/${sliceCgroupSegment(instanceSliceFor(socketName, config.slice))}`;
   if (read(`${start}/memory.max`) === null) return NO_SESSION_SLICE;
-  let limitBytes: number | null = null;
-  // Walk to (not including) the cgroup root, which has no memory.high / memory.max.
-  // The `dirname(dir) !== dir` guard ends the walk at `/` whatever root a caller passes.
-  for (
-    let dir = start;
-    dir.startsWith(`${root}/`) && dirname(dir) !== dir;
-    dir = dirname(dir)
-  ) {
-    for (const key of ["memory.high", "memory.max"]) {
-      const v = parseCgroupMemoryLimit(read(`${dir}/${key}`));
-      if (v !== null && (limitBytes === null || v < limitBytes)) limitBytes = v;
-    }
-  }
+  const { limitBytes } = walkMemoryLimits(start, root, read);
   return { present: true, limitBytes };
 }
 

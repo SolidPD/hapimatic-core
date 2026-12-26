@@ -137,7 +137,7 @@ export function ProviderAccountCard(props: ProviderAccountCardProps) {
 
       {expanded && (
         <>
-          {api != null && nodeItems.length > 0 ? (
+          {api != null && (nodeItems.length > 0 || (onRemove && !readOnly)) ? (
             <div className="border-t border-[var(--app-border)] px-3.5 py-2">
               <AccountNodeRow
                 items={nodeItems}
@@ -145,6 +145,17 @@ export function ProviderAccountCard(props: ProviderAccountCardProps) {
                 accountLabel={label}
                 provider="openai"
                 api={api}
+                trailing={
+                  onRemove && !readOnly ? (
+                    <CardRemoveButton
+                      label="Remove Account"
+                      testId="account-remove"
+                      onRemove={onRemove}
+                      // The margins let its 44px fill the row's own height.
+                      className="-my-2 -mr-3.5"
+                    />
+                  ) : null
+                }
               />
             </div>
           ) : null}
@@ -159,15 +170,6 @@ export function ProviderAccountCard(props: ProviderAccountCardProps) {
             ) : null}
             {props.children}
           </div>
-          {onRemove && !readOnly ? (
-            <div className="flex px-3.5 pb-2 pt-1">
-              <CardRemoveButton
-                label="Remove Account"
-                testId="account-remove"
-                onRemove={onRemove}
-              />
-            </div>
-          ) : null}
         </>
       )}
 

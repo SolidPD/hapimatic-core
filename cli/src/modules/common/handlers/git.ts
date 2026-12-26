@@ -3,6 +3,7 @@ import { execFile, type ExecFileOptions } from "child_process";
 import { realpathSync } from "fs";
 import { isAbsolute, resolve } from "path";
 import { promisify } from "util";
+import { cleanRemoteAddress } from "@hapi/protocol";
 import { validateBranchName } from "@hapi/protocol/gitBranches";
 import type { RpcHandlerManager } from "@/api/rpc/RpcHandlerManager";
 import { validatePath } from "../pathSecurity";
@@ -92,6 +93,17 @@ function validateFilePath(
   return null;
 }
 
+/**
+ * #7873: `git diff` writes the index back after it met files of which only the
+ * time changed, and does not ask GIT_OPTIONAL_LOCKS first. This documented
+ * switch ends that, so a look never holds the lock of the session's index. The
+ * price: the counts also name a binary file that git had to read to see that its
+ * content is the same. Such names can be many, so the counts get more room; not
+ * more than this, because the hub ends the connection at one message over 16 MiB
+ * and git's quoted names grow by three quarters on the way there.
+ */
+const NO_REFRESH = ["-c", "diff.autoRefreshIndex=false"];
+
 async function runGitCommand(
   args: string[],
   cwd: string,
@@ -101,9 +113,14 @@ async function runGitCommand(
     const options: ExecFileOptions = {
       cwd,
       timeout: timeout ?? 10_000,
+      maxBuffer: (args.includes("--numstat") ? 8 : 1) * 1024 * 1024,
       env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
     };
-    const { stdout, stderr } = await execFileAsync("git", args, options);
+    const { stdout, stderr } = await execFileAsync(
+      "git",
+      [...NO_REFRESH, ...args],
+      options
+    );
     return {
       success: true,
       stdout: stdout ? stdout.toString() : "",
@@ -347,19 +364,28 @@ export function registerGitHandlers(
         return rpcError(fileError);
       }
 
-      return await runDiffWithBase(
-        data.base,
-        resolved.cwd,
-        data.timeout,
-        mergeBase => [
+      const look = (...more: string[]): Promise<GitCommandResponse> =>
+        runDiffWithBase(data.base, resolved.cwd, data.timeout, mergeBase => [
           "diff",
           ...(data.staged ? ["--cached"] : []),
           "--no-ext-diff",
+          ...more,
           ...(mergeBase ? [mergeBase] : []),
           "--",
           data.filePath,
-        ]
-      );
+        ]);
+      const shown = await look();
+      if (shown.success && (!shown.stdout || shown.stdout.includes("\nindex ")))
+        return shown;
+      // #7873: no "index" line, or an error: that can be a converter (textconv)
+      // at work on a file whose content is the same. The empty answer counts only
+      // against the same base, which is looked up again.
+      const plain = await look("--no-textconv");
+      return plain.success &&
+        !plain.stdout &&
+        plain.mergeBase === shown.mergeBase
+        ? plain
+        : shown;
     },
     GIT_DIFF_FILE_META
   );
@@ -371,11 +397,15 @@ export function registerGitHandlers(
       if (resolved.error) {
         return rpcError(resolved.error);
       }
-      return await runGitCommand(
+      const answer = await runGitCommand(
         ["remote", "get-url", "origin"],
         resolved.cwd,
         data.timeout
       );
+      // #7812: host and name only, or the shape of an address without a link.
+      return answer.stdout
+        ? { ...answer, stdout: cleanRemoteAddress(answer.stdout) }
+        : answer;
     },
     GIT_REMOTE_URL_META
   );

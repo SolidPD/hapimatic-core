@@ -18,30 +18,29 @@
  *   passes only under the per-instance layout, or on a tenant VM;
  * - the wrapper's own reads and writes follow the same folder.
  *
- * Kinds `real` and `dev` run exactly the code they ran before: every export here is then
- * the old expression or does nothing.
+ * Kinds `real` and `dev` run the code they ran before: every export here is then the old
+ * expression or does nothing, except that {@link resolveSessionChildEnv} adds the account
+ * question's variable on every kind (#7988).
  *
  * The folder is not under `<HAPI_HOME>/account-configs/`, whose presence makes the test
  * store read as inherited, and is threaded through the launch options rather than set in
  * `process.env`. Docs: `docs/internal/architecture/worktree-lifecycle.md` "Logins on a
  * test instance (#6756)".
  */
-import {
-  chmodSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  writeFileSync,
-  type Stats,
-} from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
   INSTANCE_KIND_FILE,
   describeInstanceKind,
 } from "@hapi/protocol/instanceKind";
+import {
+  TestInstanceFolderError,
+  openTestInstanceFolder,
+  regularFileOrAbsent,
+  seedTestInstanceFolder,
+  testInstanceFolder,
+} from "@hapi/protocol/testInstanceFolder";
 import { isEnvTokenAccount } from "@hapi/protocol/accounts";
 import { isIsolatedAccountAnywhere } from "@/accounts/accountConfigDir";
 import { UUID_REGEX, accountStore } from "@/accounts/accountStore";
@@ -57,22 +56,9 @@ import {
   claudeCheckSession,
   TranscriptUnreadableError,
 } from "./utils/claudeCheckSession";
+import type { Session } from "./session";
 import { getProjectPath } from "./utils/path";
 import { resumeSessionIdFromArgs, stripOneTimeFlags } from "./utils/resumeArgs";
-
-/** Enough for a terminal session to start past onboarding; nothing else. */
-const SEED_CLAUDE_JSON = JSON.stringify({
-  hasCompletedOnboarding: true,
-  lastOnboardingVersion: "99.0.0",
-});
-
-/**
- * Without this key a pty or tmux session started in bypass mode stops on a warning no one
- * can see (measured, Claude Code 2.1.321).
- */
-const SEED_SETTINGS = JSON.stringify({
-  skipDangerousModePermissionPrompt: true,
-});
 
 /** Every refusal here; the message is what the session, or the editor, is shown. */
 export class TestInstanceClaudeConfigError extends Error {
@@ -88,6 +74,10 @@ interface SessionMessageSink {
     sendSessionEvent(event: { type: "message"; message: string }): void;
   };
 }
+
+type ConversationFacts = Partial<
+  Pick<Session, "startedBy" | "mode" | "sessionId" | "claudeArgs">
+>;
 
 /** This instance's kind, in words: `kind=test (signals: port, home-name)`. */
 function kindText(): string {
@@ -122,80 +112,8 @@ function post(session: SessionMessageSink, message: string): void {
  */
 export function testInstanceConfigDir(): string | null {
   return isTestInstanceProcess()
-    ? resolve(configuration.happyHomeDir, "claude-config")
+    ? testInstanceFolder(configuration.happyHomeDir)
     : null;
-}
-
-function lstatOrNull(path: string): Stats | null {
-  try {
-    return lstatSync(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw error;
-  }
-}
-
-/** `path`'s realpath, or `path` itself when there is nothing there yet. */
-function realpathOr(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return path;
-  }
-}
-
-/** Refuse a path at or under the host's `~/.claude`, however either is linked. */
-function refuseInsideHostClaude(dir: string, path: string): void {
-  const hosts = [
-    join(homedir(), ".claude"),
-    join(realpathOr(homedir()), ".claude"),
-    realpathOr(join(homedir(), ".claude")),
-  ];
-  if (hosts.some(host => path === host || path.startsWith(host + sep))) {
-    throw new TestInstanceClaudeConfigError(
-      `the test instance's Claude config folder ${dir} is inside the node's own ~/.claude (#6980).`
-    );
-  }
-}
-
-/** Make `dir`, or accept it: a real folder, this user's, with no group or other bits. */
-function makePrivateFolder(dir: string): void {
-  if (lstatOrNull(dir) === null) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-  }
-  // lstat, so a link to a folder is not a folder here.
-  const found = lstatSync(dir);
-  if (!found.isDirectory()) {
-    throw new TestInstanceClaudeConfigError(
-      `the test instance's Claude config folder ${dir} is not a plain folder (#6980).`
-    );
-  }
-  // Windows has neither owner nor mode bits to check.
-  if (typeof process.getuid !== "function") return;
-  if (found.uid !== process.getuid()) {
-    throw new TestInstanceClaudeConfigError(
-      `the test instance's Claude config folder ${dir} belongs to another user (#6980).`
-    );
-  }
-  if ((found.mode & 0o777) !== 0o700) {
-    chmodSync(dir, 0o700);
-    if ((lstatSync(dir).mode & 0o777) !== 0o700) {
-      throw new TestInstanceClaudeConfigError(
-        `the test instance's Claude config folder ${dir} cannot be made private (#6980).`
-      );
-    }
-  }
-}
-
-/** A name in the folder is absent or a regular file: a link could lead back to the host. */
-function regularFileOrAbsent(file: string): boolean {
-  const found = lstatOrNull(file);
-  if (found !== null && !found.isFile()) {
-    throw new TestInstanceClaudeConfigError(
-      `${file} is not a regular file, so this test instance's Claude config folder cannot be used (#6980). Nothing was changed.`
-    );
-  }
-  return found !== null;
 }
 
 /**
@@ -223,17 +141,6 @@ function refuseLogin(dir: string): void {
   }
 }
 
-/** Create `file` with `content`, 0600; an existing file is left as it is. */
-function seed(file: string, content: string): void {
-  if (regularFileOrAbsent(file)) return;
-  try {
-    writeFileSync(file, content, { flag: "wx", mode: 0o600 });
-  } catch (error) {
-    // Another wrapper seeded it first.
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-  }
-}
-
 /**
  * Make the instance's Claude config folder ready and return it (R3), or throw
  * {@link TestInstanceClaudeConfigError} naming what is wrong. Deletes nothing.
@@ -246,16 +153,14 @@ export function prepareTestInstanceConfigDir(): string {
     );
   }
   try {
-    // Before anything is made, then again on what is there.
-    refuseInsideHostClaude(dir, dir);
-    refuseInsideHostClaude(dir, join(realpathOr(dirname(dir)), basename(dir)));
-    makePrivateFolder(dir);
-    refuseInsideHostClaude(dir, realpathSync(dir));
+    openTestInstanceFolder(dir);
     refuseLogin(dir);
-    seed(join(dir, ".claude.json"), SEED_CLAUDE_JSON);
-    seed(join(dir, "settings.json"), SEED_SETTINGS);
+    seedTestInstanceFolder(dir);
   } catch (error) {
     if (error instanceof TestInstanceClaudeConfigError) throw error;
+    if (error instanceof TestInstanceFolderError) {
+      throw new TestInstanceClaudeConfigError(error.message);
+    }
     const code = (error as NodeJS.ErrnoException).code ?? "error";
     throw new TestInstanceClaudeConfigError(
       `the test instance's Claude config folder ${dir} cannot be used (${code}) (#6980).`
@@ -391,25 +296,46 @@ export function withAccountConfigDir(
   return { ...(base ?? {}), CLAUDE_CONFIG_DIR: configDir };
 }
 
+export const ACCOUNT_DIALOG_ENV = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG";
+
+/**
+ * Issue #7988: since 2.1.341 Claude Code may stop a conversation that goes on under
+ * another account than it STARTED on: at every later start, not the first alone. So each
+ * start of ours that continues one carries "1"; not a new conversation, nor a person's
+ * session while it runs in his terminal. A value the person set wins, "0" too.
+ */
+function withConversationGoesOn(
+  session: ConversationFacts,
+  base: Record<string, string> | undefined
+): Record<string, string> | undefined {
+  const continues =
+    (session.startedBy === "daemon" || session.mode === "remote") &&
+    (session.sessionId || resumeSessionIdFromArgs(session.claudeArgs));
+  if (!continues || process.env[ACCOUNT_DIALOG_ENV] !== undefined) return base;
+  return { ...base, [ACCOUNT_DIALOG_ENV]: "1" };
+}
+
 /**
  * The explicit env set of a session's Claude child: the one composition every launcher
  * uses. Kinds `real` and `dev` get {@link withAccountConfigDir}. On kind `test` a
  * session with no account folder gets the instance's own folder (one log line per launch,
  * one session message per process), or is refused: no credential, or a folder that cannot
- * be used.
+ * be used. On every kind it first adds the variable of {@link withConversationGoesOn},
+ * judged from the session as it is at this call, so each start asks anew (#7988).
  *
  * `postRefusal` posts the refusal to the session, for the sdk launcher, where nothing
  * catches it. The pty, tmux and local launchers' own catch posts it. All four call this
  * once per launch, so it also arms {@link armSignInEndNotice}.
  */
 export function resolveSessionChildEnv(input: {
-  session: SessionMessageSink;
+  session: SessionMessageSink & ConversationFacts;
   base: Record<string, string> | undefined;
   accountConfigDir: string | null;
   hasCredential: boolean;
   postRefusal?: boolean;
 }): Record<string, string> | undefined {
-  const { session, base, accountConfigDir } = input;
+  const { session, accountConfigDir } = input;
+  const base = withConversationGoesOn(session, input.base);
   if (accountConfigDir || !isTestInstanceProcess()) {
     return withAccountConfigDir(base, accountConfigDir);
   }
@@ -487,7 +413,7 @@ export function wrapperClaudeDir(): string {
   const dir = testInstanceConfigDir();
   if (dir === null) return join(homedir(), ".claude");
   try {
-    if (lstatOrNull(dir)?.isDirectory() ?? true) {
+    if (lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() ?? true) {
       regularFileOrAbsent(join(dir, ".claude.json"));
       regularFileOrAbsent(join(dir, "settings.json"));
       return dir;

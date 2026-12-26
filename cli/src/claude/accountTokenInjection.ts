@@ -575,6 +575,32 @@ export async function resolveAccountConfigDirForSession(
 /** Minimal structural seam for the bound-account read (test injection). */
 interface AccountReader {
   get(accountUuid: string): Promise<ValidateAccountResult | null>;
+  /**
+   * The account index only: ids and addresses, no token values (`AccountStore.list()` reads
+   * `index.json`). Optional so a fake store may leave it out; the tenant sign-in message then
+   * names the uuid (#7085).
+   */
+  list?(): Promise<Array<{ accountUuid: string; emailAddress: string }>>;
+}
+
+/**
+ * The email the account index records for `accountUuid`, or undefined. It reads the index alone
+ * (`list()`), never a full record (`get()`) or a token file (#7085, PM ruling XR-1 X3); a read
+ * error or a store without `list` leaves the tenant message on the uuid.
+ */
+async function indexedEmail(
+  store: AccountReader,
+  accountUuid: string
+): Promise<string | undefined> {
+  try {
+    const entries = (await store.list?.()) ?? [];
+    const email = entries.find(
+      e => e.accountUuid === accountUuid
+    )?.emailAddress;
+    return email || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Minimal structural seam for the reactive refresh primitive (test injection). */
@@ -824,8 +850,10 @@ export async function resolveAccountTokenForSession(
   if (tenantSpawn(deps)) {
     const bound = readBoundAccountUuid();
     if (!bound || readBoundApiKeyId()) return null;
-    logger.warn(`[TENANT] ${tenantSignInRequiredMessage(bound)}`);
-    throw new Error(tenantSignInRequiredMessage(bound));
+    const email = await indexedEmail(deps.accountStore ?? accountStore, bound);
+    const message = tenantSignInRequiredMessage(bound, email);
+    logger.warn(`[TENANT] ${message}`);
+    throw new Error(message);
   }
 
   // Issue #4568: an API-key session has NO account token — its only credential is

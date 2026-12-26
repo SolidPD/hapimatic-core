@@ -38,7 +38,7 @@ import {
 } from "@/hooks/queries/usePins";
 import { usePinsViewDefaults } from "@/hooks/usePinsViewDefaults";
 import { usePinDeadlineOf } from "@/lib/pins/deadline";
-import { formatPinAge, formatPinTime, toPinViewModel } from "@/lib/pins/ledger";
+import { pinAge, toPinViewModel } from "@/lib/pins/ledger";
 import { useStagedPins } from "@/lib/pins/staging";
 import { resolvePinZone } from "@/lib/pins/zoneTime";
 import {
@@ -155,8 +155,7 @@ export const PinsList = memo(function PinsList(props: {
                     key={model.pin.key}
                     model={model}
                     expanded={expandedKeys.has(model.pin.key)}
-                    ageLabel={formatPinAge(model.pin.createdAt, now)}
-                    ageTooltip={`Raised ${formatPinTime(model.pin.createdAt, timeZone)}`}
+                    {...pinAge(model.pin, now, timeZone)}
                     armed={armed.has(model.pin.key)}
                     onToggle={toggleRow}
                     onStar={onStar}

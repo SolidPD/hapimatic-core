@@ -27,16 +27,17 @@ import type { SessionCache } from "./sessionCache";
 
 export interface McpConfigStoreDeps {
   sessionCache: SessionCache;
-  getMcpStatus: (projectDir?: string) => McpStatusUpdate | null;
+  getMcpStatus: (
+    projectDir?: string,
+    namespace?: string
+  ) => McpStatusUpdate | null;
   /** DI seam (#5676): defaults to `~/.claude.json`; tests pass a temp file. */
   claudeConfigPath?: string;
 }
 
 export class McpConfigStore {
   private readonly sessionCache: SessionCache;
-  private readonly getMcpStatus: (
-    projectDir?: string
-  ) => McpStatusUpdate | null;
+  private readonly getMcpStatus: McpConfigStoreDeps["getMcpStatus"];
   private readonly claudeConfigPath: string;
 
   constructor(deps: McpConfigStoreDeps) {
@@ -56,7 +57,8 @@ export class McpConfigStore {
   computeCurrentMcpStateForSession(sessionId: string): Map<string, boolean> {
     const session = this.sessionCache.getSession(sessionId);
     const projectDir = session?.metadata?.path;
-    const status = this.getMcpStatus(projectDir);
+    // The session's own namespace reads its own list (#7611).
+    const status = this.getMcpStatus(projectDir, session?.namespace);
     const out = new Map<string, boolean>();
 
     // The cached status only contains servers reported by the daemon's MCP

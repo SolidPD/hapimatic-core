@@ -17,6 +17,7 @@
  */
 import { logger } from "@/ui/logger";
 import { TmuxManager } from "@/tmux";
+import { isTmuxNameOf } from "@/tmux/tmuxArgEscape";
 import { configuration } from "@/configuration";
 import { isTmuxPersistenceEnabled } from "./recoveryIntegration";
 import { isPidDescendantOf, killProcessTree } from "@/utils/processTree";
@@ -25,6 +26,7 @@ import { stopTmuxSession, decideWrapperAlive } from "./tmuxSpawnAdapter";
 import { createSessionStore } from "@/sessionPersistence";
 import { generateSessionId } from "@/utils/id";
 import { readSettings } from "@/persistence";
+import { withCleanRepoLink } from "@hapi/protocol";
 import { MAX_CONCURRENCY_DEFAULT } from "@hapi/protocol/schemas";
 import {
   computeMachineInputs,
@@ -290,7 +292,9 @@ export function createSessionTracker(ctx: DaemonContext) {
           if (
             creditWindowName !== undefined &&
             !creditedWindowSeen &&
-            w.name === creditWindowName
+            // #4313: the list can hold the title as it was given, and tmux holds
+            // it changed. Another window that reads exactly so is taken for it.
+            isTmuxNameOf(w.name, creditWindowName)
           ) {
             creditedWindowSeen = true;
             credited = true;
@@ -344,10 +348,9 @@ export function createSessionTracker(ctx: DaemonContext) {
   };
 
   // Handle webhook from HAPI session reporting itself
-  const onHappySessionWebhook = (
-    sessionId: string,
-    sessionMetadata: Metadata
-  ) => {
+  const onHappySessionWebhook = (sessionId: string, reported: Metadata) => {
+    // #7812: an older session's program can report its link in the older form.
+    const sessionMetadata = withCleanRepoLink(reported);
     logger.debugLargeJson(`[DAEMON RUN] Session reported`, sessionMetadata);
 
     const pid = sessionMetadata.hostPid;

@@ -9,6 +9,7 @@ import {
   parseTerminalPermissionMode,
 } from "@/claude/spawnPermissionSeed";
 import { logger } from "@/ui/logger";
+import { readStartedBy, STARTED_BY_REFUSAL } from "./startedBy";
 
 export type ParsedClaudeCommandArgs = {
   options: StartOptions;
@@ -239,13 +240,9 @@ export function parseClaudeCommandArgs(
       }
     } else if (arg === "--started-by") {
       // Issue #5348 (F4): only the two values the CLI itself writes.
-      const startedBy = z
-        .enum(["daemon", "terminal"])
-        .safeParse(flagValue(args, i++, arg));
-      if (!startedBy.success) {
-        return { error: "--started-by needs daemon or terminal." };
-      }
-      options.startedBy = startedBy.data;
+      const startedBy = readStartedBy(args, i++);
+      if (startedBy === null) return { error: STARTED_BY_REFUSAL };
+      options.startedBy = startedBy;
     } else {
       if (!arg.startsWith("-")) {
         positionalWord = true;

@@ -78,6 +78,12 @@ export type StopHookDecision = { decision: "block"; reason: string };
 export const STOP_DECISION_TIMEOUT_MS = 4000;
 
 export interface HookServerOptions {
+  /**
+   * Issue #7854: why a message does not fit this session, or null when it does.
+   * Asked for every kind of message before anything is done with it; a message
+   * that does not fit is answered 422 and changes nothing.
+   */
+  misfit?: (data: SessionHookData) => string | null;
   /** Called when a session hook is received with a valid session ID. */
   onSessionHook: (sessionId: string, data: SessionHookData) => void;
   /**
@@ -124,6 +130,14 @@ export interface HookServerOptions {
    * callback leaves the Stop branch exactly as before.
    */
   onStopDecision?: (data: SessionHookData) => Promise<StopHookDecision | null>;
+  /**
+   * Issue #7774: called on every top-level Stop with its `background_tasks`,
+   * Claude's full list of what runs in the background (undefined from a Claude
+   * Code that sends none). It is true at every Stop, also at one that a hook
+   * blocks, so it goes out before the stop decision, and before thinking is
+   * cleared, so that the turn's end already reads the right list.
+   */
+  onBackgroundTasks?: (tasks: unknown) => void;
   /** Overrides `STOP_DECISION_TIMEOUT_MS` (tests). */
   stopDecisionTimeoutMs?: number;
   /** Optional token to require for hook requests. */
@@ -182,12 +196,14 @@ export async function startHookServer(
   options: HookServerOptions
 ): Promise<HookServer> {
   const {
+    misfit,
     onSessionHook,
     onThinkingChange,
     onNotification,
     onTurnOpen,
     onTurnFinalize,
     onStopDecision,
+    onBackgroundTasks,
   } = options;
   const stopDecisionTimeoutMs =
     options.stopDecisionTimeoutMs ?? STOP_DECISION_TIMEOUT_MS;
@@ -230,8 +246,6 @@ export async function startHookServer(
             }
 
             const body = Buffer.concat(chunks).toString("utf-8");
-            logger.debug("[hookServer] Received session hook:", body);
-
             let data: SessionHookData = {};
             try {
               const parsed = JSON.parse(body);
@@ -243,16 +257,23 @@ export async function startHookServer(
                 return;
               }
               data = parsed as SessionHookData;
-            } catch (parseError) {
-              logger.debug(
-                "[hookServer] Failed to parse hook data as JSON:",
-                parseError
-              );
+            } catch {
+              logger.debug("[hookServer] Hook data is not JSON");
               res
                 .writeHead(400, { "Content-Type": "text/plain" })
                 .end("invalid json");
               return;
             }
+
+            const why = misfit?.(data);
+            if (why) {
+              logger.debug(`[hookServer] Message not taken: ${why}`);
+              res
+                .writeHead(422, { "Content-Type": "text/plain" })
+                .end("does not fit");
+              return;
+            }
+            logger.debug("[hookServer] Received session hook:", body);
 
             // Issue #1611: dispatch Claude lifecycle thinking events. The hook
             // settings file is passed to every launcher, so these fire under
@@ -272,6 +293,11 @@ export async function startHookServer(
               return;
             }
             if (eventName === "Stop") {
+              try {
+                onBackgroundTasks?.(data.background_tasks);
+              } catch (error) {
+                logger.warn("[hookServer] onBackgroundTasks failed:", error);
+              }
               const decision = onStopDecision
                 ? await decideStop(onStopDecision, data, stopDecisionTimeoutMs)
                 : null;

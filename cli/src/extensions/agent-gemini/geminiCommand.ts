@@ -10,9 +10,11 @@
  * INSIDE `run`. This module is imported on every CLI start (the loader awaits
  * each enabled extension's `entryPoints.cli()`), so a top-level import of the
  * auth / server / session graph would regress startup for every `hapi`
- * invocation. Top-level imports are limited to `chalk` and a type.
+ * invocation. Top-level imports are limited to `chalk`, types, and
+ * `@/commands/startedBy`, which imports nothing itself.
  */
 import chalk from "chalk";
+import { requireStartedBy, type StartedBy } from "@/commands/startedBy";
 import type { CommandDefinition } from "@hapi/protocol/ext";
 
 export const geminiCommand: CommandDefinition = {
@@ -20,12 +22,12 @@ export const geminiCommand: CommandDefinition = {
   requiresRuntimeAssets: true,
   run: async ({ commandArgs }) => {
     try {
-      let startedBy: "daemon" | "terminal" | undefined;
+      let startedBy: StartedBy | undefined;
       let yolo = false;
 
       for (let i = 0; i < commandArgs.length; i++) {
         if (commandArgs[i] === "--started-by") {
-          startedBy = commandArgs[++i] as "daemon" | "terminal";
+          startedBy = requireStartedBy(commandArgs, i++);
         } else if (commandArgs[i] === "--yolo") {
           yolo = true;
         }

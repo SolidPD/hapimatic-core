@@ -5,8 +5,8 @@
  * A server-initiated respawn (switchAccount, tokenRefreshRestart, the config /
  * model-mode restart, relaunchSession) kills the session's CLI and immediately
  * respawns it under the same id. (Heartbeat rotation archives the same way but
- * replaces the session with a new id; its old loops are then paused by the
- * grace archive below.) That kill produces TWO session ends: the
+ * replaces the session with a new id; its old loops are then paused by one of
+ * the two archives under "Backstop" below.) That kill produces TWO session ends: the
  * archive's own end, flagged `respawn: true`, and the dying CLI's `session-end`,
  * which carries no flag. The Claude/codex CLI emits its end BEFORE it acks the
  * kill RPC, so the unflagged end usually arrives first — a window keyed on the
@@ -22,8 +22,9 @@
  * - **TTL.** A mark older than `RESPAWN_MARK_TTL_MS` exempts nothing. Expired
  *   marks are dropped on the next `mark`/`consume` (no timers).
  * - **Backstop.** A respawn whose new process never comes back is still paused:
- *   the old CLI's socket disconnect starts the 30 s CLI-disconnect grace archive
- *   (`socket/handlers/cli/index.ts`), a terminal archive that never consumes.
+ *   30 s after the old CLI's socket disconnects the hub asks what runs in its
+ *   window (`disconnectCleanup.ts`, #7582), and "ended" archives it, else the
+ *   5-min watchdog does: both are terminal archives that never consume.
  *
  * In-memory and best-effort, like the coupler ledger: a server restart loses
  * the marks, which only costs a pause the rising-edge resume then heals.

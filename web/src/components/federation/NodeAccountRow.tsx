@@ -22,11 +22,11 @@
  * their state is the one rule in `lib/memberHealth.ts` (R5).
  *
  * Chip taps (ruling NAME-2, the #6161 node-pill precedent):
- * - a chip whose account can sign in again (re-login, due, ending, quarantined
- *   with a re-login) opens that re-login on any pointer, and its sentence is
- *   its hover title; there is no tap bubble on touch. Its full nickname stays
- *   readable on touch in its own full-width row, where the chip gets the
- *   row's width.
+ * - a chip whose account can sign in again (re-login, due, ending, undated
+ *   (#7029: its end date is unknown), quarantined with a re-login) opens that
+ *   re-login on any pointer, and its sentence is its hover title; there is no
+ *   tap bubble on touch. Its full nickname stays readable on touch in its own
+ *   full-width row, where the chip gets the row's width.
  * - every other chip (running, held, quarantined without a re-login) opens a
  *   tap bubble on touch (hover on a mouse) whose sentence starts with the
  *   account's full nickname, so a nickname cut in the grid is one tap from
@@ -58,6 +58,10 @@ import {
   AccountChip,
   accountShortName,
 } from "@/components/session/AccountChip";
+import {
+  PhoneWord,
+  SIGN_IN_SHORT,
+} from "@/components/AccountUsage/AccountNodeRow";
 import { SignInAgeToken } from "@/components/AccountUsage/SignInAgeToken";
 import { SignInAgainButton } from "@/components/AccountUsage/SignInAgainButton";
 import type { AccountLabelSource } from "@/hooks/queries/useAccountLabels";
@@ -83,6 +87,7 @@ import {
   stalledFault,
   stalledSentence,
   tapOpensRelogin,
+  undatedPhrase,
   type SignInMemberState,
 } from "@/lib/memberHealth";
 import { useMinuteNow } from "@/lib/pins/useMinuteNow";
@@ -239,6 +244,8 @@ export function memberSentence(
       return `${m.label}: its sign-in on ${nodeLabel} ends in ${daysLeftPhrase(m.daysLeft ?? 0, m.ending?.estimated === true)}${tap}${email}`;
     case "quarantined":
       return `${m.label}: quarantined on ${nodeLabel}; its login was shared with a host's ~/.claude, so Hapimatic holds it until a new sign-in${tap}${email}`;
+    case "undated":
+      return `${m.label}: its sign-in on ${nodeLabel} ${undatedPhrase(m.undated)}${tap}${email}`;
     case "stalled":
       // #6162 PR 2: nothing holds it and nothing will refresh it; #7206: or a
       // fault has held it for an hour, named after the action.
@@ -403,6 +410,9 @@ function AccountTile(props: {
 /**
  * The attention text: each state that needs attention, worst first (one
  * account as its chip and a word, more as a count whose tooltip names them).
+ * An undated state behind another one reads "sign in" until 1024 px
+ * (`PhoneWord`, #7029), because the line has no room for the whole words; one
+ * account behind another NAMED one reads it at every width (ruling X6).
  * With none: "all running". A read that dropped entries (`rejectedEntries`)
  * never says "all running": it says how many were not read.
  */
@@ -486,6 +496,11 @@ function AttentionText(props: {
     <>
       {attention.map((b, i) => {
         const names = b.members.map(m => m.label).join(", ");
+        const tone = MEMBER_BUCKET_TEXT_CLASS[b.key];
+        const short = b.key === "undated" && i > 0;
+        const afterNamed = attention
+          .slice(0, i)
+          .some(x => x.members.length === 1);
         return (
           <span key={b.key} data-testid={`node-account-summary-${b.key}`}>
             {i > 0 ? (
@@ -499,9 +514,16 @@ function AttentionText(props: {
                   nodeLabel={nodeLabel}
                   isDefault={false}
                 />
-                <span className={`ml-1 ${MEMBER_BUCKET_TEXT_CLASS[b.key]}`}>
-                  {b.one}
-                </span>
+                {short ? (
+                  <PhoneWord
+                    long={b.one}
+                    short={SIGN_IN_SHORT}
+                    from={afterNamed ? "never" : "lg"}
+                    className={`ml-1 ${tone}`}
+                  />
+                ) : (
+                  <span className={`ml-1 ${tone}`}>{b.one}</span>
+                )}
               </>
             ) : (
               <HoverTooltipButton
@@ -511,9 +533,14 @@ function AttentionText(props: {
                 aria-label={`${b.members.length} ${b.title}: ${names}`}
                 onClick={stop}
                 onPointerDown={stop}
-                className={`inline ${MEMBER_BUCKET_TEXT_CLASS[b.key]}`}
+                className={`inline ${tone}`}
               >
-                {b.members.length} {b.many}
+                {b.members.length}{" "}
+                {short ? (
+                  <PhoneWord long={b.many} short={SIGN_IN_SHORT} from="lg" />
+                ) : (
+                  b.many
+                )}
               </HoverTooltipButton>
             )}
           </span>

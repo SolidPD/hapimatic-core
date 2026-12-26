@@ -2,11 +2,12 @@
 import { existsSync, type Dirent } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   denormalizeHookCommand,
   type HookRegistrationValidationResult,
 } from "@hapi/protocol/porter";
+import { isRegularFile } from "./commitFs";
 import { readDestination } from "./regularFile";
 
 /**
@@ -104,9 +105,13 @@ export function hookNameOf(filePath: string): string {
   return dot === -1 ? b : b.slice(0, dot);
 }
 
-/** Resolve the config root exactly as `cli/src/claude/utils/claudeSettings.ts` does. */
+/**
+ * The config root `cli/src/claude/utils/claudeSettings.ts` uses, as a clean full
+ * path: the page and the orphan check compare paths built on it as text, so a
+ * "/" at its end or a double one must not stay in it.
+ */
 export function resolveClaudeConfigDir(): string {
-  return process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+  return resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"));
 }
 
 /** Hook-script file extensions considered "a hook" for orphan-file detection. */
@@ -131,7 +136,9 @@ const NON_HOOK_DIRS = new Set([
  * Tolerant `settings.json` read — a missing, unparseable or special (FIFO,
  * socket, device) file yields `{}` (no registrations), never a throw. The
  * tolerance mirrors the CLI's `claudeSettings.readClaudeSettings`, which has
- * treated a special file as absent too since #7473.
+ * treated a special file as absent too since #7473. The text is read as there:
+ * UTF-16LE behind its byte order mark, else UTF-8, and without the mark, which
+ * `JSON.parse` refuses.
  */
 async function readSettingsHooks(
   claudeDir: string
@@ -143,7 +150,9 @@ async function readSettingsHooks(
     // route, and a FIFO's open blocks until a writer appears.
     const r = await readDestination(settingsPath);
     if (r.kind !== "file") return {};
-    const parsed = JSON.parse(r.content.toString("utf-8"));
+    const utf16 = r.content[0] === 0xff && r.content[1] === 0xfe;
+    const text = r.content.toString(utf16 ? "utf16le" : "utf8");
+    const parsed = JSON.parse(text.replace(/^\uFEFF/, ""));
     const hooks = parsed?.hooks;
     return hooks && typeof hooks === "object" ? hooks : {};
   } catch {
@@ -500,9 +509,19 @@ export async function listSettingsHookRegistrations(
   return out;
 }
 
-/** Recursively collect hook-script files directly relevant to registration. */
-export async function collectHookFiles(hooksDir: string): Promise<string[]> {
-  const out: string[] = [];
+/** A hook script on disk, and whether that name is a link to it. */
+export interface HookFile {
+  path: string;
+  isLink: boolean;
+}
+
+/**
+ * Recursively collect hook-script files directly relevant to registration. A
+ * link to a script counts (a dotfiles checkout makes them). A link to a folder
+ * is not walked: it can lead to a whole project, or back here.
+ */
+export async function collectHookFiles(hooksDir: string): Promise<HookFile[]> {
+  const out: HookFile[] = [];
   async function walk(dir: string): Promise<void> {
     let entries: Dirent<string>[];
     try {
@@ -514,10 +533,12 @@ export async function collectHookFiles(hooksDir: string): Promise<string[]> {
       if (e.isDirectory()) {
         if (NON_HOOK_DIRS.has(e.name)) continue;
         await walk(join(dir, e.name));
-      } else if (e.isFile()) {
+      } else if (e.isFile() || e.isSymbolicLink()) {
         const dot = e.name.lastIndexOf(".");
         const ext = dot === -1 ? "" : e.name.slice(dot);
-        if (HOOK_SCRIPT_EXTENSIONS.has(ext)) out.push(join(dir, e.name));
+        const file = { path: join(dir, e.name), isLink: e.isSymbolicLink() };
+        if (!HOOK_SCRIPT_EXTENSIONS.has(ext)) continue;
+        if (!file.isLink || (await isRegularFile(file.path))) out.push(file);
       }
     }
   }
@@ -594,7 +615,8 @@ export async function validateHookRegistration(
 
   // Hook script files on disk.
   const hooksDir = join(claudeDir, "hooks");
-  const files = await collectHookFiles(hooksDir);
+  const hookFiles = await collectHookFiles(hooksDir);
+  const files = hookFiles.map(f => f.path);
   const libDir = join(hooksDir, "lib");
 
   // #3590 (K5, rule 4): parse the DESTINATION dynamic-loader registries. A hook
@@ -638,8 +660,9 @@ export async function validateHookRegistration(
   // but is not import-checked here. Tolerant: an unreadable hook is skipped, never
   // thrown — mirrors `readSettingsHooks`.
   const unresolvedImports: { hook: string; module: string }[] = [];
-  for (const file of files) {
-    if (!file.endsWith(".py")) continue;
+  for (const { path: file, isLink } of hookFiles) {
+    // Python looks for `lib` beside the file a link leads to, not here.
+    if (isLink || !file.endsWith(".py")) continue;
     let source: string;
     try {
       source = await readFile(file, "utf-8");

@@ -474,9 +474,10 @@ export function TimeLogModalBody({ api }: TimeLogModalBodyProps) {
   );
 
   // Full Mon→Sun skeleton (derived buckets omit zero days). Bar heights + the
-  // right-side day totals read netMs; segments (below) sum autoMs — on a day
-  // with a manual adjustment the small netMs vs autoMs gap is the accepted DD-B
-  // tradeoff, identical to the Day tab.
+  // right-side day totals read netMs; segments (below) sum autoMs. On a day with
+  // a manual adjustment they differ by the time it corrected, which can be a
+  // session's whole time (#4437): the accepted DD-B tradeoff, identical to the Day
+  // tab.
   const derivedWeeklySummary = useMemo<TimeLogWeeklySummary>(() => {
     const byDate = new Map(derivedWeekBuckets.map(b => [b.localDate, b]));
     const [wy, wm, wd] = weekStart.split("-").map(Number);
@@ -517,7 +518,7 @@ export function TimeLogModalBody({ api }: TimeLogModalBodyProps) {
   }, [derivedWeekBuckets]);
 
   // Issue #2577: derived month project-grouped summary (MonthView is a dumb
-  // renderer of this shape — no MonthView change needed).
+  // renderer of this shape and of the month's total below).
   const derivedMonthProjectSummary = useMemo(
     () =>
       derivedMonthBuckets.length > 0
@@ -528,6 +529,11 @@ export function TimeLogModalBody({ api }: TimeLogModalBodyProps) {
           )
         : null,
     [derivedMonthBuckets, monthBounds.startDate, monthBounds.endDate]
+  );
+  // #4437: the month's total adds up its days' netMs, as Day, Week and the CSV do.
+  const monthTotalMs = useMemo(
+    () => derivedMonthBuckets.reduce((sum, b) => sum + b.netMs, 0),
+    [derivedMonthBuckets]
   );
 
   // Issue #1892 (Sub H2): the legacy live-timer merge (GET /timers) and the
@@ -601,8 +607,8 @@ export function TimeLogModalBody({ api }: TimeLogModalBodyProps) {
 
   // Issue #1670 (PR-2): the headline Daily Total comes from the derived read path
   // (R2 / netMs). The breakdown above is the turns-derived per-session split (Task
-  // 3B); on days carrying a day-level manual adjustment a small breakdown-sum vs
-  // netMs gap is accepted (DD-B).
+  // 3B) and does not follow a manual adjustment: on such a day it adds up to more or
+  // less than netMs by the time that was corrected (DD-B; #4470 owns the rows).
   const dayTotalMs = useMemo(
     () => derivedDayBuckets.reduce((sum, b) => sum + b.netMs, 0),
     [derivedDayBuckets]
@@ -863,6 +869,7 @@ export function TimeLogModalBody({ api }: TimeLogModalBodyProps) {
             <div className="p-3 bg-[var(--app-subtle-bg)] rounded-lg">
               <MonthView
                 summary={derivedMonthProjectSummary}
+                totalMs={monthTotalMs}
                 isLoading={derivedMonthLoading}
                 year={monthYear}
                 month={monthMonth}

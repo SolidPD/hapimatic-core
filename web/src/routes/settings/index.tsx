@@ -453,7 +453,10 @@ export default function SettingsLandingPage() {
   // `{ enabled: false }` (#5571); a failed check also hides the row, and the next
   // mount re-runs it. With both closed the group is hidden — a non-operator
   // instance never advertises it. Each page gates again as defense-in-depth.
-  const vmEnabled = useVmPreflight(api).data?.enabled === true;
+  // #7565: a refused refetch keeps the open answer of before in `data` (another
+  // sign-in name in the same tab), so the VM row reads the query's error too.
+  const vmPreflight = useVmPreflight(api);
+  const vmEnabled = vmPreflight.data?.enabled === true && !vmPreflight.isError;
   const feedbackEnabled = useFeedbackPreflight(api).data?.enabled === true;
 
   // #4533 / #5165: the Configuration (Porter) row is gated FAIL-CLOSED on the

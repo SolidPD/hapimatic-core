@@ -24,11 +24,20 @@ import {
   SameFilesystemError,
 } from "./importArchiveErrors";
 
+/**
+ * The server's `CLAUDE_CONFIG_DIR`; empty counts as not set (#7502, ruling B1), as the
+ * installed view and both exporters read it. Without a slash at its end: `referencedPaths`
+ * compares by text, so with one a working hook reads as dead in the import's result.
+ */
+function envConfigDir(): string | undefined {
+  let dir = process.env.CLAUDE_CONFIG_DIR;
+  while (dir && dir.length > 1 && dir.endsWith("/")) dir = dir.slice(0, -1);
+  return dir || undefined;
+}
+
 /** Config-root resolver: explicit dir → `CLAUDE_CONFIG_DIR` → `~/.claude`. */
 export function resolveClaudeDir(claudeDir?: string): string {
-  return (
-    claudeDir ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude")
-  );
+  return claudeDir ?? envConfigDir() ?? join(homedir(), ".claude");
 }
 
 /**
@@ -54,7 +63,7 @@ export function resolveHostConfigPath(
   claudeDir?: string
 ): string {
   if (hostConfigPath !== undefined) return hostConfigPath;
-  if (claudeDir !== undefined || process.env.CLAUDE_CONFIG_DIR !== undefined) {
+  if (claudeDir !== undefined || envConfigDir() !== undefined) {
     return join(resolveClaudeDir(claudeDir), ".claude.json");
   }
   return join(homedir(), ".claude.json");

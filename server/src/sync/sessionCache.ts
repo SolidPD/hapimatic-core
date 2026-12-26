@@ -10,6 +10,7 @@ import {
   scrubThenCap,
   splitModelPin,
   undatedModelId,
+  withCleanRepoLink,
   type ClaudeModelsResponse,
 } from "@hapi/protocol";
 import type {
@@ -522,10 +523,12 @@ export class SessionCache {
 
   getOrCreateSession(
     tag: string,
-    metadata: unknown,
+    reported: unknown,
     agentState: unknown,
     namespace: string
   ): Session {
+    // #7812: before the start hook below reads the project's name from it.
+    const metadata = withCleanRepoLink(reported);
     // Issue #6646 (the plan's ordering rule 1): the lookup and the insert with its
     // start value first, then the parent link and the refresh (#6586's process
     // tracker goes after the refresh).
@@ -1393,7 +1396,11 @@ export class SessionCache {
     // a reference compare would broadcast every 2s (the :628 lesson).
     const backgroundAgentsChanged =
       backgroundAgentsSignature(previousBackgroundAgents) !==
-      backgroundAgentsSignature(session.backgroundAgents);
+        backgroundAgentsSignature(session.backgroundAgents) ||
+      // #7774: ended shells that left go out at once. A rise waits for the next
+      // message, because a program of v1.10.1 counts every foreground command.
+      endedShells(previousBackgroundAgents) >
+        endedShells(session.backgroundAgents);
     const shouldBroadcast =
       (!wasActive && session.active) ||
       wasThinking !== session.thinking ||
@@ -3217,6 +3224,14 @@ function backgroundAgentsSignature(
   return `${snapshot.running}:${snapshot.done}:${snapshot.error}:${snapshot.total}:${maxEnded}`;
 }
 
+/** Issue #7774: how many shells of the snapshot have ended. */
+function endedShells(
+  snapshot: BackgroundAgentsSnapshot | null | undefined
+): number {
+  const shells = snapshot?.shells;
+  return shells ? shells.total - shells.running : 0;
+}
+
 /**
  * Issue #4385 (T10): the agents of `next` that just completed — status `done` /
  * `error` where the previous snapshot had the agent `running`, had no entry for
@@ -3247,7 +3262,7 @@ function completedBackgroundAgents(
     }
   }
   // #4385 fix round 1: the CLI tracker clears only finished agents (T1, and the
-  // snapshot keeps every running one), so a running agent missing from the next
+  // snapshot keeps the newest 500 running ones), so one that is missing from the next
   // snapshot finished and was cleared before any tick reported it. Recording it
   // from its file is idempotent (full-file REPLACE).
   for (const p of previous?.agents ?? []) {

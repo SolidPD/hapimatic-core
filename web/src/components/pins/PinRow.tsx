@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useCallback, type CSSProperties, type ReactNode } from "react";
-import { Check, PenLine, Star, X } from "lucide-react";
+import { Check, PenLine, RefreshCw, Star, X } from "lucide-react";
 import { isReservedPinKey } from "@hapi/protocol";
 import { tokens } from "@/design/tokens";
 import { FadeTruncate } from "@/components/session/FadeTruncate";
@@ -27,6 +27,7 @@ import {
 } from "@/components/pins/pinsShared";
 import {
   isPinNew,
+  isPinRevised,
   mootNotice,
   mootSentence,
   recommendedOption,
@@ -60,6 +61,12 @@ const NEW_DOT: CSSProperties = {
   backgroundColor: "var(--view-accent-pins)",
 };
 const CHECK_ICON: CSSProperties = { width: "10px", height: "10px" };
+/** The New dot's place for a pin that changed: the same accent, a refresh glyph. */
+const UPDATED_MARK: CSSProperties = {
+  fontSize: "10.5px",
+  marginRight: "5px",
+  color: "var(--view-accent-pins)",
+};
 /** #6803: how much of a write-in the row's tooltip shows. */
 const WORDS_TOOLTIP_MAX = 80;
 
@@ -235,7 +242,8 @@ export type PinRowProps = {
 
 /**
  * #6449: one Action Items row on one line at 393px (R6): star, kind, the New
- * dot and title, signals, the answer pill, and the details chevron. The title
+ * dot (a refresh mark once the pin has been updated) and title, signals, the
+ * answer pill, and the details chevron. The title
  * and the chevron toggle the pin in place (R7); the star and every indicator
  * sit in click-stopping wrappers, so a tap shows a tooltip without toggling.
  * #6555: the pin is one rounded box (`PIN_BOX_CLASS`) that holds the row and,
@@ -333,14 +341,26 @@ export const PinRow = memo(function PinRow(props: PinRowProps) {
         >
           {isNew ? (
             <span onClick={stopRowToggle} className="flex-none">
-              <PinIndicator
-                armed={armed}
-                label="New: not opened since it last changed"
-                className="inline-block"
-                style={NEW_DOT}
-              >
-                {null}
-              </PinIndicator>
+              {isPinRevised(pin) ? (
+                <PinIndicator
+                  armed={armed}
+                  label="Updated: changed, and not opened since"
+                  className="inline-flex items-center gap-1 font-bold"
+                  style={UPDATED_MARK}
+                >
+                  <RefreshCw style={CHECK_ICON} aria-hidden />
+                  <span className="max-sm:hidden">Updated</span>
+                </PinIndicator>
+              ) : (
+                <PinIndicator
+                  armed={armed}
+                  label="New: not opened since it was raised"
+                  className="inline-block"
+                  style={NEW_DOT}
+                >
+                  {null}
+                </PinIndicator>
+              )}
             </span>
           ) : null}
           {wraps ? (

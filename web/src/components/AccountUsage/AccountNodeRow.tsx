@@ -8,9 +8,10 @@
  * fixed-width strip of one cell per node (`HealthStrip`; colour = the node's
  * state, worst first, so it reads as a stacked bar), then the attention text.
  * The text is bounded by the states, never by the count: a state with one node
- * names it as its pill (re-login, ending, quarantined), a state with more shows
- * a count ("2 ending"), and an account on one node shows that node's pill and
- * sign-in age token. It ellipsizes rather than wrapping.
+ * names it as its pill (re-login, ending, quarantined, undated), a state with
+ * more shows a count ("2 ending"), and an account on one node shows that node's
+ * pill and sign-in age token, with a word beside them when the node needs a new
+ * sign-in (`SIGN_IN_WORDS`, #7134). It ellipsizes rather than wrapping.
  *
  * The chevron expands the card in place to tiles (each its own rounded box, 4 px
  * apart, `brand-visual-language.md` R10-a): the nodes that need attention, then
@@ -26,6 +27,10 @@
  * - **quarantined** (#6800's host-chain hold): a grey ring at 75 % (NodeBadge
  *   `held`). The record also needs a new sign-in (`needsRelogin`), so its pill
  *   and tile keep the re-login.
+ * - **undated** (#7029: nobody knows when the sign-in ends, so no warning can
+ *   come before it does): an amber ring and "sign in again" (on a phone "sign in"
+ *   behind another state, `PhoneWord`), "end unknown" on its tile, and the same
+ *   tap and button, because one new sign-in sets the date.
  * - **not refreshing** (#6162 PR 2's `stalled`: past the `refreshing` grace
  *   period and nothing holds it, or a fault has held it for an hour, #7206):
  *   an amber ring and strip cell, "not refreshing · 18 h" on its tile, the
@@ -49,7 +54,7 @@
  * The row reads the minute clock itself (an ending node turns amber without a
  * data change); its parents never do (#6801 Key Decision 15).
  */
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import {
   displayNodeLabel,
   type AccountUsageStatus,
@@ -89,10 +94,13 @@ import {
   stalledFault,
   stalledSentence,
   tapOpensRelogin,
+  undatedSentence,
   type HoldFacts,
+  type MemberHealthBucket,
   type MemberHealthState,
   type OverdueFacts,
   type RefreshHoldInput,
+  type UndatedFacts,
 } from "@/lib/memberHealth";
 import { SignInAgeToken } from "./SignInAgeToken";
 import { SignInAgainButton } from "./SignInAgainButton";
@@ -271,6 +279,12 @@ export type AccountNodeRowProps = {
   disableSetActive?: boolean;
   /** Whether a "set default" caption may render (default true). */
   canSetDefault?: boolean;
+  /**
+   * At the right end of the summary line (#7763: the card's Remove icon). It
+   * stands there without nodes too, so it does not move or go missing while
+   * their state loads or cannot be read.
+   */
+  trailing?: ReactNode;
 };
 
 /** One node of the account with its state at `now` (#6161 NP-1). */
@@ -282,6 +296,8 @@ export type AccountNodeMember = {
   /** Whole days left, for an ending node. */
   daysLeft?: number;
   ending: SignInEnding | null;
+  /** For an `undated` node: whether its sign-in's age is unknown too (#7029). */
+  undated?: UndatedFacts;
   /** For a node whose copy is past the grace period (#6162). */
   overdue?: OverdueFacts;
   /**
@@ -309,7 +325,8 @@ export type AccountNodeMember = {
  * `machines` label, or an unresolved one) is `unread`; a quarantined record is
  * `quarantined` even though it also needs a re-login; then re-login; then the
  * one warning-window rule (`computeSignInEnding`); then the `refreshing` time
- * limit (#6162: `deferred`, `stalled` or the neutral `overdue`); else running.
+ * limit (#6162: `deferred`, `stalled` or the neutral `overdue`), where an
+ * unknown end date comes right after `stalled` (#7029: `undated`); else running.
  * `labelOf` maps a hold's holder node ids to their labels (M-12).
  */
 export function accountNodeMember(
@@ -369,20 +386,28 @@ function nodeNames(members: AccountNodeMember[]): string {
  * The pill's sentence for a node that needs attention or is past the grace
  * period, else undefined. A held node's adds its hint (#6997 R12), and its tap
  * suffix follows `tapOpensRelogin`, so a held pill never says "tap to sign in".
+ * `namesTap` false: the sentence alone, for the word beside the pill, which
+ * takes no tap (#7134).
  */
-function pillTitle(member: AccountNodeMember): string | undefined {
+function pillTitle(
+  member: AccountNodeMember,
+  namesTap = true
+): string | undefined {
   // The label as received, as the age token and R10's wording name it.
   const label = member.item.nodeLabel;
-  const tap = tapOpensRelogin(member) ? " · tap to sign in again" : "";
+  const tap =
+    namesTap && tapOpensRelogin(member) ? " · tap to sign in again" : "";
   switch (member.state) {
     case "relogin":
-      return `Re-login required on ${label} · tap to log in there`;
+      return `Re-login required on ${label}${namesTap ? " · tap to log in there" : ""}`;
     case "due":
       return `Sign-in on ${label} reached its end date${tap}`;
     case "ending":
       return `Sign-in on ${label} ends in ${daysLeftPhrase(member.daysLeft ?? 0, member.ending?.estimated === true)}${tap}`;
     case "quarantined":
       return `Quarantined on ${label}: its login was shared with a host's ~/.claude, so Hapimatic holds it until a new sign-in${tap}`;
+    case "undated":
+      return `${undatedSentence(member.undated, label)}${tap}`;
     case "stalled":
       return member.overdue
         ? stalledSentence(member.overdue, label, member.faultText)
@@ -401,8 +426,8 @@ function pillTitle(member: AccountNodeMember): string | undefined {
 }
 
 /**
- * The node pill: its ring from its state (red re-login, amber ending, grey
- * quarantined, mint default), and a tap that opens the re-login when the node
+ * The node pill: its ring from its state (red re-login, amber ending or undated,
+ * grey quarantined, mint default), and a tap that opens the re-login when the node
  * needs one (#6161 R10), else Node Health. A held node keeps Node Health; its
  * sign-in is the tile's button (#6997 KD-P3-3 B).
  */
@@ -615,10 +640,39 @@ function NodeTile(props: {
   );
 }
 
-/** The one-member summary: the node's pill (with its default ring) and token. */
+/**
+ * What a node past its end date (#7134), or with no known one (#7029), asks for:
+ * its title and its button say so too.
+ */
+const SIGN_IN_AGAIN = "sign in again";
+
+/** `SIGN_IN_AGAIN` for an undated member where the line has no room (#7029). */
+export const SIGN_IN_SHORT = "sign in";
+
+/**
+ * #7134: the visible words of a card's only node in a state that needs a new
+ * sign-in, so its ring and the alert icon are not the only sign. `wideRest` is
+ * seen from 640 px up and read by a screen reader at every width. A state with
+ * no entry shows no word here.
+ */
+const SIGN_IN_WORDS: Partial<
+  Record<MemberHealthState, { text: string; wideRest?: string }>
+> = {
+  relogin: { text: "re-login", wideRest: " required" },
+  due: { text: SIGN_IN_AGAIN },
+  quarantined: { text: "quarantined" },
+  undated: { text: SIGN_IN_AGAIN },
+};
+
+/**
+ * The one-member summary: the node's pill (with its default ring), the word for
+ * a needed sign-in, and the token. The word stands before the token because the
+ * line fades at its right edge; from 640 px up it follows it, as on a tile.
+ */
 function SinglePill(props: { member: AccountNodeMember; ctx: RowContext }) {
   const { member, ctx } = props;
   const isDefault = useIsNodeDefault(ctx, member.item.nodeId);
+  const signInWords = SIGN_IN_WORDS[member.state];
   return (
     <span className="inline-flex items-center gap-1.5 align-middle">
       <NodePill
@@ -626,6 +680,18 @@ function SinglePill(props: { member: AccountNodeMember; ctx: RowContext }) {
         accountUuid={ctx.accountUuid}
         isDefault={isDefault}
       />
+      {signInWords ? (
+        <span
+          data-testid="account-node-single-words"
+          title={pillTitle(member, false)}
+          className={`relative whitespace-nowrap sm:order-last ${memberStateWords(member.state).className}`}
+        >
+          {signInWords.text}
+          {signInWords.wideRest ? (
+            <span className="max-sm:sr-only">{signInWords.wideRest}</span>
+          ) : null}
+        </span>
+      ) : null}
       {member.state === "unread" ? (
         <span className="text-[var(--app-hint)]">not read</span>
       ) : (
@@ -648,6 +714,76 @@ function SinglePill(props: { member: AccountNodeMember; ctx: RowContext }) {
         </span>
       ) : null}
     </span>
+  );
+}
+
+const PHONE_WORD_CLASS = {
+  sm: { long: "max-sm:sr-only", short: "sm:hidden" },
+  lg: { long: "max-lg:sr-only", short: "lg:hidden" },
+  never: { long: "sr-only", short: undefined },
+} as const;
+
+/**
+ * Words in two lengths, for a line with no room (#7134, #7029): below `from` the
+ * eye reads `short`; a screen reader reads `long` at every width. This card's
+ * line has room again from 640 px (`sm`), the node card's from 1024 px (`lg`),
+ * because those cards stand in two columns from 640 px, and there behind a named
+ * account at no width (`never`).
+ */
+export function PhoneWord(props: {
+  long: string;
+  short: string;
+  from: keyof typeof PHONE_WORD_CLASS;
+  className?: string;
+}) {
+  const { long, short, from, className } = props;
+  return (
+    <span
+      className={`relative whitespace-nowrap${className ? ` ${className}` : ""}`}
+    >
+      <span className={PHONE_WORD_CLASS[from].long}>{long}</span>
+      <span className={PHONE_WORD_CLASS[from].short} aria-hidden="true">
+        {short}
+      </span>
+    </span>
+  );
+}
+
+/** A state that asks "sign in again": its phone word behind another state. */
+const PHONE_SHORT: Partial<Record<MemberHealthState, string>> = {
+  due: "ended",
+  undated: SIGN_IN_SHORT,
+};
+
+/**
+ * The word after the one node a state names. A node past its end date shares
+ * the `ending` bucket but says "sign in again" (#7134), as an undated one does
+ * (#7029). `afterOther`: another state's count or node stands before it on the
+ * line, which leaves a phone no room for those three words, so the eye reads
+ * "ended" or "sign in" there (`PhoneWord`).
+ */
+function OneMemberWord(props: {
+  bucket: MemberHealthBucket<AccountNodeMember>;
+  afterOther: boolean;
+}) {
+  const { bucket, afterOther } = props;
+  const color = MEMBER_BUCKET_TEXT_CLASS[bucket.key];
+  const tone = `ml-1 ${color}`;
+  const short = PHONE_SHORT[bucket.members[0].state];
+  if (short === undefined) {
+    return <span className={tone}>{bucket.one}</span>;
+  }
+  if (!afterOther) return <span className={tone}>{SIGN_IN_AGAIN}</span>;
+  // #7029 (ruling X6): "sign in" is 1.4 px longer than "ended", which just fits
+  // behind a count and a six-letter node name, so it stands 2 px closer there.
+  const gap = short === SIGN_IN_SHORT ? "ml-0.5 sm:ml-1" : "ml-1";
+  return (
+    <PhoneWord
+      long={SIGN_IN_AGAIN}
+      short={short}
+      from="sm"
+      className={`${gap} ${color}`}
+    />
   );
 }
 
@@ -699,9 +835,7 @@ function AttentionText(props: {
                 accountUuid={ctx.accountUuid}
                 isDefault={false}
               />
-              <span className={`ml-1 ${MEMBER_BUCKET_TEXT_CLASS[b.key]}`}>
-                {b.one}
-              </span>
+              <OneMemberWord bucket={b} afterOther={i > 0} />
             </>
           ) : (
             <HoverTooltipButton
@@ -712,7 +846,12 @@ function AttentionText(props: {
               onPointerDown={e => e.stopPropagation()}
               className={`inline ${MEMBER_BUCKET_TEXT_CLASS[b.key]}`}
             >
-              {b.members.length} {b.many}
+              {b.members.length}{" "}
+              {b.key === "undated" && i > 0 ? (
+                <PhoneWord long={b.many} short={SIGN_IN_SHORT} from="sm" />
+              ) : (
+                b.many
+              )}
             </HoverTooltipButton>
           )}
         </span>
@@ -730,10 +869,15 @@ export function AccountNodeRow(props: AccountNodeRowProps) {
     api,
     disableSetActive = false,
     canSetDefault = true,
+    trailing,
   } = props;
   const now = useMinuteNow();
   const [open, setOpen] = useState(false);
-  if (items.length === 0) return null;
+  if (items.length === 0) {
+    return trailing ? (
+      <div className="flex h-7 items-center justify-end">{trailing}</div>
+    ) : null;
+  }
   const ctx: RowContext = {
     accountUuid,
     accountLabel,
@@ -794,6 +938,9 @@ export function AccountNodeRow(props: AccountNodeRowProps) {
           }
           aria-label={`${members.length} ${nodesWord}: ${tipLines.slice(1).join("; ")}`}
           data-testid="account-node-strip"
+          // On a phone the strip gives the trailing icon's width back to the
+          // text, so "sign in again" (#7134) still fits before the fade.
+          className={trailing ? "max-sm:basis-22" : undefined}
         />
         <span
           data-testid="account-node-summary-text"
@@ -803,6 +950,7 @@ export function AccountNodeRow(props: AccountNodeRowProps) {
         >
           <AttentionText members={members} ctx={ctx} />
         </span>
+        {trailing}
       </div>
       {open ? (
         <div

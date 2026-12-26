@@ -11,15 +11,14 @@
  * (`createSourceBranchFetchCoalescer`) is passed through to each job.
  */
 
-import { execFile } from "node:child_process";
 import { access } from "node:fs/promises";
-import { promisify } from "node:util";
 
 import { logger } from "@/ui/logger";
-import { syncConfigFromMain, type SourceBranchFetch } from "@/daemon/worktree";
-import { readClaimedPort } from "@/daemon/worktreeMeta";
-
-const execFileAsync = promisify(execFile);
+import {
+  runGit,
+  syncConfigFromMain,
+  type SourceBranchFetch,
+} from "@/daemon/worktree";
 
 export const DEFAULT_RESUME_SYNC_CONCURRENCY = 2;
 
@@ -45,34 +44,31 @@ export function isResumeSyncEnabled(
 }
 
 /**
- * Issue #1328: Determine whether a session's cwd is a hapimatic-private
- * working tree. Used to scope the resume-time `.claude/` re-sync gate so the
- * daemon does NOT issue `git fetch` against unrelated repos' origins (rp1-home,
- * rp1-home worktrees, etc.) on every recovery cycle.
+ * Our repository's address, whole, as `git remote get-url` prints it: https,
+ * with or without a user in front of the host, `git@github.com:` or
+ * `ssh://git@github.com/`; with or without `.git` or a slash at the end, in any
+ * capitals (GitHub ignores them). The like question in shell is
+ * `reconcile_list_origin_check` (scripts/lib/reconcile-surfaces.sh).
+ */
+const OWN_ORIGIN =
+  /^(?:https:\/\/(?:[^/?#\\@\s]*@)?github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)MattStarfield\/hapimatic-private(?:\.git)?\/?\n?$/i;
+
+/**
+ * Whether the resume-time `.claude/` re-sync runs in a session's cwd: only when
+ * the address of the folder's `origin` is hapimatic-private, compared whole
+ * (#1328, #7968). It holds for our worktrees, made by Hapimatic or by hand, and
+ * for the base clones. A `.worktree-meta.json` is no answer, because Hapimatic
+ * makes worktrees of other repositories too.
  *
- * Cheap path: Hapimatic-spawned worktrees carry `.worktree-meta.json`. The
- * presence of a parseable meta-file with a claimed_port implies the worktree
- * was created by Hapimatic, which by current construction only spawns
- * hapimatic-private worktrees.
- *
- * Fallback path: query the cwd's `origin` remote URL. Covers manual
- * `git worktree add` worktrees AND the base clones (which lack a meta-file
- * but have the right origin).
- *
- * Fail-closed: any error returns false. The caller logs at debug level and
- * skips the re-sync.
+ * `runGit` gives the question the time limit and the cleaned environment of the
+ * re-sync's own git calls. No origin, an unreadable one and a git that does not
+ * answer in time are all `false`. The error is not logged, because git's text
+ * can hold the address; the caller logs one line for every `false`.
  */
 export async function isHapimaticPrivateCwd(cwd: string): Promise<boolean> {
-  if ((await readClaimedPort(cwd)) !== null) {
-    return true;
-  }
   try {
-    const { stdout } = await execFileAsync(
-      "git",
-      ["remote", "get-url", "origin"],
-      { cwd, timeout: 5000 }
-    );
-    return stdout.includes("MattStarfield/hapimatic-private");
+    const { stdout } = await runGit(["remote", "get-url", "origin"], cwd);
+    return OWN_ORIGIN.test(stdout);
   } catch {
     return false;
   }
@@ -190,12 +186,12 @@ export class ResumeConfigResyncQueue {
 
       // Issue #1328: scope to hapimatic-private worktrees. Skip the
       // sync for sessions whose cwd belongs to a different repo
-      // (rp1-home, rp1-home worktrees, other projects) so we don't
-      // issue `git fetch` against unrelated origins on every daemon
-      // recovery.
+      // (rp1-home, rp1-home worktrees, other projects), whether or not
+      // Hapimatic made the worktree (#7968), so nothing is fetched or
+      // renewed there on a daemon recovery.
       if (!(await this.deps.isEligible(worktreePath))) {
         logger.debug(
-          `[RecoveryService] Resume-time .claude/ re-sync: skipping non-hapimatic-private cwd ${worktreePath} (${sessionId})`
+          `[RecoveryService] Resume-time .claude/ re-sync: skipping cwd whose origin did not read as hapimatic-private ${worktreePath} (${sessionId})`
         );
         return;
       }

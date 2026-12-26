@@ -6,7 +6,10 @@ import { hashObject } from "@/utils/deterministicJson";
 import { registerKillSessionHandler } from "@/claude/registerKillSessionHandler";
 import type { AgentState } from "@/api/types";
 import type { CodexSession } from "./session";
-import { parseCodexCliOverrides } from "./utils/codexCliOverrides";
+import {
+  hasCodexCliOverrides,
+  parseCodexCliOverrides,
+} from "./utils/codexCliOverrides";
 import { CodexStartError } from "./types";
 import {
   bootstrapSession,
@@ -201,6 +204,11 @@ export async function runCodex(opts: {
 
   setControlledByUser(session, startingMode);
 
+  // Issue #7824: the permission words this session was started with. They count
+  // until a person chooses a mode, and are `undefined` from then on.
+  const typed = parseCodexCliOverrides(opts.codexArgs);
+  let startWords = hasCodexCliOverrides(typed) ? typed : undefined;
+
   // Issue #3962: the native model and effort are part of the hash, so a live
   // change restarts the launcher's session on the next message, which keeps the
   // loaded thread and sends the new pair on its next turn/start.
@@ -210,16 +218,23 @@ export async function runCodex(opts: {
       model: mode.model,
       nativeModel: mode.nativeModel,
       nativeReasoningEffort: mode.nativeReasoningEffort,
+      // #7824: what Codex is given in `default`, the one mode in which the
+      // start words count (codexStartConfig.ts).
+      startWords: mode.permissionMode === "default" && {
+        approvalPolicy: "untrusted",
+        sandbox: "workspace-write",
+        ...startWords,
+      },
     })
   );
 
-  const codexCliOverrides = parseCodexCliOverrides(opts.codexArgs);
   const sessionWrapperRef: { current: CodexSession | null } = { current: null };
 
   // Issue #6218: a saved posture (metadata.permissionMode — stamped below at
   // spawn and on every live change, or staged by a disconnected Session
   // Configuration save) seeds a respawn, as runClaude does. Precedence: a
-  // spawn-time --yolo > the saved posture > the --hapi-permission-mode seed.
+  // --yolo typed in a terminal > the saved posture > the start words of the
+  // daemon (#7824: it makes them from the record, which may have changed since).
   const savedParse = PermissionModeSchema.safeParse(
     session.getMetadata()?.permissionMode
   );
@@ -228,8 +243,9 @@ export async function runCodex(opts: {
     isPermissionModeAllowedForFlavor(savedParse.data, "codex")
       ? (savedParse.data as PermissionMode)
       : undefined;
+  if (startedBy === "daemon" && savedPermissionMode) startWords = undefined;
   let currentPermissionMode: PermissionMode =
-    opts.permissionMode === "yolo"
+    opts.permissionMode === "yolo" && startWords
       ? "yolo"
       : (savedPermissionMode ?? opts.permissionMode ?? "default");
   // Record the starting posture so a respawn does not relaunch in YOLO.
@@ -258,7 +274,8 @@ export async function runCodex(opts: {
     if (!sessionInstance) {
       return;
     }
-    sessionInstance.setPermissionMode(currentPermissionMode);
+    if (startWords) sessionInstance.setPermissionMode(currentPermissionMode);
+    else sessionInstance.chooseMode(currentPermissionMode);
     logger.debug(
       `[Codex] Synced session permission mode for keepalive: ${currentPermissionMode}`
     );
@@ -333,6 +350,14 @@ export async function runCodex(opts: {
 
       if (nextPermissionMode !== undefined) {
         currentPermissionMode = nextPermissionMode;
+        // #7824: from here on the chosen mode alone decides, for the messages
+        // that still wait as well. In place: push() and reset() would wake the
+        // launchers.
+        startWords = undefined;
+        for (const item of messageQueue.queue) {
+          item.mode = { ...item.mode, permissionMode: nextPermissionMode };
+          item.modeHash = messageQueue.modeHasher(item.mode);
+        }
         // #6218: a live change is the session's new saved posture.
         const applied = currentPermissionMode;
         session.updateMetadata(prev => ({ ...prev, permissionMode: applied }));
@@ -376,7 +401,7 @@ export async function runCodex(opts: {
       api,
       session,
       codexArgs: opts.codexArgs,
-      codexCliOverrides,
+      codexCliOverrides: startWords,
       startedBy,
       // #1082: thread the resume id into the CodexSession sessionId.
       resumeCodexSessionId: opts.resumeCodexSessionId,

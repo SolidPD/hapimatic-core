@@ -22,16 +22,23 @@ import {
   autoApprovedHapiToolNames,
   startHappyServer,
 } from "@/claude/utils/startHappyServer";
+import { stopListApplies } from "@/claude/utils/backgroundTaskFiles";
 import {
   startHookServer,
   isBlockingPromptNotification,
   type SessionHookData,
 } from "@/claude/utils/startHookServer";
+import {
+  helperMessageMisfit,
+  noteId,
+  ownSessionFacts,
+} from "@/claude/utils/helperMessageFit";
+import { resumeSessionIdFromArgs } from "@/claude/utils/resumeArgs";
 import { enqueueUserText } from "@/claude/utils/enqueueUserText";
 import { TurnReporter } from "@/claude/utils/turnReporter";
 import { createPinStopNudge } from "@/claude/utils/pinStopNudge";
 import { configuration } from "@/configuration";
-import { makeGitProbe } from "@/claude/utils/gitProbe";
+import { makeGitProbe, turnFolder } from "@/claude/utils/gitProbe";
 import { resolveActiveLauncher } from "@/claude/launcherDispatch";
 import {
   generateHookSettingsFile,
@@ -66,6 +73,7 @@ import {
 } from "@/claude/spawnPermissionSeed";
 import { bootstrapSession } from "@/agent/sessionFactory";
 import {
+  CLEAR_FINISHED_BACKGROUND_META,
   SET_MODEL_META,
   SET_SESSION_CONFIG_META,
 } from "@/api/rpc/capabilityMeta";
@@ -75,6 +83,7 @@ import {
   setControlledByUser,
 } from "@/agent/runnerLifecycle";
 import {
+  CLEAR_FINISHED_BACKGROUND_METHOD,
   deriveModelModeFromRaw,
   isModelModeAllowedForFlavor,
   isPermissionModeAllowedForFlavor,
@@ -362,8 +371,22 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
         })
       : null;
 
+  // Issue #7854: what a message says about the session is held against the
+  // session's own facts. These are its wrapper's, as it was started.
+  const wrapperFacts = {
+    resumeId: resumeSessionIdFromArgs(options.claudeArgs),
+    launcherKind: activeLauncherKind,
+    startedAtMs: Date.now(),
+    branch: options.claudeArgs?.includes("--fork-session"),
+    pickedIds: new Set<string>(),
+  };
   // Start Hook server for receiving Claude session notifications
   const hookServer = await startHookServer({
+    misfit: data =>
+      helperMessageMisfit(
+        data,
+        ownSessionFacts(currentSessionRef.current, wrapperFacts)
+      ),
     onSessionHook: (sessionId, data) => {
       logger.debug(`[START] Session hook received: ${sessionId}`, data);
 
@@ -420,9 +443,11 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     // session in onSessionReady) owns idempotency + the monotonic clock.
     onTurnOpen: (data: SessionHookData) => {
       pinNudge?.onTurnOpen();
+      const [cwd, gitCwd] = turnFolder(workingDirectory, data.cwd);
       currentSessionRef.current?.turnReporter?.open({
         ccSessionId: data.session_id ?? data.sessionId,
-        cwd: data.cwd,
+        cwd,
+        gitCwd,
         transcriptPath: data.transcript_path,
       });
     },
@@ -433,6 +458,12 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
       });
     },
     onStopDecision: pinNudge ? data => pinNudge.onStop(data) : undefined,
+    // Issue #7774: Claude's full list of what runs in the background.
+    onBackgroundTasks: tasks => {
+      const current = currentSessionRef.current;
+      if (current && stopListApplies(activeLauncherKind, current.mode))
+        current.backgroundAgentTracker.onStopTasks(tasks);
+    },
   });
   logger.debug(`[START] Hook server started on port ${hookServer.port}`);
 
@@ -1166,6 +1197,20 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     SET_SESSION_CONFIG_META
   );
 
+  // Issue #7774: "Clear finished". Registered BEFORE `set-model`: the hub takes a
+  // program that has `set-model` and lacks this one for an older program.
+  session.rpcHandlerManager.registerHandler(
+    CLEAR_FINISHED_BACKGROUND_METHOD,
+    async () => ({
+      ok: true,
+      cleared: currentSessionRef.current?.clearFinishedBackground() ?? {
+        agents: 0,
+        shells: 0,
+      },
+    }),
+    CLEAR_FINISHED_BACKGROUND_META
+  );
+
   // Issue #2421 (epic #2416, Sub-Issue E): `set-model` — the model-set control
   // exposed through the registry as a MUTATING capability. It reuses the same
   // closure model-change machinery as `set-session-config`'s modelMode branch
@@ -1351,6 +1396,7 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
           now: () => Date.now(),
         });
         sessionInstance.contextReset = contextReset;
+        sessionInstance.addSessionFoundCallback(id => noteId(wrapperFacts, id));
         sessionInstance.addSessionFoundCallback(id =>
           contextReset.onSessionFound(id)
         );

@@ -27,7 +27,7 @@
  */
 
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 export interface ResolveTranscriptPathsInput {
   /** Claude Code session id — names both the `<id>.jsonl` main file and the
@@ -67,6 +67,10 @@ export function resolveTranscriptPaths(
 
   if (!ccSessionId) {
     throw new Error("resolveTranscriptPaths: ccSessionId is required");
+  }
+  // Issue #7854: the id names a file and a folder, so it is one name.
+  if (basename(ccSessionId) !== ccSessionId || /^\.+$/.test(ccSessionId)) {
+    throw new Error("resolveTranscriptPaths: ccSessionId is not a plain name");
   }
 
   if (transcriptPath) {

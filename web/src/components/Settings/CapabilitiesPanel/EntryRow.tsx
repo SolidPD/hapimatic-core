@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { flushSync } from "react-dom";
 import { Copy, Check } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { AnnotatedCatalogEntry } from "@/types/capabilities";
@@ -37,12 +38,19 @@ export function EntryRow({ entry }: { entry: AnnotatedCatalogEntry }) {
   const [copied, setCopied] = useState(false);
   const coordinate = invocationText(entry);
 
+  // The timer belongs to an effect, so it ends with the row (issue #4069).
+  useEffect(() => {
+    if (!copied) return;
+    const end = () => flushSync(() => setCopied(false)); // so no press is lost
+    const timer = window.setTimeout(end, 1500);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
   const onCopy = () => {
     // An ACTION, not a link — the coordinate is never rendered as a navigable
     // href/src/to. Guarded for jsdom (no clipboard in the test environment).
     void navigator.clipboard?.writeText?.(coordinate);
     setCopied(true);
-    window.setTimeout(() => setCopied(false), 1500);
   };
 
   const untrusted = entry.trusted === false;

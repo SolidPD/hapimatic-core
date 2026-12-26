@@ -42,6 +42,7 @@ import {
 } from "./mcpCostSampler";
 import { sweepStaleSockets } from "./staleSocketSweep";
 import { sweepStaleEnvFiles } from "./staleEnvFileSweep";
+import { startTaskRefusalLook } from "./sessionTaskRefusals";
 import { isTmuxPersistenceEnabled } from "./recoveryIntegration";
 import {
   detectTmuxNameChanges,
@@ -499,6 +500,32 @@ export function createHealthScheduler(
                 pid,
                 session.tmuxWindowIndex
               );
+              // #4313: a title held with backslashes added can be another
+              // title. Then the window's owner decides, on a sure answer only.
+              if (
+                decision.action === "retain" &&
+                result.ok &&
+                result.name !== session.tmuxWindow
+              ) {
+                const at = (await tmux.listWindowIdentities()).find(
+                  w =>
+                    w.index === session.tmuxWindowIndex &&
+                    w.identity &&
+                    w.identity !== tag
+                );
+                const isTracked = [...pidToTrackedSession.values()].some(
+                  s =>
+                    at &&
+                    (s.tmuxSessionId ?? s.persistedHapiSessionId) ===
+                      at.identity
+                );
+                if (at && isTracked) {
+                  decision = {
+                    action: "deregister",
+                    reason: `tmux window index ${session.tmuxWindowIndex} is ${at.identity}'s`,
+                  };
+                }
+              }
             } else if (session.tmuxWindow && windows.length === 0) {
               // #4218 N3 (#1841): an EMPTY listing while sessions are tracked
               // is a probe failure (tmux 3.4 can return none), never proof
@@ -1129,6 +1156,7 @@ export function createHealthScheduler(
     tick: maintenanceTick,
   });
   maintenanceLoop.start(); // Every 60 seconds in production
+  startTaskRefusalLook(); // #7623: a session that reached its task limit is on record
   // Issue #5058 (R12): the pending write-back pass once at daemon start. A
   // holder that ended after OAuth (a crash, a deploy restart) left a pending
   // file, and this daemon is the first program able to repair it. Not awaited:

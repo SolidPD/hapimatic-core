@@ -13,6 +13,7 @@
  */
 import { z } from "zod";
 import {
+  BackgroundClearedSchema,
   CacheKeepaliveRequestSchema,
   CacheKeepaliveResponseSchema,
   ContextUsageDetailSchema,
@@ -150,6 +151,20 @@ export const SET_MODEL_META: CapabilityMeta = {
   inputSchema: z.toJSONSchema(setModelInput),
   riskTier: "mutating",
   since: "2026-08-08",
+};
+
+/**
+ * `clear-finished-background` (issue #7774): the operator's "Clear finished" in the
+ * Background Agents window. `mutating`: it changes the session's list, so no agent
+ * gets it as a tool; the hub's own route calls it.
+ */
+export const CLEAR_FINISHED_BACKGROUND_META: CapabilityMeta = {
+  description:
+    "Drop the finished and failed background agents and shells from the session's list; what runs stays. Called by the hub when the user presses Clear finished. Mutating, so the readonly invoke gate blocks it.",
+  inputSchema: z.toJSONSchema(z.object({})),
+  outputSchema: z.toJSONSchema(BackgroundClearedSchema),
+  riskTier: "mutating",
+  since: "2026-12-24",
 };
 
 /**
@@ -723,6 +738,39 @@ export const IS_SESSION_ALIVE_META: CapabilityMeta = {
   inputSchema: z.toJSONSchema(isSessionAliveInput),
   riskTier: "readonly",
   since: "2026-09-17",
+};
+
+const readSessionWindowInput = z.object({
+  sessionTag: z.string(),
+  known: z
+    .object({
+      begunBy: z.enum(["daemon", "hand"]).optional(),
+      pid: z.number().optional(),
+      process: z
+        .object({
+          pid: z.number(),
+          bootId: z.string(),
+          pidNs: z.string(),
+          pidStartTime: z.string(),
+        })
+        .optional(),
+      host: z.string().optional(),
+      agent: z.string().optional(),
+      begunAt: z.number().optional(),
+      saidEnded: z.boolean().optional(),
+    })
+    .optional(),
+});
+/**
+ * `read-session-window` (#7582): what runs in a session's tmux window. A pure
+ * read, machine-scoped. `known` is what the hub knows of the session (#7629).
+ */
+export const READ_SESSION_WINDOW_META: CapabilityMeta = {
+  description:
+    "What runs in the tmux window of a session on this machine: running, starting, ended, unread, unclear or no-window. Readonly; it marks no start and ends nothing.",
+  inputSchema: z.toJSONSchema(readSessionWindowInput),
+  riskTier: "readonly",
+  since: "2026-12-23",
 };
 
 const machineListDirectoryInput = z.object({ path: z.string() });

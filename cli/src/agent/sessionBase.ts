@@ -30,6 +30,7 @@ import {
   type PromptCacheState,
 } from "@hapi/protocol";
 import { BackgroundAgentTracker } from "@/claude/utils/backgroundAgentTracker";
+import { isPlainId } from "@/claude/utils/backgroundTaskFiles";
 import { getProjectPath } from "@/claude/utils/path";
 import { join } from "node:path";
 // Imported from the leaf `@/ext/lifecycle`, NOT `@/ext/host`: the host pulls in
@@ -54,6 +55,13 @@ export type AgentSessionBaseOptions<Mode> = {
   /** Issue #2456: reasoning-effort level (`--effort <level>`). */
   effort?: string;
 };
+
+/** How many agents and shells of a snapshot have ended (#7774). */
+function endedCount(snapshot: BackgroundAgentsSnapshot | null): number {
+  if (!snapshot) return 0;
+  const { done, error, shells } = snapshot;
+  return done + error + (shells ? shells.done + shells.error : 0);
+}
 
 export class AgentSessionBase<Mode> {
   readonly path: string;
@@ -170,6 +178,8 @@ export class AgentSessionBase<Mode> {
 
     this.client.keepAlive(this.thinking, this.mode, this.getKeepAliveRuntime());
     this.keepAliveInterval = setInterval(() => {
+      // Issue #7774: what ended a while ago leaves the background list.
+      this.backgroundAgentTracker.sweep();
       this.client.keepAlive(
         this.thinking,
         this.mode,
@@ -195,12 +205,13 @@ export class AgentSessionBase<Mode> {
     }, 30_000);
 
     // Issue #4383: reconcile the background-Agent tracker against the session's
-    // subagents/ dir every 30 s WHILE it is tracking something (total > 0) — picks
-    // up an agent whose start was missed and drift-completes a silent agent. A
+    // subagents/ dir every 30 s WHILE it tracks an agent, and for ten minutes
+    // after the last one left the list (#7774); it picks up an agent whose start was
+    // missed or that works again, and drift-completes a silent agent. A
     // reconcile also runs at each turn end (onThinkingChange(false)).
     this.bgReconcileInterval = setInterval(() => {
-      const snap = this.backgroundAgentTracker.snapshot();
-      if (snap && snap.total > 0) this.backgroundAgentTracker.reconcile();
+      if (this.backgroundAgentTracker.wantsFileCheck())
+        this.backgroundAgentTracker.reconcile();
     }, 30_000);
 
     // Issue #1268: extension lifecycle — session start.
@@ -237,7 +248,11 @@ export class AgentSessionBase<Mode> {
       // completion consumed inside one keepAlive interval). Report the finished
       // snapshot once before the cleared keepAlive below, so the hub sees the
       // completion and records the agent's full usage.
-      if (beforeClear && this.backgroundAgentTracker.snapshot() === null) {
+      // Issue #7774: a failed one can stay behind.
+      if (
+        endedCount(beforeClear) >
+        endedCount(this.backgroundAgentTracker.snapshot())
+      ) {
         this.client.keepAlive(thinking, this.mode, {
           ...this.getKeepAliveRuntime(),
           backgroundAgents: beforeClear,
@@ -257,6 +272,16 @@ export class AgentSessionBase<Mode> {
     // session.setRateLimited(null), the FALLING edge) or on process teardown
     // (each launcher's `finally` calls setRateLimited(null)). R3.
     this.client.keepAlive(thinking, this.mode, this.getKeepAliveRuntime());
+  };
+
+  // Issue #7774: the operator's "Clear finished". One message with the list as it
+  // is, so the hub sees every end once and records it, then one without what has
+  // ended. What runs stays.
+  clearFinishedBackground = (): { agents: number; shells: number } => {
+    this.client.keepAlive(this.thinking, this.mode, this.getKeepAliveRuntime());
+    const cleared = this.backgroundAgentTracker.clearFinished();
+    this.client.keepAlive(this.thinking, this.mode, this.getKeepAliveRuntime());
+    return cleared;
   };
 
   // Issue #1647: enter/clear the rate-limited state. Entering (non-null) also
@@ -373,11 +398,19 @@ export class AgentSessionBase<Mode> {
     this.recomputeBackgroundAgentsSubagentsDir();
   };
 
+  /** The config folder this session's launcher handed out, if it has its own. */
+  get transcriptConfigDir(): string | undefined {
+    return this.bgConfigDir;
+  }
+
   private recomputeBackgroundAgentsSubagentsDir(): void {
     if (!this.bgWorkingDir || !this.sessionId) return;
     const projectDir = getProjectPath(this.bgWorkingDir, this.bgConfigDir);
+    // #7918: the id is one plain part of the path, or there is no folder.
     this.backgroundAgentTracker.setSubagentsDir(
-      join(projectDir, this.sessionId, "subagents")
+      isPlainId(this.sessionId)
+        ? join(projectDir, this.sessionId, "subagents")
+        : undefined
     );
   }
 

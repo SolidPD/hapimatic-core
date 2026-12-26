@@ -273,12 +273,6 @@ export function ApiKeyCard(props: ApiKeyCardProps) {
                       Budget
                     </Button>
                   ) : null}
-                  {/* R8: plain-weight deep red. */}
-                  <CardRemoveButton
-                    label="Remove"
-                    testId="api-key-remove"
-                    onRemove={() => setConfirmRemove(true)}
-                  />
                   <Button
                     type="button"
                     variant="outline"
@@ -292,6 +286,16 @@ export function ApiKeyCard(props: ApiKeyCardProps) {
                   >
                     {validate.isPending ? "Re-testing…" : "Re-test"}
                   </Button>
+                  {/* R8. The margins keep the 44px touch area from making the
+                      row taller, set the icon under the chevron, and end the
+                      area where Re-test begins; `relative` keeps the facts
+                      line below from covering it. */}
+                  <CardRemoveButton
+                    label={`Remove ${name}`}
+                    testId="api-key-remove"
+                    onRemove={() => setConfirmRemove(true)}
+                    className="relative -my-2.5 -ml-3 -mr-3.5"
+                  />
                 </span>
               ) : null}
             </div>
@@ -355,6 +359,7 @@ export function ApiKeyCard(props: ApiKeyCardProps) {
           }}
           isPending={remove.isPending}
           destructive
+          guardEarlyPress
         />
       ) : null}
       {editable && isAnthropic ? (

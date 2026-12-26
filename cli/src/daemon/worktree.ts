@@ -25,6 +25,11 @@ import { promisify } from "node:util";
 import { WorktreeMetaSchema, trimChars } from "@hapi/protocol";
 import type { ExistingBranch } from "@hapi/protocol/gitBranches";
 
+import {
+  DEFAULT_SESSION_SLICE,
+  instanceSliceFor,
+  TASKS_SLICE,
+} from "@/tmux/sessionSlice";
 import { logger } from "@/ui/logger";
 import { FileLockTimeoutError, withFileLock } from "@/utils/fileLock";
 import { deriveWorktreeBranchName } from "@/utils/id";
@@ -2960,12 +2965,14 @@ export async function forceRemoveWorktreeAndBranch(options: {
  * `cleanupWorktreeAndBranch` (Step 0.5) and the bash duplications in
  * `scripts/worktree-crash-recovery.sh` and `scripts/worktree-ttl-cleanup.sh`.
  *
- * Sequence (matches `stop_instance` in `scripts/hapi-worktree.sh:349-383`):
+ * Sequence (as `stop_instance` in `scripts/hapi-worktree.sh`):
  *   1. Kill the tmux server for `hapimatic-wt-<port>` to empty the daemon's
  *      cgroup (tmux children survive `KillMode=process` otherwise — issue
  *      #914).
  *   2. `systemctl --user stop` the daemon unit; `reset-failed` to clear any
- *      dead-but-loaded state that would block a future `systemd-run`.
+ *      dead-but-loaded state that would block a future `systemd-run`. Then stop
+ *      this instance's two session slices (#7623): a session the daemon started
+ *      directly stands in a scope of its own there, outside the daemon's unit.
  *   3. Same for the server unit.
  *   4. Sleep 1s for the OS to release the listening socket.
  *   5. Verify the port is no longer bound via `getListeningPorts()`. If still
@@ -3063,6 +3070,22 @@ export async function tearDownWorktreeInstance(options: {
       });
     } catch {
       // Tolerate non-existent unit
+    }
+
+    // Then the sessions it started directly (#7623), by this instance's exact names:
+    // other instances' sessions stand beside them. A slice that is not there is no error.
+    const slices = [TASKS_SLICE, DEFAULT_SESSION_SLICE].map(slice =>
+      instanceSliceFor(tmuxSocket, slice)
+    );
+    try {
+      await execFileAsync("systemctl", ["--user", "stop", ...slices], {
+        timeout: timeoutMs,
+        killSignal: "SIGKILL",
+      });
+    } catch (error) {
+      logger.warn(
+        `[WORKTREE] could not stop the session slices of port ${port} (${slices.join(", ")}): ${error instanceof Error ? error.message : String(error)} (#7623)`
+      );
     }
 
     // Step 3: Stop server. Same idempotent tolerance.

@@ -12,6 +12,7 @@ import type { LoginNode } from "./NodeLoginList";
 import {
   bucketMembers,
   holdWords,
+  memberStateWords,
   pickRefreshHold,
   signInMemberState,
 } from "@/lib/memberHealth";
@@ -75,6 +76,16 @@ function accountStatusText(
       text: `not refreshed since ${formatRefreshUtc(member.overdue.expiredAt, { compact })}`,
       tone: "muted",
     };
+  }
+  // #7029 (KD-8): an account the summary counts says why, never "refreshed". It
+  // stands before the native line, so a Cloud VM's own sign-in in its last days
+  // says so here as its card does.
+  if (
+    member.state === "due" ||
+    member.state === "ending" ||
+    member.state === "undated"
+  ) {
+    return { text: memberStateWords(member.state).text, tone: "muted" };
   }
   // #6162 X-5354F1: the Claude Code binary holds and rotates a native
   // login's credential, so lastRefreshedAt is always null for it.

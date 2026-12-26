@@ -637,12 +637,23 @@ export function normalizeHookCommand(
 /**
  * Expand a normalized hook command's {@link PORTABLE_HOME_TOKEN} (and a literal
  * `~`) to the destination `destHome` on IMPORT (#2343), BEFORE its command-path
- * existence check.
+ * existence check. With `configRoot` (#7502) the source's `.claude` becomes that
+ * folder, whatever its name, and only where `.claude` ends: `$HOME/.claude.json`
+ * is another file and stays.
  */
 export function denormalizeHookCommand(
   command: string,
-  destHome: string
+  destHome: string,
+  configRoot?: string
 ): string {
+  if (configRoot !== undefined) {
+    return command
+      .replace(/\$HOME\/\.claude(?![\w.-])/g, () => configRoot)
+      .replace(
+        /(^|\s)~\/\.claude(?![\w.-])/g,
+        (_match, lead: string) => lead + configRoot
+      );
+  }
   let out = command
     .split(`${PORTABLE_HOME_TOKEN}/.claude`)
     .join(`${destHome}/.claude`);

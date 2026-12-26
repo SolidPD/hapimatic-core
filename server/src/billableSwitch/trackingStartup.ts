@@ -3,6 +3,7 @@ import {
   applyOldRoute,
   partialBillableRecord,
   trackingProjectOf,
+  withCleanRepoLink,
   type OldRouteAction,
   type ProjectKeyMetadata,
   type TrackingProject,
@@ -196,7 +197,10 @@ function sessionBasis(
     created_at: number;
   } | null;
   if (row == null) return null;
-  const meta = safeJsonParse(row.metadata) as ProjectKeyMetadata;
+  // #7812: the raw row; its name is read as the store reads it.
+  const meta = withCleanRepoLink(
+    safeJsonParse(row.metadata) as ProjectKeyMetadata
+  );
   return { project: trackingProjectOf(meta), createdAt: row.created_at };
 }
 

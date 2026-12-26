@@ -487,6 +487,16 @@ function ToolCardInner(props: ToolCardProps) {
           {truncate(subtitle, 160)}
         </CardDescription>
       ) : null}
+      {props.block.tool.changedByHook ? (
+        <div className="text-xs text-[var(--app-badge-warning-text)]">
+          A hook changed this command.
+        </div>
+      ) : null}
+      {permission?.hidesWords ? (
+        <div className="text-xs text-[var(--app-badge-warning-text)]">
+          A part of this command is hidden here.
+        </div>
+      ) : null}
     </div>
   );
 

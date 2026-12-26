@@ -5,6 +5,7 @@ import type { Store } from "../../store";
 import type { WebAppEnv } from "../middleware/auth";
 import type { ErrorLogFilters } from "../../store/types";
 import { cataloged } from "../../capabilities/cataloged";
+import { mayUseNodeWideData } from "./guards";
 
 export function createErrorLogRoutes(store: Store): Hono<WebAppEnv> {
   const app = new Hono<WebAppEnv>();
@@ -28,6 +29,9 @@ export function createErrorLogRoutes(store: Store): Hono<WebAppEnv> {
       })
     ),
     c => {
+      if (!mayUseNodeWideData(c.get("namespace"))) {
+        return c.json({ error: "Access denied" }, 403);
+      }
       const url = new URL(c.req.url);
 
       const filters: ErrorLogFilters = {};
@@ -113,6 +117,9 @@ export function createErrorLogRoutes(store: Store): Hono<WebAppEnv> {
       })
     ),
     c => {
+      if (!mayUseNodeWideData(c.get("namespace"))) {
+        return c.json({ error: "Access denied" }, 403);
+      }
       const bySeverity = store.errorLogs.countBySeverity();
       return c.json({ bySeverity });
     }
@@ -138,6 +145,9 @@ export function createErrorLogRoutes(store: Store): Hono<WebAppEnv> {
       })
     ),
     c => {
+      if (!mayUseNodeWideData(c.get("namespace"))) {
+        return c.json({ error: "Access denied" }, 403);
+      }
       const id = c.req.param("id");
       const deleted = store.errorLogs.deleteEntry(id);
       if (!deleted) {

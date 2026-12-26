@@ -19,7 +19,7 @@ import {
   useReopenPin,
   useStarPin,
 } from "@/hooks/queries/usePins";
-import { formatPinAge, formatPinTime, toPinViewModel } from "@/lib/pins/ledger";
+import { pinAge, toPinViewModel } from "@/lib/pins/ledger";
 import { useMinuteNow } from "@/lib/pins/useMinuteNow";
 import { resolvePinZone } from "@/lib/pins/zoneTime";
 
@@ -150,8 +150,7 @@ export default function InlinePinCard(props: {
           <PinRow
             model={model}
             expanded={expanded}
-            ageLabel={formatPinAge(model.pin.createdAt, now)}
-            ageTooltip={`Raised ${formatPinTime(model.pin.createdAt, timeZone)}`}
+            {...pinAge(model.pin, now, timeZone)}
             armed={armed}
             onToggle={toggle}
             onStar={starPin}

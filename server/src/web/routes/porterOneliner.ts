@@ -18,7 +18,9 @@ import {
   statusForError,
   MAX_ARCHIVE_BYTES,
   type PlanStore,
+  NOT_THE_OWNER,
 } from "./porterImport";
+import { isOwnerNamespace } from "./guards";
 import { deriveInstanceProvenance } from "./porterKey";
 import { toPlanSummary } from "../../porter/importArchive";
 import type { PorterTokenStore } from "../../porter/porterToken";
@@ -126,8 +128,9 @@ export function createPorterOnelinerApiRoutes(opts: {
 }): Hono<WebAppEnv> {
   const app = new Hono<WebAppEnv>();
 
-  // POST /api/porter/token: mint, for the hub's owner (#7566). JWT-gated by mount
-  // position, then rate-limited on the namespace key (the authenticated default).
+  // POST /api/porter/token: mint, for the hub's owner (#7566): a one-liner stages an
+  // import, so the rule of the plan route holds (#7502). JWT-gated by mount position,
+  // then rate-limited on the namespace key (the authenticated default).
   // Binds the token to the caller's namespace/user so the upload broadcast passes
   // the SSE namespace gate.
   app.post(
@@ -202,6 +205,8 @@ export function createPorterOnelinerApiRoutes(opts: {
       const namespace = c.get("namespace");
       const token = c.req.param("token");
       if (!namespace) return c.json({ error: "Unauthorized" }, 401);
+      // #7502: a one-liner stages an import, so the rule of the plan route holds.
+      if (!isOwnerNamespace(namespace)) return c.json(NOT_THE_OWNER, 403);
 
       const st = opts.tokenStore.statusForOwner(token, namespace);
       if (!st) return c.json({ error: "Token not found" }, 404);
@@ -245,7 +250,8 @@ export function createPorterOnelinerPublicRoutes(opts: {
   getSseManager?: () => SSEManager | null;
   /**
    * Destination overrides forwarded to `stageAndPlan`. Production leaves these
-   * undefined so the upload leg's plan targets the LIVE `~/.claude` (the intended
+   * undefined so the upload leg's plan targets the LIVE `~/.claude`, or a test
+   * instance's own folder (#7502; the intended
    * import destination — the operator reviews + commits it). Tests inject temp
    * dirs so a round-trip's commit never touches real user files.
    */
@@ -410,6 +416,10 @@ export function createPorterOnelinerPublicRoutes(opts: {
       // `finally`, so the owner can retry.
       let stagingHandle: string | null = null;
       try {
+        // #7502: before the body is read; no route mints such a token.
+        if (!isOwnerNamespace(entry.namespace))
+          return c.json(NOT_THE_OWNER, 403);
+
         // 413 on Content-Length BEFORE parseBody() — curl -F always sends it, and
         // parseBody() buffers the whole body up to the 220 MB socket limit, a
         // per-request memory lever on a public route. `-F` bodies exceed the raw

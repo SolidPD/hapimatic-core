@@ -66,20 +66,20 @@ The open-source core is free, and it includes everything on this list.
 - You can run many agent sessions at once, and each one works in its own copy of the code.
 - Every machine you run joins one network, and any session can read, message, or start any other session.
 - One app works on your phone, your tablet, and your desktop.
-- Sessions survive restarts, outages, and rate limits, and every transcript is kept and can be searched.
+- Sessions survive restarts, outages, and rate limits, and you can search Claude Code transcripts for as long as Claude Code keeps them, 30 days by default.
 - A scheduler starts work for you, notifications tell you when you are needed, and one tab collects the decisions that are waiting for you.
 - Hapimatic works with Claude Code, Codex, Gemini CLI, and OpenCode, and each of them runs on your own account.
 
 Gemini CLI and OpenCode sessions do not persist through a restart of the Hapimatic background service.
 
-The paid add-ons come with the hosted service, which is in pilot.
+The paid hosted service gives you your own VM, with Hapimatic installed; we prepare each new version, and you choose when to install it.
+
+The hosted service is in pilot. Its paid add-ons are now in preparation.
 
 - The Issue Workflow turns your GitHub issues into the work queue and moves each task through fixed stages, with the evidence attached.
 - The Project Manager is an agent that assigns the work, watches its progress, clears whatever blocks it, and brings you only the decisions that are yours.
-- The Hardware Bench gives your agents lab instruments, a bench camera, and PCB design tools.
-- The hosted service gives you your own VM, with everything installed and kept up to date.
 
-Everything in the first list is in this repository, and it runs without a payment and without an account with us. The add-ons are separate products that are sold with the hosted service, and they are not in this repository.
+Everything in the first list is in this repository, and it runs without a payment and without an account with us. The add-ons are separate products, now in preparation for the hosted service, and they are not in this repository.
 
 ---
 
@@ -141,10 +141,11 @@ lists them all.
 Recurring and scheduled events start sessions on a timetable, with controls for overlap, active hours,
 jitter, and backoff.
 
-### 🔎 Every session transcript, searchable
+### 🔎 Session transcripts, searchable
 
-The complete record of every session stays saved on your machine. Search it, and recover any session to
-continue the work, by hand or from another agent.
+The chat of a session stays on your machine. Its Claude Code transcript stays for as long as Claude
+Code keeps it, 30 days by default. Search it, and recover the session to continue the work, by hand or
+from another agent.
 
 ### 🔔 Notifications when an agent needs you
 
@@ -187,7 +188,8 @@ is planned.
 ## Install and first session
 
 Install your agent CLI first. For Claude Code, you sign your Claude account in once Hapimatic is
-running, under Settings → Provider Accounts → Add account. Then install Hapimatic with one command:
+running, under Settings → Provider Accounts: in Anthropic, choose Add, then Sign in to Claude Code.
+Then install Hapimatic with one command:
 
 ```bash
 curl -fsSL https://github.com/SolidPD/hapimatic-core/releases/latest/download/install-hapimatic-v1.sh | bash

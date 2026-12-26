@@ -76,7 +76,8 @@ export function trustedDeathTime(entry: AccountHealthEntry): number | null {
  * lines carry the uuid prefix only; titles carry the node, never an email. One
  * push per tick after the rows persist, gated on the device by the kind's
  * `accountUnrefreshable` toggle (`data.type: "account-unrefreshable"`), deep
- * linking to the re-login on that node. Never throws.
+ * linking to the re-login of that account on that node, or to Provider Accounts
+ * when several died. Never throws.
  */
 export class SignInDeathAlertService {
   private readonly deps: SignInDeathAlertDeps;
@@ -184,7 +185,10 @@ export class SignInDeathAlertService {
             tag: `sign-in-died-${first.input.nodeId}-${nowMs}`,
             data: {
               type: "account-unrefreshable",
-              url: reloginUrl(first.input.nodeId),
+              url: reloginUrl(
+                first.input.nodeId,
+                first.input.entry.accountUuid
+              ),
             },
           }
         : {

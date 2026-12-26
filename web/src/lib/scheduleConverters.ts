@@ -6,7 +6,14 @@
  *   existing schedule returned by the API.
  * scheduleStateToUpdateRequest() — serializes ScheduleSection UI state back
  *   into an UpdateScheduledTaskRequest for the API.
+ * dropUntouchedLimits(): takes the limits out of a save that changed none.
  */
+import {
+  readExclusions,
+  readOperatingSchedule,
+  type ExclusionEntry,
+  type OperatingSchedule,
+} from "@hapi/protocol/scheduleLimits";
 import { standingOrdersPath } from "@hapi/protocol/standingOrders";
 import type { ScheduledTask, UpdateScheduledTaskRequest } from "@/types/api";
 import type { ScheduleState } from "@/components/NewSession/ScheduleSection";
@@ -40,57 +47,59 @@ function safeParse<T>(json: string | null | undefined, fallback: T): T {
   }
 }
 
+/**
+ * The hours for the page's time fields, which have no 24:00: 23:59 stands for
+ * the end of a whole day, and an empty end for midnight after any other start.
+ */
+function shownHours({
+  clockIn,
+  clockOut,
+}: OperatingSchedule): Pick<ScheduleState, "clockIn" | "clockOut"> {
+  const from = clockIn === "24:00" ? "00:00" : clockIn;
+  if (clockOut !== "24:00") return { clockIn: from, clockOut };
+  // The same start and end let no time through.
+  if (clockIn === clockOut) return { clockIn: from, clockOut: from };
+  return { clockIn: from, clockOut: from === "00:00" ? "23:59" : "" };
+}
+
+/** The year in which a date is shown: a yearly 29 February needs a leap year. */
+function shownYear({ month, day, year }: ExclusionEntry): number {
+  const thisYear = new Date().getFullYear();
+  const isLeapDay = month === 2 && day === 29;
+  return year ?? (isLeapDay ? Math.ceil(thisYear / 4) * 4 : thisYear);
+}
+
 // ── API → UI ───────────────────────────────────────────────
 
 export function scheduledTaskToScheduleState(
   task: ScheduledTask
 ): ScheduleState {
-  // Parse operating schedule
-  const opSched = safeParse<{
-    everyNWeeks?: number;
-    activeDays?: number[];
-    clockIn?: string;
-    clockOut?: string;
-  }>(task.operatingSchedule, {});
+  // Both limits as the hub counts them (#7488). The hub's day numbers are shown
+  // on the page's buttons; an empty list means no day, so the job never runs.
+  const { limits } = readOperatingSchedule(task.operatingSchedule);
+  const { entries } = readExclusions(task.exclusionSchedule);
 
-  // The hub's day numbers, shown on the page's buttons. No list means every day;
-  // an empty one means none, because the hub then never runs the job.
-  const activeDays = hubDaysToButtons(
-    opSched.activeDays ?? [0, 1, 2, 3, 4, 5, 6]
-  );
-
-  // Parse exclusion schedule
-  const rawExclusions = safeParse<
-    Array<{
-      label?: string;
-      month?: number;
-      day?: number;
-      annualRepeat?: boolean;
-      year?: number;
-    }>
-  >(task.exclusionSchedule, []);
-
-  const exclusions: ExclusionEntryUI[] = rawExclusions.map((e, i) => {
-    const year = e.year ?? new Date().getFullYear();
-    const month = (e.month ?? 1) - 1;
-    const day = e.day ?? 1;
-    const startAt = epochToDatetimeLocal(new Date(year, month, day).getTime());
+  const exclusions: ExclusionEntryUI[] = entries.map((e, i) => {
+    const startAt = epochToDatetimeLocal(
+      new Date(shownYear(e), e.month - 1, e.day).getTime()
+    );
     return {
       id: `exc-${i}`,
       startAt,
       endAt: startAt,
-      description: e.label ?? "",
-      annualRepeat: e.annualRepeat ?? false,
+      description: e.label,
+      annualRepeat: e.annualRepeat,
     };
   });
 
-  // Parse rotation config
-  const rotation = safeParse<{
-    mode?: "time" | "count";
-    count?: number;
-    days?: boolean[];
-    time?: string;
-  }>(task.rotationConfig, {});
+  // Parse rotation config. A stored `null` parses, and is none.
+  const rotation =
+    safeParse<{
+      mode?: "time" | "count";
+      count?: number;
+      days?: boolean[];
+      time?: string;
+    } | null>(task.rotationConfig, null) ?? {};
 
   // Parse backoff config
   const backoff = task.backoffConfig
@@ -116,10 +125,9 @@ export function scheduledTaskToScheduleState(
     lifetimeStart: epochToDatetimeLocal(task.lifetimeStart),
     lifetimeEnd: epochToDatetimeLocal(task.lifetimeEnd),
 
-    everyNWeeks: opSched.everyNWeeks ?? 1,
-    activeDays,
-    clockIn: opSched.clockIn ?? "00:00",
-    clockOut: opSched.clockOut ?? "23:59",
+    everyNWeeks: limits.everyNWeeks,
+    activeDays: hubDaysToButtons(limits.activeDays),
+    ...shownHours(limits),
 
     exclusions,
 
@@ -164,7 +172,6 @@ export function scheduleStateToUpdateRequest(
     scheduleType: "every",
     timezone: state.timezone,
     enabled: state.scheduleEnabled,
-    deleteAfterRun: false,
     notifyOn: state.notifyOn,
     overlapPolicy: state.overlapPolicy,
     intervalMs: state.intervalMs,
@@ -240,4 +247,41 @@ export function scheduleStateToUpdateRequest(
   }
 
   return req;
+}
+
+// ── A save that changed no limit (#7488) ───────────────────
+
+type Limits = Pick<
+  UpdateScheduledTaskRequest,
+  "operatingSchedule" | "exclusionSchedule"
+>;
+
+/**
+ * The limits that a save without a change would send. Take them when the form
+ * opens, because the list can bring a newer job while it is open. One that the
+ * hub cannot read whole is left out, so that a save mends it; excluded dates
+ * only when nothing that a person wrote is lost with it.
+ */
+export function untouchedLimits(task: ScheduledTask): Limits {
+  const { operatingSchedule, exclusionSchedule } = scheduleStateToUpdateRequest(
+    scheduledTaskToScheduleState(task)
+  );
+  const hours = readOperatingSchedule(task.operatingSchedule);
+  const dates = readExclusions(task.exclusionSchedule);
+  const needsHours = hours.unreadable.length > 0 || hours.misread.length > 0;
+  const needsDates = dates.unreadable.length > 0 && !dates.holdsWritten;
+  return {
+    operatingSchedule: needsHours ? undefined : operatingSchedule,
+    exclusionSchedule: needsDates ? undefined : exclusionSchedule,
+  };
+}
+
+/** Takes each limit out of the save that is still the untouched one. */
+export function dropUntouchedLimits(
+  request: UpdateScheduledTaskRequest,
+  untouched: Limits
+): void {
+  for (const limit of ["operatingSchedule", "exclusionSchedule"] as const) {
+    if (request[limit] === untouched[limit]) delete request[limit];
+  }
 }

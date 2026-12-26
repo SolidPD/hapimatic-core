@@ -16,7 +16,9 @@ import { cn } from "@/lib/utils";
  *   `description` (sr-only convenience).
  * - **Variants / sizes**: centered (default `max-w-lg`) · `threeQuarter`
  *   (`max-w-2xl`, ~75vh) · `fullscreen`.
- * - **States**: open/closed (`data-[state]`); keyboard-aware `top` + height.
+ * - **States**: open/closed (`data-[state]`); keyboard-aware `top` + height. A
+ *   second tap right after the tap that closed it is taken away by
+ *   `lib/tapThroughGuard`, which finds the overlay by `data-tap-layer`.
  * - **A11y**: Radix focus trap + `Escape` close + `aria-modal`. MUST include a
  *   `DialogTitle` and a description (render one or pass `description`) or Radix
  *   warns; `DialogClose` carries `aria-label="Close"`.
@@ -179,7 +181,10 @@ export const DialogContent = React.forwardRef<
 
     return (
       <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="fixed inset-0 bg-black/50" />
+        <DialogPrimitive.Overlay
+          data-tap-layer=""
+          className="fixed inset-0 bg-black/50"
+        />
         <DialogPrimitive.Content
           ref={ref}
           className={cn(baseClasses, className)}

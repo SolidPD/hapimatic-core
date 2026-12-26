@@ -274,6 +274,10 @@ export function ToastProvider({ children }: ToastProviderProps) {
   const timersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(
     new Map()
   );
+  // The timers that end a slide-out, and whether the provider is gone: none of
+  // them outlives it, nor is armed by a call that comes late (issue #4069).
+  const exitTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const goneRef = useRef(false);
   // Synchronous mirror of `toasts` so showToast/dismissToast can compute the
   // next array (and clear dropped toasts' timers) OUTSIDE the setState updater,
   // keeping the updater pure. Updated alongside every setToasts call below
@@ -281,6 +285,7 @@ export function ToastProvider({ children }: ToastProviderProps) {
   const toastsRef = useRef<ToastItem[]>([]);
 
   const dismissToast = useCallback((id: number) => {
+    if (goneRef.current) return;
     // Start exit animation. Compute from the synchronous mirror so the
     // setToasts updater stays pure (issue #1612).
     const marked = toastsRef.current.map(t =>
@@ -289,11 +294,13 @@ export function ToastProvider({ children }: ToastProviderProps) {
     toastsRef.current = marked;
     setToasts(marked);
     // Remove after the exit animation completes.
-    setTimeout(() => {
+    const exitTimer = setTimeout(() => {
+      exitTimersRef.current.delete(exitTimer);
       const filtered = toastsRef.current.filter(t => t.id !== id);
       toastsRef.current = filtered;
       setToasts(filtered);
     }, EXIT_ANIMATION_MS);
+    exitTimersRef.current.add(exitTimer);
     // Clear auto-dismiss timer
     const timer = timersRef.current.get(id);
     if (timer) {
@@ -400,8 +407,13 @@ export function ToastProvider({ children }: ToastProviderProps) {
 
   // Cleanup timers on unmount
   useEffect(() => {
+    goneRef.current = false;
+    const timers = timersRef.current;
+    const exitTimers = exitTimersRef.current;
     return () => {
-      timersRef.current.forEach(timer => clearTimeout(timer));
+      goneRef.current = true;
+      timers.forEach(timer => clearTimeout(timer));
+      exitTimers.forEach(timer => clearTimeout(timer));
     };
   }, []);
 

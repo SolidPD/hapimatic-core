@@ -21,8 +21,9 @@ import {
 //   cut only by the service at 200, and `spawn-failed` is `Spawn failed — <raw
 //   error>` rather than `SpawningSessionView`'s code-specific copy. A
 //   hub-proxied `spawn-failed` (#5696) takes `RemoteSpawnFailedToastListener`'s
-//   `Couldn't create the session on <node>: <error>` without its 160-character
-//   cut, and carries `context.spawnCorrelationId` for the web gate. Three rows
+//   `Couldn't create the session on <node>: <error>` without that listener's own
+//   cut (its room is `MAX_REMOTE_SPAWN_TITLE`; a long node label is clipped),
+//   and carries `context.spawnCorrelationId` for the web gate. Three rows
 //   need the client: `loops-resuming` appends the local time of
 //   `context.pausedAtMs`; `account-unrefreshable` builds its "Log in" action
 //   from `context.nodeId`; and so does a hub-proxied `spawn-failed` whose
@@ -55,6 +56,13 @@ export type ProducerNotification = Omit<NotifyInput, "namespace"> & {
 const MAX_CONTEXT_TEXT = 1000;
 const MAX_BODY = 2000;
 const MAX_ORIGINAL_PROMPT = 500;
+/** A node's label has no upper limit, so a title clips the label, never the text behind it. */
+const MAX_TITLE_NODE_LABEL = 64;
+/**
+ * Room for the title of a start another node refused (#7085): 33 characters, the node label, and
+ * the sign-in refusal of cli/src/daemon/sessionSpawner.ts: 152 and a host name (64 on Linux).
+ */
+export const MAX_REMOTE_SPAWN_TITLE = 33 + MAX_TITLE_NODE_LABEL + 152 + 64;
 
 function clip(value: string, max = MAX_CONTEXT_TEXT): string {
   return value.length <= max ? value : value.slice(0, max);
@@ -546,10 +554,13 @@ export function spawnFailedNotification(args: {
   nodeId?: string;
   nodeLabel?: string;
 }): ProducerNotification {
+  let label = args.nodeLabel;
+  if (label && label.length > MAX_TITLE_NODE_LABEL)
+    label = clip(label, MAX_TITLE_NODE_LABEL - 3) + "...";
   return {
     kind: "spawn-failed",
-    title: args.nodeLabel
-      ? `Couldn't create the session on ${args.nodeLabel}: ${args.error}`
+    title: label
+      ? `Couldn't create the session on ${label}: ${args.error}`
       : `Spawn failed — ${args.error}`,
     body: args.error.slice(0, MAX_BODY),
     sessionId: null,

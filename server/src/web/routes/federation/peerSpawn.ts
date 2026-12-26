@@ -18,6 +18,8 @@ import {
 } from "@hapi/protocol";
 import { isQualifiedApiKeyRef } from "@hapi/protocol/apiKeyRef";
 import type { WebAppEnv } from "../../middleware/auth";
+import { OWNER_WAY_BACK } from "../../middleware/ownerOnly";
+import { isOwnerNamespace } from "../guards";
 import { isSafeMachinePath } from "../../../utils/pathSecurity";
 import { expandTilde } from "../../../utils/expandTilde";
 import { validateApiKeySpawn } from "../machines";
@@ -243,18 +245,37 @@ export async function spawnForPeer(
   const carriedApplies =
     carried && (engine.getBillableSwitchMode?.() ?? "off") === "on";
 
-  // Pick the first online machine (nodes typically have one daemon); a start
-  // that carries settings, one of the caller's namespace.
+  // Which machine starts it (nodes typically have one daemon): the first online
+  // one of the caller's namespace (#7694). Only the hub's owner falls back to any
+  // online machine, as before, so a start of the owner is never refused here
+  // where it worked. An older hub names nobody: today's choice. A start that
+  // carries settings has no fallback, for the owner either (above).
+  const ownMachines = callerNamespace
+    ? engine.getOnlineMachinesByNamespace(callerNamespace)
+    : [];
+  const anyMachine =
+    !callerNamespace || (isOwnerNamespace(callerNamespace) && !carriedApplies);
   const machines =
-    carriedApplies && callerNamespace
-      ? engine.getOnlineMachinesByNamespace(callerNamespace)
-      : engine.getOnlineMachines();
+    ownMachines.length === 0 && anyMachine
+      ? engine.getOnlineMachines()
+      : ownMachines;
   if (machines.length === 0 && carriedApplies && callerNamespace) {
     return c.json(
       {
         type: "error",
         message:
           "No machine of the caller's namespace is online on this node, so a session with tracking settings cannot start here.",
+        code: "namespace_mismatch",
+      },
+      409
+    );
+  }
+  if (machines.length === 0 && !anyMachine) {
+    // The hub passes a coded refusal on to the person, message and all.
+    return c.json(
+      {
+        type: "error",
+        message: `No machine of your sign-in name is online there. ${OWNER_WAY_BACK}`,
         code: "namespace_mismatch",
       },
       409

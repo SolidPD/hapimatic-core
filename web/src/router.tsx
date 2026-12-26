@@ -71,13 +71,12 @@ import {
 import { useNeedsReview } from "@/hooks/useNeedsReview";
 import { useComposeFocusMarkRead } from "@/hooks/useComposeFocusMarkRead";
 import { useAdminPreferences } from "@/hooks/useAdminPreferences";
-import { useDocumentTitle } from "@/hooks/useDocumentTitle";
-import { useEmojiFavicon } from "@/hooks/useEmojiFavicon";
 import {
-  getSessionTitle,
-  getStatusBreakdown,
-  isForkSession,
-} from "@/lib/sessionHelpers";
+  useSessionDocumentTitle,
+  useSessionListDocumentTitle,
+} from "@/hooks/useSessionDocumentTitle";
+import { useEmojiFavicon } from "@/hooks/useEmojiFavicon";
+import { getStatusBreakdown, isForkSession } from "@/lib/sessionHelpers";
 import type { RecoveryStatus } from "@/types/api";
 import { checkIsWaitingForUserQuestion, LOCAL_NODE_ID } from "@hapi/protocol";
 import {
@@ -559,8 +558,7 @@ function SessionsPage() {
     [projectExpandState]
   );
 
-  // Set document title to "Sessions - Hapimatic" for list view
-  useDocumentTitle("Sessions - Hapimatic");
+  useSessionListDocumentTitle(api, isSplit ? [paneAView, paneBView] : []);
 
   // Reset favicon to default when viewing session list (no session-specific status)
   useEmojiFavicon(null);
@@ -1148,6 +1146,7 @@ function SessionPage() {
   const {
     session,
     messageCount,
+    openPinCount,
     isLoading: sessionLoading,
     errorMessage: sessionErrorMessage,
     reconnectEscalated,
@@ -1215,9 +1214,7 @@ function SessionPage() {
     : false;
 
   // Dynamic document title and favicon based on session state
-  // Order matches session row: [favicon: status] [title: session emoji + name]
-  const sessionTitle = session ? getSessionTitle(session) : null;
-  const sessionEmoji = session?.emoji ? `${session.emoji} ` : "";
+  // Order matches session row: [favicon: status] [title: open pins + session emoji + name]
   const statusEmoji = session
     ? getStatusEmoji(
         session.active,
@@ -1228,10 +1225,7 @@ function SessionPage() {
         !!session.workingFolderMissing
       )
     : null;
-  const documentTitle = sessionTitle
-    ? `${sessionEmoji}${sessionTitle} - Hapimatic`
-    : "Hapimatic";
-  useDocumentTitle(documentTitle);
+  useSessionDocumentTitle(session, openPinCount);
 
   // Dynamic favicon shows status indicator (matches session row order)
   useEmojiFavicon(statusEmoji);
@@ -1769,6 +1763,8 @@ const sessionFileRoute = createRoute({
       ? { path, ...location }
       : { path, staged, ...location };
   },
+  // #7464: the editor belongs to one file of one session.
+  remountDeps: ({ params, search }) => [params.sessionId, search.path],
   component: FilePage,
 });
 
@@ -2151,6 +2147,11 @@ export function createAppRouter(history?: RouterHistory) {
     routeTree,
     history,
     scrollRestoration: true,
+    // #7464: a page belongs to one session. Every route under $sessionId is
+    // built anew for another session, so nothing opened, typed or still waiting
+    // in A can reach B.
+    defaultRemountDeps: ({ params }) =>
+      "sessionId" in params ? params.sessionId : undefined,
   });
 }
 

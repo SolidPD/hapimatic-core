@@ -625,36 +625,54 @@ export function findUsageRowHardLock(
  * last-good meters) are built with `utilization: {}`, so they fail that test
  * and stay unknown — the rp1-home#2074 guard against reading a failed read as
  * spare capacity.
+ *
+ * Only a window that is truly missing is filled in (#6113): null, not there, or
+ * with neither a percentage nor a reset time. A window with a reset time but no
+ * percentage is a real window whose use is unknown, so it is served as it came.
  */
 const finitePct = (v: number | null | undefined): v is number =>
   typeof v === "number" && Number.isFinite(v);
 
-/** True when the 5-hour window is absent from an otherwise-successful read
- *  (no finite 5-hour utilization, but a finite weekly one) — #6095. */
+/** True when the 5-hour window is absent from an otherwise-successful read: the
+ *  weekly percentage is finite, and the 5-hour window is null or missing, or has
+ *  neither a finite percentage nor a reset time (#6095, narrowed by #6113). */
 export function isFiveHourAbsent(
   utilization: Utilization | null | undefined
 ): boolean {
-  if (!utilization) return false;
-  return (
-    !finitePct(utilization.five_hour?.utilization) &&
-    finitePct(utilization.seven_day?.utilization)
-  );
+  if (!finitePct(utilization?.seven_day?.utilization)) return false;
+  const win = utilization?.five_hour;
+  return win == null || (!finitePct(win.utilization) && win.resets_at == null);
 }
 
 /** True for a window Hapimatic filled in for a missing 5-hour meter (#6095).
  *  The one reader of the `hapi_synthetic` marker — accepts any window shape so
- *  the web's looser structural window types can use it too. */
+ *  the web's looser structural window types can use it too. The marker is
+ *  believed only on the values Hapimatic writes with it, 0 % and no reset time
+ *  (#6113); a marked window with any other value (a malformed federation peer
+ *  row) is read as the real window it describes. */
 export function isSyntheticWindow(
-  win: { hapi_synthetic?: boolean } | null | undefined
+  win:
+    | {
+        utilization?: number | null;
+        resets_at?: string | null;
+        hapi_synthetic?: boolean;
+      }
+    | null
+    | undefined
 ): boolean {
-  return win?.hapi_synthetic === true;
+  return (
+    win?.hapi_synthetic === true &&
+    win.utilization === 0 &&
+    win.resets_at == null
+  );
 }
 
 /**
  * The utilization with a missing 5-hour window read as 0 % with no reset
- * (#6095). Returns the SAME object when the 5-hour window is real or the read
- * did not succeed, so an account that still reports the window behaves exactly
- * as before. Idempotent: the filled-in window carries a finite utilization.
+ * (#6095). Returns the SAME object when the 5-hour window is real (one with a
+ * reset time but no percentage included, #6113) or the read did not succeed, so
+ * an account that still reports the window behaves exactly as before.
+ * Idempotent: the filled-in window carries a finite utilization.
  */
 export function withEffectiveFiveHour(utilization: Utilization): Utilization {
   if (!isFiveHourAbsent(utilization)) return utilization;
@@ -803,6 +821,10 @@ function windowPaceScore(
  *     not the account — the old `max()` fold made a single-model-capped account
  *     look globally hot. Per-model routing reads the per-model meters instead
  *     (e.g. the "Fable weekly %" sort mode).
+ *   - 5-hour window with no finite percentage beside a finite weekly one → left out
+ *     of the score, its reset time included (#6113). Pacing "0 % used" against that
+ *     reset would score a use nobody reported, so the account keeps the score of the
+ *     same read without a 5-hour window.
  *   - Weekly reset null/unparseable → pace on the 5-hour window alone (full
  *     weight — it is the only time-aware signal left).
  *   - No usable reset at all → plain fullness `max(five_hour%, seven_day%)`,
@@ -847,9 +869,14 @@ export function computeUtilizationScore(
     WEEKLY_REFERENCE_BURN_PER_HOUR,
     now
   );
+  // #6113: a 5-hour window whose use is unknown has no pace; its reset time counts
+  // only when it has a percentage, or when the weekly one is unknown too.
+  const fiveHourUnknown =
+    !finitePct(utilization.five_hour?.utilization) &&
+    finitePct(utilization.seven_day?.utilization);
   const fiveHourScore = windowPaceScore(
     fiveHourPct,
-    utilization.five_hour?.resets_at,
+    fiveHourUnknown ? null : utilization.five_hour?.resets_at,
     FIVE_HOUR_WINDOW_MS,
     FIVE_HOUR_PACE_TARGET,
     FIVE_HOUR_REFERENCE_BURN_PER_HOUR,

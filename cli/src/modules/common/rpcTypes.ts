@@ -318,10 +318,68 @@ export interface ForceRefreshReport {
   };
 }
 
+// --- What runs in a session's window (issue #7582) ------------------------------
+// The daemon's `read-session-window` RPC. The hub asks it after a lost connection,
+// before it archives the session. A question of its own and no field of
+// `is-session-alive`: that one marks a start under way, and its `false` also means
+// "not in my list".
+
+/** What the hub knows of a session. All optional; #7629 reads them. */
+export interface KnownSession {
+  /** Absent when the session's record does not say it. It never means "daemon". */
+  begunBy?: "daemon" | "hand";
+  pid?: number;
+  process?: {
+    pid: number;
+    bootId: string;
+    pidNs: string;
+    pidStartTime: string;
+  };
+  host?: string;
+  agent?: string;
+  begunAt?: number;
+  saidEnded?: boolean;
+}
+
+/** Request body for the daemon `read-session-window` RPC. */
+export interface ReadSessionWindowRequest {
+  sessionTag: string;
+  known?: KnownSession;
+}
+
+/**
+ * The answer. Only `ended` is a proof that the session runs no more: `by` its
+ * process (none is left, #7629), or by its own window (found dead, or with an
+ * empty shell). The tmux launcher's Claude can live on in a window of its own, and
+ * the archive's reap ends it. `no-window` proves nothing: the window is gone, or was
+ * never here. Whoever reads this ignores a field it does not know and takes a
+ * `state` it does not know for "no answer".
+ */
+export interface ReadSessionWindowResponse {
+  state: "running" | "starting" | "ended" | "unread" | "unclear" | "no-window";
+  /** The reason in plain words, for the log. */
+  why?: string;
+  /** `unclear`: the window somebody has to look at. */
+  windowName?: string;
+  // #7629 fills these. They stand here so that the wire changes once.
+  /** What told it. Absent: the window. */
+  by?: "window" | "process";
+  window?: "none" | "own" | "busy" | "unread";
+  otherSession?: string;
+  pid?: number;
+  pidStartTime?: string;
+  begunBy?: "daemon" | "hand";
+  say?: string;
+}
+
+export type ReadSessionWindowHandler = (
+  params: Partial<ReadSessionWindowRequest>
+) => Promise<ReadSessionWindowResponse>;
+
 // --- Session liveness RPC (issue #1661) -----------------------------------------
 // Request/response for the daemon `is-session-alive` RPC. Used by the server's
-// reconnectSession (re-attach gate) and the 5-min force-kill watchdog to ask the
-// daemon whether a tmux-launcher session's launcher wrapper + tmux pane are
+// reconnectSession (re-attach gate), and by the 5-min watchdog of a hub from before
+// #7629, to ask the daemon whether a tmux-launcher session's launcher wrapper + tmux pane are
 // actually alive BEFORE deciding to respawn (kill) it. The daemon holds the
 // authoritative liveness signal (`pidToTrackedSession` + `tmux.isPaneDead`); the
 // server's `active` flag is the unreliable 10s-trip-wire that caused the bug.

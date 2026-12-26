@@ -17,9 +17,11 @@ import {
 } from "lucide-react";
 import {
   effectiveSavedTo,
+  isHtmlPage,
   pinFolderName,
   pinFolderPath,
   pinSaveSources,
+  pinSessionDir,
   resolveIssueRepo,
   type Pin,
   type PinIssueRef,
@@ -32,7 +34,10 @@ import {
   PIN_ACTION_CLASS,
   PinActionButton,
 } from "@/components/pins/PinAnswerControls";
-import { trimTrailingSlashes } from "@/components/pins/PinEvidence";
+import {
+  parentFolder,
+  trimTrailingSlashes,
+} from "@/components/pins/PinEvidence";
 import { usePinsContext } from "@/components/pins/pinsShared";
 import { HoverTooltip, HoverTooltipButton } from "@/components/ui/tooltip";
 import { useGitHubIssue } from "@/hooks/queries/useGitHubIssue";
@@ -100,8 +105,27 @@ function FolderLink(props: { path: string; label: string; tooltip: string }) {
   );
 }
 
+/** #7726: the session's own folder, as the Files tab reads it. */
+const SESSION_FOLDER = ".";
+
 /**
- * "Files:" and the pin's folder in the Files tab (R9), then where it was saved.
+ * #7726: the folder of each HTML page that the links in `linked` do not reach. The
+ * page's own line is no link until #6457, so this is the operator's way to the file
+ * and its Download. Only the "Files:" line reads it: what Save copies, and when Save
+ * is offered, is `pinSaveSources` alone.
+ */
+function otherPageFolders(pin: Pin, linked: readonly string[]): string[] {
+  const folders = (pin.evidence ?? [])
+    .filter(isHtmlPage)
+    .map(item => parentFolder(item.path) || SESSION_FOLDER);
+  return [...new Set(folders)].filter(
+    folder => !linked.some(at => `${folder}/`.startsWith(`${at}/`))
+  );
+}
+
+/**
+ * "Files:" and the pin's folder in the Files tab (R9), the folder of each HTML page
+ * that lies elsewhere (#7726), then where the pin was saved.
  * The session level of the path is a 36-character id, so the label shortens it
  * and the tooltip names it in full. A pin whose agent kept its files under
  * `GeneratedFiles/pins/` itself shows that folder alone.
@@ -112,10 +136,18 @@ export function PinFilesLine(props: { pin: Pin }) {
   const sources = pinSaveSources(sessionId, pin.evidence ?? []);
   const hasSources = sources.folders.length > 0 || sources.files.length > 0;
   const savedTo = effectiveSavedTo(pin);
-  if (!hasSources && !savedTo) return null;
   const folder = folderOf(sessionId, pin.key);
+  const pageFolders = otherPageFolders(pin, [
+    ...(hasSources ? [folder] : []),
+    ...(savedTo ? [trimTrailingSlashes(savedTo)] : []),
+  ]);
+  if (!hasSources && !savedTo && pageFolders.length === 0) return null;
+  const own = `${pinSessionDir(sessionId)}/`;
   return (
-    <div className={FACTS_LINE_CLASS} data-testid="pin-files-line">
+    <div
+      className={`${FACTS_LINE_CLASS}${pageFolders.length > 0 ? " flex-wrap" : ""}`}
+      data-testid="pin-files-line"
+    >
       <Folder style={LINE_ICON} className="shrink-0" aria-hidden />
       <span className="shrink-0">Files:</span>
       {hasSources ? (
@@ -125,6 +157,18 @@ export function PinFilesLine(props: { pin: Pin }) {
           tooltip={`Open in the Files tab: ${folder}/`}
         />
       ) : null}
+      {pageFolders.map(at => (
+        <FolderLink
+          key={at}
+          path={at}
+          label={
+            at === SESSION_FOLDER
+              ? "session folder"
+              : `${at}/`.replace(own, ".hapi/pins/…/")
+          }
+          tooltip={`Open in the Files tab: ${at}/`}
+        />
+      ))}
       {hasSources && savedTo ? (
         <span className="shrink-0">· saved to</span>
       ) : null}

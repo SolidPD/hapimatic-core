@@ -109,6 +109,15 @@ export function pinSavedPath(key: string): string {
   return `${PIN_SAVED_DIR}/${pinFolderName(key)}`;
 }
 
+/**
+ * #7726: true for an HTML page in a pin's evidence, which no pin shows until #6457.
+ * Any other file given as `page` (a Markdown file, a PDF) opens in the file viewer,
+ * so it keeps its link and nothing is said of it.
+ */
+export function isHtmlPage(evidence: { type: string; path: string }): boolean {
+  return evidence.type === "page" && /\.x?html?$/i.test(evidence.path);
+}
+
 /** A path's segments with empty and `.` segments dropped. */
 function segmentsOf(path: string): string[] {
   return path.split("/").filter(segment => segment !== "" && segment !== ".");

@@ -18,6 +18,7 @@ import {
   parseHiddenParam,
 } from "../../../extensions/git-rpc/fileSearchArgs";
 import {
+  cleanRemoteAddress,
   defineCapability,
   toSessionSummary,
   type BillableSwitchHeader,
@@ -458,6 +459,8 @@ export function createSessionDataRoutes(
         // this body verbatim, so a sender on another node sees it too.
         ...pendingDeliveryField(deps.getStore?.(), sessionId),
         message: { id: result.message.id, seq: result.message.seq },
+        // #7749: additive too: a delivered code that approved nothing says so.
+        ...(result.notice ? { notice: result.notice } : {}),
       });
     }
   );
@@ -706,7 +709,8 @@ export function createSessionDataRoutes(
       });
       const stdout = proc.stdout.toString().trim();
       if (proc.exitCode === 0 && stdout) {
-        return c.json({ success: true, stdout });
+        // #7812: host and name only, or the shape of one without a link.
+        return c.json({ success: true, stdout: cleanRemoteAddress(stdout) });
       }
       return c.json({
         success: false,

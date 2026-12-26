@@ -9,6 +9,7 @@ import {
 } from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Button } from "@/components/ui/button";
+import { useEarlyPressGuard } from "@/components/ui/ConfirmDialog";
 import { Spinner } from "@/components/Spinner";
 
 /** A session bound to the account being removed. */
@@ -69,6 +70,8 @@ export function RemoveAccountsModal(props: RemoveAccountsModalProps) {
   const [chosenNodes, setChosenNodes] = useState<Set<string>>(() => new Set());
   const [scopeOpen, setScopeOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The second step comes up under the finger that asked for it (#7763).
+  const guard = useEarlyPressGuard(isOpen && phase === "confirm");
 
   // Seed "Everywhere" each time the modal opens on an account. Seeded on open
   // ONLY — a mid-open prop change must not clobber the user's choice.
@@ -276,6 +279,7 @@ export function RemoveAccountsModal(props: RemoveAccountsModalProps) {
                     : "text-red-500"
                 }
                 onClick={handleConfirm}
+                {...guard}
                 disabled={isPending || !canRemove}
                 data-testid="remove-account-confirm"
               >

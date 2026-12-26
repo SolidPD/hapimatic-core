@@ -694,13 +694,15 @@ export type ReleaseHealthSourceClass =
 /**
  * Error-log categories that never count against a release (#6173 R2): failures
  * a session reports from outside the app (`api-error`, `tool-error`,
- * `prompt-blocked`) and an operational watchdog.
+ * `prompt-blocked`) and two operational records: a sessions slice under memory
+ * pressure, and a session at its task limit (#7623).
  */
 export const RELEASE_HEALTH_EXCLUDED_CATEGORIES = [
   "api-error",
   "tool-error",
   "prompt-blocked",
   "slice-pressure-watchdog",
+  "session-task-limit",
 ] as const;
 
 /** A version the route accepts: a release or a local test build (`-AA`). */

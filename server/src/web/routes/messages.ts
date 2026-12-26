@@ -325,6 +325,8 @@ export function createMessagesRoutes(
             sessionResult.sessionId
           ),
           message: { id: result.message.id, seq: result.message.seq },
+          // #7749: additive too: a delivered code that approved nothing says so.
+          ...(result.notice ? { notice: result.notice } : {}),
         });
       }
 

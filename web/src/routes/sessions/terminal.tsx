@@ -4,6 +4,7 @@ import { useParams } from "@tanstack/react-router";
 import type { Terminal } from "@xterm/xterm";
 import { useAppContext } from "@/lib/app-context";
 import { useSession } from "@/hooks/queries/useSession";
+import { useSessionDocumentTitle } from "@/hooks/useSessionDocumentTitle";
 import { useTerminalSocket } from "@/hooks/useTerminalSocket";
 import { useKeyboardVisible } from "@/hooks/useKeyboardVisible";
 import { TerminalView } from "@/components/Terminal/TerminalView";
@@ -31,7 +32,8 @@ import { SessionOfflineBar } from "@/components/session/SessionOfflineBar";
 export default function TerminalPage() {
   const { sessionId } = useParams({ from: "/sessions/$sessionId/terminal" });
   const { api, token } = useAppContext();
-  const { session } = useSession(api, sessionId, true); // Active session polling
+  const { session, openPinCount } = useSession(api, sessionId, true); // Active session polling
+  useSessionDocumentTitle(session, openPinCount);
   // #4517 (R1): ONE stable id per session — never a fresh UUID per mount — so
   // every tab, reload and device for this session addresses the same shell.
   const terminalId = useMemo(() => `${sessionId}:shell`, [sessionId]);

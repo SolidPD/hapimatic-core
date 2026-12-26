@@ -8,6 +8,9 @@ import { Spinner } from "@/components/Spinner";
 import { Button } from "@/components/ui/button";
 import { heldPressProps } from "@/components/ToolCard/elicitationPressHold";
 
+/** Tools whose card shows one command: a yes for the session names it. */
+const COMMAND_TOOLS = ["Bash", "Monitor", "PowerShell"];
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object";
 }
@@ -185,6 +188,9 @@ export function PermissionFooter(props: {
     toolName === "Write" ||
     toolName === "NotebookEdit";
   const hideAllowForSession =
+    // With no command a yes names nothing, as for a Monitor on an address
+    (COMMAND_TOOLS.includes(toolName) &&
+      !getInputStringAny(props.tool.input, ["command", "cmd"])) ||
     toolName === "Edit" ||
     toolName === "MultiEdit" ||
     toolName === "Write" ||
@@ -224,12 +230,10 @@ export function PermissionFooter(props: {
     if (!canAllowForSession || loading || loadingAllEdits || loadingForSession)
       return;
     setLoadingForSession(true);
-    const command =
-      toolName === "Bash"
-        ? getInputStringAny(props.tool.input, ["command", "cmd"])
-        : null;
-    const toolIdentifier =
-      toolName === "Bash" && command ? `Bash(${command})` : toolName;
+    const command = COMMAND_TOOLS.includes(toolName)
+      ? getInputStringAny(props.tool.input, ["command", "cmd"])
+      : null;
+    const toolIdentifier = command ? `${toolName}(${command})` : toolName;
     await run(
       () =>
         props.api.approvePermission(props.sessionId, permission.id, {

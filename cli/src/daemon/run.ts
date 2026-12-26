@@ -105,6 +105,12 @@ import {
   mintLocalServerJwt,
 } from "@/accounts/remoteChainIndependence";
 import type { DaemonContext } from "./daemonContext";
+import {
+  untilServerAnswers,
+  waitForServer,
+  type ServerWaitClock,
+} from "./serverWait";
+import { readSessionProcess } from "./sessionOwnProcess";
 import { createSessionTracker, resolveMaxConcurrent } from "./sessionTracker";
 import { createSessionSpawner } from "./sessionSpawner";
 import { createUnreadSessions, loadRecovered } from "./unreadSessions";
@@ -152,6 +158,8 @@ export interface StartDaemonTestSeams {
   ) => ReturnType<typeof setTimeout>;
   /** Injectable `clearTimeout` for the two `SupervisedLoop`s (defaults to global). */
   clearTimeoutFn?: (handle: ReturnType<typeof setTimeout>) => void;
+  /** Injectable clock of the wait for the server (#5369; defaults to its own). */
+  serverWaitClock?: ServerWaitClock;
 }
 
 /**
@@ -380,6 +388,11 @@ export async function startDaemon(
       );
     }
 
+    // #5369: the recovery asks the server which sessions it knows, so a server
+    // that is not up yet is waited for here, before anything is judged without it
+    // (by the unit's own daemon; one begun by hand asks nothing, serverWait.ts).
+    if (tmuxEnabled) await waitForServer(testSeams.serverWaitClock);
+
     // Initialize session recovery (for tmux-backed sessions)
     // Returns recovered sessions so we can populate the tracking map below. (Issue #603)
     const recoveredSessions = await initializeRecovery();
@@ -441,7 +454,10 @@ export async function startDaemon(
       isTmuxWindowWrapperAlive,
       stopSession,
     } = tracker;
-    const { spawnSession, isStarting } = createSessionSpawner(ctx, tracker);
+    const { spawnSession, isStarting, isUnderWay } = createSessionSpawner(
+      ctx,
+      tracker
+    );
     const unread = createUnreadSessions(ctx, {
       readAgain: (tag, stillWanted) => {
         const recovery = getRecoveryService();
@@ -449,6 +465,9 @@ export async function startDaemon(
         return recovery.readAgain(tag, stillWanted);
       },
       isStarting,
+      isUnderWay,
+      keepsWindows: () => getRecoveryService() !== null,
+      readProcess: readSessionProcess,
       isWrapperAlive: isTmuxWindowWrapperAlive,
       windowOfAnother: async tag =>
         (await getRecoveryService()?.windowOfAnother(tag)) ?? null,
@@ -597,48 +616,19 @@ export async function startDaemon(
       startedAt: Date.now(),
     };
 
-    // Create API client and register machine — with retry for transient
-    // server unavailability. On WSL, systemd service ordering may not
-    // guarantee the server is ready when the daemon starts. (Issue #823)
-    // Retry up to 5 times with increasing delays: 2s, 4s, 8s, 16s, 30s.
+    // Create API client and register machine. A server that is not up yet is
+    // waited for (#823, #5369); a real fault ends the start with its sentence.
     const api = await ApiClient.create();
-    let machine!: Machine;
-    const MAX_REGISTRATION_ATTEMPTS = 5;
-    for (let attempt = 1; attempt <= MAX_REGISTRATION_ATTEMPTS; attempt++) {
-      try {
-        machine = await api.getOrCreateMachine({
+    const machine: Machine = await untilServerAnswers(
+      () =>
+        api.getOrCreateMachine({
           machineId,
           metadata: buildMachineMetadata(),
           daemonState: initialDaemonState,
-        });
-        logger.debug(`[DAEMON RUN] Machine registered: ${machine.id}`);
-        break;
-      } catch (error) {
-        const isLastAttempt = attempt === MAX_REGISTRATION_ATTEMPTS;
-        const isNetworkError =
-          error instanceof Error &&
-          (error.message.includes("ECONNREFUSED") ||
-            error.message.includes("timeout") ||
-            error.message.includes("ECONNRESET") ||
-            error.message.includes("ETIMEDOUT") ||
-            error.message.includes("socket hang up"));
-
-        if (isLastAttempt || !isNetworkError) {
-          logger.error(
-            `[DAEMON RUN] Machine registration failed after ${attempt} attempt(s)`,
-            error
-          );
-          throw error;
-        }
-
-        const delayMs = Math.min(2000 * Math.pow(2, attempt - 1), 30_000);
-        logger.warn(
-          `[DAEMON RUN] Server unreachable (attempt ${attempt}/${MAX_REGISTRATION_ATTEMPTS}), ` +
-            `retrying in ${delayMs / 1000}s: ${(error as Error).message}`
-        );
-        await new Promise(resolve => setTimeout(resolve, delayMs));
-      }
-    }
+        }),
+      testSeams.serverWaitClock
+    );
+    logger.debug(`[DAEMON RUN] Machine registered: ${machine.id}`);
 
     // Create realtime machine session
     // Issue #4423: the machine-rotator role, evaluated once; #6162 reports it.
@@ -656,6 +646,10 @@ export async function startDaemon(
       stopSession,
       requestShutdown: () => requestShutdown("hapi-app"),
       isSessionAlive: unread.isSessionAlive,
+      readSessionWindow: async params => {
+        if (!params?.sessionTag) throw new Error("sessionTag is required");
+        return await unread.look(params.sessionTag, params.known);
+      },
       // Issue #2299 (Task 3): read-only capacity probe, asked before the kill of an
       // account switch or a sign-in renewal (no other restart asks): "would
       // creditHapiSessionId's respawn be admitted right now?" It reads the SAME credited

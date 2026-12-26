@@ -103,6 +103,7 @@ export function SettingsDrawer() {
     <>
       <div
         data-testid="settings-drawer-backdrop"
+        data-tap-layer=""
         className="fixed inset-0 z-40 bg-black/50"
         onClick={closeDrawer}
       />

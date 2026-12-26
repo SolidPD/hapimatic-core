@@ -122,6 +122,7 @@ export function readTranscript(path: string): {
 } {
   let raw: string;
   try {
+    assertPlainFile(statSync(path));
     raw = readFileSync(path, "utf-8");
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
@@ -262,6 +263,16 @@ export function resolveBounds(
   };
 }
 
+/** Issue #7854: a transcript is a plain file; the readers here open nothing else. */
+export function assertPlainFile(stat: { isFile(): boolean }): void {
+  if (!stat.isFile()) throw new Error("the transcript is not a plain file");
+}
+
+function openPlainFile(path: string): number {
+  assertPlainFile(statSync(path));
+  return openSync(path, "r");
+}
+
 /** Size of the file at `path`, or null when it is missing or cannot be stat'd. */
 function fileSizeOrNull(path: string): number | null {
   try {
@@ -312,7 +323,7 @@ export function scanLinesBackward(
   visit: (line: Buffer, lineStart: number) => "stop" | "continue",
   opts: { maxBytes: number; chunkBytes: number; needles?: Buffer[] }
 ): { sizeBytes: number; bytesScanned: number; hitCap: boolean } {
-  const fd = openSync(path, "r");
+  const fd = openPlainFile(path);
   try {
     const sizeBytes = fstatSync(fd).size;
     let pos = sizeBytes;
@@ -366,7 +377,7 @@ export function readEntriesFrom(
   path: string,
   start: number
 ): { entries: TranscriptEntry[]; skipped: number } {
-  const fd = openSync(path, "r");
+  const fd = openPlainFile(path);
   let buf: Buffer;
   try {
     const size = fstatSync(fd).size;
@@ -411,8 +422,8 @@ export const TRANSCRIPT_STREAM_MAX_LINE_BYTES = 64 * 1024 * 1024;
  * chunks, the joined copy, the decoded string): bounded, not one line's size.
  *
  * It throws on any I/O error (entries already passed to `visit` stay passed):
- * ENOENT from the open (test it with `isMissingFileError`), EACCES, EISDIR, a
- * short read, or a line over `maxLineBytes`. It reads the whole file synchronously, so it is for offline
+ * ENOENT (test it with `isMissingFileError`), EACCES, a path that is no plain file,
+ * a short read, or a line over `maxLineBytes`. It reads the whole file synchronously, so it is for offline
  * callers (the orphan-duration backfill), never the server's event loop.
  */
 export function forEachTranscriptEntry(
@@ -434,7 +445,7 @@ export function forEachTranscriptEntry(
     else visit(admitted);
   };
 
-  const fd = openSync(path, "r");
+  const fd = openPlainFile(path);
   try {
     const sizeBytes = fstatSync(fd).size;
     let pos = 0;
@@ -525,7 +536,7 @@ export function findNeedlesInFile(
   if (needles.length === 0) return found;
   const overlap = Math.max(...needles.map(n => n.length)) - 1;
   const step = Math.max(1, Math.floor(chunkBytes));
-  const fd = openSync(path, "r");
+  const fd = openPlainFile(path);
   try {
     const size = fstatSync(fd).size;
     const start = tail === undefined ? 0 : Math.max(0, size - tail.maxBytes);

@@ -313,8 +313,9 @@ export interface ImportPlanSummary {
   stagingHandle: string;
   /**
    * #2620 (F6): resolved destination paths this commit will write to, surfaced
-   * so the operator sees the target BEFORE committing. A same-machine instance
-   * resolves these to the host `~/.claude` (+ `~/.claude.json`) UNLESS
+   * so the operator sees the target BEFORE committing. A test instance resolves
+   * these to its own config folder in its data dir (#7502). A same-machine
+   * instance of another kind resolves them to the host `~/.claude` (+ `~/.claude.json`) UNLESS
    * `CLAUDE_CONFIG_DIR`/`claudeDir` redirects the config root (both then follow
    * it, with `hostConfigPath` INSIDE the resolved root).
    */

@@ -6,6 +6,7 @@ import {
 } from "../../sync/openPinCountReads";
 import {
   RECORD_CHANGED_CODE,
+  WINDOW_TAKEN_CODE,
   WINDOW_UNCLEAR_CODE,
   WINDOW_UNREAD_CODE,
 } from "../../sync/respawnBase";
@@ -126,6 +127,7 @@ import {
   headroomWarnings,
   sessionModelFamily,
 } from "../../accounts/accountHeadroom";
+import { withCleanRepoLink } from "@hapi/protocol";
 import type { SpawnWarning } from "@hapi/protocol";
 import type { ErrorLogger } from "../../logging/errorLogger";
 import { resolvePinsEnabled } from "../../config/pinsConfig";
@@ -571,6 +573,12 @@ export function createSessionsRoutes(
                 const nodeSummary = registry
                   .getNodeSummaries()
                   .find(s => s.nodeId === node.nodeId);
+                if (body.session) {
+                  // #7812: an older machine keeps more in its session's link.
+                  body.session.metadata = withCleanRepoLink(
+                    body.session.metadata
+                  );
+                }
                 if (body.session && nodeSummary) {
                   body.session = {
                     ...body.session,
@@ -981,6 +989,13 @@ export function createSessionsRoutes(
           result.code === WINDOW_UNCLEAR_CODE
         ) {
           return c.json({ error: result.message, code: result.code }, 409);
+        }
+        // Issue #7755: only a job tells the two apart; the page reads the sentence.
+        if (result.code === WINDOW_TAKEN_CODE) {
+          return c.json(
+            { error: result.message, code: WINDOW_UNCLEAR_CODE },
+            409
+          );
         }
 
         return c.json({ error: result.message }, 500);

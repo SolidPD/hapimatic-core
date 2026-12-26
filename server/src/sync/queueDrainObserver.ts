@@ -95,6 +95,8 @@ export class QueueDrainObserver {
   // idle cycle" (R4) across the CLI round-trip window where a level-triggered
   // dispatch has not yet produced a thinking:true→false edge.
   private readonly dispatchedSinceIdle = new Set<string>();
+  /** #7526: the process that connected last, per session (its runner key). */
+  private readonly runners = new Map<string, string>();
   private unsubscribe: (() => void) | null = null;
 
   constructor(
@@ -137,6 +139,7 @@ export class QueueDrainObserver {
     this.prevState.clear();
     this.inFlight.clear();
     this.dispatchedSinceIdle.clear();
+    this.runners.clear();
   }
 
   /**
@@ -152,13 +155,12 @@ export class QueueDrainObserver {
     // Issue #3235: prune the drain-guard state alongside prevState.
     this.inFlight.delete(sessionId);
     this.dispatchedSinceIdle.delete(sessionId);
+    this.runners.delete(sessionId);
   }
 
   private handle(event: SyncEvent): void {
     if (event.type === "session-removed") {
-      this.prevState.delete(event.sessionId);
-      this.inFlight.delete(event.sessionId);
-      this.dispatchedSinceIdle.delete(event.sessionId);
+      this.onSessionDeleted(event.sessionId);
       return;
     }
 
@@ -242,6 +244,28 @@ export class QueueDrainObserver {
   wake(sessionId: string): void {
     if (this.inFlight.has(sessionId)) return;
     this.drainIfIdle(sessionId);
+  }
+
+  /**
+   * #7526: a process of the session connected. Nothing leaves the queue without
+   * a connection (`SyncEngine.popHeadQueuedMessage`), and no edge may follow this
+   * one, so the caller runs the answer at the first heartbeat on it, and that
+   * wakes the drain. Not sooner: until then the hub only remembers whether the
+   * session works, and after a hub restart it does not even do that. False: the
+   * hub took no notice of that heartbeat (it was old), so the next one counts. A new
+   * process also begins a new cycle, because what went out before may have died
+   * with the old one; the same one coming back does not.
+   */
+  connected(sessionId: string, runnerKey?: string): () => boolean {
+    if (!runnerKey || this.runners.get(sessionId) !== runnerKey) {
+      this.dispatchedSinceIdle.delete(sessionId);
+    }
+    if (runnerKey) this.runners.set(sessionId, runnerKey);
+    return () => {
+      if (!this.engine.getSession(sessionId)?.active) return false;
+      this.wake(sessionId);
+      return true;
+    };
   }
 
   /**

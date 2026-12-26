@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { Database } from "bun:sqlite";
 
+import { withCleanRepoLink } from "@hapi/protocol";
 import {
   parseAllTurns,
   type TurnParseResult,
@@ -202,7 +203,10 @@ interface EnrichedColumns {
 }
 
 function reconstructEnrichedColumns(session: SessionRow): EnrichedColumns {
-  const m = (safeParseJson(session.metadata) ?? {}) as SessionMetadata;
+  // #7812: the raw row; its name is read as the store reads it (K4).
+  const m = withCleanRepoLink(
+    (safeParseJson(session.metadata) ?? {}) as SessionMetadata
+  );
   const linked = safeParseJson(session.linked_issue) as {
     number?: number;
   } | null;

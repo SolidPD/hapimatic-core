@@ -14,6 +14,7 @@ import { useMachines } from "@/hooks/queries/useMachines";
 import { useFederatedSessions } from "@/hooks/queries/useFederatedSessions";
 import { useToast } from "@/components/Toast";
 import { queryKeys } from "@/lib/query-keys";
+import { newPageSlot, PageSlotContext } from "@/hooks/useKeptWords";
 
 export type PaneView =
   | { type: "list" }
@@ -31,14 +32,19 @@ export function SplitPaneContentView(props: {
   onNavigate: (view: PaneView) => void;
 }): React.ReactElement {
   const { view, api, onBack, onNavigate } = props;
+  const [slot] = useState(newPageSlot);
 
   if (view.type === "session") {
     return (
-      <SplitPaneSessionView
-        sessionId={view.sessionId}
-        api={api}
-        onBack={onBack}
-      />
+      <PageSlotContext.Provider value={slot}>
+        <SplitPaneSessionView
+          // #7464: the half's page belongs to one session (as the routes do).
+          key={view.sessionId}
+          sessionId={view.sessionId}
+          api={api}
+          onBack={onBack}
+        />
+      </PageSlotContext.Provider>
     );
   }
 

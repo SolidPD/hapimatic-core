@@ -241,6 +241,7 @@ export function SessionIdDisplay({
       {/* Dialog overlay */}
       {isDialogOpen && (
         <div
+          data-tap-layer=""
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50"
           onClick={handleBackdropClick}
         >

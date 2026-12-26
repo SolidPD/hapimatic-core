@@ -6,7 +6,7 @@ import { defineCapability } from "@hapi/protocol";
 import type { WebAppEnv } from "../../middleware/auth";
 import { cataloged } from "../../../capabilities/cataloged";
 import type { FederationDeps } from "./shared";
-import { checkFederationToken } from "./shared";
+import { checkCallerNamespaceIfPresent, checkFederationToken } from "./shared";
 
 export function createFederationEventRoutes(
   deps: FederationDeps
@@ -121,6 +121,16 @@ export function createFederationEventRoutes(
       if (!session) {
         return c.json({ error: "Session not found" }, 404);
       }
+      // #7611: a hub built before it names no caller and is answered as before; the
+      // strict form is #6349's.
+      const namespaceError = checkCallerNamespaceIfPresent(
+        c,
+        session,
+        deps,
+        "GET /federation/sessions/:id/events",
+        "#7611"
+      );
+      if (namespaceError) return namespaceError;
 
       const subscriptionId = randomUUID();
 

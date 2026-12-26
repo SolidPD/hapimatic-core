@@ -22,6 +22,7 @@ import { getLastRoute, saveLastRoute } from "./lib/route-persistence";
 import { SplitViewProvider } from "./lib/split-view-context";
 import { ThemeProvider } from "./design/ThemeProvider";
 import { ThemePersistenceBridge } from "./design/ThemePersistenceBridge";
+import { installTapThroughGuard } from "./lib/tapThroughGuard";
 import { getStoredThemeId } from "./design/themePersistence";
 
 declare global {
@@ -170,6 +171,10 @@ async function bootstrap() {
   // BEFORE the first paint — no flash of the default mint theme. `undefined` (no
   // stored choice / storage unavailable) makes C1 fall back to DEFAULT_THEME_ID.
   const initialThemeId = getStoredThemeId();
+
+  // The second tap of a double tap does nothing to what lay below a closed
+  // dialog (#7562). Before React, whose own listeners must not hear it first.
+  installTapThroughGuard();
 
   ReactDOM.createRoot(document.getElementById("root")!).render(
     <React.StrictMode>

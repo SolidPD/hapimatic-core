@@ -30,8 +30,10 @@ import {
   type ScheduleState,
 } from "@/components/NewSession/ScheduleSection";
 import {
+  dropUntouchedLimits,
   scheduledTaskToScheduleState,
   scheduleStateToUpdateRequest,
+  untouchedLimits,
 } from "@/lib/scheduleConverters";
 import { apiErrorServerMessage } from "@/lib/apiErrorMessage";
 
@@ -84,6 +86,9 @@ export function ScheduleForm({
   const [scheduleState, setScheduleState] = useState<ScheduleState>(() =>
     existing ? scheduledTaskToScheduleState(existing) : defaultScheduleState
   );
+  const [untouched] = useState(() =>
+    existing ? untouchedLimits(existing) : {}
+  );
 
   const [formError, setFormError] = useState<string | null>(null);
   const [tries, setTries] = useState(0);
@@ -130,14 +135,12 @@ export function ScheduleForm({
         // Build update request from ScheduleSection state
         const update: UpdateScheduledTaskRequest =
           scheduleStateToUpdateRequest(scheduleState);
+        dropUntouchedLimits(update, untouched);
 
         // Override with identity fields
         update.name = name.trim();
         update.emoji = emoji ?? undefined;
         update.projectDirectory = projectDirectory.trim();
-
-        // Preserve deleteAfterRun from existing task
-        update.deleteAfterRun = existing.deleteAfterRun;
 
         // Session type fields
         update.sessionType = sessionType;

@@ -48,6 +48,7 @@ import { TrackedStartListener } from "@/components/TrackedStartListener";
 import { ProtectedSeatConfirmHost } from "@/components/session/ProtectedSeatConfirmDialog";
 import { ReloginLinkListener } from "@/components/ReloginLinkListener";
 import { SettingsDrawer } from "@/components/SettingsDrawer";
+import { OlderIconNotice } from "@/components/OlderIconNotice";
 import { OnboardingHost } from "@/components/onboarding/OnboardingHost";
 import { BackupFirstRunPrompt } from "@/components/backup/BackupFirstRunPrompt";
 import { useSplitViewContext } from "@/lib/split-view-context";
@@ -633,6 +634,8 @@ export function App() {
               host, presented over /sessions after launch; it waits for the tour
               above (contract LC6: hapi:onboarding-open / hapi:backup-prompt-*). */}
           <BackupFirstRunPrompt />
+          {/* #7379: tells the owner of an older iPhone or iPad icon once. */}
+          <OlderIconNotice />
         </ExtensionHostProvider>
       </AppContextProvider>
     </ToastProvider>

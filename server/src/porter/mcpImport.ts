@@ -2,7 +2,8 @@
 import { chmod, rename, writeFile, readdir, mkdir } from "node:fs/promises";
 import { existsSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
+import { namesNodeClaude } from "./testInstanceDestination";
 import { randomUUID } from "node:crypto";
 import type { McpServerEntry } from "@hapi/protocol/porter";
 import { withFileLock, FileLockTimeoutError } from "./fileLock";
@@ -120,6 +121,8 @@ export interface McpCommandResolution {
 export interface ResolveMcpCommandOptions {
   /** Destination home — `dirname(claudeDir)`; the source-home rewrite target. */
   destHome: string;
+  /** #7502: where the source's `.claude` went, when not to `<destHome>/.claude`. */
+  configRoot?: string;
   /** PATH used for the runtime probe. Defaults to the import process's PATH. */
   pathEnv?: string;
   /** Injected PATH probe (tests). Defaults to `Bun.which` + a PATH-scan fallback. */
@@ -198,8 +201,13 @@ export function resolveMcpCommand(
         reason: `source-home command path contains a ".." segment and is not translated: "${command}"`,
       };
     }
-    const rest = command.slice(srcHome.length).replace(/^\/+/, "");
-    const translated = join(opts.destHome, rest);
+    const rest = posix
+      .normalize(command.slice(srcHome.length))
+      .replace(/^\/+/, "");
+    const translated =
+      opts.configRoot !== undefined && /^\.claude(\/|$)/.test(rest)
+        ? join(opts.configRoot, rest.slice(".claude".length))
+        : join(opts.destHome, rest);
     if (existsSync(translated)) {
       return { resolvable: true, translatedCommand: translated };
     }
@@ -207,6 +215,18 @@ export function resolveMcpCommand(
       resolvable: false,
       nonPortable: true,
       reason: `source-home command path is not portable to this destination: "${command}"`,
+    };
+  }
+
+  // #7502: on a test instance another `.claude` is the node's.
+  if (
+    opts.configRoot !== undefined &&
+    namesNodeClaude(command, opts.configRoot)
+  ) {
+    return {
+      resolvable: false,
+      nonPortable: true,
+      reason: `the command names another .claude folder, not this test instance's own: "${command}"`,
     };
   }
 

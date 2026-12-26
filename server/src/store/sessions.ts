@@ -2,7 +2,11 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import type { NotesWrite, SessionView, UiCollapseState } from "@hapi/protocol";
-import { MAX_RUNNER_KEYS_PER_LIST, mayReplaceNotes } from "@hapi/protocol";
+import {
+  MAX_RUNNER_KEYS_PER_LIST,
+  mayReplaceNotes,
+  withCleanRepoLink,
+} from "@hapi/protocol";
 
 import type { StoredSession, VersionedUpdateResult } from "./types";
 import { safeJsonParse } from "./json";
@@ -97,7 +101,8 @@ function toStoredSession(
     machineId: row.machine_id,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
-    metadata: safeJsonParse(row.metadata),
+    // #7812: an older row's link is read with host and name only; the row stays.
+    metadata: withCleanRepoLink(safeJsonParse(row.metadata)),
     metadataVersion: row.metadata_version,
     agentState: safeJsonParse(row.agent_state),
     agentStateVersion: row.agent_state_version,
@@ -235,7 +240,7 @@ export function getOrCreateSessionWithFlag(
       const now = Date.now();
       const id = randomUUID();
 
-      const metadataJson = JSON.stringify(metadata);
+      const metadataJson = JSON.stringify(withCleanRepoLink(metadata));
       const agentStateJson =
         agentState === null || agentState === undefined
           ? null
@@ -336,12 +341,13 @@ export function updateSessionMetadata(
     field: "metadata",
     versionField: "metadata_version",
     expectedVersion,
-    value: metadata,
+    // #7812: cleaned here, because a success answers with this very value.
+    value: withCleanRepoLink(metadata),
     encode: value => {
       const json = JSON.stringify(value);
       return json === undefined ? null : json;
     },
-    decode: safeJsonParse,
+    decode: stored => withCleanRepoLink(safeJsonParse(stored)),
     setClauses: [
       "updated_at = CASE WHEN @touch_updated_at = 1 THEN @updated_at ELSE updated_at END",
       "seq = seq + 1",

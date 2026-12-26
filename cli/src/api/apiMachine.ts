@@ -22,6 +22,7 @@ import { backoff } from "@/utils/time";
 import { RpcHandlerManager } from "./rpc/RpcHandlerManager";
 import { registerCommonHandlers } from "../modules/common/registerCommonHandlers";
 import type {
+  ReadSessionWindowHandler,
   SpawnSessionOptions,
   SpawnSessionResult,
 } from "../modules/common/rpcTypes";
@@ -69,6 +70,7 @@ import {
   HAS_CLAUDE_CONVERSATION_META,
   RECOVER_WORKTREE_META,
   IS_SESSION_ALIVE_META,
+  READ_SESSION_WINDOW_META,
   CAPACITY_PROBE_META,
 } from "@/api/rpc/capabilityMeta";
 
@@ -136,15 +138,10 @@ type MachineRpcHandlers = {
   spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
   stopSession: (sessionId: string) => boolean;
   requestShutdown: () => void;
-  /**
-   * Issue #1661: report whether a tmux-launcher session's wrapper + pane are
-   * alive. Unlike `get-session-claude-id` / `has-claude-conversation` (stateless
-   * store/filesystem reads registered directly in the ApiMachineClient
-   * constructor), this needs the daemon's LIVE `pidToTrackedSession` state, so it
-   * is provided by run.ts as a closure here. Returns `true` (tracked + pane not
-   * dead), `false` (untracked/dead), or `null` (uncertain — caller respawns).
-   */
+  /** Issue #1661: from the daemon's LIVE list (run.ts), unlike the stateless
+   *  reads of the constructor. `null`: uncertain, so the caller respawns. */
   isSessionAlive: (sessionTag: string) => Promise<boolean | null>;
+  readSessionWindow?: ReadSessionWindowHandler;
   /**
    * Issue #2299 (Task 3): read-only capacity probe. Like `isSessionAlive`, it
    * needs the daemon's LIVE count (the credited `computeEffectiveCount`), so run.ts
@@ -522,6 +519,7 @@ export class ApiMachineClient {
     stopSession,
     requestShutdown,
     isSessionAlive,
+    readSessionWindow,
     capacityProbe,
   }: MachineRpcHandlers): void {
     this.rpcHandlerManager.registerHandler(
@@ -1021,14 +1019,8 @@ export class ApiMachineClient {
       RECOVER_WORKTREE_META
     );
 
-    // Issue #1661: liveness probe for the reconnect re-attach gate
-    // (syncEngine.reconnectSession) and the 5-min force-kill watchdog
-    // (syncEngine onForceKill). Unlike the two handlers above (stateless
-    // store/fs reads), this needs the daemon's LIVE pidToTrackedSession map, so
-    // it delegates to the `isSessionAlive` closure run.ts wires in via
-    // setRPCHandlers. The closure is fault-tolerant (returns null on any
-    // internal fault); a thrown error here is also caught by the RpcGateway,
-    // which maps it to null — both paths satisfy the null-tolerant contract.
+    // Issue #1661: asked by the reconnect gate (the watchdog: #7629). The closure
+    // answers null on a fault, and the RpcGateway reads a throw as null too.
     this.rpcHandlerManager.registerHandler(
       "is-session-alive",
       async (params: { sessionTag?: string }) => {
@@ -1041,6 +1033,15 @@ export class ApiMachineClient {
       },
       IS_SESSION_ALIVE_META
     );
+
+    // Issue #7582: not registered means "no answer" to the hub that asks.
+    if (readSessionWindow) {
+      this.rpcHandlerManager.registerHandler(
+        "read-session-window",
+        readSessionWindow,
+        READ_SESSION_WINDOW_META
+      );
+    }
 
     // Issue #2299 (Task 3): capacity-probe machine RPC. Delegates to the run.ts
     // closure, which reads the daemon's LIVE credited count. Read-only — never

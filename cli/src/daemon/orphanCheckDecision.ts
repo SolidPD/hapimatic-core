@@ -14,6 +14,8 @@
  * in `daemon/run.ts` makes the logic unit-testable without spinning up
  * a real daemon. See issue #1329 for context.
  */
+import { isTmuxNameOf } from "@/tmux/tmuxArgEscape";
+
 export type OrphanCheckResult =
   | { ok: true; name: string | null }
   | { ok: false; error: Error };
@@ -76,7 +78,7 @@ export function decideOrphanAction(
       reason: `window index ${windowIndex} needs a name read, got an ownership probe`,
     };
   }
-  if (result.name !== expected.name) {
+  if (result.name === null || !isTmuxNameOf(result.name, expected.name)) {
     return {
       action: "deregister",
       reason: `tmux window index ${windowIndex} no longer holds '${expected.name}' (currentName=${result.name})`,

@@ -33,13 +33,14 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { logger } from "@/ui/logger";
+import { escapeTmuxArgs } from "./tmuxArgEscape";
 
 export const DEFAULT_SESSION_SLICE = "hapimatic-sessions.slice";
 export const SESSION_SLICE_ENV = "HAPI_SESSION_SLICE";
 
 /**
  * The words that turn a switch off — `HAPI_SESSION_SLICE`, the #6156 session ceiling,
- * the spawn-memory headroom and the slice-pressure watchdog all read this one set.
+ * the #7623 task limit, the spawn-memory headroom and the slice-pressure watchdog all read this one set.
  */
 export const DISABLE_TOKENS: ReadonlySet<string> = new Set([
   "off",
@@ -216,7 +217,8 @@ export function buildServerScopeArgv(opts: {
     "tmux",
     "-L",
     opts.socketName,
-    ...opts.tmuxArgs,
+    // #4313: as TmuxManager's runTmux does, which this start does not pass.
+    ...escapeTmuxArgs(opts.tmuxArgs),
   ];
 }
 
@@ -346,12 +348,20 @@ export interface SliceProbe {
   ok: boolean;
   memoryMax?: string;
   reason?: string;
+  /**
+   * True when systemd answered that no unit file is there (#7623). Unset for any other
+   * failure (a timeout, no bus, a masked or broken file): that proves nothing about the
+   * slice, so a caller must not act as if it were missing.
+   */
+  missing?: true;
 }
 
 /**
  * The slice is usable only when its unit FILE is installed (`LoadState=loaded`
  * with a `FragmentPath`). Never let `--slice=` create an implicit, unlimited
- * slice — that would just move the escape under a new name.
+ * slice — that would just move the escape under a new name. The one exception is the
+ * tasks slice ({@link TASKS_SLICE}, #7623), which contains no memory: there the limit
+ * sits on the session's scope, not on the slice.
  */
 export async function probeSliceProvisioned(
   slice: string,
@@ -385,6 +395,7 @@ export async function probeSliceProvisioned(
     return {
       ok: false,
       reason: `${slice} is not installed (LoadState=${props.LoadState ?? "?"})`,
+      ...(props.LoadState === "not-found" ? { missing: true as const } : {}),
     };
   }
   if (!props.FragmentPath) {
@@ -392,6 +403,7 @@ export async function probeSliceProvisioned(
     return {
       ok: false,
       reason: `${slice} has no unit file (LoadState=loaded, FragmentPath empty) — install it and run daemon-reload`,
+      missing: true,
     };
   }
   return { ok: true, memoryMax: props.MemoryMax };
@@ -704,6 +716,63 @@ export function sessionMemoryCeiling(
   };
 }
 
+// --- Per-session task limit (issue #7623) ---------------------------------------------
+//
+// A script that calls itself without end once took a whole machine down (2026-12-23,
+// about 18,000 processes). The same scope therefore also carries `TasksMax`: at the
+// limit the kernel refuses the session's next process or thread (EAGAIN) and ends
+// nothing. The number is one task for every 4 MiB of memory within the two bounds
+// below; the measurements behind it are in docs/internal/architecture/sessions.md.
+
+export const SESSION_TASKS_MAX_ENV = "HAPI_SESSION_TASKS_MAX";
+/** The default is never below this: one refusal can already end an honest session. */
+export const SESSION_TASKS_DEFAULT_FLOOR = 2048;
+export const SESSION_TASKS_DEFAULT_CEILING = 4096;
+const SESSION_TASKS_MIB_PER_TASK = 4;
+/** The numbers accepted from {@link SESSION_TASKS_MAX_ENV}. */
+const SESSION_TASKS_ENV_MIN = 256;
+const SESSION_TASKS_ENV_MAX = 32_768;
+
+/**
+ * The slice of a scope that carries only a task limit, on a machine (or an instance)
+ * without the sessions slice. No unit file defines it; systemd makes
+ * `hapimatic-tasks-<instance>.slice` by itself and gives it no limit.
+ */
+export const TASKS_SLICE = "hapimatic-tasks.slice";
+
+/**
+ * A session's `TasksMax`, or `null` for none. Unset: none on a customer's machine
+ * (`tenant`) until the number is measured on the smallest size we sell, else the default
+ * for this much memory. Only plain digits are read as a number.
+ */
+export function resolveSessionTaskLimit(opts: {
+  env?: NodeJS.ProcessEnv;
+  totalMemMiB: number;
+  tenant: boolean;
+}): number | null {
+  const fallback = opts.tenant
+    ? null
+    : Math.max(
+        SESSION_TASKS_DEFAULT_FLOOR,
+        Math.min(
+          SESSION_TASKS_DEFAULT_CEILING,
+          Math.floor(opts.totalMemMiB / SESSION_TASKS_MIB_PER_TASK)
+        )
+      );
+  const raw = (opts.env ?? process.env)[
+    SESSION_TASKS_MAX_ENV
+  ]?.trim().toLowerCase();
+  if (raw === undefined || raw === "") return fallback;
+  if (DISABLE_TOKENS.has(raw)) return null;
+  const n = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+  if (n >= SESSION_TASKS_ENV_MIN && n <= SESSION_TASKS_ENV_MAX) return n;
+  warnOnce(
+    `tasks-env:${raw}`,
+    `[SessionSlice] ${SESSION_TASKS_MAX_ENV}=${raw} is not ${SESSION_TASKS_ENV_MIN}-${SESSION_TASKS_ENV_MAX} or off; using ${fallback ?? "no task limit"}`
+  );
+  return fallback;
+}
+
 /** `hapimatic-session-<tag>-<nonce>.scope`; a tag outside `[A-Za-z0-9_-]` is hashed. */
 export function sessionScopeUnitName(
   sessionTag: string,
@@ -719,50 +788,88 @@ export function sessionScopeUnitName(
 /** How long the pane waits for the user manager to answer `StartTransientUnit`. */
 export const SESSION_SCOPE_BUSCTL_TIMEOUT_S = 3;
 
+/** The start of every warning the launch block prints when a task limit was asked for. */
+export const SCOPE_LIMITS_WARNING =
+  "[hapi] this session's own limits not applied";
+
 /**
- * The bash block a pane's launch script runs before the wrapper: it moves the script's
+ * The bash block a session's launch script runs before the wrapper: it moves the script's
  * own shell into a new scope, waits up to 2 s for the move to show in `/proc/$$/cgroup`,
  * and always ends with status 0. busctl gets a short timeout (its default is 25 s, inside
- * the spawn's 60 s webhook budget), and when the step fails the pane's warning carries
- * busctl's own error. Every interpolated name is validated to a shell-safe charset; the
- * byte counts are integers.
+ * the spawn's 60 s webhook budget), and when the step fails the warning carries busctl's
+ * own error. Every interpolated name is validated to a shell-safe charset; the numbers
+ * are integers.
+ *
+ * The scope carries the memory limits, the task limit (#7623), or both; with the memory
+ * limits alone the text is the one from before #7623. `StartTransientUnit` takes all
+ * properties or none, so a refused `TasksMax` is asked again without it rather than
+ * costing the session its memory limit.
  */
 export function buildSessionScopeSnippet(opts: {
-  nodeSlice: string;
-  socketName: string;
+  /** The slice the scope stands in, already resolved for this instance. */
+  slice: string;
   sessionTag: string;
-  memoryMaxBytes: number;
-  swapMaxBytes: number;
   nonce: string;
+  memory?: { memoryMaxBytes: number; swapMaxBytes: number };
+  tasksMax?: number;
 }): string {
+  const { slice, memory, tasksMax } = opts;
+  if (!memory && tasksMax === undefined) {
+    throw new Error("session scope: no limit to set");
+  }
   const unit = sessionScopeUnitName(opts.sessionTag, opts.nonce);
-  const slice = instanceSliceFor(opts.socketName, opts.nodeSlice);
   if (!/^[A-Za-z0-9_.-]+$/.test(slice)) {
     throw new Error(`session scope: unsafe slice name ${slice}`);
   }
   // [name, D-Bus type, value]; the count passed to busctl is derived from this list,
   // never written by hand (a hand-written count that was off by one let a 2026-11-05
   // research fixture run uncapped for 5.5 h on ms1).
-  const props: Array<[string, string, string]> = [
+  type Property = [name: string, type: string, value: string];
+  const props: Property[] = [
     ["PIDs", "au", '1 "$$"'],
     ["Slice", "s", `'${slice}'`],
     ["OOMPolicy", "s", "continue"],
     ["CollectMode", "s", "inactive-or-failed"],
-    ["MemoryMax", "t", String(Math.floor(opts.memoryMaxBytes))],
-    ["MemorySwapMax", "t", String(Math.floor(opts.swapMaxBytes))],
   ];
-  const propArgs = props
-    .map(([name, type, value]) => `${name} ${type} ${value}`)
-    .join(" ");
+  if (memory) {
+    props.push(
+      ["MemoryMax", "t", String(Math.floor(memory.memoryMaxBytes))],
+      ["MemorySwapMax", "t", String(Math.floor(memory.swapMaxBytes))]
+    );
+  }
+  const call = (list: Property[]): string =>
+    `$(command busctl --user --timeout=${SESSION_SCOPE_BUSCTL_TIMEOUT_S} call ` +
+    `org.freedesktop.systemd1 /org/freedesktop/systemd1 ` +
+    `org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' ` +
+    `'${unit}' fail ${list.length} ` +
+    `${list.map(property => property.join(" ")).join(" ")} 0 2>&1 >/dev/null)`;
+  const limitsWarning = (names: string, why: string): string =>
+    `echo "${SCOPE_LIMITS_WARNING} (${names}): ${why}" >&2`;
   const warn = (why: string): string =>
-    `echo "[hapi] per-session memory ceiling not applied (#6156): ${why}" >&2`;
+    tasksMax === undefined
+      ? `echo "[hapi] per-session memory ceiling not applied (#6156): ${why}" >&2`
+      : limitsWarning(memory ? "memory and tasks" : "tasks", why);
+  let start = `__hapi_e=${call(props)}`;
+  let coreLimit = "";
+  if (tasksMax !== undefined) {
+    start = `__hapi_e=${call([...props, ["TasksMax", "t", String(Math.floor(tasksMax))]])}`;
+    if (memory) {
+      start +=
+        ` || { case "$__hapi_e" in *TasksMax*) ` +
+        `${limitsWarning("tasks", "busctl: $__hapi_e")}; ` +
+        `__hapi_e=${call(props)};; *) false;; esac; }`;
+    }
+    // At the limit Bun aborts, and WSL writes an aborted program's whole memory to the
+    // Windows drive. A core limit of 1 stops that for this session.
+    coreLimit =
+      `{ IFS= read -r __hapi_c </proc/sys/kernel/core_pattern; } 2>/dev/null; ` +
+      `case "\${__hapi_c:-}" in *wsl-capture-crash*) ` +
+      `command prlimit --pid "$$" --core=1:1 >/dev/null 2>&1;; esac; `;
+  }
   const inScope = `command grep -qF '${unit}' /proc/$$/cgroup 2>/dev/null`;
   return (
     `{ if command -v busctl >/dev/null 2>&1 && [ -n "\${XDG_RUNTIME_DIR:-}" ]; then ` +
-    `if __hapi_e=$(command busctl --user --timeout=${SESSION_SCOPE_BUSCTL_TIMEOUT_S} call ` +
-    `org.freedesktop.systemd1 /org/freedesktop/systemd1 ` +
-    `org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' ` +
-    `'${unit}' fail ${props.length} ${propArgs} 0 2>&1 >/dev/null); then ` +
+    `if ${start}; then ${coreLimit}` +
     `__hapi_n=0; while [ "$__hapi_n" -lt 40 ] && ! ${inScope}; do command sleep 0.05; __hapi_n=$((__hapi_n + 1)); done; ` +
     `${inScope} || ${warn("busctl accepted the scope but this shell did not move into it")}; ` +
     `else ${warn("busctl: ${__hapi_e:-no error text}")}; fi; ` +

@@ -13,27 +13,26 @@
  * scheduler modules except types). This makes them testable without mocks.
  */
 
+import {
+  MAX_WEEKS,
+  read,
+  readExclusions as readStoredExclusions,
+  readOperatingSchedule as readStoredHours,
+  type ExclusionEntry,
+  type OperatingSchedule,
+} from "@hapi/protocol/scheduleLimits";
 import { Cron } from "croner";
 import type { ScheduledTask } from "./types";
+import {
+  laterByTheClock,
+  offsetAt,
+  onTheWall,
+  turnOfTheClock,
+} from "./wallClock";
 
 // ── Parsed JSON column shapes ──────────────────────────────────────
 
-/** Parsed from `operating_schedule` JSON column */
-export type OperatingSchedule = {
-  everyNWeeks: number; // 1 = every week, 2 = every other week, etc.
-  activeDays: number[]; // 0=Sun, 1=Mon, ..., 6=Sat
-  clockIn: string; // "HH:MM" in task's timezone (e.g., "09:00")
-  clockOut: string; // "HH:MM" in task's timezone (e.g., "17:00")
-};
-
-/** Parsed from `exclusion_schedule` JSON column */
-export type ExclusionEntry = {
-  label: string; // "Christmas", "Sprint Planning"
-  month: number; // 1-12
-  day: number; // 1-31
-  annualRepeat: boolean; // true = recurs every year
-  year?: number; // only if annualRepeat === false
-};
+export type { ExclusionEntry, OperatingSchedule };
 
 /** Parsed from `rotation_config` JSON column */
 export type RotationConfig = {
@@ -64,31 +63,53 @@ export type TemporalFilterInput = Pick<
   | "lifetimeEnd"
   | "eventCountCurrent"
   | "eventCountLimit"
->;
+> &
+  Partial<Pick<ScheduledTask, "nextExecutionAt">>;
 
-/** Maximum iterations for the filter loop safety valve */
-const MAX_FILTER_ITERATIONS = 1000;
+const HOUR_MS = 60 * 60_000;
+const DAY_MS = 24 * HOUR_MS;
+
+/**
+ * A 29 February comes again within eight years. What lies behind this is not looked
+ * for: a next active week more than 571 weeks away counts as no time.
+ */
+const HORIZON_MS = 4000 * DAY_MS;
+
+/** So many steps of its own does a job look at, or openings that its calendar misses. */
+const MAX_TRIES = 1000;
+
+/** Within 40 years each date has had each weekday, a 29 February too. */
+const CALENDAR_MS = 40 * 366 * DAY_MS;
+
+/**
+ * Where an interval counts from, and the first step from there that it may take;
+ * in elapsed time, or by the clock on the wall of its zone.
+ */
+export type Pace = {
+  start: number;
+  first: number;
+  byTheClock: boolean;
+  /**
+   * How far it goes when its steps are never allowed: `step` stops there, `day`
+   * goes on to an allowed day at its time of day. Without it, to the opening.
+   */
+  upTo?: "step" | "day";
+};
 
 // ── Pure filter functions ──────────────────────────────────────────
 
 /**
  * Compute integer calendar-day difference between two timestamps in a given timezone.
- * DST-safe: converts to YYYY-MM-DD strings first, eliminating 23h/25h day variation.
+ * DST-safe: counts the dates on the wall, eliminating 23h/25h day variation.
  */
 export function calendarDayDiff(
   anchorMs: number,
   nowMs: number,
   tz: string
 ): number {
-  const fmt = new Intl.DateTimeFormat("en-CA", { timeZone: tz });
-  const anchorStr = fmt.format(new Date(anchorMs)); // "YYYY-MM-DD"
-  const nowStr = fmt.format(new Date(nowMs));
-
-  // Parse YYYY-MM-DD to UTC midnight Date for integer arithmetic
-  const anchorDate = new Date(anchorStr + "T00:00:00Z");
-  const nowDate = new Date(nowStr + "T00:00:00Z");
-
-  return Math.floor((nowDate.getTime() - anchorDate.getTime()) / 86_400_000);
+  const dayOf = (at: number): number =>
+    Math.floor(onTheWall(at, tz).getTime() / DAY_MS);
+  return dayOf(nowMs) - dayOf(anchorMs);
 }
 
 /**
@@ -115,28 +136,7 @@ export function isActiveDayOfWeek(
   activeDays: number[],
   tz: string
 ): boolean {
-  if (activeDays.length === 0) return false;
-
-  // Get day of week in the task's timezone
-  const fmt = new Intl.DateTimeFormat("en-US", {
-    timeZone: tz,
-    weekday: "short",
-  });
-  const weekdayStr = fmt.format(new Date(candidateMs));
-
-  const dayMap: Record<string, number> = {
-    Sun: 0,
-    Mon: 1,
-    Tue: 2,
-    Wed: 3,
-    Thu: 4,
-    Fri: 5,
-    Sat: 6,
-  };
-  const dayOfWeek = dayMap[weekdayStr];
-  if (dayOfWeek === undefined) return false;
-
-  return activeDays.includes(dayOfWeek);
+  return activeDays.includes(onTheWall(candidateMs, tz).getUTCDay());
 }
 
 /**
@@ -149,20 +149,8 @@ export function isWithinActiveHours(
   clockOut: string,
   tz: string
 ): boolean {
-  // Extract HH:MM of candidate in task's timezone
-  const fmt = new Intl.DateTimeFormat("en-US", {
-    timeZone: tz,
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
-  const parts = fmt.formatToParts(new Date(candidateMs));
-  const h = parts.find(p => p.type === "hour")?.value ?? "00";
-  const m = parts.find(p => p.type === "minute")?.value ?? "00";
-
-  // Normalize hour "24" → "00" (some locales produce this)
-  const normalizedH = h === "24" ? "00" : h;
-  const candidateTime = `${normalizedH.padStart(2, "0")}:${m.padStart(2, "0")}`;
+  // HH:MM of the candidate in the task's timezone
+  const candidateTime = onTheWall(candidateMs, tz).toISOString().slice(11, 16);
 
   if (clockIn <= clockOut) {
     // Normal span: e.g., 09:00-17:00
@@ -185,16 +173,10 @@ export function isExcluded(
 ): boolean {
   if (exclusions.length === 0) return false;
 
-  const fmt = new Intl.DateTimeFormat("en-US", {
-    timeZone: tz,
-    year: "numeric",
-    month: "numeric",
-    day: "numeric",
-  });
-  const partsList = fmt.formatToParts(new Date(candidateMs));
-  const month = Number(partsList.find(p => p.type === "month")?.value);
-  const day = Number(partsList.find(p => p.type === "day")?.value);
-  const year = Number(partsList.find(p => p.type === "year")?.value);
+  const date = onTheWall(candidateMs, tz);
+  const month = date.getUTCMonth() + 1;
+  const day = date.getUTCDate();
+  const year = date.getUTCFullYear();
 
   return exclusions.some(
     ex =>
@@ -228,121 +210,20 @@ export function hasReachedEventLimit(
   return eventCountCurrent >= eventCountLimit;
 }
 
-// ── Base candidate calculation ─────────────────────────────────────
-
-/**
- * Calculate the raw next candidate timestamp from the base schedule type.
- * This is the pure logic extracted from the old calculateNextExecution() switch.
- */
-function calculateBaseCandidate(
-  task: TemporalFilterInput,
-  now: number
-): number | null {
-  switch (task.scheduleType) {
-    case "at": {
-      if (task.scheduledAt && task.scheduledAt > now) {
-        return task.scheduledAt;
-      }
-      return null;
-    }
-
-    case "every": {
-      if (!task.intervalMs) return null;
-      const base = task.lastExecutedAt ?? now;
-      return base + task.intervalMs;
-    }
-
-    case "cron": {
-      if (!task.cronExpression) return null;
-      try {
-        const opts: Record<string, unknown> = {
-          timezone: task.timezone,
-        };
-        // Use croner's startAt/stopAt for lifetime if applicable
-        if (task.lifetimeStart) {
-          opts.startAt = new Date(task.lifetimeStart).toISOString();
-        }
-        if (task.lifetimeEnd) {
-          opts.stopAt = new Date(task.lifetimeEnd).toISOString();
-        }
-        const cron = new Cron(task.cronExpression, opts);
-        const next = cron.nextRun();
-        return next ? next.getTime() : null;
-      } catch (error) {
-        // Null would leave the task on, never running, and nobody told (#7487).
-        throw new SchedulePlanError(
-          findPlanProblem(task) ?? cannotBeWorkedOut(error)
-        );
-      }
-    }
-
-    default:
-      return null;
-  }
-}
-
-// ── Candidate advancement helpers ──────────────────────────────────
-
-/**
- * Advance a candidate past the current failed layer.
- * Returns the next candidate to evaluate, or null if advancement is impossible.
- */
-function advanceCandidate(
-  task: TemporalFilterInput,
-  candidate: number,
-  _os: OperatingSchedule | null
-): number | null {
-  if (task.scheduleType === "at") {
-    // One-shot: if the one time doesn't pass filters, it's blocked
-    return null;
-  }
-
-  if (task.scheduleType === "every" && task.intervalMs) {
-    // For interval-based: advance by one interval
-    return candidate + task.intervalMs;
-  }
-
-  if (task.scheduleType === "cron" && task.cronExpression) {
-    // For cron-based: ask croner for the next tick after this candidate
-    try {
-      const opts: Record<string, unknown> = {
-        timezone: task.timezone,
-        startAt: new Date(candidate + 1000).toISOString(), // 1s past current
-      };
-      if (task.lifetimeEnd) {
-        opts.stopAt = new Date(task.lifetimeEnd).toISOString();
-      }
-      const cron = new Cron(task.cronExpression, opts);
-      const next = cron.nextRun();
-      return next ? next.getTime() : null;
-    } catch {
-      return null;
-    }
-  }
-
-  return null;
-}
-
 // ── Reading the stored limits ──────────────────────────────────────
 
 /** The limits stored as JSON text. The REST schema takes any string for both. */
 export type JsonLimit = "operatingSchedule" | "exclusionSchedule";
 
-/** Told which parts of a stored limit are no limit. */
-type OnUnreadable = (limit: JsonLimit, parts: string[]) => void;
-
 /**
- * Every stored value is read through here: a clean limit, or undefined when the
- * value is none. A value that cannot even be looked at (`Number()` throws on
- * some objects) is none either, so one job can never stop the others (#4067).
+ * Told which parts of a stored limit are no limit, and which hours count but
+ * hold a rest without a meaning.
  */
-function read<T>(clean: () => T | undefined): T | undefined {
-  try {
-    return clean();
-  } catch {
-    return undefined;
-  }
-}
+type OnUnreadable = (
+  limit: JsonLimit,
+  parts: string[],
+  misread: string[]
+) => void;
 
 /** A zone that does not exist makes every question about a day or hour throw. */
 function isKnownTimeZone(timezone: string): boolean {
@@ -355,219 +236,324 @@ function isKnownTimeZone(timezone: string): boolean {
 /** What a reader reports when a limit is asked for in such a zone. */
 const ZONE = "the time zone";
 
-const EVERY_DAY = [0, 1, 2, 3, 4, 5, 6];
-
-function readWeeks(value: unknown): number | undefined {
-  const weeks = Number(value);
-  return Number.isInteger(weeks) && weeks >= 1 ? weeks : undefined;
-}
-
-/** An empty list is a limit: no day at all. Text counts by the digits in it. */
-function readDays(value: unknown): number[] | undefined {
-  if (value === "") return EVERY_DAY;
-  const days =
-    typeof value === "string"
-      ? EVERY_DAY.filter(day => value.includes(String(day)))
-      : (value as number[]).filter(day => EVERY_DAY.includes(day));
-  return days.length || (value as unknown[]).length === 0 ? days : undefined;
-}
-
-/**
- * A two-digit hour, then minutes or nothing. What follows them stays, because
- * the filter compares times as text; only an afternoon mark would be misread.
- */
-const CLOCK_TIME = /^([01]\d|2[0-4])(:?[0-5]\d|$)(?!.*pm)/i;
-
-/** An hour left empty is no limit on that side. */
-function readHour(value: unknown, none: string): string | undefined {
-  if (value === "") return none;
-  return typeof value === "string" && CLOCK_TIME.test(value)
-    ? value
-    : undefined;
-}
-
 /**
  * Each part that is a limit limits the task; one that is none is left out and
- * reported. In a time zone that does not exist, a limit is dropped whole, so
- * that it never throws; a plan asks `requireKnownZone` first (#7487).
+ * reported (`@hapi/protocol/scheduleLimits`, which the edit form reads by too).
+ * In a time zone that does not exist, a limit is dropped whole, so that it never
+ * throws; a plan asks `requireKnownZone` first (#7487).
  */
 function readOperatingSchedule(
   text: string | null,
   timezone: string,
-  onUnreadable: (parts: string[]) => void
+  onUnreadable: (parts: string[], misread: string[]) => void
 ): OperatingSchedule | null {
   if (!text) return null;
-  const stored = (read(() => JSON.parse(text)) ?? {}) as Partial<
-    Record<keyof OperatingSchedule, unknown>
-  >;
-  const { everyNWeeks, activeDays, clockIn, clockOut } = stored;
-  const weeks = read(() => readWeeks(everyNWeeks));
-  const days = read(() => readDays(activeDays));
-  const from = readHour(clockIn, "00:00");
-  const to = readHour(clockOut, "24:00");
-
-  const unreadable: string[] = [];
-  if (weeks === undefined) unreadable.push("everyNWeeks");
-  if (
-    days === undefined ||
-    (Array.isArray(activeDays) && days.length < activeDays.length)
-  ) {
-    unreadable.push("activeDays");
-  }
-  if (from === undefined) unreadable.push("clockIn");
-  if (to === undefined) unreadable.push("clockOut");
-  if (!isKnownTimeZone(timezone)) unreadable.push(ZONE);
-
-  const os: OperatingSchedule = {
-    everyNWeeks: weeks ?? 1,
-    activeDays: days ?? EVERY_DAY,
-    clockIn: from ?? "00:00",
-    clockOut: to ?? "24:00",
-  };
-  if (!unreadable.length) return os;
-  onUnreadable(unreadable);
-  return unreadable.includes(ZONE) ? null : os;
+  const { limits, unreadable, misread } = readStoredHours(text);
+  const isKnownZone = isKnownTimeZone(timezone);
+  const parts = isKnownZone ? unreadable : [...unreadable, ZONE];
+  if (parts.length || misread.length) onUnreadable(parts, misread);
+  return isKnownZone ? limits : null;
 }
 
-function isExclusion(entry: Partial<ExclusionEntry> | null): boolean {
-  return (
-    typeof entry?.month === "number" &&
-    typeof entry.day === "number" &&
-    (Boolean(entry.annualRepeat) || typeof entry.year === "number")
-  );
-}
-
-/**
- * The entries that can be read; one that cannot does not cost the others. An
- * entry for one year only needs its year. The time zone counts as above.
- */
+/** The entries that can be read. The time zone counts as above. */
 function readExclusions(
   text: string | null,
   timezone: string,
   onUnreadable: (parts: string[]) => void
 ): ExclusionEntry[] {
-  if (!text) return [];
-  const stored: unknown = read(() => JSON.parse(text));
-  if (!Array.isArray(stored)) {
-    onUnreadable(["the list"]);
-    return [];
-  }
-  const readable = (stored as ExclusionEntry[]).filter(isExclusion);
-  if (readable.length === stored.length) {
-    if (!stored.length || isKnownTimeZone(timezone)) return readable;
-    onUnreadable([ZONE]);
-    return [];
-  }
-  const first = stored.findIndex(entry => !isExclusion(entry)) + 1;
-  const others = stored.length - readable.length - 1;
-  onUnreadable([`entry ${first}`, ...(others ? [`${others} more`] : [])]);
-  return isKnownTimeZone(timezone) ? readable : [];
+  const { entries, unreadable } = readStoredExclusions(text);
+  const isKnownZone = isKnownTimeZone(timezone);
+  if (unreadable.length) onUnreadable(unreadable);
+  else if (entries.length && !isKnownZone) onUnreadable([ZONE]);
+  return isKnownZone ? entries : [];
 }
 
-// ── Main filter chain ──────────────────────────────────────────────
+/**
+ * A one-time run in the minute that "all day" left out before #7488. It is made
+ * at its time now; one that was missed is not made up, as it was not before.
+ */
+export function isLastMinute(task: TemporalFilterInput): boolean {
+  const { operatingSchedule, scheduledAt: at, timezone } = task;
+  const isInside = read(() => {
+    const end = JSON.parse(operatingSchedule!).clockOut;
+    return end !== "23:59" || isWithinActiveHours(at!, "", end, timezone);
+  });
+  return isInside === false;
+}
+
+// ── The next allowed time (#7732) ──────────────────────────────────
+
+/** What chooses among the times of a task, as it was read. */
+type Limits = {
+  os: OperatingSchedule | null;
+  exclusions: ExclusionEntry[];
+  /** The weeks are counted from here. */
+  anchor: number;
+  tz: string;
+};
+
+/** Do the weekday, the week and the excluded dates allow this day? */
+function isDayOpen(at: number, limits: Limits): boolean {
+  const { os, exclusions, anchor, tz } = limits;
+  return (
+    (!os ||
+      (isActiveDayOfWeek(at, os.activeDays, tz) &&
+        isActiveWeek(anchor, at, os.everyNWeeks, tz))) &&
+    !isExcluded(at, exclusions, tz)
+  );
+}
+
+function isOpen(at: number, limits: Limits): boolean {
+  const { os, tz } = limits;
+  return (
+    (!os || isWithinActiveHours(at, os.clockIn, os.clockOut, tz)) &&
+    isDayOpen(at, limits)
+  );
+}
+
+/** Limits that everybody can see to leave no time, so that nobody looks for one. */
+function areNever({ os, exclusions }: Limits): boolean {
+  const yearly = exclusions.filter(entry => entry.annualRepeat);
+  return (
+    os?.activeDays.length === 0 ||
+    os?.clockIn === (os?.clockOut ?? "") ||
+    (os?.clockIn === "24:00" && os.clockOut === "00:00") ||
+    new Set(yearly.map(({ month, day }) => month * 100 + day)).size === 366
+  );
+}
+
+/** Days until the next week of its rhythm; within such a week, to the next day. */
+function daysToActiveWeek(at: number, { os, anchor, tz }: Limits): number {
+  const rhythm = (os?.everyNWeeks ?? 1) * 7;
+  const day = calendarDayDiff(anchor, at, tz) % rhythm;
+  const inRhythm = day < 0 ? day + rhythm : day;
+  return inRhythm < 7 ? 1 : rhythm - inRhythm;
+}
 
 /**
- * Calculate the next execution time applying all 5 temporal filter layers.
+ * The first allowed time at or after `from`, or null when the limits leave none.
+ * A closed time can open only when the hours begin, at midnight, or where the
+ * clocks change, so it goes from one of these to the next, and over the weeks
+ * that are off in one step.
+ */
+export function nextOpening(from: number, limits: Limits): number | null {
+  const { os, tz } = limits;
+  const [hours, minutes] = (os?.clockIn ?? "00:00").split(":").map(Number);
+  const begin = hours * HOUR_MS + minutes * 60_000;
+  let at = from;
+  while (!isOpen(at, limits)) {
+    const time = onTheWall(at, tz).getTime() % DAY_MS;
+    const isToday = time < begin && isDayOpen(at, limits);
+    const opens = isToday ? begin : daysToActiveWeek(at, limits) * DAY_MS;
+    if (at + opens > from + HORIZON_MS) return null;
+    at = turnOfTheClock(at, opens - time, tz);
+  }
+  return at;
+}
+
+function commonDivisor(a: number, b: number): number {
+  return b === 0 ? a : commonDivisor(b, a % b);
+}
+
+/**
+ * The first allowed step at or after `from`, or null when the limits never allow
+ * one. It goes from opening to opening, so the way there costs nothing.
  *
- * 1. Lifetime — reject if candidate is outside lifetime bounds
- * 2. Operating Schedule — reject if wrong week, day, or hour
- * 3. Exclusion Schedule — reject if on an excluded date
- * 4. Interval — already satisfied by the base candidate
- * 5. Event Count — reject if limit reached
+ * After one round of its weeks the steps come to the same places again, so what
+ * was closed stays closed. A step that only an excluded date closes is such a
+ * place: from there the round begins again. When the clocks change within a round
+ * they move the places of elapsed time, so one more round is looked at. The first
+ * opening always counts, however short the steps are that lead there.
+ */
+function allowedStep(
+  every: number,
+  stepFrom: (time: number) => number,
+  from: number,
+  limits: Limits,
+  byWall: boolean
+): number | null {
+  const { os, exclusions, tz } = limits;
+  const anyDate = { ...limits, exclusions: [] };
+  const weeks = (os?.everyNWeeks ?? 1) * 7 * DAY_MS;
+  const round =
+    Math.min(weeks / commonDivisor(every, weeks), MAX_TRIES) * every;
+
+  let end = from + round;
+  let isLast = byWall;
+  let open = nextOpening(from, anyDate);
+  while (open !== null && open < from + HORIZON_MS) {
+    const at = stepFrom(open);
+    const isPlace = isOpen(at, anyDate);
+    if (isPlace && !isExcluded(at, exclusions, tz)) return at;
+    const next = nextOpening(at, isPlace ? limits : anyDate);
+    if (next === null) return null;
+    if (isPlace) end = next + round;
+    else if (next >= end) {
+      const isSame = offsetAt(end, tz) === offsetAt(end - round, tz);
+      if (isLast || isSame) return null;
+      isLast = true;
+      end = next + round;
+    }
+    open = next;
+  }
+  return null;
+}
+
+/**
+ * The step of an interval (#7488, #7757, #7732). `onPace` in limitWarnings.ts says
+ * from where, by which clock and after when it counts; the step is chosen here:
+ * 1. Its own steps: whole intervals of elapsed time from its last run; one that
+ *    never ran counts by the clock on the wall. The first one that is allowed.
+ * 2. When none of them is, a change of the clocks has moved them out of its hours or
+ *    off its day: then the same steps by the clock on the wall count. For a job that
+ *    comes at the same times each day they also count when its own ones would be
+ *    allowed again, but more than a day later than these.
+ * 3. When none of these is allowed, whole days go on day by day, at their time of
+ *    day, never before one interval. Such a day had no run, so it owes none.
+ * 4. When its time of day is never allowed, the next opening.
+ */
+function nextStep(
+  every: number,
+  { start, first, byTheClock, upTo }: Pace,
+  limits: Limits,
+  /** Its own steps, and the days it goes on by, come later than these. */
+  after: { step: number; day: number }
+): number | null {
+  const later = (ms: number, byWall: boolean): number =>
+    byWall ? laterByTheClock(start, ms, { timezone: limits.tz }) : start + ms;
+  const from = (step: number, byWall: boolean): number =>
+    Math.max(
+      (step === every ? after.step : after.day) + 1,
+      later(first * every, byWall)
+    );
+  /**
+   * The first step at or after a time, counted from the lowest offset around it.
+   * The clocks take two hours at the most.
+   */
+  const stepFrom = (step: number, byWall: boolean) => {
+    return (time: number): number => {
+      const around = [-2, 2].map(n => offsetAt(time + n * HOUR_MS, limits.tz));
+      const slack = byWall
+        ? offsetAt(start, limits.tz) - Math.min(...around)
+        : 0;
+      let i = Math.ceil((time - slack - start) / step);
+      while (later(i * step, byWall) < time) i++;
+      return later(i * step, byWall);
+    };
+  };
+
+  const byDays = every % DAY_MS === 0 && upTo !== "step" ? [DAY_MS] : [];
+  for (const step of new Set([every, ...byDays])) {
+    const find = (byWall: boolean): number | null =>
+      allowedStep(
+        step,
+        stepFrom(step, byWall),
+        from(step, byWall),
+        limits,
+        byWall
+      );
+    const own = find(byTheClock);
+    const isDaily =
+      step % DAY_MS === 0 || (DAY_MS % step === 0 && HOUR_MS % step !== 0);
+    const isFar = isDaily && own !== null && own > from(step, true) + DAY_MS;
+    const wall = byTheClock || (own !== null && !isFar) ? null : find(true);
+    if (wall !== null && (own === null || wall < own - DAY_MS)) return wall;
+    if (own !== null) return own;
+  }
+  if (upTo) return null;
+  // Behind its next step, by the clock that brings it first.
+  const next = [true, false].map(byWall =>
+    stepFrom(every, byWall)(from(every, byWall))
+  );
+  return nextOpening(Math.min(...next), limits);
+}
+
+/** The first allowed time of a calendar (cron) expression at or after `from`. */
+function nextCalendarTime(
+  task: TemporalFilterInput,
+  from: number,
+  limits: Limits
+): number | null {
+  const { cronExpression, timezone, lifetimeEnd } = task;
+  if (!cronExpression) return null;
+  try {
+    const stopAt = lifetimeEnd
+      ? new Date(lifetimeEnd).toISOString()
+      : undefined;
+    const cron = new Cron(cronExpression, { timezone, stopAt });
+    const isNear = (at: number): boolean => at < from + CALENDAR_MS;
+    let open: number | null = from;
+    for (let i = 0; open !== null && isNear(open) && i < MAX_TRIES; i++) {
+      const next = cron.nextRun(new Date(open - 1))?.getTime();
+      if (next === undefined) return null;
+      // In the hour that comes twice, croner answers with the first one again.
+      if (next < open) open = (Math.floor(open / 60_000) + 1) * 60_000;
+      else if (isOpen(next, limits)) return next;
+      else open = nextOpening(next, limits);
+    }
+    return null;
+  } catch (error) {
+    // Null would leave the task on, never running, and nobody told (#7487).
+    throw new SchedulePlanError(
+      findPlanProblem(task) ?? cannotBeWorkedOut(error)
+    );
+  }
+}
+
+/**
+ * The next time that a task may run: its count, its lifetime, its hours, days and
+ * excluded dates, and its interval, calendar expression or one time. Null when
+ * there is none. A part of a stored limit that is no limit is left out and passed
+ * to `onUnreadable`.
  *
- * Returns the next valid execution time in ms, or null if no valid time exists.
- * A part of a stored limit that is no limit is left out and passed to
- * `onUnreadable`.
+ * With a `pace` it is a time after `now`. Without one an interval counts from the
+ * last run, and a step that is over is still owed; but no day that it goes on by,
+ * unless its stored next run is owed, which jitter and backoff put less than a
+ * day later (#7757).
  */
 export function calculateNextWithLayers(
   task: TemporalFilterInput,
   now: number,
-  onUnreadable?: OnUnreadable
+  onUnreadable?: OnUnreadable,
+  pace?: Pace
 ): number | null {
-  // Layer 5 (Event Count) — check early, it's independent of candidate
+  const { scheduleType, intervalMs, scheduledAt, timezone: tz } = task;
   if (hasReachedEventLimit(task.eventCountCurrent, task.eventCountLimit)) {
     return null;
   }
-
-  // Calculate raw candidate from base schedule type
-  let candidate = calculateBaseCandidate(task, now);
-  if (candidate === null) return null;
-
-  // Read the JSON columns (once, before the loop)
   const os = readOperatingSchedule(
     task.operatingSchedule,
-    task.timezone,
-    parts => onUnreadable?.("operatingSchedule", parts)
+    tz,
+    (parts, misread) => onUnreadable?.("operatingSchedule", parts, misread)
   );
-  const exclusions = readExclusions(
-    task.exclusionSchedule,
-    task.timezone,
-    parts => onUnreadable?.("exclusionSchedule", parts)
+  const exclusions = readExclusions(task.exclusionSchedule, tz, parts =>
+    onUnreadable?.("exclusionSchedule", parts, [])
   );
-
   const anchor = task.lifetimeStart ?? task.createdAt;
+  const limits: Limits = { os, exclusions, anchor, tz };
+  if (areNever(limits)) return null;
+  const begin = task.lifetimeStart ?? 0;
 
-  // Filter loop with safety valve
-  for (let i = 0; i < MAX_FILTER_ITERATIONS; i++) {
-    // Layer 1 — Lifetime
-    if (!isWithinLifetime(candidate, task.lifetimeStart, task.lifetimeEnd)) {
-      // If we've passed the lifetime end, no future candidate will work
-      if (task.lifetimeEnd !== null && candidate > task.lifetimeEnd) {
-        return null;
-      }
-      // If before lifetime start, advance to lifetime start
-      if (task.lifetimeStart !== null && candidate < task.lifetimeStart) {
-        candidate = task.lifetimeStart;
-        continue;
-      }
-    }
-
-    // Layer 2 — Operating Schedule
-    if (os) {
-      if (!isActiveWeek(anchor, candidate, os.everyNWeeks, task.timezone)) {
-        const advanced = advanceCandidate(task, candidate, os);
-        if (advanced === null) return null;
-        candidate = advanced;
-        continue;
-      }
-
-      if (!isActiveDayOfWeek(candidate, os.activeDays, task.timezone)) {
-        const advanced = advanceCandidate(task, candidate, os);
-        if (advanced === null) return null;
-        candidate = advanced;
-        continue;
-      }
-
-      if (
-        !isWithinActiveHours(candidate, os.clockIn, os.clockOut, task.timezone)
-      ) {
-        const advanced = advanceCandidate(task, candidate, os);
-        if (advanced === null) return null;
-        candidate = advanced;
-        continue;
-      }
-    }
-
-    // Layer 3 — Exclusion Schedule
-    if (isExcluded(candidate, exclusions, task.timezone)) {
-      const advanced = advanceCandidate(task, candidate, os);
-      if (advanced === null) return null;
-      candidate = advanced;
-      continue;
-    }
-
-    // Layer 4 — Interval: already satisfied by base candidate calculation
-
-    // All layers passed
-    return candidate;
+  let next: number | null = null;
+  // The door takes a minute at the least; a stored step of under a second is none.
+  if (scheduleType === "every" && intervalMs && intervalMs >= 1000) {
+    const start = task.lastExecutedAt ?? now;
+    const own =
+      start + intervalMs < begin
+        ? { start: begin, first: 0, byTheClock: false }
+        : { start, first: 1, byTheClock: false };
+    const owed = Math.min(now, (task.nextExecutionAt ?? Infinity) - DAY_MS);
+    const after = pace
+      ? { step: now, day: now }
+      : { step: -Infinity, day: owed };
+    next = nextStep(intervalMs, pace ?? own, limits, after);
+  } else if (scheduleType === "cron") {
+    next = nextCalendarTime(task, Math.max(now + 1, begin), limits);
+  } else if (scheduleType === "at" && scheduledAt && scheduledAt > now) {
+    const once = Math.max(scheduledAt, begin);
+    next = isOpen(once, limits) ? once : null;
   }
-
-  // Safety valve — max iterations reached
-  console.warn(
-    `[TemporalFilter] Safety valve: max ${MAX_FILTER_ITERATIONS} iterations reached. ` +
-      `Returning null. Check schedule configuration.`
-  );
-  return null;
+  return isWithinLifetime(next ?? 0, null, task.lifetimeEnd) ? next : null;
 }
 
 // ── What cannot be planned (#7487) ─────────────────────────────────
@@ -662,7 +648,11 @@ function hasFaultyEntry(text: string | null): boolean {
     entry =>
       typeof entry?.month !== "number" ||
       typeof entry.day !== "number" ||
-      !(isExclusion(entry) || (entry.year ?? "") === "")
+      !(
+        entry.annualRepeat ||
+        typeof entry.year === "number" ||
+        (entry.year ?? "") === ""
+      )
   );
 }
 
@@ -708,7 +698,7 @@ function findFaults(task: TemporalFilterInput): Fault[] {
       value: cronExpression,
     });
   }
-  readOperatingSchedule(task.operatingSchedule, zone, parts => {
+  const hours = readOperatingSchedule(task.operatingSchedule, zone, parts => {
     for (const part of faultyHourParts(task.operatingSchedule, parts)) {
       faults.push({
         field: "operatingSchedule",
@@ -717,6 +707,13 @@ function findFaults(task: TemporalFilterInput): Fault[] {
       });
     }
   });
+  if ((hours?.everyNWeeks ?? 1) > MAX_WEEKS) {
+    faults.push({
+      field: "operatingSchedule",
+      message: `"every X weeks" goes up to ${MAX_WEEKS}`,
+      value: "weeks",
+    });
+  }
   readExclusions(task.exclusionSchedule, zone, () => {
     if (!hasFaultyEntry(task.exclusionSchedule)) return;
     faults.push({

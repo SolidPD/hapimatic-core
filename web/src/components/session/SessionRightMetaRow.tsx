@@ -33,8 +33,10 @@
  * queued signal reads the per-session queue query, so the row is not a pure
  * prop-passthrough.
  */
+import { useState } from "react";
 import { Pin } from "lucide-react";
 import { MessageSquareIcon } from "@/components/icons";
+import { BackgroundAgentsModal } from "@/components/BackgroundAgentsModal";
 import { SessionLoopCronBadge } from "@/components/session/SessionLoopCronBadge";
 import { SessionAgentsBadge } from "@/components/session/SessionAgentsBadge";
 import {
@@ -121,6 +123,9 @@ export function SessionRightMetaRow({
   // shows a shell cell (pill/dot) whenever shells exist — even with 0 agents, in
   // which case the agent box stays absent (DD4) and the shell cell stands alone.
   const hasShells = !!agents?.shells && agents.shells.total > 0;
+  // #7774: held here and not in the badge, so the window stays open when the last
+  // entry leaves the list and the badge goes.
+  const [agentsOpen, setAgentsOpen] = useState(false);
 
   return (
     <div className="flex items-center gap-1">
@@ -159,9 +164,18 @@ export function SessionRightMetaRow({
             // #4388 R3 (C1): the ">_" pill degrades to a dot only when the slot
             // already holds BOTH the loop badge AND the agents badge (DD7).
             shellForm={shellBadgeForm(hasLoops, hasAgents)}
+            onOpen={() => setAgentsOpen(true)}
           />
         )}
       </span>
+      {/* Mounted ONLY while open (the loop badge's rule). */}
+      {agentsOpen && (
+        <BackgroundAgentsModal
+          sessionId={sessionId}
+          open={agentsOpen}
+          onOpenChange={setAgentsOpen}
+        />
+      )}
       {/* #3287 R4: Message Count — fixed 31px slot holding an SVG line-icon chat
           bubble (`MessageSquareIcon`, the exact E6 path — NEVER the 💬 emoji) and
           the tabular count with NO space between them (messageCountDisplay →

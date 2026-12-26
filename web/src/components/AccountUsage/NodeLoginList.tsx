@@ -19,6 +19,7 @@ import {
   useFederationHealthAvailable,
   useFederationNodesInfo,
 } from "@/hooks/queries/useFederationHealthAvailable";
+import { ownerRefusal } from "@/lib/apiErrorMessage";
 import { queryKeys } from "@/lib/query-keys";
 import type { OpenAiLoginState } from "@/types/api";
 import { AnthropicStepView, type AnthropicStep } from "./AnthropicLoginStep";
@@ -381,7 +382,9 @@ export function useOpenAiLoginStep(
       stop();
       setDevice({
         kind: "failed",
-        message: errMessage(err, "Failed to start ChatGPT sign-in."),
+        message:
+          ownerRefusal(err) ??
+          errMessage(err, "Failed to start ChatGPT sign-in."),
       });
     }
   }, [cancelPending, nodeId, poll, settle, stop]);
@@ -466,7 +469,8 @@ export function useOpenAiLoginStep(
         return false;
       } catch (err) {
         setCodexKey("");
-        const message = errMessage(err, "Failed to add the API key.");
+        const message =
+          ownerRefusal(err) ?? errMessage(err, "Failed to add the API key.");
         if (nodeIdRef.current === nodeId) setCodexError(message);
         else showLeft(message);
         return false;

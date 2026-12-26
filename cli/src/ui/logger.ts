@@ -208,6 +208,8 @@ class Logger {
     severity?: "debug" | "info" | "warn" | "error" | "fatal";
     sessionId?: string | null;
     context?: string | null;
+    /** The hub did not take it for now: no answer, 429 or 5xx. */
+    onLost?: () => void;
   }): void {
     this.debug(`[REPORT] ${options.severity ?? "error"}: ${options.message}`);
 
@@ -229,9 +231,14 @@ class Logger {
         sessionId: options.sessionId ?? null,
         context: options.context ?? null,
       }),
-    }).catch(() => {
-      // Silently discard — avoid disrupting the CLI session
-    });
+    })
+      .then(res => {
+        if (res.status === 429 || res.status >= 500) options.onLost?.();
+      })
+      .catch(() => {
+        // Silent otherwise — avoid disrupting the CLI session
+        options.onLost?.();
+      });
   }
 
   /**
@@ -247,6 +254,7 @@ class Logger {
       sessionId?: string | null;
       context?: string | null;
       messagePrefix?: string;
+      onLost?: () => void;
     }
   ): void {
     const baseMessage = error instanceof Error ? error.message : String(error);
@@ -260,6 +268,7 @@ class Logger {
       severity: options.severity,
       sessionId: options.sessionId,
       context: options.context,
+      onLost: options.onLost,
     });
   }
 

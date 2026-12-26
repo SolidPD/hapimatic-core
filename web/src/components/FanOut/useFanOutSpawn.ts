@@ -8,7 +8,10 @@ import {
   type SpawnInput,
 } from "@/hooks/mutations/useSpawnSession";
 import { queryKeys } from "@/lib/query-keys";
-import { apiErrorServerMessage } from "@/lib/apiErrorMessage";
+import {
+  apiErrorServerMessage,
+  namespaceMismatchMessage,
+} from "@/lib/apiErrorMessage";
 import { exhaustedLimitText, readAccountExhausted } from "@/lib/accountLimit";
 import { randomUuid } from "@/lib/randomUuid";
 import {
@@ -496,7 +499,7 @@ async function spawnRemotePeer(
       spawnCorrelationId: correlationId,
     });
   } catch (err) {
-    const message = errorMessage(err);
+    const message = namespaceMismatchMessage(err) ?? errorMessage(err);
     remote.markStubFailed(stubId, message);
     waiter.cancel();
     const refusal =

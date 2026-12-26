@@ -1,33 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { parseGitRemoteUrl } from "@hapi/protocol";
 import { useQuery } from "@tanstack/react-query";
 import type { ApiClient } from "@/api/client";
 import { queryKeys } from "@/lib/query-keys";
 
 /**
- * Parses a git remote URL and returns a GitHub web URL.
- * Handles both SSH and HTTPS formats:
- * - git@github.com:owner/repo.git
- * - https://github.com/owner/repo.git
- * - https://github.com/owner/repo
+ * The GitHub web URL of a git remote's address, or null for another host and for
+ * an address that gives no link. Issue #7812: read by `parseGitRemoteUrl`, the
+ * one reader of all repository links, so it holds the host and the name only.
  */
 function parseGitRemoteToGitHubUrl(remoteUrl: string): string | null {
-  const trimmed = remoteUrl.trim();
-
-  // SSH format: git@github.com:owner/repo.git
-  const sshMatch = trimmed.match(/^git@github\.com:([^/]+)\/(.+?)(?:\.git)?$/);
-  if (sshMatch) {
-    return `https://github.com/${sshMatch[1]}/${sshMatch[2]}`;
-  }
-
-  // HTTPS format: https://github.com/owner/repo.git or https://github.com/owner/repo
-  const httpsMatch = trimmed.match(
-    /^https:\/\/github\.com\/([^/]+)\/(.+?)(?:\.git)?$/
-  );
-  if (httpsMatch) {
-    return `https://github.com/${httpsMatch[1]}/${httpsMatch[2]}`;
-  }
-
-  return null;
+  const url = parseGitRemoteUrl(remoteUrl)?.url;
+  return url?.startsWith("https://github.com/") ? url : null;
 }
 
 export function useGitHubUrl(

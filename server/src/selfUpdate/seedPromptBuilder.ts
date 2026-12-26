@@ -137,14 +137,15 @@ Set \`node_id\` to an empty string \`""\` — the SERVER stamps the real node id
 POST the artifact EXACTLY ONCE using your injected environment (do not hardcode any token). From a shell:
 
 \`\`\`bash
-curl -sS -X POST "${opts.submitUrl}" \\
-  -H "Authorization: Bearer $CLI_API_TOKEN" \\
-  -H "Content-Type: application/json" \\
+printf 'Authorization: Bearer %s\\n' "$CLI_API_TOKEN" \\
+  | curl -sS --max-time 600 -X POST "${opts.submitUrl}" \\
+  -H @- -H "Content-Type: application/json" \\
   -d "$(jq -nc --arg sid "$HAPI_SESSION_ID" --argjson artifact '<YOUR ARTIFACT JSON>' '{sessionId: $sid, artifact: $artifact}')"
 \`\`\`
 
 - On **HTTP 200**: success — the artifact is persisted. Stop POSTing.
 - On **HTTP 400**: the body contains a Zod validation error. Read it, CORRECT the artifact (most commonly: a non-gray item is missing evidence), and re-POST the corrected artifact ONCE. Do not loop indefinitely.
+- On **no answer** (curl reports a timeout or no connection): run the same command ONCE more.
 - Do NOT POST more than necessary — the endpoint is idempotent, but a valid single POST is the goal.
 
 ## AFTER SUBMITTING

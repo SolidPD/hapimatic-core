@@ -22,6 +22,7 @@ import {
   GIT_REMOTE_TIMEOUT_MS,
   accountProviderOf,
   parseGitRemoteUrl,
+  remoteAddressShape,
   type NativeAnthropicStoredAccount,
   type StoredAccount,
 } from "@hapi/protocol";
@@ -137,8 +138,9 @@ function detectTmuxWindowName(): string | undefined {
  * Resolve git repo identity for the given working directory.
  * Runs `git remote get-url origin` with a short timeout.
  * Returns undefined if not a git repo or no remote configured.
+ * Exported for its own test.
  */
-function resolveRepoIdentity(
+export function resolveRepoIdentity(
   workingDirectory: string
 ): RepoIdentity | undefined {
   try {
@@ -153,7 +155,10 @@ function resolveRepoIdentity(
 
     const parsed = parseGitRemoteUrl(remoteUrl);
     if (!parsed) {
-      logger.debug(`[SESSION] Could not parse git remote URL: ${remoteUrl}`);
+      // #7812: the folder and the shape, never the address.
+      logger.debug(
+        `[SESSION] The git remote of ${workingDirectory} gives no repository link: ${remoteAddressShape(remoteUrl)}`
+      );
       return undefined;
     }
 

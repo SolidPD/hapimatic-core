@@ -2,6 +2,7 @@
 import chalk from "chalk";
 import { runCleanupWorktreesCli } from "@/daemon/cleanupWorktreesCli";
 import { startDaemon } from "@/daemon/run";
+import { readWaiting } from "@/daemon/waitingNote";
 import {
   checkIfDaemonRunningAndCleanupStaleState,
   listDaemonSessions,
@@ -58,6 +59,13 @@ export const daemonCommand: CommandDefinition = {
     }
 
     if (daemonSubcommand === "start") {
+      const endIfOneWaits = (): void => {
+        const waiting = readWaiting();
+        if (!waiting) return;
+        console.log(`Daemon already started: ${waiting.says}`);
+        process.exit(0);
+      };
+      endIfOneWaits();
       // Issue #4594 (D-4594-1 A): a live daemon of any build is left running.
       // Say so (and name a build skew) instead of spawning a start-sync that
       // exits 0 and then reporting "started successfully".
@@ -90,6 +98,7 @@ export const daemonCommand: CommandDefinition = {
           started = true;
           break;
         }
+        endIfOneWaits(); // #5369: the unit's daemon came first and has the lock
         await new Promise(resolve => setTimeout(resolve, 100));
       }
 
@@ -118,7 +127,7 @@ export const daemonCommand: CommandDefinition = {
       // signalled.
       const result = await stopDaemon();
       console.log(result.message);
-      process.exit(0);
+      process.exit(result.outcome === "still-waiting" ? 1 : 0);
     }
 
     if (daemonSubcommand === "status") {

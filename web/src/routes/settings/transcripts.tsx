@@ -3,7 +3,10 @@ import { useState } from "react";
 import { ScrollText } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import type { TranscriptSort, TranscriptSummary } from "@hapi/protocol/schemas";
-import type { TranscriptArchiveStatus } from "@hapi/protocol/transcriptArchive";
+import {
+  CLAUDE_DEFAULT_RETENTION_DAYS,
+  type TranscriptArchiveStatus,
+} from "@hapi/protocol/transcriptArchive";
 import {
   SettingsSectionHeader,
   TitleChip,
@@ -35,9 +38,10 @@ import {
 } from "@/hooks/queries/useTranscripts";
 
 /**
- * TranscriptsPage — the `/settings/transcripts` route (issue #3839). The archive
- * of every Claude-harness transcript ever run on this node, including sessions
- * deleted since, scoped to the caller's namespace (D27): full-text search,
+ * TranscriptsPage: the `/settings/transcripts` route (issue #3839). The Claude
+ * Code transcripts on this node, including those of sessions deleted since, for
+ * as long as Claude Code keeps them (30 days by default, #7805), scoped to the
+ * caller's namespace (D27): full-text search,
  * filters (date, harness, account, repo, linked issue), sort, in-place reading
  * through the chat renderers (R3), and one-click resume (R4, D28).
  *
@@ -286,9 +290,17 @@ export default function TranscriptsPage() {
           className="text-xs text-[var(--app-hint)]"
           data-testid="transcripts-scope-banner"
         >
-          The archive of every Claude-harness transcript ever run on this node,
-          scoped to your namespace — including sessions that have since been
-          deleted. Secret tokens are masked.
+          {/* #7805: `archive` is null for the archive switched off, for a caller
+              who does not own the node and before an answer, so the text without
+              it holds in all of these. The copies are not masked, so the
+              sentence about masking stands before the one about them. */}
+          The Claude Code transcripts on this node, scoped to your namespace,
+          including sessions that have since been deleted. Secret tokens are
+          masked. A transcript stays for as long as Claude Code keeps it,{" "}
+          {CLAUDE_DEFAULT_RETENTION_DAYS} days by default.
+          {archive
+            ? " The copies in Hapimatic's archive stay after that, but are not listed here."
+            : null}
         </p>
 
         {status?.disabled ? (
@@ -455,7 +467,7 @@ export default function TranscriptsPage() {
             className="py-6 text-sm text-[var(--app-hint)]"
             data-testid="transcripts-error"
           >
-            The transcript archive is unavailable on this instance.
+            The transcript list is unavailable on this instance.
           </p>
         ) : rows.length === 0 ? (
           <p

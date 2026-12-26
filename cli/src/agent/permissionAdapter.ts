@@ -31,7 +31,7 @@ function pickOptionId(
     const match = request.options.find(option => option.kind === kind);
     if (match) return match.optionId;
   }
-  return request.options.length > 0 ? request.options[0].optionId : null;
+  return null;
 }
 
 export class PermissionAdapter {
@@ -97,8 +97,10 @@ export class PermissionAdapter {
 
     this.pendingRequests.delete(response.id);
 
+    // A No stays a No, whatever its decision says (#7921)
+    const { approved, decision: said } = response;
     const decision =
-      response.decision ?? (response.approved ? "approved" : "denied");
+      approved || said === "abort" ? (said ?? "approved") : "denied";
     const toolName = deriveToolName({
       title: pending.title,
       kind: pending.kind,
@@ -107,6 +109,7 @@ export class PermissionAdapter {
     const toolInput = deriveToolInput(pending);
 
     const outcome = this.mapDecisionToOutcome(pending, decision);
+    const no = decision === "denied" || !response.approved;
     if (decision === "abort") {
       await this.backend.cancelPrompt(pending.sessionId);
       await this.backend.respondToPermission(pending.sessionId, pending, {
@@ -119,13 +122,22 @@ export class PermissionAdapter {
         pending,
         outcome
       );
+      if (outcome.outcome === "cancelled") {
+        // The name can be a whole command of several lines
+        const step = [...toolName.replace(/\s+/g, " ")].slice(0, 80).join("");
+        this.session.sendSessionEvent({
+          type: "message",
+          message: `${no ? "Refused" : "Not run"}: ${step}. The agent offered no option to ${no ? "refuse" : "allow"}, so the step was cancelled.`,
+        });
+      }
     }
 
     this.session.updateAgentState(currentState => {
       const requestEntry = currentState.requests?.[response.id];
       const { [response.id]: _, ...remaining } = currentState.requests ?? {};
 
-      const status = response.approved ? "approved" : "denied";
+      const yes = outcome?.outcome === "cancelled" ? "canceled" : "approved";
+      const status = no ? "denied" : yes;
 
       return {
         ...currentState,
@@ -145,7 +157,7 @@ export class PermissionAdapter {
     });
 
     logger.debug(
-      `[ACP] Permission ${response.approved ? "approved" : "denied"} for ${toolName}`
+      `[ACP] Permission ${no ? "denied" : "approved"} for ${toolName}`
     );
   }
 

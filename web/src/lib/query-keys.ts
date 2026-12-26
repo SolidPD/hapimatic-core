@@ -31,10 +31,10 @@ export const queryKeys = {
   pinEvidence: (sessionId: string, path: string, revision: number) =>
     ["pin-evidence", sessionId, path, revision] as const,
   // #3559 (R6): per-issue approval-gate state for the server-driven approval card.
-  // Keyed by session + challengeId (the issue number) so each gate polls its own
-  // cache entry.
-  approvalState: (sessionId: string, challengeId: string) =>
-    ["approval-state", sessionId, challengeId] as const,
+  // Keyed by session + challengeId (the issue number) + the card's code, so each
+  // gate polls its own cache entry: an issue can have had several codes (#7749).
+  approvalState: (sessionId: string, challengeId: string, nonce: string) =>
+    ["approval-state", sessionId, challengeId, nonce] as const,
   machines: ["machines"] as const,
   // Account management (epic #1446 — multi-account OAuth switcher)
   accounts: ["accounts"] as const,

@@ -490,6 +490,7 @@ export function DirectoryBrowser({
   // convention used by FullscreenPromptEditorModal / SessionNotesEditorModal.
   return createPortal(
     <div
+      data-tap-layer=""
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
       // Close ONLY on a genuine backdrop click. React synthetic events bubble
       // through the React tree, not the DOM tree, so the portaled ConfirmDialog

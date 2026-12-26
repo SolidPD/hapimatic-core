@@ -6,7 +6,7 @@ import { configuration } from "../configuration";
 import { constantTimeEquals } from "../utils/crypto";
 import { parseAccessToken } from "../utils/accessToken";
 import { verifyWebSocketToken } from "./webSocketAuth";
-import { registerCliHandlers } from "./handlers/cli";
+import { registerCliHandlers, type OnSessionConnected } from "./handlers/cli";
 import { registerTerminalHandlers } from "./handlers/terminal";
 import { registerClaudePtyWebHandlers } from "./handlers/claudePty";
 import { RpcRegistry } from "./rpcRegistry";
@@ -75,6 +75,8 @@ export type SocketServerDeps = {
   onMachineAlive?: (payload: { machineId: string; time: number }) => void;
   /** Archive a session after disconnect grace timeout. (Issue #849) */
   onArchiveSession?: (sessionId: string) => void;
+  /** #7526: a session's process connected (see `registerCliHandlers`). */
+  onSessionConnected?: OnSessionConnected;
   /** Issue #1664 (Sub B): per-turn telemetry open/finalize → turnLifecycle. */
   onTurnOpen?: (event: TurnOpenEvent) => void;
   onTurnFinalize?: (event: TurnFinalizeEvent) => void;
@@ -207,6 +209,7 @@ export function createSocketServer(deps: SocketServerDeps): {
       onMachineAlive: deps.onMachineAlive,
       onWebappEvent: deps.onWebappEvent,
       onArchiveSession: deps.onArchiveSession,
+      onSessionConnected: deps.onSessionConnected,
       errorLogger: deps.errorLogger,
       messageWriteRetryQueue: deps.messageWriteRetryQueue,
       runnerIdentity: deps.runnerIdentity,

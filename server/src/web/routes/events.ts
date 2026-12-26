@@ -8,6 +8,7 @@ import type { SSEManager } from "../../sse/sseManager";
 import type { SyncEngine } from "../../sync/syncEngine";
 import type { SyncEvent } from "@hapi/protocol/types";
 import {
+  cleanBridgedSessionEvent,
   fieldBridgedMcpStatusEvent,
   type NodeRegistry,
 } from "../../federation/nodeRegistry";
@@ -214,6 +215,22 @@ function fieldMcpStatusFrame(
 }
 
 /**
+ * Issue #7812: a relayed frame with its session's repository link in the one
+ * form. Null for a frame that names a repository but cannot be read: no page can
+ * read it either, so it is not relayed.
+ */
+function cleanSessionFrame(data: string): string | null {
+  if (!data.includes('"repoIdentity"')) return data;
+  try {
+    const event = JSON.parse(data) as SyncEvent;
+    const clean = cleanBridgedSessionEvent(event);
+    return clean === event ? data : JSON.stringify(clean);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Bridge SSE events from a remote node to the web client.
  * Opens an HTTP SSE connection to the remote node's federation endpoint
  * and re-emits each event to the client's SSE stream.
@@ -227,7 +244,11 @@ function streamRemoteSSE(
   }
 ): Response | Promise<Response> {
   const url = `${nodeUrl}/api/federation/sessions/${encodeURIComponent(sessionId)}/events`;
-  const headers: Record<string, string> = {};
+  // #7611: this hub's row of the session holds no namespace, so the machine that runs
+  // it decides, by its caller's (`checkCallerNamespaceIfPresent`).
+  const headers: Record<string, string> = {
+    "X-Hapi-Caller-Namespace": c.get("namespace"),
+  };
   if (options?.federationApiToken) {
     headers["Authorization"] = `Bearer ${options.federationApiToken}`;
   }
@@ -273,7 +294,8 @@ function streamRemoteSSE(
 
         for (const line of lines) {
           if (line.startsWith("data: ")) {
-            const data = line.slice(6);
+            const data = cleanSessionFrame(line.slice(6));
+            if (data === null) continue;
             // #6447 (R15): a closed hub does not relay a peer's pin event. This
             // stream copies frames, so the bridge's filter never sees them.
             if (!resolvePinsEnabled() && isPinChangedFrame(data)) continue;

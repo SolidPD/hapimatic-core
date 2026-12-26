@@ -141,6 +141,7 @@ import { loadApprovalTokensConfig } from "../config/approvalTokensConfig";
 import { loadApprovalHygieneConfig } from "../config/approvalHygieneConfig";
 import { TimelogResetService } from "./timelogReset";
 import { McpConfigStore } from "./mcpConfigStore";
+import { McpStatusBoard } from "./mcpStatusBoard";
 import { McpCatalogService } from "../services/mcpCatalogService";
 import {
   nativeSignInRefusal,
@@ -294,6 +295,8 @@ import {
   tokenRefreshRefusedAtAct,
   type DaemonRenewalAnswer,
 } from "./protectedSeat";
+import type { KnownToHub, WindowAnswer } from "./disconnectCleanup";
+import { InactiveCheck } from "./inactiveCheck";
 import { isDaemonTokenRefreshPending } from "../utils/daemonControlClient";
 import { OWN_RESTART, resolveOwnPlace, type OwnPlace } from "./ownPlace";
 
@@ -724,6 +727,13 @@ export class SyncEngine {
   });
   private readonly eventPublisher: EventPublisher;
   private readonly sessionCache: SessionCache;
+  /** #7629: the questions of the five-minute check. */
+  private readonly inactiveCheck = new InactiveCheck({
+    getSession: sessionId => this.sessionCache.getSession(sessionId),
+    getSessionTag: sessionId => this.sessionCache.getSessionTag(sessionId),
+    readSessionWindow: sessionId => this.readSessionWindow(sessionId),
+    getErrorLogger: () => this.errorLogger,
+  });
   private readonly machineCache: MachineCache;
   private readonly messageService: MessageService;
   /** #6447: the one writer of pins, so that every change publishes. */
@@ -754,7 +764,8 @@ export class SyncEngine {
   // #6586: the daily billable check, a setTimeout chain (armed unless off).
   private billableReconcileTimer: NodeJS.Timeout | null = null;
   private billableReconcileStopped = false;
-  private mcpStatusByProject = new Map<string, McpStatusUpdate>();
+  /** #7611: the reported MCP server lists, one set for each namespace. */
+  private readonly mcpStatusBoard = new McpStatusBoard();
   /**
    * Issue #2080: timelog + midnight-reset delegate. Owns the tzCache, the
    * per-session timelog baselines, and the reset/flush logic. SyncEngine keeps
@@ -1022,83 +1033,57 @@ export class SyncEngine {
       // for >5 minutes. Archives the session, which triggers killSession
       // RPC and process tree cleanup. (Issue #849)
       onForceKill: (sessionId: string) => {
-        // Issue #1661: liveness-aware force-kill. A loaded / long-silent-turn
-        // tmux-launcher session can sit at active=false past the 5-min watchdog
-        // while its Claude is genuinely alive (the same false-inactive trip-wire
-        // that drives the reconnect-kill). Archiving here would SIGTERM-kill the
-        // in-flight turn. So before the terminal archive, ask the daemon whether
-        // the wrapper+pane are actually alive; if so, SKIP the kill and refresh
-        // activeAt (reactivate) so it is not re-escalated next tick. A genuinely-
-        // dead or uncertain session still archives (existing behavior — Fallback
-        // Preservation Rule). This complements Task 2's reconnect re-attach gate:
-        // together they close BOTH kill paths the false-inactive flag can trigger.
+        // #7629: no doubt ends a session. A session can read as inactive while
+        // it works (a loaded node, a long silent turn, a lost connection), and
+        // an archive here would end its turn. So its own machine is asked first
+        // (`inactiveCheck`, #7582's question), and the archive goes ahead only
+        // when that machine PROVED the end, or when the hub itself had given the
+        // session up: cut off by its identity (#6647), or archived (#6121).
+        // Any other answer, and none, ends nothing and is asked again. The way
+        // back (Fallback Preservation Rule) is a Reconnect, not an end here.
         //
-        // #6264: snapshot `activeAt` BEFORE the first await. The probe can take up
-        // to the 30 s RPC timeout (a daemon reconnecting after a server stall), and
-        // a respawn under the same session id may come up meanwhile.
+        // #6264: snapshot `activeAt` BEFORE the first await. The question can
+        // take up to the 30 s RPC timeout (a daemon reconnecting after a server
+        // stall), and a respawn under the same id may come up meanwhile.
         const armedActiveAt =
           this.sessionCache.getSession(sessionId)?.activeAt ?? null;
-        // #7405 R6: a protected seat archives only when the probe says dead
-        // (`alive === false`), by the pass `dead-process`. A hub-archived seat
-        // whose wrapper is still connected gets #6121's kill re-send and
-        // returns before this check. An uncertain probe (null, a throw, a
-        // missing machine id or tag), a cut-off seat, or a hub-archived seat
-        // with no socket is skipped, logged once per inactive episode.
+        // #7405 R6: a protected seat archives only when its machine says
+        // "ended", by the pass `dead-process`. A hub-archived seat whose wrapper
+        // is still connected gets #6121's kill re-send and returns before this
+        // check. A seat in doubt, a cut-off one, or a hub-archived one with no
+        // socket is skipped, logged once per inactive episode.
         const seat = this.sessionCache.getSession(sessionId);
         const guardedSeat = seatIsGuarded(seat);
-        let seatDead = false;
         void (async () => {
+          const answer = await this.inactiveCheck.ask(sessionId);
+          if (answer === null) return;
+          const read = answer.askable ? answer.read : null;
+          const ended = read?.state === "ended";
+          let runs = read?.state === "running";
+          let cutOff = false;
+          let hubHeld = false;
           try {
-            const session = this.sessionCache.getSession(sessionId);
-            const machineId = session?.metadata?.machineId;
-            const tag = this.sessionCache.getSessionTag(sessionId);
-            if (machineId && tag) {
-              const alive = await this.rpcGateway.isSessionAlive(
-                machineId,
-                tag
-              );
-              seatDead = alive === false;
+            const connected = this.rpcGateway.hasConnectedCli(sessionId);
+            // #7629: found by its process alone and without a connection it is
+            // not marked active: it would flicker every five minutes.
+            if (read?.by === "process" && !connected) runs = false;
+            // The two marks count on every answer, so that a session the hub
+            // gave up is closed also when its machine is unsure. But not while a
+            // start of it is under way: they speak of the process before it.
+            if (read?.state !== "starting") {
               // #6647 (Task 12a, R15): a wrapper the identity layer cut off is
               // alive with no socket and never comes back; it falls through to
               // the re-check and the terminal archive below, and Reconnect then
-              // respawns it. Every other alive session is re-marked as before.
-              const cutOff =
-                alive === true &&
-                this.wasCutOffByIdentity(sessionId) &&
-                !this.rpcGateway.hasConnectedCli(sessionId);
-              if (cutOff) {
-                this.errorLogger?.warn(
-                  `Force-kill watchdog: session ${sessionId} is alive but was cut off by runner identity and has no socket — not re-marking it active (issue #6647)`,
-                  { category: "sync", sessionId }
-                );
-              }
+              // respawns it.
+              cutOff = !connected && this.wasCutOffByIdentity(sessionId);
               // #6121 (R4): the hub archived this session (its stored metadata
               // carries the hub's archive mark), so its live wrapper is one the
               // archive meant to stop: never re-mark it active. Connected, ask
-              // for a kill re-send and return (the #6264 re-check would only
-              // skip the archive and log a misleading "came back" line).
-              // Socketless, skip only the re-mark: the re-check and the
-              // terminal archive below run as before. A row without the mark
-              // keeps the #1661 re-mark exactly; a throw here reads as no mark.
-              let hubHeld = false;
-              let hubHeldConnected = false;
-              if (alive === true && !cutOff) {
-                try {
-                  const fresh = this.sessionCache.getSession(sessionId);
-                  hubHeld = isHubArchiveHeld(fresh?.metadata);
-                  if (hubHeld) {
-                    hubHeldConnected =
-                      this.rpcGateway.hasConnectedCli(sessionId);
-                  }
-                } catch (error) {
-                  hubHeld = false;
-                  this.errorLogger?.warn(
-                    `Force-kill watchdog: reading the hub archive mark of ${sessionId} threw (${error instanceof Error ? error.message : String(error)}); treating it as unmarked (issue #6121)`,
-                    { category: "sync", sessionId }
-                  );
-                }
-              }
-              if (hubHeld && hubHeldConnected) {
+              // for a kill re-send and return. Socketless, skip only the
+              // re-mark: the re-check and the archive below run as before.
+              const fresh = this.sessionCache.getSession(sessionId);
+              hubHeld = !cutOff && isHubArchiveHeld(fresh?.metadata);
+              if (hubHeld && connected) {
                 this.errorLogger?.warn(
                   `Force-kill watchdog: session ${sessionId} is alive but archived by the hub; not re-marking it active, re-sending the kill (issue #6121)`,
                   { category: "sync", sessionId }
@@ -1106,58 +1091,63 @@ export class SyncEngine {
                 this.sessionLifecycleOps?.resendHeldArchiveKill(sessionId);
                 return;
               }
-              if (hubHeld) {
-                this.errorLogger?.warn(
-                  `Force-kill watchdog: session ${sessionId} is alive but archived by the hub; not re-marking it active (issue #6121)`,
-                  { category: "sync", sessionId }
-                );
-              }
-              if (alive === true && !cutOff && !hubHeld) {
-                this.errorLogger?.warn(
-                  `Force-kill watchdog: session ${sessionId} flagged inactive >5min but the daemon reports it ALIVE — skipping archive, refreshing activeAt (issue #1661)`,
-                  { category: "sync", sessionId }
-                );
-                this.sessionCache.reactivate(sessionId);
-                // #3478: like the reconnect re-attach path, a session found
-                // alive gets back any loops the coupler paused for it
-                // (ledger-driven; a no-op when none were). reactivate() is not
-                // a heartbeat, so the rising-edge resume never sees it.
-                void this.loopCronCoupler?.onReconnect(sessionId);
-                return;
-              }
             }
           } catch (error) {
-            // Never let a liveness-probe fault block the watchdog — fall through
-            // to the terminal archive (Fallback Preservation Rule).
+            // Reads as no connection and no mark, so it ends nothing by itself.
+            if (read?.by === "process") runs = false;
             this.errorLogger?.warn(
-              `Force-kill watchdog: isSessionAlive probe for ${sessionId} threw (${error instanceof Error ? error.message : String(error)}) — proceeding with archive (issue #1661)`,
+              `Force-kill watchdog: reading the hub archive mark of ${sessionId} threw (${error instanceof Error ? error.message : String(error)}); treating it as unmarked (issue #6121)`,
               { category: "sync", sessionId }
             );
           }
-          // #6264: re-check at fire time. Re-read the session (the `session` const
-          // above can be a stale object — refreshSession replaces map entries). At
+          const gaveUp = cutOff || hubHeld;
+          if (gaveUp && read?.state === "running") {
+            this.errorLogger?.warn(
+              cutOff
+                ? `Force-kill watchdog: session ${sessionId} is alive but was cut off by runner identity and has no socket — not re-marking it active (issue #6647)`
+                : `Force-kill watchdog: session ${sessionId} is alive but archived by the hub; not re-marking it active (issue #6121)`,
+              { category: "sync", sessionId }
+            );
+          }
+          if (runs && !gaveUp) {
+            this.errorLogger?.warn(
+              `Force-kill watchdog: session ${sessionId} flagged inactive >5min but the daemon reports it ALIVE — skipping archive, refreshing activeAt (issue #1661)`,
+              { category: "sync", sessionId }
+            );
+            this.sessionCache.reactivate(sessionId);
+            // #3478: like the reconnect re-attach path, a session found
+            // alive gets back any loops the coupler paused for it
+            // (ledger-driven; a no-op when none were). reactivate() is not
+            // a heartbeat, so the rising-edge resume never sees it.
+            void this.loopCronCoupler?.onReconnect(sessionId);
+            return;
+          }
+          // #6264: re-check at fire time. Re-read the session (`seat` above can
+          // be a stale object — refreshSession replaces map entries). At
           // fire time it was inactive by construction, so `active` now, a newer
           // `activeAt`, or a connected CLI all mean it came back — skip the kill.
-          // The re-check augments the archive and never replaces it (Fallback
-          // Preservation Rule): if it throws, the archive goes ahead as before.
-          let reactivated = false;
-          let connected = false;
-          try {
-            const fresh = this.sessionCache.getSession(sessionId);
-            reactivated =
-              fresh !== undefined &&
-              (fresh.active === true ||
-                (armedActiveAt !== null && fresh.activeAt > armedActiveAt));
-            connected = this.rpcGateway.hasConnectedCli(sessionId);
-          } catch (error) {
-            this.errorLogger?.warn(
-              `Force-kill watchdog: re-check for ${sessionId} threw (${error instanceof Error ? error.message : String(error)}) — proceeding with archive (issue #6264)`,
-              { category: "sync", sessionId }
-            );
-          }
+          // If the re-check throws, a proven end is archived all the same.
+          const cameBack = (): { reactivated: boolean; connected: boolean } => {
+            try {
+              const fresh = this.sessionCache.getSession(sessionId);
+              const reactivated =
+                fresh !== undefined &&
+                (fresh.active === true ||
+                  (armedActiveAt !== null && fresh.activeAt > armedActiveAt));
+              const connected = this.rpcGateway.hasConnectedCli(sessionId);
+              return { reactivated, connected };
+            } catch (error) {
+              this.errorLogger?.warn(
+                `Force-kill watchdog: re-check for ${sessionId} threw (${error instanceof Error ? error.message : String(error)}) (issue #6264)`,
+                { category: "sync", sessionId }
+              );
+              return { reactivated: false, connected: false };
+            }
+          };
+          const { reactivated, connected } = cameBack();
           if (reactivated || connected) {
             this.errorLogger?.warn(
-              `Force-kill watchdog: session ${sessionId} came back while the liveness probe ran — skipping archive (issue #6264)`,
+              `Force-kill watchdog: session ${sessionId} came back while its machine was asked — skipping archive (issue #6264)`,
               {
                 category: "sync",
                 sessionId,
@@ -1166,7 +1156,9 @@ export class SyncEngine {
             );
             return;
           }
-          if (guardedSeat && seat && !seatDead) {
+          const inDoubt = !ended && !gaveUp;
+          if (inDoubt) this.inactiveCheck.hold(sessionId, answer);
+          if (guardedSeat && seat && !ended) {
             logProtectedSeat(
               this.errorLogger,
               seat,
@@ -1177,11 +1169,19 @@ export class SyncEngine {
             );
             return;
           }
+          if (inDoubt) return;
           // #1603: watchdog force-kill is a TERMINAL archive (no respawn
           // follows) — reap the launcher's hapimatic-remote window so window B's
-          // claude does not orphan when the session is never deleted.
+          // claude does not orphan when the session is never deleted. #7629: read
+          // once more right before the kill, or it would hit the process of a
+          // Reconnect that was pressed meanwhile.
           void this.archiveSession(sessionId, {
             reapRemoteWindow: true,
+            stillHolds: () => {
+              const now = cameBack();
+              const back = now.reactivated || now.connected;
+              return !back && this.inactiveCheck.stillHolds(sessionId);
+            },
             ...(guardedSeat ? { [ARCHIVE_PASS]: "dead-process" as const } : {}),
           }).catch(err =>
             this.errorLogger?.warn(
@@ -1189,7 +1189,13 @@ export class SyncEngine {
               { category: "sync", sessionId }
             )
           );
-        })();
+        })().catch(error =>
+          // #6264: Bun ends the hub on an unhandled rejection.
+          this.errorLogger?.warn(
+            `Force-kill watchdog: the check of ${sessionId} failed, nothing was ended: ${error instanceof Error ? error.message : String(error)}`,
+            { category: "sync", sessionId }
+          )
+        );
       },
       // #6121 (R3): a heartbeat the cache held because the hub archived the
       // session; re-send the kill (rate-limited). The lifecycle ops object is
@@ -1328,7 +1334,8 @@ export class SyncEngine {
     // servers). Referenced lazily by the batch-coordinator closures below.
     this.mcpConfigStore = new McpConfigStore({
       sessionCache: this.sessionCache,
-      getMcpStatus: projectDir => this.getMcpStatus(projectDir),
+      getMcpStatus: (projectDir, namespace) =>
+        this.mcpStatusBoard.get(projectDir, namespace, true),
     });
     // Issue #6171: the MCP picker's list and the names a session's deny list uses.
     this.mcpCatalog = new McpCatalogService({
@@ -1723,6 +1730,7 @@ export class SyncEngine {
       clearInterval(this.inactivityTimer);
       this.inactivityTimer = null;
     }
+    this.inactiveCheck.stop();
     if (this.midnightResetTimer) {
       clearInterval(this.midnightResetTimer);
       this.midnightResetTimer = null;
@@ -1898,11 +1906,15 @@ export class SyncEngine {
       this.sessionCache.getSession(sessionId)?.metadata?.claudeSessionId ??
       undefined;
     if (!ccSessionId || !transcriptPath) return null;
-    const { subagentsDir } = resolveTranscriptPaths({
-      ccSessionId,
-      transcriptPath,
-    });
-    return { subagentsDir, ccSessionId };
+    try {
+      const { subagentsDir } = resolveTranscriptPaths({
+        ccSessionId,
+        transcriptPath,
+      });
+      return { subagentsDir, ccSessionId };
+    } catch {
+      return null; // #7854: an id that is no name has no transcript
+    }
   }
 
   /**
@@ -2120,15 +2132,12 @@ export class SyncEngine {
     return this.machineCache.getOnlineMachinesByNamespace(namespace);
   }
 
-  getMcpStatus(projectDir?: string): McpStatusUpdate | null {
-    if (projectDir) {
-      return (
-        this.mcpStatusByProject.get(projectDir) ??
-        this.mcpStatusByProject.get("__global__") ??
-        null
-      );
-    }
-    return this.mcpStatusByProject.get("__global__") ?? null;
+  /** The list `namespace` reads (default: the owner's); order: `McpStatusBoard`. */
+  getMcpStatus(
+    projectDir?: string,
+    namespace?: string
+  ): McpStatusUpdate | null {
+    return this.mcpStatusBoard.get(projectDir, namespace);
   }
 
   /** Issue #6171: the MCP picker's data source for this node. */
@@ -2193,7 +2202,14 @@ export class SyncEngine {
     return this.store.billableSwitch.listHeaders();
   }
 
-  updateMcpStatus(status: McpStatusUpdate): void {
+  /**
+   * Keeps a list for the namespace that reported it, or, with `manual`, as the
+   * server's own refresh, which every reader gets (#7611).
+   */
+  updateMcpStatus(
+    status: McpStatusUpdate,
+    opts?: { namespace?: string; manual?: boolean }
+  ): void {
     // Issue #5545: a poster on an older build sends raw server URLs, and one
     // can carry a key. #7011 (Matt's M-RX1): each row is rebuilt from separate
     // fields before caching and broadcasting, so neither `GET /api/mcp-status`
@@ -2202,17 +2218,19 @@ export class SyncEngine {
       ...status,
       servers: fieldMcpServerStatuses(status.servers),
     };
-    const key = redacted.projectDir ?? "__global__";
-    this.mcpStatusByProject.set(key, redacted);
+    const ownerReadsIt = this.mcpStatusBoard.put(redacted, opts);
     // Issue #6171: the names outlive this memory-only cache.
     try {
       this.store.mcpServerStats.touchNames(redacted.servers.map(s => s.name));
     } catch {
       // Best-effort: the live cache above still answers until a restart.
     }
+    // The event's data is what the owner's pages read (#7611). On an event without it
+    // a page asks again for the whole machine's list and the picker's, and for one
+    // folder's within five minutes (`useMcpStatus`).
     this.eventPublisher.emit({
       type: "mcp-status-updated" as const,
-      data: redacted,
+      ...(ownerReadsIt && { data: redacted }),
     });
     // Round 11 (epic #3285): a reconnected session's MCP state is now known —
     // apply anything saved for it while it was disconnected.
@@ -3616,7 +3634,8 @@ export class SyncEngine {
      * unflagged, non-archive end consumes that mark and is treated as part of
      * the respawn (the respawned process's first heartbeat drops a mark no end
      * consumed). A respawn that never comes back — and heartbeat rotation, whose
-     * old id never returns — is paused by the 30 s CLI-disconnect grace archive;
+     * old id never returns — is paused by the archive after a lost connection,
+     * once its window was found ended (#7582), else by the 5-min watchdog's;
      * any loop paused anyway (a driver that sets no mark) is resumed by the
      * inactive→active edge in `handleSessionAlive`.
      */
@@ -4141,6 +4160,22 @@ export class SyncEngine {
   }
 
   /**
+   * #7526: whether a process is there to take a message. Without one it would go
+   * into the chat with nobody to read it, and a pty or tmux process that starts
+   * later begins behind it. Only the connection is asked: a session whose
+   * heartbeats are late counts as inactive and still takes messages. A session
+   * this hub does not hold, and a connection it cannot read, count as there.
+   */
+  private isThere(sessionId: string): boolean {
+    if (!this.sessionCache.getSession(sessionId)) return true;
+    try {
+      return this.rpcGateway.hasConnectedCli(sessionId);
+    } catch {
+      return true;
+    }
+  }
+
+  /**
    * Drain primitive used by QueueDrainObserver (Task 7). Atomically removes
    * the head of the queue and returns it. Namespace is not needed — popHead
    * is keyed by session only (the observer doesn't have a namespace context;
@@ -4148,8 +4183,12 @@ export class SyncEngine {
    *
    * Emits `queue-changed` after a successful pop so clients see the queue
    * shrink even though the dispatch happens server-side.
+   *
+   * #7526: takes nothing while no process is there. The first heartbeat of the
+   * next one wakes the queue ({@link QueueDrainObserver.connected}).
    */
   popHeadQueuedMessage(sessionId: string): StoredQueuedMessage | null {
+    if (!this.isThere(sessionId)) return null;
     // Fix round 4 (pin-z46jxcn9th): both drains pop here. On a guarded seat
     // the pop takes the first message that is not held, in order; a held one
     // keeps its place, so the drain neither stalls on it nor sends it. The
@@ -4195,9 +4234,10 @@ export class SyncEngine {
    * rather than transition-driven.
    *
    * Returns `{sent: boolean, remaining: number, held?: true, queueHold?}`.
-   * `sent=false` in four cases: the queue was empty at pop time (`remaining`
+   * `sent=false` in five cases: the queue was empty at pop time (`remaining`
    * 0); a pending context reset held the drain (`held: true`, nothing
-   * popped); only held messages are left on a protected seat (fix round 4,
+   * popped); no process is there (#7526, nothing popped); only held messages
+   * are left on a protected seat (fix round 4,
    * `queueHold`: the first one's mark, nothing popped, never "data lost"); or
    * a message hook denied the head, which is dropped (#3124).
    */
@@ -4237,9 +4277,9 @@ export class SyncEngine {
       const left = this.store.queuedMessages.list(sessionId, namespace);
       if (left.length === 0) return { sent: false, remaining: 0 };
       const session = this.sessionCache.getSession(sessionId);
-      const queueHold = left
-        .map(r => queuedMessageHold(session, r.body))
-        .find(hold => hold !== null);
+      // #7526: words that only wait for a connection are not held.
+      const holds = left.map(r => queuedMessageHold(session, r.body));
+      const queueHold = holds.includes(null) ? null : holds[0];
       return {
         sent: false,
         remaining: left.length,
@@ -4437,6 +4477,29 @@ export class SyncEngine {
     );
   }
 
+  /** #7582: a live `/cli` socket of the session, now. */
+  hasConnectedCli(sessionId: string): boolean {
+    return this.rpcGateway.hasConnectedCli(sessionId);
+  }
+
+  /**
+   * #7582: asks the session's own machine what runs in the session's window. It
+   * is the one place that builds `known` from the record (#7629).
+   */
+  async readSessionWindow(sessionId: string): Promise<WindowAnswer> {
+    const metadata = this.sessionCache.getSession(sessionId)?.metadata;
+    const tag = this.sessionCache.getSessionTag(sessionId);
+    if (!metadata?.machineId || !tag) return { askable: false };
+    const { machineId, startedBy, hostPid } = metadata;
+    const known: KnownToHub = {
+      ...(startedBy === "daemon" ? { begunBy: "daemon" } : {}),
+      ...(startedBy === "terminal" ? { begunBy: "hand" } : {}),
+      ...(hostPid === undefined ? {} : { pid: hostPid }),
+    };
+    const read = await this.rpcGateway.readSessionWindow(machineId, tag, known);
+    return { askable: true, read };
+  }
+
   /**
    * Archive a session: clean kill (disconnect the Claude process, keep the
    * tmux window for reconnect). Issue #2080: delegated to SessionLifecycleOps.
@@ -4448,6 +4511,8 @@ export class SyncEngine {
       isRespawn?: boolean;
       /** #2683: deliberate archive-for-reconnect of a LIVE session — tag window A. */
       preserveForReconnect?: boolean;
+      /** #6771, #7582: read right before the kill. False: nothing is ended. */
+      stillHolds?: () => boolean;
     } & ArchivePassOpts
   ): Promise<ArchiveOutcome> {
     // #7405 (R3): a protected session is archived only inside a confirmed
@@ -4676,6 +4741,11 @@ export class SyncEngine {
    */
   hasMessageLocalId(sessionId: string, localId: string): boolean {
     return this.store.messages.hasLocalId(sessionId, localId);
+  }
+
+  /** #7623: one chat line for each `localId`; see `MessageService.persistNoticeOnce`. */
+  persistNoticeOnce(sessionId: string, localId: string, message: string): void {
+    this.messageService.persistNoticeOnce(sessionId, localId, message);
   }
 
   /**
@@ -5687,6 +5757,7 @@ export class SyncEngine {
     if (ownPlace) opts.ownPlace = ownPlace;
     else delete opts.ownPlace;
 
+    if (opts.hapiSessionId) this.inactiveCheck.startOrdered(opts.hapiSessionId);
     const perfSpawnT0 = Date.now();
     const result = await this.rpcGateway.spawnSession(opts);
     // Issue #6646: a CODED refusal (for example `at_capacity`) proves no child

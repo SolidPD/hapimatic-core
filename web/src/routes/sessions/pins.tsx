@@ -4,6 +4,7 @@ import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { useAppContext } from "@/lib/app-context";
 import { useSession } from "@/hooks/queries/useSession";
+import { useSessionDocumentTitle } from "@/hooks/useSessionDocumentTitle";
 import { useSessionViewOptions } from "@/hooks/useSessionViewOptions";
 import { LoadingState } from "@/components/LoadingState";
 import { ViewPicker } from "@/components/session/ViewPicker";
@@ -34,7 +35,8 @@ export default function PinsPage() {
   const { api } = useAppContext();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { session } = useSession(api, sessionId, true);
+  const { session, openPinCount } = useSession(api, sessionId, true);
+  useSessionDocumentTitle(session, openPinCount);
   const viewOptions = useSessionViewOptions(sessionId);
   const { settled, pinsEnabled, pinCountKnown } = viewOptions;
   // State, not a ref: the rows register before this box's ref attaches, and

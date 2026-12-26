@@ -125,7 +125,11 @@ export const SELF_KNOWLEDGE_CEILING: Record<SelfKnowledgeScope, number> = {
   // RPC entries, and catches the ~64–80 KB REST-inclusion runaway (R3). A
   // deliberate, reviewed governance point — raise it in review if the operator
   // surface legitimately outgrows it (do NOT re-admit REST to fit).
-  operator: 24000,
+  // RAISED to 24,500 B by #7582 (the sprint PM's ruling of 2026-12-25):
+  // #7774's `clear-finished-background` line (129 B) had left 37 B, and the
+  // line of `read-session-window` takes 99 B. Measured render 23,963 B before
+  // and 24,062 B after, so 438 B are spare.
+  operator: 24500,
 };
 
 /** Fixed surface render order within a domain (rest/ui are never rendered). */

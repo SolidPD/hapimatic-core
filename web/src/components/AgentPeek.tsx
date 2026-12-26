@@ -87,8 +87,12 @@ export function AgentPeek({
       : agent.status === "error"
         ? "text-[var(--app-badge-error-text)]"
         : "text-[var(--app-hint)]";
-  const end = agent.status === "running" ? now : (agent.endedAt ?? now);
-  const elapsed = formatElapsed(Math.max(0, end - agent.startedAt));
+  // No end time: nobody saw the end, so nobody knows how long it ran (#7774).
+  const end = agent.status === "running" ? now : agent.endedAt;
+  const elapsed =
+    end === undefined
+      ? null
+      : formatElapsed(Math.max(0, end - agent.startedAt));
   const tokens = data?.tokens;
 
   // #4388 R1 (A1 pick): auto-follow the tail + a "Jump to latest" pill when
@@ -162,8 +166,12 @@ export function AgentPeek({
         <span>·</span>
         <span className={color}>{agent.status}</span>
         <span>·</span>
-        <span>{elapsed}</span>
-        <span>·</span>
+        {elapsed !== null ? (
+          <>
+            <span>{elapsed}</span>
+            <span>·</span>
+          </>
+        ) : null}
         {/* #4388 A1: "LIVE" while running (the peek is still read-only — no
             composer, R6); the label returns to "Read-only" once the agent ends. */}
         {live ? (

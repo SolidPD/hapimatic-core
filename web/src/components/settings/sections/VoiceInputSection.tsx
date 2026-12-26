@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { IconSectionHeading } from "@/components/settings/IconSectionHeading";
 import { useVoiceStatus } from "@/hooks/queries/useVoiceStatus";
+import { ownerRefusal } from "@/lib/apiErrorMessage";
 import { queryKeys } from "@/lib/query-keys";
 import { tokens } from "@/design/tokens";
 
@@ -47,6 +48,11 @@ export function describeVoiceState(status: VoiceStatusResponse): string {
   }
 }
 
+/** The idle unload period as the minutes the field shows. */
+function minutesOf(status: VoiceStatusResponse): string {
+  return String(Math.round(status.idleUnloadSeconds / 60));
+}
+
 export function VoiceInputSection(props: { api: ApiClient | null }) {
   const { api } = props;
   const queryClient = useQueryClient();
@@ -57,7 +63,7 @@ export function VoiceInputSection(props: { api: ApiClient | null }) {
   const [idleDraft, setIdleDraft] = useState("");
 
   useEffect(() => {
-    if (status) setIdleDraft(String(Math.round(status.idleUnloadSeconds / 60)));
+    if (status) setIdleDraft(minutesOf(status));
   }, [status?.idleUnloadSeconds]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!status || !api) return null;
@@ -71,7 +77,12 @@ export function VoiceInputSection(props: { api: ApiClient | null }) {
     try {
       await action();
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error));
+      const refusal = ownerRefusal(error);
+      // #7694: a refused change leaves nothing of itself on the page.
+      if (refusal) setIdleDraft(minutesOf(status));
+      setActionError(
+        refusal ?? (error instanceof Error ? error.message : String(error))
+      );
     } finally {
       setBusy(false);
       await refresh();
@@ -238,7 +249,13 @@ export function VoiceInputSection(props: { api: ApiClient | null }) {
         isPending={busy}
         destructive
         onConfirm={async () => {
-          await api.removeVoiceEngine();
+          try {
+            await api.removeVoiceEngine();
+          } catch (error) {
+            // The dialog shows the message of what it catches.
+            const refusal = ownerRefusal(error);
+            throw refusal ? new Error(refusal) : error;
+          }
           setConfirmRemove(false);
           await refresh();
         }}

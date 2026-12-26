@@ -28,6 +28,7 @@
  */
 import type { Metadata } from "@hapi/protocol";
 import type { MessageHookConfig } from "@hapi/protocol";
+import { APPROVAL_OVERLAP_HEADING, STATE_OVERLAP_CODE } from "@hapi/protocol";
 import type { MessageHookHandler, MessageHookResult } from "./messageHooks";
 import { registerMessageHook } from "./messageHooks";
 import {
@@ -279,6 +280,15 @@ export function createApprovalTokenHook(
             describeKey(result.key),
             result.analysis
           ),
+          // #7749: the menu is for the agent. The sender only sees an "ok", which
+          // reads like an approval, so this notice says that nothing was approved.
+          notice: {
+            hookId: APPROVAL_TOKEN_HOOK_ID,
+            code: STATE_OVERLAP_CODE,
+            ...(result.key.kind === "issue"
+              ? { params: { issueNumber: result.key.issueNumber } }
+              : {}),
+          },
         };
       case "already-granted": {
         // Idempotent RESUME (#3559 R2): a valid grant for this key already exists
@@ -601,7 +611,7 @@ function formatOverlapDecisionMenu(
       ? analysis.collided_files.map(f => `  - ${f}`).join("\n")
       : "  (none listed)";
   return [
-    `⚠️ APPROVAL STATE OVERLAP — ${keyLabel}`,
+    `${APPROVAL_OVERLAP_HEADING} — ${keyLabel}`,
     "",
     "The state you approved has drifted, and the incoming change overlaps the",
     "approved files. Per epic ruling D1a this is a DECISION, not an automatic",

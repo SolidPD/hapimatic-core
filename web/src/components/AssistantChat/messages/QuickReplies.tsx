@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState, useEffect, type ReactElement } from "react";
+import { useState, useEffect, useMemo, type ReactElement } from "react";
 import {
   ShieldCheck,
   Check,
@@ -10,7 +10,9 @@ import {
 import { useMessage } from "@assistant-ui/react";
 import type { SyntaxHighlighterProps } from "@assistant-ui/react-markdown";
 import {
+  APPROVAL_OVERLAP_HEADING,
   APPROVAL_TOKEN_HOOK_ID,
+  STATE_OVERLAP_CODE,
   resolveDenialOutcome,
   type GateDenialOutcome,
 } from "@hapi/protocol";
@@ -20,7 +22,10 @@ import { useSendMessage } from "@/hooks/mutations/useSendMessage";
 import { useMessages } from "@/hooks/queries/useMessages";
 import { useApprovalState } from "@/hooks/queries/useApprovalState";
 import { Button } from "@/components/ui/button";
+import { extractUserText, isUserMessage } from "@/lib/messages";
+import { PROMPT_APPROVAL_TOKEN_PATTERN } from "@/lib/pins/promptAttach";
 import { cn } from "@/lib/utils";
+import type { DecryptedMessage } from "@/types/api";
 
 /**
  * QuickReplies — the generic structured-block "suggested replies" primitive and
@@ -211,22 +216,41 @@ function statusChipMeta(status: EffectiveStatus): {
   }
 }
 
+/** The code the hub finds in a text: the first one (`extractToken` on the server). */
+function firstCode(text: string): string | undefined {
+  return PROMPT_APPROVAL_TOKEN_PATTERN.exec(text)?.[0];
+}
+
 /**
- * Extract the text of a user message from the transcript (optimistic bubbles carry
- * `content: { role, content }`; server messages may only carry `originalText`).
+ * #7749: whether this stored message went through the hub's check of a code. A bubble
+ * of this page did not yet, and one typed in the terminal or sent by a schedule never
+ * does (`USER_SENT_FROM_VALUES`, server/src/sync/sentFrom.ts).
  */
-function userMessageText(
-  content: unknown,
-  originalText: string | undefined
-): {
-  isUser: boolean;
-  text: string;
-} {
-  const c = content as { role?: string; content?: unknown } | undefined;
-  const isUser = c?.role === "user";
-  const text =
-    typeof c?.content === "string" ? c.content : (originalText ?? "");
-  return { isUser, text };
+function wasChecked(message: DecryptedMessage): boolean {
+  if (message.status || !isUserMessage(message)) return false;
+  const { meta } = message.content as { meta?: { sentFrom?: unknown } };
+  return meta?.sentFrom === "webapp" || meta?.sentFrom === "telegram-bot";
+}
+
+/**
+ * #7749: what the chat records about an overlap of this code. When a code meets one,
+ * the hub puts its menu in front of the stored message that carried the code, so the
+ * record is there after a reload, for a typed code and from an older hub.
+ *
+ * `true`: the newest checked message with this code came back with the menu. `false`:
+ * an earlier one did, and the code was sent once more without. `null`: no record.
+ */
+function overlapInThread(
+  messages: DecryptedMessage[],
+  code: string
+): boolean | null {
+  const met = messages
+    .filter(wasChecked)
+    .map(m => extractUserText(m) ?? "")
+    .filter(text => firstCode(text) === code)
+    .map(text => text.startsWith(APPROVAL_OVERLAP_HEADING));
+  if (!met.includes(true)) return null;
+  return met[met.length - 1]!;
 }
 
 /**
@@ -258,11 +282,13 @@ function ApprovalCard({ spec }: { spec: ApprovalSpec }): ReactElement {
   // #3559 R6: the server-driven gate state (poll). DISABLED for a non-integer
   // challengeId (both routes 400) — then `serverState` is undefined and the card
   // falls back to the tap-response behaviour below (pre-#3559 shape).
-  const { state: serverState } = useApprovalState(
+  // #7749: the state is asked and compared by the code itself, as the hub finds it.
+  const code = firstCode(spec.token) ?? spec.token;
+  const { state: serverState, otherCode } = useApprovalState(
     api,
     sessionId,
     spec.challengeId,
-    spec.token
+    code
   );
   // Hold the last MEANINGFUL server state across a `none` read: the gate can run to
   // completion (grant minted → consumed → deleted) between polls, and a bare `none`
@@ -299,22 +325,38 @@ function ApprovalCard({ spec }: { spec: ApprovalSpec }): ReactElement {
 
   // #3559 R6: the server poll is the authoritative state SOURCE; the tap response
   // is the IMMEDIATE signal until the first poll lands (the recede/re-open logic
-  // below is unchanged). A network error or a server denial on the tap is
-  // definitive (`invalidated`) and won't be contradicted by the poll. On a
-  // successful tap, prefer the server's POST-approval state (consumed → used →
-  // invalidated) once it lands, ignoring a stale `pending` from before the tap so
-  // the card never flickers back to actionable.
-  const sendState: ApprovalState = sendError
-    ? "invalidated"
-    : sendResult && !sendResult.ok
-      ? "invalidated"
-      : sendResult && sendResult.ok
-        ? effectiveServer === "consumed" ||
-          effectiveServer === "used" ||
-          effectiveServer === "invalidated"
-          ? effectiveServer
-          : "consumed"
-        : (effectiveServer ?? spec.state ?? "pending");
+  // below is unchanged). In this order (#7749):
+  //  1. `consumed` / `used`: an approval of this code is on record at the hub, so it
+  //     stands, whatever became of a send or its answer.
+  //  2. A code that was sent and met an overlap approved nothing. The chat tells it
+  //     (see overlapInThread); before the message is back, the answer to the tap, or
+  //     the poll when an older hub answers a bare `ok`.
+  //  3. A lost or refused send is `invalidated`.
+  //  4. A delivered send reads as approved until the poll says `invalidated`. A
+  //     `pending` from before the tap is ignored, so the card never flickers back.
+  const approvedAtHub =
+    effectiveServer === "consumed" || effectiveServer === "used"
+      ? effectiveServer
+      : null;
+  const inThread = useMemo(
+    () => overlapInThread(messages, code),
+    [messages, code]
+  );
+  const metOverlap =
+    approvedAtHub === null &&
+    (inThread ??
+      (sendResult?.notice?.code === STATE_OVERLAP_CODE ||
+        (sendResult?.ok === true &&
+          effectiveServer === "awaiting-overlap-decision")));
+  const sendState: ApprovalState =
+    approvedAtHub ??
+    (metOverlap
+      ? "awaiting-overlap-decision"
+      : sendError || sendResult?.ok === false
+        ? "invalidated"
+        : sendResult && effectiveServer !== "invalidated"
+          ? "consumed"
+          : (effectiveServer ?? spec.state ?? "pending"));
 
   // D1 decline detection: a user "Not approved…" message sent at/after this card's
   // Decline tap. The armedAt timestamp scopes it to THIS card's decline action, so a
@@ -322,13 +364,18 @@ function ApprovalCard({ spec }: { spec: ApprovalSpec }): ReactElement {
   const declined =
     armedAt != null &&
     messages.some(m => {
-      const { isUser, text } = userMessageText(m.content, m.originalText);
-      if (!isUser) return false;
+      if (!isUserMessage(m)) return false;
       if (m.createdAt < armedAt - DECLINE_MATCH_TOLERANCE_MS) return false;
+      const text = extractUserText(m) ?? "";
       return text.trim().toLowerCase().startsWith("not approved");
     });
 
-  const status: EffectiveStatus = declined ? "declined" : sendState;
+  // #7749: a code that was sent says more than a decline: Approve stays open until
+  // the decline is sent, and a code can still be typed after it.
+  const status: EffectiveStatus =
+    declined && approvedAtHub === null && !metOverlap && !sendResult?.ok
+      ? "declined"
+      : sendState;
   const isActionable = status === "pending";
   const laterExists = isLast === false;
   const acted = tapped || sendResult != null || sendError != null || declined;
@@ -354,7 +401,14 @@ function ApprovalCard({ spec }: { spec: ApprovalSpec }): ReactElement {
 
   // ── Receded status chip ──────────────────────────────────────────────────────
   if (asChip) {
-    const { label, tone } = statusChipMeta(status);
+    const { label: stateLabel, tone } = statusChipMeta(status);
+    const overlapOutcome = metOverlap
+      ? resolveDenialOutcome(APPROVAL_TOKEN_HOOK_ID, STATE_OVERLAP_CODE)
+      : null;
+    // #7749: the hub answers about another code: this approval no longer waits there.
+    const label =
+      overlapOutcome?.title ??
+      (otherCode && status === "consumed" ? "Approved" : stateLabel);
     const reopenable = isActionable; // a still-pending receded chip re-opens
     const expandable = status === "invalidated"; // show the denial reason on expand
     const toneClass =
@@ -368,7 +422,9 @@ function ApprovalCard({ spec }: { spec: ApprovalSpec }): ReactElement {
         ? Check
         : status === "declined" || status === "invalidated"
           ? X
-          : ShieldCheck;
+          : metOverlap
+            ? AlertTriangle // no tick beside "Nothing was approved"
+            : ShieldCheck;
     return (
       <div
         className="my-2"
@@ -384,7 +440,7 @@ function ApprovalCard({ spec }: { spec: ApprovalSpec }): ReactElement {
           aria-label={
             reopenable
               ? "Re-open approval request"
-              : `Approval ${label.toLowerCase()}`
+              : (overlapOutcome?.title ?? `Approval ${label.toLowerCase()}`)
           }
           onClick={() => {
             if (reopenable) setReOpened(true);
@@ -406,6 +462,11 @@ function ApprovalCard({ spec }: { spec: ApprovalSpec }): ReactElement {
             {spec.summary}
           </span>
         </Button>
+        {overlapOutcome ? (
+          <div className="mt-1 px-1 text-xs break-words text-[var(--app-hint)]">
+            {overlapOutcome.explanation} {overlapOutcome.nextStep}
+          </div>
+        ) : null}
         {expandable && expanded && deniedOutcome ? (
           <div className="mt-1 flex items-start gap-1.5 px-1 text-xs break-words text-destructive">
             <AlertTriangle

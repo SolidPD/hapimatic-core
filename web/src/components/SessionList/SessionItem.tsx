@@ -795,6 +795,8 @@ export function SessionItem(props: {
                   >
                     <SessionTimer
                       sessionId={s.id}
+                      nodeId={s.nodeId}
+                      nodeLabel={s.nodeLabel}
                       thinking={effectiveThinking}
                       serverAccumulatedMs={s.serverAccumulatedMs}
                       serverThinkingStartedAt={s.thinkingStartedAt}

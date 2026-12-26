@@ -43,6 +43,7 @@ import {
   stripEntrySpelling,
 } from "./plannedDestinations";
 import type { TarEntry } from "./tarArchive";
+import { NODE_CLAUDE_REASON, namesNodeClaude } from "./testInstanceDestination";
 import type { PlannedFileItem } from "./importArchive";
 
 /** Hook-script extensions a registry name may resolve to. */
@@ -260,12 +261,16 @@ export async function planHookFiles(
  * `referencedPaths`, so plan time and commit time agree. Advisory, never a
  * refusal; it proves only that some named script exists, not that it holds the
  * imported bytes.
+ *
+ * #7502: with `onTestCopy` a command is mapped to `claudeDir` itself, and one that
+ * still names another `.claude` folder is held too: it would run the node's file.
  */
 export function buildHookEntries(
   hooks: PorterManifest["hooks"],
   destHome: string,
   claudeDir: string,
-  plannedDests: ReadonlySet<string>
+  plannedDests: ReadonlySet<string>,
+  onTestCopy = false
 ): {
   hookEntries: HookEntry[];
   hookHolds: Omission[];
@@ -279,11 +284,19 @@ export function buildHookEntries(
       file: h.file,
       registration: {
         ...h.registration,
-        command: denormalizeHookCommand(h.registration.command, destHome),
+        command: denormalizeHookCommand(
+          h.registration.command,
+          destHome,
+          onTestCopy ? claudeDir : undefined
+        ),
       },
     };
     const dest = hookFileDest(claudeDir, h.file.path);
-    if (plannedDests.has(dest)) {
+    const planned = plannedDests.has(dest);
+    if (
+      planned &&
+      !(onTestCopy && namesNodeClaude(entry.registration.command, claudeDir))
+    ) {
       hookEntries.push(entry);
       continue;
     }
@@ -291,11 +304,12 @@ export function buildHookEntries(
     if (!hookHolds.some(o => o.surface === surface)) {
       hookHolds.push({
         surface,
-        reason:
-          `not merged: its hook file ${h.file.path} is not a file in this ` +
-          `archive and this import writes nothing at ` +
-          `${relative(claudeDir, dest)}, so it would run whatever the ` +
-          `destination holds there`,
+        reason: planned
+          ? NODE_CLAUDE_REASON
+          : `not merged: its hook file ${h.file.path} is not a file in this ` +
+            `archive and this import writes nothing at ` +
+            `${relative(claudeDir, dest)}, so it would run whatever the ` +
+            `destination holds there`,
       });
     }
   }

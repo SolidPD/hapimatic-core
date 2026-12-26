@@ -24,7 +24,10 @@ import {
   type ImportPlan,
   type ImportResult,
 } from "../../porter/importArchive";
-import { CommitRollbackError } from "../../porter/importArchiveErrors";
+import {
+  CommitRollbackError,
+  TestInstanceDestinationError,
+} from "../../porter/importArchiveErrors";
 import { commitFailureStack, commitFailureText } from "../../porter/commitFs";
 import { PathEscapeError } from "../../porter/archiveContainment";
 import { ArchiveLimitError, TarParseError } from "../../porter/tarArchive";
@@ -195,7 +198,8 @@ export function statusForError(err: unknown): 400 | 409 | 410 | 413 | 500 {
     err instanceof TarParseError ||
     err instanceof IsolatedDestUnsafeError ||
     err instanceof IsolatedDestReapedError ||
-    err instanceof IsolatedDestConflictError
+    err instanceof IsolatedDestConflictError ||
+    err instanceof TestInstanceDestinationError
   ) {
     return 400;
   }
@@ -363,7 +367,7 @@ export async function stageAndPlan(
  * #7518: an import changes the node's own configuration, so only the owner's namespace
  * may plan or commit one.
  */
-const NOT_THE_OWNER = {
+export const NOT_THE_OWNER = {
   error: "Only the owner of this node may import a configuration.",
 };
 
@@ -385,7 +389,8 @@ export function createPorterImportRoutes(opts: {
   lastImport?: PorterLastImportBox;
   /**
    * Destination overrides. Production leaves these undefined so `planImport`
-   * resolves the real `~/.claude`, `~/.claude.json`, and account-config bases;
+   * resolves the real `~/.claude`, `~/.claude.json`, and account-config bases, or
+   * on a test instance its own folder (#7502);
    * tests pass isolated temp paths so a commit never touches real user files.
    */
   claudeDir?: string;

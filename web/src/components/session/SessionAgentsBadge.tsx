@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { RobotIcon, TerminalIcon } from "@/components/icons";
 import {
@@ -8,7 +7,6 @@ import {
   AGENT_SUCCESS_COLOR,
   AGENT_ERROR_COLOR,
 } from "@/components/session/badgeFormat";
-import { BackgroundAgentsModal } from "@/components/BackgroundAgentsModal";
 import type { BackgroundShellCounts } from "@hapi/protocol/schemas";
 
 /**
@@ -44,8 +42,12 @@ export function SessionAgentsBadge({
   compact = false,
   form = "C1",
   shellForm = "pill",
+  onOpen,
 }: {
   sessionId: string;
+  /** #7774: opens the window. The slot holds it, because this badge goes with the
+   *  last entry of the list and the window must not go with it. */
+  onOpen: () => void;
   counts: {
     running: number;
     done: number;
@@ -62,7 +64,6 @@ export function SessionAgentsBadge({
    *  beside one neighbour, or a presence dot when the slot is too crowded. */
   shellForm?: "full" | "pill" | "dot";
 }) {
-  const [modalOpen, setModalOpen] = useState(false);
   const gray = "text-[var(--app-hint)]";
   const robotColor = agentRobotColor(counts, compact);
   const active = clampCount(counts.running);
@@ -116,7 +117,7 @@ export function SessionAgentsBadge({
           type="button"
           variant="ghostStatic"
           size="bare"
-          onClick={() => setModalOpen(true)}
+          onClick={onOpen}
           {...stopPress}
           data-testid={`agents-badge-${sessionId}`}
           data-form={compact ? form : "full"}
@@ -169,7 +170,7 @@ export function SessionAgentsBadge({
           type="button"
           variant="ghostStatic"
           size="bare"
-          onClick={() => setModalOpen(true)}
+          onClick={onOpen}
           {...stopPress}
           data-testid={`shells-badge-${sessionId}`}
           data-shell-form={shellForm}
@@ -228,14 +229,6 @@ export function SessionAgentsBadge({
             />
           )}
         </Button>
-      )}
-      {/* Mount the modal ONLY when open (the loop badge's rule). */}
-      {modalOpen && (
-        <BackgroundAgentsModal
-          sessionId={sessionId}
-          open={modalOpen}
-          onOpenChange={setModalOpen}
-        />
       )}
     </>
   );

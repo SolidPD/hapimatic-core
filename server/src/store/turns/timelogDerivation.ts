@@ -33,11 +33,19 @@ import type { TimelogAdjustmentType } from "./types";
  * green-streak gate #1670 PR-2 originally wired it behind).
  *
  * ── Control-type semantics (R4) ──
- *   - `delta`   : signed `delta_ms` added to the bucket of its `ts_ms` local day.
- *   - `set`     : absolute checkpoint to `to_ms` at `ts_ms`; the running total is
- *                 reset to `to_ms`, and only auto/delta contributions AFTER `ts_ms`
- *                 accrue on top (latest checkpoint in a bucket wins).
+ *   A day's total is the sum of what each session has in it (#4437):
+ *   - `delta`   : signed `delta_ms` added to its own session on its `ts_ms` local day.
+ *   - `set`     : absolute checkpoint to `to_ms` at `ts_ms`. One that the hub marked
+ *                 ({@link SESSION_CHECKPOINT_ACTOR}) replaces its own session's time of
+ *                 the day so far, that session's earlier `delta`s included; the other
+ *                 sessions keep theirs. Later auto/delta time accrues on top.
+ *                 One without the mark comes from a version before #4437 or the legacy
+ *                 migration (`legacyManualRowMigration.ts`) and replaces the WHOLE day,
+ *                 as it always did: days that are already written keep their reading.
  *   - `reset`   : a `set` to 0.
+ *   Unlike the legacy per-session log, which never lowered a day it had logged, a
+ *   checkpoint can lower its session's share. The menu's route takes no `delta`, `set`
+ *   or `reset` for a session of another machine: its turns are not in this ledger.
  *   - `undo`    : EXCLUDES the adjustment referenced by `target_adjustment_id` from
  *                 the computation entirely (uniform across delta/set/reset/disable/
  *                 enable). The undo row contributes nothing itself; it never deletes.
@@ -52,6 +60,13 @@ import type { TimelogAdjustmentType } from "./types";
  * undo targeting an undo row simply adds that row to the excluded set (no effect,
  * since undo rows contribute nothing). Documented; out of PR-1 scope.
  */
+
+/**
+ * The `actor` of a `set` or `reset` that acts on its own session only (#4437). The
+ * hub's menu route writes it (`web/routes/timeLog.ts`) and takes none from a request.
+ * It stands in ledgers for good: another value here would re-read written days.
+ */
+export const SESSION_CHECKPOINT_ACTOR = "clock:session";
 
 export interface DerivedDailyBucket {
   namespace: string;
@@ -104,10 +119,12 @@ interface TurnRow {
   namespace: string | null;
   started_at_ms: number;
   duration_ms: number;
+  hapi_session_id: string;
 }
 
 interface AdjRow {
   id: string;
+  hapi_session_id: string;
   namespace: string | null;
   ts_ms: number;
   type: TimelogAdjustmentType;
@@ -115,14 +132,43 @@ interface AdjRow {
   from_ms: number | null;
   to_ms: number | null;
   target_adjustment_id: string | null;
+  actor: string | null;
 }
+
+/** One day's running time of each session (#4437); its sum is the day's `netMs`. */
+type SessionTotals = Map<string, number>;
 
 /** Per-bucket event for the timestamp-ordered walk. */
 interface WalkEvent {
   tsMs: number;
   /** auto < delta < checkpoint, so an explicit checkpoint wins a tsMs collision. */
   order: 0 | 1 | 2;
-  apply: (running: number) => number;
+  apply: (totals: SessionTotals) => void;
+}
+
+function addTo(totals: SessionTotals, sessionId: string, ms: number): void {
+  totals.set(sessionId, (totals.get(sessionId) ?? 0) + ms);
+}
+
+/**
+ * Puts the whole day at `total`, which a row without the hub's mark says (#4437). The
+ * other sessions keep their part and the row's own session holds the rest, so that a
+ * marked row later that day counts no time twice. A total below their part leaves
+ * nothing of it.
+ */
+function setWholeDay(
+  totals: SessionTotals,
+  sessionId: string,
+  total: number
+): void {
+  totals.delete(sessionId);
+  let others = 0;
+  for (const ms of totals.values()) others += ms;
+  if (others > total) {
+    totals.clear();
+    others = 0;
+  }
+  totals.set(sessionId, total - others);
 }
 
 /**
@@ -216,7 +262,7 @@ export function deriveDailyTimeLog(
   }
   const turns = db
     .prepare(
-      `SELECT namespace, started_at_ms, duration_ms
+      `SELECT namespace, started_at_ms, duration_ms, hapi_session_id
        FROM turns WHERE ${turnClauses.join(" AND ")}`
     )
     .all(...turnParams) as TurnRow[];
@@ -236,7 +282,8 @@ export function deriveDailyTimeLog(
     adjClauses.length > 0 ? `WHERE ${adjClauses.join(" AND ")}` : "";
   const adjustments = db
     .prepare(
-      `SELECT id, namespace, ts_ms, type, delta_ms, from_ms, to_ms, target_adjustment_id
+      `SELECT id, hapi_session_id, namespace, ts_ms, type, delta_ms, from_ms, to_ms,
+              target_adjustment_id, actor
        FROM timelog_adjustments ${adjWhere} ORDER BY ts_ms ASC, id ASC`
     )
     .all(...adjParams) as AdjRow[];
@@ -283,7 +330,7 @@ export function deriveDailyTimeLog(
     return key;
   };
 
-  // ── auto turns → raw autoMs + a walk event (skipped from running if disabled). ──
+  // ── auto turns → raw autoMs + a walk event (none if disabled). ──
   for (const t of turns) {
     const ns = t.namespace ?? "";
     const localDate = localDateForTimestamp(t.started_at_ms, tzFor(ns));
@@ -293,12 +340,12 @@ export function deriveDailyTimeLog(
       disabledRanges.get(ns) ?? [],
       t.started_at_ms
     );
-    const ms = t.duration_ms;
+    if (disabled) continue;
     const events = eventsByBucket.get(key) ?? [];
     events.push({
       tsMs: t.started_at_ms,
       order: 0,
-      apply: running => (disabled ? running : running + ms),
+      apply: totals => addTo(totals, t.hapi_session_id, t.duration_ms),
     });
     eventsByBucket.set(key, events);
   }
@@ -317,11 +364,23 @@ export function deriveDailyTimeLog(
     const events = eventsByBucket.get(key) ?? [];
     if (a.type === "delta") {
       const ms = a.delta_ms ?? 0;
-      events.push({ tsMs: a.ts_ms, order: 1, apply: running => running + ms });
+      events.push({
+        tsMs: a.ts_ms,
+        order: 1,
+        apply: totals => addTo(totals, a.hapi_session_id, ms),
+      });
     } else {
       // set or reset → absolute checkpoint (reset is `to_ms = 0`).
       const checkpoint = a.type === "reset" ? 0 : (a.to_ms ?? 0);
-      events.push({ tsMs: a.ts_ms, order: 2, apply: () => checkpoint });
+      const ownSessionOnly = a.actor === SESSION_CHECKPOINT_ACTOR;
+      events.push({
+        tsMs: a.ts_ms,
+        order: 2,
+        apply: totals => {
+          if (ownSessionOnly) totals.set(a.hapi_session_id, checkpoint);
+          else setWholeDay(totals, a.hapi_session_id, checkpoint);
+        },
+      });
     }
     eventsByBucket.set(key, events);
   }
@@ -339,9 +398,10 @@ export function deriveDailyTimeLog(
     events.sort((x, y) =>
       x.tsMs === y.tsMs ? x.order - y.order : x.tsMs - y.tsMs
     );
-    let running = 0;
-    for (const ev of events) running = ev.apply(running);
-    const netMs = running;
+    const totals: SessionTotals = new Map();
+    for (const ev of events) ev.apply(totals);
+    let netMs = 0;
+    for (const ms of totals.values()) netMs += ms;
     out.set(key, {
       namespace: meta.namespace,
       localDate: meta.localDate,
@@ -375,11 +435,11 @@ interface BreakdownTurnRow {
  * namespace / time filters as {@link deriveDailyTimeLog}'s auto side. Read-only,
  * no `Date.now()`.
  *
- * Note: day-level manual adjustments (set / delta / disable / enable from the
- * ledger) are NOT distributed to individual sessions — the per-session breakdown
- * is the raw auto attribution (matches `autoMs`). On days carrying such an
- * adjustment the breakdown sum may differ from the adjusted `netMs` headline; that
- * bounded gap is the documented DD-B tradeoff.
+ * Note: manual adjustments (set / reset / delta / disable / enable from the ledger)
+ * do not show in these rows: the per-session breakdown is the raw auto attribution
+ * (matches `autoMs`). On a day carrying one, the breakdown sum differs from the
+ * adjusted `netMs` headline by the corrected time; that gap is the documented DD-B
+ * tradeoff (#4470 owns showing it per session).
  */
 export function deriveDailyBreakdown(
   db: Database,

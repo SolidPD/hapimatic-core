@@ -6705,6 +6705,25 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "operator"
     },
+    "description": "What runs in a session's tmux window. A pure read.",
+    "domain": "machine-daemon",
+    "id": "machine-daemon.read-session-window",
+    "invocation": {
+      "kind": "rpc",
+      "method": "read-session-window"
+    },
+    "probe": "safe",
+    "riskTier": "readonly",
+    "surface": "rpc",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "To see what runs in a session's window."
+  },
+  {
+    "auth": "cli-token",
+    "availability": {
+      "scope": "operator"
+    },
     "description": "Reap a session's dead launcher (hapimatic-remote) tmux window(s). Irreversible.",
     "domain": "machine-daemon",
     "id": "machine-daemon.reap-remote-window",
@@ -8704,7 +8723,7 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "operator"
     },
-    "description": "Return the content of one installed config leaf (a single named MCP stanza, skill, agent or hook); never the whole ~/.claude.json.",
+    "description": "Return one installed item: the text of a skill, agent or hook, or one MCP server's entry (command and args as written; env, headers, url and sign-in values masked). Never the whole ~/.claude.json.",
     "domain": "porter",
     "id": "porter.get-content",
     "invocation": {
@@ -8804,7 +8823,7 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "operator"
     },
-    "description": "List the host's installed Claude config inventory (skills, agents, hooks, plugins, registrations) — names and validation status, no secrets.",
+    "description": "List the installed Claude config: skills, agents, plugins, hook files, and hook registrations with the config files each command names (never its text), plus the last import's result.",
     "domain": "porter",
     "id": "porter.list-installed",
     "invocation": {
@@ -10537,7 +10556,7 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "surface": "mcp",
     "telemetry": "sampled",
     "trusted": true,
-    "whenToUse": "Before writing pages, images or mockups a pin will show."
+    "whenToUse": "Before writing pictures or diffs a pin will show."
   },
   {
     "auth": "cli-token",
@@ -11117,6 +11136,26 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "telemetry": "sampled",
     "trusted": true,
     "whenToUse": "When the user stops a session's in-progress work."
+  },
+  {
+    "auth": "federation-token",
+    "availability": {
+      "scope": "operator"
+    },
+    "description": "Drop what has ended from the background list of a session this node owns. Peer-incoming receiver; the hub proxies here for a remote-owned session.",
+    "domain": "session-lifecycle",
+    "id": "session-lifecycle.api-federation-background-clear-finished",
+    "invocation": {
+      "kind": "rest",
+      "method": "POST",
+      "path": "/api/federation/sessions/:id/background/clear-finished"
+    },
+    "probe": "safe",
+    "riskTier": "mutating",
+    "surface": "rest",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "When Clear finished is pressed for a session whose program runs on another node."
   },
   {
     "auth": "federation-token",
@@ -11854,6 +11893,26 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "availability": {
       "scope": "user"
     },
+    "description": "Drop the finished and failed background agents and shells from a session's list; what runs stays. The session's own program does it, on the node that owns the session.",
+    "domain": "session-lifecycle",
+    "id": "session-lifecycle.background-clear-finished",
+    "invocation": {
+      "kind": "rest",
+      "method": "POST",
+      "path": "/api/sessions/:id/background/clear-finished"
+    },
+    "probe": "safe",
+    "riskTier": "mutating",
+    "surface": "rest",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "When the user presses Clear finished in the Background Agents window."
+  },
+  {
+    "auth": "jwt",
+    "availability": {
+      "scope": "user"
+    },
     "description": "Switch a session billable or not billable, on whichever node owns it; the change is recorded with who made it.",
     "domain": "session-lifecycle",
     "id": "session-lifecycle.billable",
@@ -12266,6 +12325,25 @@ export const capabilityCatalogIndex: readonly CatalogEntry[] = [
     "telemetry": "sampled",
     "trusted": true,
     "whenToUse": "To rename the current chat session from within the agent."
+  },
+  {
+    "auth": "jwt",
+    "availability": {
+      "scope": "operator"
+    },
+    "description": "Drop the finished and failed background agents and shells from the session's list; what runs stays.",
+    "domain": "session-lifecycle",
+    "id": "session-lifecycle.clear-finished-background",
+    "invocation": {
+      "kind": "rpc",
+      "method": "clear-finished-background"
+    },
+    "probe": "safe",
+    "riskTier": "mutating",
+    "surface": "rpc",
+    "telemetry": "sampled",
+    "trusted": true,
+    "whenToUse": "When the user presses Clear finished in the Background Agents window."
   },
   {
     "auth": "cli-token",

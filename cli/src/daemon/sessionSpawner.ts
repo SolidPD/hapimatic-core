@@ -73,7 +73,9 @@ import {
   stopTmuxSession,
   getTmuxSessionPid,
   endOwnStartupWindow,
+  buildDirectSessionScope,
 } from "./tmuxSpawnAdapter";
+import { SCOPE_LIMITS_WARNING } from "@/tmux/sessionSlice";
 import { isEnvTokenAccount } from "@hapi/protocol/accounts";
 import { HAPI_INSTANCE_KIND_ENV } from "@hapi/protocol/instanceKind";
 import { accountStore } from "@/accounts/accountStore";
@@ -81,6 +83,7 @@ import { resolveUnpinnedSpawnAccount } from "@/accounts/selectHealthyAccount";
 import { generateSessionId } from "@/utils/id";
 import { TmuxManager } from "@/tmux";
 import { TMUX_READ_TIMEOUT_MS, globalEnvNamesOrNull } from "@/tmux/TmuxManager";
+import { isTmuxNameOf } from "@/tmux/tmuxArgEscape";
 import { buildSdkSpawnEnv } from "@/claude/launcherShared";
 import {
   API_KEY_AGENT_UNSUPPORTED_MESSAGE,
@@ -861,7 +864,8 @@ export function createSessionSpawner(
       another = false
     ): SpawnSessionResult => ({
       type: "error",
-      code: "window_unclear",
+      // #7755: a code of its own, so that a job can start a fresh one after a while.
+      code: another ? "window_taken" : "window_unclear",
       errorMessage: another
         ? `Another session runs in this session's tmux window "${window}". Nothing was ended. End that session first if you no longer need it, then reconnect.`
         : `Something runs in the tmux window "${window}" and Hapimatic cannot tell whether it is this session. Nothing was ended. End it in the terminal, then reconnect.`,
@@ -1380,10 +1384,10 @@ export function createSessionSpawner(
       const errorMessage = ctx.tenantVm
         ? needs
           ? `No Claude account can run this session on this VM: ${needs} under Settings → Provider Accounts`
-          : "No Claude account is signed in on this VM: open Settings → Provider Accounts → Add account and use the paste sign-in there"
+          : "No Claude account is signed in on this VM. Open Settings → Provider Accounts: in Anthropic, choose Add, then Sign in to Claude Code"
         : needs
           ? `No Claude account can run this session on ${os.hostname()}: ${needs} on ${os.hostname()} under Settings → Provider Accounts`
-          : `No Claude account can run this session on ${os.hostname()}: sign in an account under Settings → Provider Accounts → Add account`;
+          : `No Claude account can run this session on ${os.hostname()}: sign in an account under Settings → Provider Accounts: in Anthropic, choose Add, then Sign in to Claude Code`;
       logger.warn(
         `[DAEMON RUN] spawn refused (no_bindable_account): ${errorMessage}`
       );
@@ -3050,7 +3054,7 @@ export function createSessionSpawner(
           if (
             tmuxResult.tmuxWindow &&
             name &&
-            tmuxResult.tmuxWindow !== name &&
+            !isTmuxNameOf(tmuxResult.tmuxWindow, name) &&
             completedSession.happySessionId
           ) {
             try {
@@ -3104,7 +3108,9 @@ export function createSessionSpawner(
             // Include resolved (possibly deduplicated) name so the web app
             // can use it instead of the original user-provided name.
             resolvedName:
-              tmuxResult.tmuxWindow && name && tmuxResult.tmuxWindow !== name
+              tmuxResult.tmuxWindow &&
+              name &&
+              !isTmuxNameOf(tmuxResult.tmuxWindow, name)
                 ? tmuxResult.tmuxWindow
                 : undefined,
           });
@@ -3897,17 +3903,39 @@ export function createSessionSpawner(
       // never "0" → rp1-home client DEFERS (fail-closed).
       Object.assign(childEnv, buildMessageHooksEnv(messageHooksEnabled));
 
+      // Issue #7623: a session started without tmux gets a scope of its own with a task
+      // limit too. Without a text the start is the one from before.
+      let scopeText: string | null = null;
+      try {
+        scopeText = await buildDirectSessionScope(hapiSessionId);
+      } catch (error) {
+        logger.warn(
+          `[DAEMON RUN] ${hapiSessionId} starts without its own limits: ${error instanceof Error ? error.message : String(error)} (#7623)`
+        );
+      }
+
       startingProcess = true;
-      happyProcess = spawnHappyCLI(args, {
-        cwd: spawnDirectory,
-        detached: true, // Sessions stay alive when daemon stops
-        stdio: ["ignore", "pipe", "pipe"], // Capture stdout/stderr for debugging
-        env: childEnv,
-      });
+      happyProcess = spawnHappyCLI(
+        args,
+        {
+          cwd: spawnDirectory,
+          detached: true, // Sessions stay alive when daemon stops
+          stdio: ["ignore", "pipe", "pipe"], // Capture stdout/stderr for debugging
+          env: childEnv,
+        },
+        { scopeText }
+      );
       startingProcess = false;
 
       happyProcess.stderr?.on("data", data => {
         stderrTail = appendTail(stderrTail, data);
+        if (scopeText === null) return;
+        // No pane shows this child's first lines, so the daemon's log names the limit
+        // that is missing (#7623 R8).
+        for (const line of String(data).split("\n")) {
+          if (!line.startsWith(SCOPE_LIMITS_WARNING)) continue;
+          logger.warn(`[DAEMON RUN] ${hapiSessionId}: ${line}`);
+        }
       });
 
       if (!happyProcess.pid) {
@@ -4069,7 +4097,8 @@ export function createSessionSpawner(
     }
   };
 
-  return { spawnSession, isStarting: startsUnderWay.isStarting };
+  const { isStarting, isUnderWay } = startsUnderWay;
+  return { spawnSession, isStarting, isUnderWay };
 }
 
 export type SessionSpawner = ReturnType<typeof createSessionSpawner>;

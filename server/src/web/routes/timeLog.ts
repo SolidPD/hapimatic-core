@@ -11,11 +11,16 @@ import { logAndJson } from "./routeErrorHelper";
 import { defineCapability } from "@hapi/protocol";
 import { cataloged } from "../../capabilities/cataloged";
 import { createRateLimiter } from "../middleware/rateLimit";
+import { SESSION_CHECKPOINT_ACTOR } from "../../store/turns/timelogDerivation";
 import type { TimelogAdjustmentRow } from "../../store/turns/types";
 
 // #2188 Task 7: shared date-only pattern for the derived-route epoch pre-filter
 // (the zod schema above and the :257 guard keep their own inline copies).
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+// #4437: these three correct the time of one session. This hub reads only its own
+// sessions' turns, so for another machine's session they would hit the wrong day.
+const SESSION_CONTROLS = new Set(["adjust", "set", "reset"]);
 
 // Issue #1670 (Sub H1, PR-2): the six clock controls → append-only
 // timelog_adjustments rows. Discriminated union on `type`; namespace, tsMs, and
@@ -377,8 +382,24 @@ export function createTimeLogRoutes(
       }
 
       // R4: namespace + tsMs + nodeId are server-derived (never from the body).
+      // #4437: turns carry the session's id; a request may name it by its tag.
+      const named = parsed.data.hapiSessionId;
+      const engine = getSyncEngine();
+      const own =
+        engine?.getSessionByNamespace(named, namespace) ??
+        engine?.getSessionByTagAndNamespace(named, namespace);
+      if (!own && SESSION_CONTROLS.has(parsed.data.type)) {
+        return c.json(
+          {
+            error:
+              "This session does not run on this machine, or it has not started yet. Correct its time on the page of the machine where it runs.",
+            code: "session_elsewhere",
+          },
+          409
+        );
+      }
       const base = {
-        hapiSessionId: parsed.data.hapiSessionId,
+        hapiSessionId: own?.id ?? named,
         nodeId: getLocalNodeId?.() ?? "unknown",
         namespace,
         tsMs: Date.now(),
@@ -386,6 +407,8 @@ export function createTimeLogRoutes(
       };
       const adj = store.timelogAdjustments;
 
+      // #4437: the mark on Set and Reset says that they act on their own session
+      // only. Rows without it, from before, keep acting on the whole day.
       try {
         let row: TimelogAdjustmentRow;
         switch (parsed.data.type) {
@@ -395,12 +418,17 @@ export function createTimeLogRoutes(
           case "set":
             row = adj.set({
               ...base,
+              actor: SESSION_CHECKPOINT_ACTOR,
               toMs: parsed.data.toMs,
               fromMs: parsed.data.fromMs ?? null,
             });
             break;
           case "reset":
-            row = adj.reset({ ...base, fromMs: parsed.data.fromMs ?? null });
+            row = adj.reset({
+              ...base,
+              actor: SESSION_CHECKPOINT_ACTOR,
+              fromMs: parsed.data.fromMs ?? null,
+            });
             break;
           case "undo":
             row = adj.undo({

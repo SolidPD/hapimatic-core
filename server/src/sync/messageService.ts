@@ -26,6 +26,12 @@ import {
   type ProducerNotification,
 } from "../notifications/producerNotifications";
 
+/** #7749: a notice beside a delivered message: its code and the stored words. */
+export interface SendNotice {
+  code: string;
+  outcome: GateDenialOutcome;
+}
+
 /**
  * Result of {@link MessageService.sendMessage} (#3124). A gate-class message hook
  * can DENY delivery — surfaced as a TYPED result, NEVER a thrown error (a throw
@@ -53,6 +59,8 @@ export type SendMessageResult =
        * came back and the record step did not run (see `persistWithRecord`).
        */
       replayed?: true;
+      /** #7749: what the hook stage has to tell the sender beside the delivery. */
+      notice?: SendNotice;
     }
   | {
       delivered: false;
@@ -228,25 +236,30 @@ export class MessageService {
     let addNext: (() => StoredMessage) | undefined;
     if (next) {
       const its = await this.passHooks(sessionId, next);
-      if (typeof its === "object") return its;
-      const content = this.contentOf(next, its);
+      if ("delivered" in its) return its;
+      const content = this.contentOf(next, its.text);
       addNext = () =>
         this.store.messages.addMessage(sessionId, content, next.localId);
     }
     // With the hooks off an ordinary send still meets no await before its insert.
-    const text = messageHooksEnabled()
+    const passed = messageHooksEnabled()
       ? await this.passHooks(sessionId, payload)
-      : payload.text;
-    if (typeof text === "object") return text;
+      : { text: payload.text };
+    if ("delivered" in passed) return passed;
     if (next) await next.lastLook();
-    return this.storeAndEmit(sessionId, payload, text, addNext);
+    const sent = this.storeAndEmit(sessionId, payload, passed.text, addNext);
+    return passed.notice ? { ...sent, notice: passed.notice } : sent;
   }
 
-  /** The message-hook stage over one message: the text to store, or the denial. */
+  /** The message-hook stage over one message: the text to store, with the notice
+   *  its sender gets (#7749), or the denial. */
   private async passHooks(
     sessionId: string,
     payload: Pick<SendPayload, "text" | "sentFrom" | "origin" | "kind">
-  ): Promise<string | Extract<SendMessageResult, { delivered: false }>> {
+  ): Promise<
+    | { text: string; notice?: SendNotice }
+    | Extract<SendMessageResult, { delivered: false }>
+  > {
     const sentFrom = payload.sentFrom ?? "webapp";
     const origin = payload.origin;
 
@@ -258,6 +271,7 @@ export class MessageService {
     // runMessageHooks, so this adds NO unbounded await to the delivery path (the
     // #962 desync class — OR1).
     let text = payload.text;
+    let notice: SendNotice | undefined;
     if (messageHooksEnabled() && this.hookDeps) {
       const hooks = getRegisteredMessageHooks();
       if (hooks.length > 0) {
@@ -348,16 +362,17 @@ export class MessageService {
         // #3579: a NON-blocking notice (#3559 already-granted, #3563
         // grant-orphaned) — persist beside delivery; delivery still proceeds.
         if (stage.notice) {
-          this.persistGateNotice(sessionId, {
+          const outcome = this.persistGateNotice(sessionId, {
             hookId: stage.notice.hookId,
             code: stage.notice.code,
             params: stage.notice.params,
           });
+          notice = { code: stage.notice.code, outcome };
         }
         text = stage.text;
       }
     }
-    return text;
+    return { text, ...(notice ? { notice } : {}) };
   }
 
   private contentOf(payload: Omit<SendPayload, "text">, text: string) {
@@ -390,7 +405,7 @@ export class MessageService {
     payload: SendPayload,
     text: string,
     addNext?: () => StoredMessage
-  ): SendMessageResult {
+  ): Extract<SendMessageResult, { delivered: true }> {
     const content = this.contentOf(payload, text);
     const record = payload.record ?? (addNext && (() => true));
     const persisted = record
@@ -436,7 +451,8 @@ export class MessageService {
    * from a turn-lifecycle step; #3559 posts `already-granted`). The record is
    * the EXISTING agent+event envelope (the only server-authored non-user shape
    * the web normalizer round-trips) with `data.type:"gate-denied"` — which keeps
-   * it OUT of the CLI enqueue (role:"user" only), the R8 property.
+   * it OUT of the CLI enqueue (role:"user" only), the R8 property. Returns the
+   * words it stored, so an answer to a send says the same (#7749).
    */
   persistGateNotice(
     sessionId: string,
@@ -446,7 +462,7 @@ export class MessageService {
       params?: Record<string, string | number>;
       at?: string;
     }
-  ): void {
+  ): GateDenialOutcome {
     // Millisecond precision (3579-1): `data.at` is the block's ONLY byte-distinct
     // field, and web `dedupeAgentEvents` keys agent-event blocks on
     // JSON.stringify(content.data) — three identical `replayed` refusals in a row
@@ -477,6 +493,7 @@ export class MessageService {
     // then return this notice row as if the message were delivered.
     const msg = this.store.messages.addMessage(sessionId, content);
     this.emitNewMessage(sessionId, msg);
+    return outcome;
   }
 
   /**
@@ -585,10 +602,15 @@ export class MessageService {
    * the fence path has no tool result to carry the reason. The agent `event`
    * record with `data.type: "message"` the web already renders as a line of
    * text — never a `role: "user"` record, so it never wakes or re-prompts the
-   * session. `localId` stays UNSET (#3579-5); millisecond `at` keeps two
-   * notices byte-distinct for the web dedupe (#3579-1).
+   * session. A pin's notice leaves `localId` UNSET (#3579-5); only
+   * `persistNoticeOnce` passes one. Millisecond `at` keeps two notices
+   * byte-distinct for the web dedupe (#3579-1).
    */
-  persistPinFenceNotice(sessionId: string, message: string): void {
+  persistPinFenceNotice(
+    sessionId: string,
+    message: string,
+    localId?: string
+  ): void {
     const content = {
       role: "agent",
       content: {
@@ -597,8 +619,14 @@ export class MessageService {
         data: { type: "message", message, at: new Date().toISOString() },
       },
     };
-    const msg = this.store.messages.addMessage(sessionId, content);
+    const msg = this.store.messages.addMessage(sessionId, content, localId);
     this.emitNewMessage(sessionId, msg);
+  }
+
+  /** #7623: the same line, once for each `localId`, which is its own and never a send's. */
+  persistNoticeOnce(sessionId: string, localId: string, message: string): void {
+    if (this.store.messages.hasLocalId(sessionId, localId)) return;
+    this.persistPinFenceNotice(sessionId, message, localId);
   }
 
   /**

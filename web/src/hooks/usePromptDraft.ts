@@ -94,7 +94,7 @@ type PromptDraftsStore = Record<string, PromptDraft>;
 /**
  * Get all drafts from localStorage, pruning stale entries (older than STALE_DAYS)
  */
-function getStoredDrafts(): PromptDraftsStore {
+export function getStoredDrafts(): PromptDraftsStore {
   try {
     const stored = localStorage.getItem(STORAGE_KEY);
     if (!stored) return {};
@@ -176,6 +176,7 @@ export function usePromptDraft(
   const latestTextRef = useRef<string | null>(null);
   const confirmedTextRef = useRef<string | null>(null);
   const keepaliveTextRef = useRef<string | null>(null);
+  const putSentRef = useRef(false); // #7464: this page has sent a save
 
   const putDraft = useCallback(
     (
@@ -185,6 +186,7 @@ export function usePromptDraft(
       opts?: { keepalive: boolean }
     ) => {
       const payload = text.trim() ? text : null;
+      putSentRef.current = true;
       const sent = opts
         ? client.updateSessionPromptDraft(sid, payload, opts)
         : client.updateSessionPromptDraft(sid, payload);
@@ -240,6 +242,14 @@ export function usePromptDraft(
         hydrated: isHydrated,
       } = latestRef.current;
       if (!isHydrated || text === null || !sid) return;
+      // #7464: a page that was only looked at has nothing to save. The hub's
+      // draft it shows may be out of date, and the hub's own then newer.
+      // Limit: a copy that useKeptWords put in the field is sent, also an older one.
+      if (
+        !putSentRef.current &&
+        normalizeDraft(text) === confirmedTextRef.current
+      )
+        return;
       const next = draftsWith(getStoredDrafts(), sid, text);
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
@@ -344,8 +354,9 @@ export function usePromptDraft(
     // Server value is the authoritative initial state (or this tab's page-hide
     // draft, above). Write into local cache so the `draft` accessor below sees
     // it on this render.
-    setDraftsState(prev => {
-      const next = draftsWith(prev, sessionId, initialText);
+    setDraftsState(() => {
+      // #7464: read again. The page before this one saved after this one was built.
+      const next = draftsWith(getStoredDrafts(), sessionId, initialText);
       // Note: do NOT call setStoredDrafts here — initial hydration should not
       // dispatch the cross-tab sync event (avoids feedback loops with other tabs).
       try {

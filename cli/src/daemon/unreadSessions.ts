@@ -11,10 +11,20 @@
  * share one read per session: the minute loop (`readAll`), the hub's question
  * (`isSessionAlive`) and a Reconnect (`read`). A read ends nothing.
  *
+ * Issue #7582 adds `look`, for a hub that lost a session's connection: what runs
+ * of the session, in the list or not. There "ended" is a proof, and "not found" is
+ * an answer of its own. Issue #7629: the session's own process is asked first
+ * (`sessionOwnProcess.ts`), on every launcher and without any window; where that
+ * proves nothing, its window decides: found, and dead or empty.
+ *
  * The set lives as long as the daemon. A next start builds it anew, because it
  * walks every stored session again (`RecoveryService.unreadAfterStart`).
  */
 import { configuration } from "@/configuration";
+import type {
+  KnownSession,
+  ReadSessionWindowResponse,
+} from "@/modules/common/rpcTypes";
 import type { RecoveryResult } from "@/recovery/types";
 import type { PersistedSession } from "@/sessionPersistence";
 import { TmuxManager } from "@/tmux";
@@ -22,6 +32,7 @@ import { TMUX_READ_TIMEOUT_MS } from "@/tmux/TmuxManager";
 import { logger } from "@/ui/logger";
 import { isProcessAlive } from "@/utils/process";
 import type { DaemonContext } from "./daemonContext";
+import type { OwnProcess } from "./sessionOwnProcess";
 import type { TrackedSession } from "./types";
 
 /**
@@ -30,6 +41,9 @@ import type { TrackedSession } from "./types";
  */
 export const READ_LIMIT_MS = 20_000;
 export const PASS_BUDGET_MS = 20_000;
+/** `look`: the window of a session whose process is proven gone is only told
+ *  along, so a tmux that hangs holds the answer up no longer than this. */
+export const WINDOW_TOLD_MS = 1_500;
 
 /** A pass that still cannot read says so the first time and then every tenth. */
 const WARN_EVERY_PASSES = 10;
@@ -44,6 +58,14 @@ export interface SessionRead {
   /** `unclear`: it is proven that ANOTHER session runs in that window. */
   another?: true;
   why?: string;
+}
+
+/** What one read hands to the callers inside this file. */
+interface SharedRead extends SessionRead {
+  timedOut?: boolean;
+  /** `ended`: the session's own window was found. Without it nothing is proven:
+   *  a session begun by hand and one without a record read as "ended" too. */
+  windowFound?: boolean;
 }
 
 /** The strict reads of a window, each with a time limit; a stand-in in tests. */
@@ -61,6 +83,12 @@ export interface UnreadSessionsDeps {
   /** Whether a start of the session is under way (#7463). It is a question of
    *  the HUB's: it marks that start, so only `isSessionAlive` may ask it. */
   isStarting: (tag: string) => boolean;
+  /** For `look` (#7582), and it answers `unread` without them: the same question
+   *  without the mark, and whether this daemon keeps tmux windows at all. */
+  isUnderWay?: (tag: string) => boolean;
+  keepsWindows?: () => boolean;
+  /** #7629: `readSessionProcess`. Without it the window decides alone. */
+  readProcess?: (tag: string, known: KnownSession) => Promise<OwnProcess>;
   /** `SessionTracker.isTmuxWindowWrapperAlive`. */
   isWrapperAlive: (windowTarget: string) => Promise<boolean>;
   /** `RecoveryService.windowOfAnother`. */
@@ -80,6 +108,10 @@ export interface UnreadSessions {
   read(tag: string): Promise<SessionRead>;
   readAll(): Promise<void>;
   isSessionAlive(tag: string): Promise<boolean | null>;
+  /** Issue #7582: what runs of the session, in the list or not. It marks no start,
+   *  writes no status and lists nothing outside the set. `known` is what the hub
+   *  knows of the session; without it no process proves an end (#7629). */
+  look(tag: string, known?: KnownSession): Promise<ReadSessionWindowResponse>;
   /** The name of the window of ANY session when another session runs in it. Null
    *  when none does, and when that cannot be read within the limit: a Reconnect
    *  then goes on as it always did, so that nobody is locked out. */
@@ -166,10 +198,9 @@ export function createUnreadSessions(
   const strict = deps.strict ?? boundedTmux();
   /** Tag to the reason of the last read that did not settle it. */
   const waiting = new Map<string, string>();
-  const reads = new Map<
-    string,
-    Promise<SessionRead & { timedOut?: boolean }>
-  >();
+  const reads = new Map<string, Promise<SharedRead>>();
+  const looks = new Map<string, Promise<ReadSessionWindowResponse>>();
+  let lastLook: Promise<unknown> = Promise.resolve();
   const held = new Map<string, number>();
   let lastRead: string | undefined;
   let passesInDoubt = 0;
@@ -193,7 +224,7 @@ export function createUnreadSessions(
   const readOnce = async (
     tag: string,
     stillWanted: () => boolean
-  ): Promise<SessionRead & { timedOut?: boolean }> => {
+  ): Promise<SharedRead> => {
     const settle = (what: string): void => {
       waiting.delete(tag);
       logger.info(
@@ -209,7 +240,8 @@ export function createUnreadSessions(
       // A start has replaced what was read, or listed it, in the meantime.
       if (!has(tag) || !stillWanted()) return unread("a start overtook it");
       settle(`it has ended (${found.error})`);
-      return { outcome: "ended", why: found.error };
+      const windowFound = found.tmuxWindowExists;
+      return { outcome: "ended", why: found.error, windowFound };
     }
     if (found.outcome !== "running") {
       return {
@@ -240,9 +272,7 @@ export function createUnreadSessions(
   };
 
   /** The one read of `tag` under way, or a new one; never longer than the limit. */
-  const readShared = (
-    tag: string
-  ): Promise<SessionRead & { timedOut?: boolean }> => {
+  const readShared = (tag: string): Promise<SharedRead> => {
     const underWay = reads.get(tag);
     if (underWay) return underWay;
     let over = false;
@@ -254,7 +284,7 @@ export function createUnreadSessions(
         outcome: "unread" as const,
         why: error instanceof Error ? error.message : String(error),
       })),
-      new Promise<SessionRead & { timedOut: true }>(resolve => {
+      new Promise<SharedRead>(resolve => {
         timer = setTimeout(
           () =>
             resolve({
@@ -273,6 +303,123 @@ export function createUnreadSessions(
       return result;
     });
     reads.set(tag, answer);
+    return answer;
+  };
+
+  /** #7582: one look, when its turn has come. #7629: the process first, because
+   *  it is there without a window, a list or a tmux that answers. */
+  const lookNow = async (
+    tag: string,
+    known: KnownSession
+  ): Promise<ReadSessionWindowResponse> => {
+    const { isUnderWay, keepsWindows, readProcess } = deps;
+    if (!isUnderWay || !keepsWindows) throw new Error("nobody can look here");
+    const starting = {
+      state: "starting" as const,
+      why: "a start of it is under way",
+    };
+    if (isUnderWay(tag)) return starting;
+    const own = await readProcess?.(tag, known);
+    // One that began meanwhile is what was read, half done; here as below.
+    if (own && isUnderWay(tag)) return starting;
+    if (own?.state === "lives") {
+      const { why, pid, pidStartTime } = own;
+      return { state: "running", by: "process", why, pid, pidStartTime };
+    }
+    // It may be the session, so an empty window is no proof against it.
+    if (own?.elsewhere || own?.byHand) {
+      return { state: "unclear", why: own.why };
+    }
+    if (own?.timedOut) return { state: "unread", why: own.why };
+    if (own?.state === "ended") {
+      const window = await windowTold(tag, keepsWindows());
+      if (isUnderWay(tag)) return starting;
+      return { state: "ended", by: "process", why: own.why, window };
+    }
+    if (!keepsWindows()) {
+      return { state: "no-window", why: "this machine keeps no tmux windows" };
+    }
+    const found = await lookAtWindow(tag);
+    return isUnderWay(tag) ? starting : found;
+  };
+
+  /** What #7582 reads of the session's window. */
+  const lookAtWindow = async (
+    tag: string
+  ): Promise<ReadSessionWindowResponse> => {
+    let read: SharedRead;
+    if (has(tag)) read = await readShared(tag);
+    else {
+      // Never "not in my list": the list is not asked at all (#4080).
+      const found = await deps.readAgain(tag, () => false);
+      const { outcome, windowName, error } = found;
+      const windowFound = found.tmuxWindowExists;
+      read = { outcome, windowName, windowFound, why: error };
+    }
+    const { outcome, why, windowName } = read;
+    if (outcome === "ended" && !read.windowFound) {
+      return { state: "no-window", why };
+    }
+    return outcome === "unclear"
+      ? { state: outcome, why, windowName }
+      : { state: outcome, why };
+  };
+
+  /** The window of a session whose process is proven gone. What still runs in it
+   *  is not the session: a person's program, or a child it left ("busy"). */
+  const windowTold = async (
+    tag: string,
+    kept: boolean
+  ): Promise<ReadSessionWindowResponse["window"]> => {
+    if (!kept) return "none";
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<{ state: "unread" }>(resolve => {
+      timer = setTimeout(() => resolve({ state: "unread" }), WINDOW_TOLD_MS);
+    });
+    const read = lookAtWindow(tag).catch(() => ({ state: "unread" as const }));
+    const { state } = await Promise.race([read, late]);
+    clearTimeout(timer);
+    if (state === "ended") return "own";
+    if (state === "no-window") return "none";
+    return state === "running" || state === "unclear" ? "busy" : "unread";
+  };
+
+  /**
+   * One look after another, because after a stall the hub asks about many
+   * sessions in the same second. Each is answered within the limit, counted from
+   * the call; one that hangs holds up the next no longer than that.
+   */
+  const look = (
+    tag: string,
+    known: KnownSession = {}
+  ): Promise<ReadSessionWindowResponse> => {
+    const underWay = looks.get(tag);
+    if (underWay) return underWay;
+    const endsAt = Date.now() + READ_LIMIT_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late: ReadSessionWindowResponse = {
+      state: "unread",
+      why: `not read within ${READ_LIMIT_MS / 1000} s`,
+    };
+    const limit = new Promise<ReadSessionWindowResponse>(resolve => {
+      timer = setTimeout(() => resolve(late), READ_LIMIT_MS);
+    });
+    const turn = lastLook
+      // By the clock: after a stall every turn comes at once, before the timers.
+      .then(() => (Date.now() >= endsAt ? late : lookNow(tag, known)))
+      .catch(
+        (error: unknown): ReadSessionWindowResponse => ({
+          state: "unread",
+          why: error instanceof Error ? error.message : String(error),
+        })
+      );
+    const answer = Promise.race([turn, limit]).then(result => {
+      clearTimeout(timer);
+      looks.delete(tag);
+      return result;
+    });
+    looks.set(tag, answer);
+    lastLook = answer;
     return answer;
   };
 
@@ -316,8 +463,8 @@ export function createUnreadSessions(
   };
 
   /**
-   * Issue #1661: authoritative session-liveness probe for the server's
-   * reconnect re-attach gate + the 5-min force-kill watchdog. Returns:
+   * Issue #1661: session-liveness probe for the server's reconnect re-attach
+   * gate, and for the 5-min watchdog of a hub from before #7629. Returns:
    *   true: it runs (re-attach; do NOT respawn)
    *   false: it is proven dead or idle, or the daemon knows nothing of it
    *         (caller may respawn it)
@@ -389,18 +536,28 @@ export function createUnreadSessions(
       };
     },
     read: async tag => {
-      const { timedOut: _timedOut, ...read } = await readShared(tag);
+      const {
+        timedOut: _timedOut,
+        windowFound: _windowFound,
+        ...read
+      } = await readShared(tag);
       return read;
     },
     readAll,
     isSessionAlive,
+    look,
     windowOfAnother: async tag => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         return await Promise.race([
           deps.windowOfAnother(tag),
           new Promise<null>(resolve => {
-            timer = setTimeout(() => resolve(null), READ_LIMIT_MS);
+            timer = setTimeout(() => {
+              logger.warn(
+                `[DAEMON RUN] #7582: whether another session runs in the window of ${tag} was not read within ${READ_LIMIT_MS / 1000} s; its Reconnect goes on`
+              );
+              resolve(null);
+            }, READ_LIMIT_MS);
           }),
         ]);
       } catch (error) {

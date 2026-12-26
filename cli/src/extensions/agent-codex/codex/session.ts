@@ -13,7 +13,7 @@ type LocalLaunchFailure = {
 
 export class CodexSession extends AgentSessionBase<EnhancedMode> {
   readonly codexArgs?: string[];
-  readonly codexCliOverrides?: CodexCliOverrides;
+  codexCliOverrides?: CodexCliOverrides;
   readonly startedBy: "daemon" | "terminal";
   readonly startingMode: "local" | "remote";
   localLaunchFailure: LocalLaunchFailure | null = null;
@@ -60,6 +60,15 @@ export class CodexSession extends AgentSessionBase<EnhancedMode> {
 
   setPermissionMode = (mode: PermissionMode): void => {
     this.permissionMode = mode;
+  };
+
+  /**
+   * Issue #7824: a person chose `mode`, so it alone decides from here on: the
+   * permission words of the start no longer count.
+   */
+  chooseMode = (mode: PermissionMode): void => {
+    this.permissionMode = mode;
+    this.codexCliOverrides = undefined;
   };
 
   recordLocalLaunchFailure = (

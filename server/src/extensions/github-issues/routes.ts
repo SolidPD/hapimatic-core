@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { Hono } from "hono";
 import { z } from "zod";
-import { defineCapability } from "@hapi/protocol";
+import { defineCapability, withCleanRepoLink } from "@hapi/protocol";
 import type { WebAppEnv } from "../../web/middleware/auth";
 import type { NodeRegistry } from "../../federation/nodeRegistry";
 import type { ErrorLogger } from "../../logging/errorLogger";
@@ -586,9 +586,11 @@ export function createGitHubRoutes(options?: {
               issues: [],
             });
           }
-          identity = result.repo
-            ? { name: result.repo.name, url: result.repo.url }
-            : undefined;
+          // #7812: an older machine keeps more in what it answers.
+          const { repoIdentity: repo } = withCleanRepoLink({
+            repoIdentity: result.repo ?? undefined,
+          });
+          identity = repo ? { name: repo.name, url: repo.url } : undefined;
           directoryIsGitRepo = remoteDirectoryIsGitRepo(
             result.directoryIsGitRepo,
             identity != null

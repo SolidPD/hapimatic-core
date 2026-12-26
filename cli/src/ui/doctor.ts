@@ -8,6 +8,7 @@
 
 import chalk from "chalk";
 import { configuration } from "@/configuration";
+import { readWaiting } from "@/daemon/waitingNote";
 import { readSettings } from "@/persistence";
 import { getDaemonEffectiveCount } from "@/daemon/controlClient";
 import {
@@ -772,6 +773,8 @@ export async function runDoctorCommand(
         ? probeDaemonIdentity(state)
         : null;
     const isRunning = probe?.verdict === "alive";
+    const waiting = readWaiting(); // #5369
+    if (waiting) console.log(chalk.yellow(`⏳ ${waiting.says}`));
 
     if (isRunning && state) {
       console.log(chalk.green("✓ Daemon is running"));
@@ -846,7 +849,7 @@ export async function runDoctorCommand(
       console.log(
         chalk.yellow("⚠️  Daemon state exists but process not running (stale)")
       );
-    } else {
+    } else if (!waiting) {
       console.log(chalk.red("❌ Daemon is not running"));
     }
 

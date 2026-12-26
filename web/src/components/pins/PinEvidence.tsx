@@ -2,7 +2,11 @@
 import { useMemo, type FC, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import type { PinEvidence as PinEvidenceItem } from "@hapi/protocol";
+import {
+  isHtmlPage,
+  pinSessionDir,
+  type PinEvidence as PinEvidenceItem,
+} from "@hapi/protocol";
 import { DiffView } from "@/components/DiffView";
 import { HoverTooltip } from "@/components/ui/tooltip";
 import {
@@ -49,13 +53,10 @@ export function FileViewerLink(props: {
   sessionId: string;
   path: string;
   label?: string;
-  tooltip?: string;
 }) {
   const dir = parentFolder(props.path);
   return (
-    <HoverTooltip
-      content={props.tooltip ?? `Open ${props.path} in the file viewer`}
-    >
+    <HoverTooltip content={`Open ${props.path} in the file viewer`}>
       <Link
         to="/sessions/$sessionId/file"
         params={{ sessionId: props.sessionId }}
@@ -270,18 +271,28 @@ function DiffEvidence(props: PinEvidenceProps) {
   );
 }
 
+/**
+ * #7726: one plain line for an HTML page, until #6457 can show one. No link, because
+ * the file viewer shows a page's source text; any other file opens there and keeps its
+ * link. The line names the whole path, so the operator can find the page in the Files
+ * tab and tell two pages apart; only this session's own pins folder is left out, whose
+ * id says nothing to him.
+ */
 function PageEvidence(props: PinEvidenceProps) {
+  const { path, label } = props.evidence;
+  if (!isHtmlPage(props.evidence)) return <LinkEvidence {...props} />;
+  const own = `${pinSessionDir(props.sessionId)}/`;
+  const name = path.startsWith(own) ? path.slice(own.length) : path;
   return (
-    <FileViewerLink
-      sessionId={props.sessionId}
-      path={props.evidence.path}
-      label={props.evidence.label ?? props.evidence.path}
-      tooltip="Open in the file viewer; the page itself renders once its sandbox ships"
-    />
+    <HoverTooltip content={path}>
+      <div className="min-w-0 break-words text-[length:var(--text-body-dense)] text-[var(--app-hint)]">
+        {`Pins cannot show HTML pages yet: ${label ? `${label} (${name})` : name}`}
+      </div>
+    </HoverTooltip>
   );
 }
 
-/** The fallback for an evidence type this build does not know. */
+/** A file the pin does not show: one no renderer knows, or a page that is not HTML. */
 function LinkEvidence(props: PinEvidenceProps) {
   return (
     <FileViewerLink

@@ -133,6 +133,8 @@ export type ToolUse = {
   name: string;
   input: unknown;
   description: string | null;
+  /** Another agent's call: its request is written in a shape of its own. */
+  otherShape?: true;
   uuid: string;
   parentUUID: string | null;
 };
@@ -229,6 +231,8 @@ export type ToolPermission = {
   date?: number;
   createdAt?: number | null;
   completedAt?: number | null;
+  /** Open, and the card masks a part of the request's words (#7942). */
+  hidesWords?: boolean;
 };
 
 export type ChatToolCall = {
@@ -240,6 +244,8 @@ export type ChatToolCall = {
   startedAt: number | null;
   completedAt: number | null;
   description: string | null;
+  /** The request's words stand here, and they differ from the message (#7942). */
+  changedByHook?: true;
   result?: unknown;
   permission?: ToolPermission;
   // Populated by the reducer for the `Skill` tool: the SKILL.md body that

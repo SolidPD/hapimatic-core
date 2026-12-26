@@ -2,6 +2,7 @@
 import { useParams } from "@tanstack/react-router";
 import { useAppContext } from "@/lib/app-context";
 import { useSession } from "@/hooks/queries/useSession";
+import { useSessionDocumentTitle } from "@/hooks/useSessionDocumentTitle";
 import { DesktopView } from "@/components/DesktopView";
 import { LoadingState } from "@/components/LoadingState";
 import { ViewPicker } from "@/components/session/ViewPicker";
@@ -16,7 +17,8 @@ import { SessionOfflineBar } from "@/components/session/SessionOfflineBar";
 export default function DesktopPage() {
   const { sessionId } = useParams({ from: "/sessions/$sessionId/desktop" });
   const { api, token } = useAppContext();
-  const { session } = useSession(api, sessionId, true); // active-session polling
+  const { session, openPinCount } = useSession(api, sessionId, true); // active-session polling
+  useSessionDocumentTitle(session, openPinCount);
 
   if (!session) {
     return (

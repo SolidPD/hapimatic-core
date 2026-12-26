@@ -266,9 +266,9 @@ function SettingsLinkRow({
 }
 
 /**
- * Destination — where a commit will write (#2620 / F6). A same-machine instance
- * resolves to the host ~/.claude; it is NOT a fresh destination unless
- * CLAUDE_CONFIG_DIR redirects the root.
+ * Destination — where a commit will write (#2620 / F6). An instance resolves to
+ * the host ~/.claude, which is NOT a fresh destination, unless CLAUDE_CONFIG_DIR
+ * redirects the root; a test instance resolves to its own folder (#7502).
  */
 export function ImportDestination({
   summary,
@@ -291,8 +291,9 @@ export function ImportDestination({
           </>
         ) : (
           <>
-            A commit writes to these paths on this instance&apos;s host. A
-            same-machine instance is not a fresh destination.
+            A commit writes to these paths on this instance&apos;s host. Unless
+            this is a test instance, they are this machine&apos;s live
+            configuration.
           </>
         )}
       </p>

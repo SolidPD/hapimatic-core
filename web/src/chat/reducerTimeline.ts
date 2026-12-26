@@ -12,8 +12,14 @@ import {
   extractTitleFromChangeTitleInput,
   isChangeTitleToolName,
   type PermissionEntry,
+  wordsOfCall,
 } from "@/chat/reducerTools";
 import { isStopHookFeedbackBlock } from "@/chat/stopHookFeedback";
+
+/** A request stands for the call, and nobody has said yes to it. */
+function lacksYes(entry: PermissionEntry | undefined): boolean {
+  return entry !== undefined && entry.permission.status !== "approved";
+}
 
 export function reduceTimeline(
   messages: TracedMessage[],
@@ -179,7 +185,9 @@ export function reduceTimeline(
         }
 
         if (c.type === "tool-call") {
-          if (isChangeTitleToolName(c.name)) {
+          const entry = context.permissionsById.get(c.id);
+          // Until it has a yes, a title call is a card as any other (#7942)
+          if (isChangeTitleToolName(c.name) && !lacksYes(entry)) {
             const title =
               context.titleChangesByToolUseId.get(c.id) ??
               extractTitleFromChangeTitleInput(c.input);
@@ -197,16 +205,13 @@ export function reduceTimeline(
             continue;
           }
 
-          const permission = context.permissionsById.get(c.id)?.permission;
-
           const block = ensureToolBlock(blocks, toolBlocksById, c.id, {
             createdAt: msg.createdAt,
             localId: msg.localId,
             meta: msg.meta,
             name: c.name,
-            input: c.input,
-            description: c.description,
-            permission,
+            ...wordsOfCall(c, entry?.input),
+            permission: entry?.permission,
           });
 
           if (block.tool.state === "pending") {
@@ -227,9 +232,10 @@ export function reduceTimeline(
         }
 
         if (c.type === "tool-result") {
+          const permissionEntry = context.permissionsById.get(c.tool_use_id);
           const title =
             context.titleChangesByToolUseId.get(c.tool_use_id) ?? null;
-          if (title) {
+          if (title && !lacksYes(permissionEntry)) {
             if (!context.emittedTitleChangeToolUseIds.has(c.tool_use_id)) {
               context.emittedTitleChangeToolUseIds.add(c.tool_use_id);
               blocks.push({
@@ -244,7 +250,6 @@ export function reduceTimeline(
             continue;
           }
 
-          const permissionEntry = context.permissionsById.get(c.tool_use_id);
           const permissionFromResult = c.permissions
             ? ({
                 id: c.tool_use_id,
@@ -262,6 +267,7 @@ export function reduceTimeline(
               return {
                 ...permissionEntry.permission,
                 ...permissionFromResult,
+                hidesWords: false,
                 allowedTools:
                   permissionFromResult.allowedTools ??
                   permissionEntry.permission.allowedTools,

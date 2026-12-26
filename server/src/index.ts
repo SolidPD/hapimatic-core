@@ -300,6 +300,7 @@ import {
   seatIsGuarded,
   setProtectedSeatNoticeSender,
 } from "./sync/protectedSeat";
+import { DisconnectCleanup } from "./sync/disconnectCleanup";
 import {
   createProtectedSeatNoticeSender,
   setProtectedSeatNoticePush,
@@ -702,6 +703,18 @@ async function main() {
   });
   let runnerIdentityMs = performance.now() - runnerIdentityStartedAt;
 
+  // #7582: what follows a connection that stayed lost for 30 s.
+  const disconnectCleanup = new DisconnectCleanup({
+    getSession: sessionId => syncEngine?.getSession(sessionId),
+    hasConnectedCli: sessionId =>
+      syncEngine?.hasConnectedCli(sessionId) ?? false,
+    readSessionWindow: async sessionId =>
+      (await syncEngine?.readSessionWindow(sessionId)) ?? {
+        ...{ askable: true, read: null },
+      },
+    errorLogger,
+  });
+
   const socketServer = createSocketServer({
     store,
     runnerIdentity,
@@ -713,6 +726,8 @@ async function main() {
     onWebappEvent: (event: SyncEvent) => syncEngine?.handleRealtimeEvent(event),
     onSessionAlive: payload => syncEngine?.handleSessionAlive(payload),
     onSessionEnd: payload => syncEngine?.handleSessionEnd(payload),
+    // #7526: nothing leaves the queue without a connection; this wakes it.
+    onSessionConnected: (sid, key) => queueDrainObserver?.connected(sid, key),
     onMachineAlive: payload => syncEngine?.handleMachineAlive(payload),
     // Epic #1662, Sub B (#1664): per-turn telemetry boundaries. Lazy closures
     // (mirrors onSessionAlive) — turnLifecycle is constructed after the
@@ -732,23 +747,22 @@ async function main() {
     // Archive session after CLI disconnect grace timeout (Issue #849)
     onArchiveSession: sessionId => {
       // #7405 R6: skip a protected seat; the force-kill watchdog decides later
-      // from the liveness probe.
+      // from the liveness probe. #7582 checks it again at every question.
       const graceSeat = syncEngine?.getSession(sessionId);
       if (seatIsGuarded(graceSeat)) {
         logProtectedSeat(errorLogger, graceSeat!, "disconnect-grace", "warn");
         return;
       }
       // #1603: CLI-disconnect-grace archive is a TERMINAL archive (no respawn
-      // follows) — reap the launcher's hapimatic-remote window B. #6264: catch
-      // a rejection — Bun exits the process on an unhandled one.
-      syncEngine
-        ?.archiveSession(sessionId, { reapRemoteWindow: true })
-        .catch(error =>
-          errorLogger?.warn(
-            `CLI-disconnect grace: archiveSession failed for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
-            { category: "socket", sessionId }
-          )
-        );
+      // follows) — reap the launcher's hapimatic-remote window B. #7582: only
+      // once its machine has found the session's OWN window (A) dead or empty.
+      // A rejection is caught there (#6264).
+      disconnectCleanup.graceExpired(sessionId, stillHolds =>
+        syncEngine?.archiveSession(sessionId, {
+          reapRemoteWindow: true,
+          stillHolds,
+        })
+      );
     },
     // Federation: late-bound getters for terminal proxy (hub only)
     getRemoteTerminalProxy: () => remoteTerminalProxy,
@@ -2601,6 +2615,7 @@ async function main() {
     spendNoticeObserver?.stop();
     apiKeyCreditObserver?.stop();
     initiativeEventObserver?.stop();
+    disconnectCleanup.stop(); // #7582: it asks and archives by the engine
     syncEngine?.stop();
     sseManager?.stop();
     webServer?.stop();

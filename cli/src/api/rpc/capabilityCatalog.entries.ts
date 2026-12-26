@@ -85,6 +85,21 @@ export const rpcCatalogEntries = [
     availability: { scope: "operator" },
   }),
 
+  defineCapability({
+    id: "session-lifecycle.clear-finished-background",
+    domain: "session-lifecycle",
+    surface: "rpc",
+    description:
+      "Drop the finished and failed background agents and shells from the session's list; what runs stays.",
+    whenToUse:
+      "When the user presses Clear finished in the Background Agents window.",
+    invocation: { kind: "rpc", method: "clear-finished-background" },
+    auth: "jwt",
+    riskTier: "mutating",
+    // The hub alone calls it (as cache-keepalive): not for a user's agents.
+    availability: { scope: "operator" },
+  }),
+
   // ── MCP control ────────────────────────────────────────────────────────────
   defineCapability({
     id: "mcp.toggle",
@@ -473,6 +488,17 @@ export const rpcCatalogEntries = [
     description: "Liveness probe for a session on this machine. A pure read.",
     whenToUse: "To check whether a session is still alive on this node.",
     invocation: { kind: "rpc", method: "is-session-alive" },
+    auth: "cli-token",
+    riskTier: "readonly",
+    availability: { scope: "operator" },
+  }),
+  defineCapability({
+    id: "machine-daemon.read-session-window",
+    domain: "machine-daemon",
+    surface: "rpc",
+    description: "What runs in a session's tmux window. A pure read.",
+    whenToUse: "To see what runs in a session's window.",
+    invocation: { kind: "rpc", method: "read-session-window" },
     auth: "cli-token",
     riskTier: "readonly",
     availability: { scope: "operator" },

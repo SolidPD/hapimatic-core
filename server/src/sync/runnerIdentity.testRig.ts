@@ -280,6 +280,11 @@ export class RunnerIdentityRig {
       return { type: "success", sessionId: "spawned-by-rig" };
     };
     gateway.isSessionAlive = async () => this.daemonAlive;
+    // #7629: the five-minute check asks this question instead.
+    gateway.readSessionWindow = async () =>
+      this.daemonAlive === null
+        ? null
+        : { state: this.daemonAlive ? "running" : "ended" };
     gateway.getSessionClaudeId = async () => null;
     gateway.hasClaudeConversation = async () => null;
     const cache = internals.sessionCache;

@@ -5,6 +5,7 @@ import { defineCapability } from "@hapi/protocol";
 import { cataloged } from "../../capabilities/cataloged";
 
 import type { WebAppEnv } from "../middleware/auth";
+import { ownerOnly } from "../middleware/ownerOnly";
 import type { ErrorLogger } from "../../logging/errorLogger";
 import type { ContextWatermarkService } from "../../watermark/contextWatermarkService";
 import {
@@ -165,6 +166,7 @@ export function createWatermarkRoutes(
         availability: { scope: "user" },
       })
     ),
+    ownerOnly("Only the owner of this hub can change its session handover."),
     limiter,
     async c => {
       const svc = requireService(c);

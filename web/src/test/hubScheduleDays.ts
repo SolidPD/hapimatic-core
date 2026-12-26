@@ -8,16 +8,53 @@
  * Sunday, each with green tests of its own, and every chosen day ran one day early.
  */
 import { vi } from "vitest";
+import type { ScheduledTask } from "@/types/api";
 
 // Loaded at run time, because an `import` would pull the hub's types into the
 // page's typecheck, and those need Node's types, which `web/` does not have.
-const { isActiveDayOfWeek } = await vi.importActual<{
+const { calculateNextWithLayers, isActiveDayOfWeek } = await vi.importActual<{
+  calculateNextWithLayers: (
+    task: Record<string, unknown>,
+    now: number
+  ) => number | null;
   isActiveDayOfWeek: (
     candidateMs: number,
     activeDays: number[],
     tz: string
   ) => boolean;
 }>("../../../server/src/extensions/scheduler/scheduler/temporalFilter.ts");
+
+/** When the hub next runs this stored job, as it plans it at `now` (#7488). */
+export function hubNextRun(
+  job: Partial<ScheduledTask>,
+  now: number
+): number | null {
+  const stored = {
+    lastExecutedAt: null,
+    createdAt: now,
+    operatingSchedule: null,
+    exclusionSchedule: null,
+    lifetimeStart: null,
+    lifetimeEnd: null,
+    eventCountCurrent: 0,
+    eventCountLimit: null,
+    ...job,
+  };
+  return calculateNextWithLayers(stored, now);
+}
+
+/** The stored job after this save: what is not sent stays as it was. */
+export function savedJob(
+  job: Partial<ScheduledTask>,
+  request: object
+): Partial<ScheduledTask> {
+  return {
+    ...job,
+    ...Object.fromEntries(
+      Object.entries(request).filter(([, value]) => value !== undefined)
+    ),
+  };
+}
 
 const DAY_MS = 86_400_000;
 /** Noon UTC on seven days in a row, so that each weekday comes once. */

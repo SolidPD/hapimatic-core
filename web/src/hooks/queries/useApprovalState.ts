@@ -13,6 +13,11 @@ export interface UseApprovalStateResult {
   mintedAt?: string;
   /** Present on `used` — the acceptance-ledger consumption instant (ISO). */
   consumedAt?: string;
+  /**
+   * #7749: the hub answered about another code of the issue. It keeps one approval
+   * for each issue and reads it first, so none of this code still waits there.
+   */
+  otherCode: boolean;
 }
 
 /**
@@ -29,6 +34,12 @@ export interface UseApprovalStateResult {
  * Polls every 2s while the gate is still open (`pending` / `consumed` /
  * `awaiting-overlap-decision` / `none`) and STOPS at a terminal state (`used` /
  * `invalidated`), so a completed or invalidated gate stops hitting the server.
+ *
+ * #7749: the route tells the state of the issue's CURRENT code, which can be an
+ * older or a newer one than the card's. Such an answer gives the card no state. It
+ * also ends the poll, because each one costs a GitHub comparison and the newer code
+ * has replaced this one. Only another code's `consumed` does not: that approval goes
+ * when the agent takes it, and reading it costs nothing.
  */
 export function useApprovalState(
   api: ApiClient | null,
@@ -41,8 +52,15 @@ export function useApprovalState(
     challengeId.trim() !== "" &&
     Number.isInteger(Number(challengeId));
 
+  const isOwn = (data: ApprovalStateResponse): boolean =>
+    !data.nonce || !nonce || data.nonce === nonce;
+
   const query = useQuery({
-    queryKey: queryKeys.approvalState(sessionId, challengeId ?? ""),
+    queryKey: queryKeys.approvalState(
+      sessionId,
+      challengeId ?? "",
+      nonce ?? ""
+    ),
     queryFn: async (): Promise<ApprovalStateResponse> => {
       if (!api || !challengeId) throw new Error("API unavailable");
       return await api.getApprovalState(sessionId, challengeId, nonce);
@@ -50,17 +68,22 @@ export function useApprovalState(
     enabled: Boolean(api) && Boolean(sessionId) && idOk,
     staleTime: 0,
     refetchInterval: q => {
-      const s = q.state.data?.state;
-      return s === "used" || s === "invalidated"
-        ? false
-        : APPROVAL_STATE_POLL_MS;
+      const data = q.state.data;
+      const ended =
+        data !== undefined &&
+        (isOwn(data)
+          ? data.state === "used" || data.state === "invalidated"
+          : data.state !== "consumed");
+      return ended ? false : APPROVAL_STATE_POLL_MS;
     },
     refetchIntervalInBackground: false,
   });
 
+  const own = query.data && isOwn(query.data) ? query.data : undefined;
   return {
-    state: query.data?.state,
-    mintedAt: query.data?.minted_at,
-    consumedAt: query.data?.consumed_at,
+    state: own?.state,
+    mintedAt: own?.minted_at,
+    consumedAt: own?.consumed_at,
+    otherCode: query.data !== undefined && !own,
   };
 }

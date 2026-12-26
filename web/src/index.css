@@ -90,6 +90,15 @@
  * Sources: WebKit `LocalFrameView::fixedContainerEdges` and
  * `WKWebView _shouldHideTopScrollPocket`; WebKit bug 317153 comment 2 (Apple:
  * black-translucent is deprecated); github.com/rexdotsh/ios-pwa-top-blur. */
+
+/* Registered, so that a script reads the offset in px and not as the text of its
+ * `calc()`: `OlderIconNotice.tsx` asks this very value (#7379). */
+@property --ios-top-blur-extra {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
+
 :root {
   /* Extra top offset for an icon added with black-translucent on iOS 26+. */
   --ios-top-blur-extra: 0px;

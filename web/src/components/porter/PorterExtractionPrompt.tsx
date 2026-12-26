@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useState } from "react";
+import { flushSync } from "react-dom";
 import { Copy, Check, ChevronDown, Download, Terminal, X } from "lucide-react";
 import { ownerRefusal } from "@/lib/apiErrorMessage";
 import { useAppContext } from "@/lib/app-context";
@@ -175,6 +176,22 @@ function PorterInstructionsCard({
   );
 }
 
+/**
+ * The "Copied" flag of one button; it goes back after 2 s. The timer belongs to
+ * an effect, so it ends with the page, and a clipboard that answers after the
+ * unmount arms none (issue #4069).
+ */
+function useCopiedFlag() {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const end = () => flushSync(() => setCopied(false)); // so no press is lost
+    const timer = window.setTimeout(end, 2000);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+  return [copied, setCopied] as const;
+}
+
 export function PorterExtractionPrompt({
   onReceived,
   os,
@@ -197,9 +214,9 @@ export function PorterExtractionPrompt({
   const { api } = useAppContext();
   const { data, isLoading, isError } = usePorterRecipient(api);
   const { mint, status } = usePorterToken(api);
-  const [copiedScript, setCopiedScript] = useState(false);
-  const [copiedPrompt, setCopiedPrompt] = useState(false);
-  const [copiedOneliner, setCopiedOneliner] = useState(false);
+  const [copiedScript, setCopiedScript] = useCopiedFlag();
+  const [copiedPrompt, setCopiedPrompt] = useCopiedFlag();
+  const [copiedOneliner, setCopiedOneliner] = useCopiedFlag();
   // The whole section is collapsible from its own heading (#2745 pattern).
   const [open, setOpen] = useState(true);
   // The LLM-assisted secrets path is opt-in, collapsed by default (#3245).
@@ -273,7 +290,6 @@ export function PorterExtractionPrompt({
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
     } catch {
       // Clipboard denied (insecure context / permissions) — leave the text
       // visible so the user can select-and-copy manually.

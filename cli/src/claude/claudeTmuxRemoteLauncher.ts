@@ -587,10 +587,11 @@ export async function claudeTmuxRemoteLauncher(
 
   // Issue #4383: hand the tracker this session's reconcile context (the same
   // account-config dir the scanner watches, #1573).
-  session.setBackgroundAgentContext({
+  const backgroundAgentContext = {
     configDir: transcriptDir,
     workingDirectory: session.path,
-  });
+  };
+  session.setBackgroundAgentContext(backgroundAgentContext);
 
   let exitReason: "switch" | "exit" | null = null;
   const processAbortController = new AbortController();
@@ -1079,6 +1080,11 @@ export async function claudeTmuxRemoteLauncher(
           tmuxHandle.kill();
         }
         tmuxHandle = null;
+        // Issue #7774 (R8): that Claude process is gone, and what it ran with it.
+        // The reset drops the agents' folder, and a resume of the same id sets it
+        // nowhere else.
+        session.backgroundAgentTracker.reset();
+        session.setBackgroundAgentContext(backgroundAgentContext);
         retryThisAttempt = true;
         continue;
       }
@@ -1189,6 +1195,9 @@ export async function claudeTmuxRemoteLauncher(
     // clear above (runScan does not re-check `stopped` once it has read the
     // file), so clear once more now that no scan can run.
     session.setRateLimited(null);
+    // Issue #7774 (R8): Claude has ended, and what it ran in the background with
+    // it. No scan can feed the tracker any more.
+    session.backgroundAgentTracker.reset();
 
     resolveExitFuture();
   }

@@ -14,6 +14,8 @@
  * - appends its pid to `<cwd>/pids`; its ordinal there picks its entry in
  *   `script.children` (a relaunched child gets the next entry);
  * - writes its argv to `<cwd>/argv-<pid>` (JSON);
+ * - writes the NAMES in its environment to `<cwd>/env-<pid>` (JSON) and one value,
+ *   the account question's variable (#7988), never another value;
  * - records every stdin line (first 200 chars) in `<cwd>/received-<pid>`;
  * - answers every control request the wrapper sends with an error, so a
  *   get_context_usage or get_settings call settles at once;
@@ -88,6 +90,9 @@ const pidsFile = path.join(cwd, "pids");
 const ordinal = fs.existsSync(pidsFile)
   ? fs.readFileSync(pidsFile, "utf8").split("\\n").filter(Boolean).length
   : 0;
+fs.writeFileSync(path.join(cwd, "env-" + pid), JSON.stringify({
+  names: Object.keys(process.env),
+  accountDialog: process.env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG }));
 fs.appendFileSync(pidsFile, pid + "\\n");
 fs.writeFileSync(path.join(cwd, "argv-" + pid), JSON.stringify(process.argv.slice(2)));
 const script = JSON.parse(fs.readFileSync(path.join(cwd, "script.json"), "utf8"));
@@ -259,6 +264,20 @@ export function readReceived(dir: string, pid: number): string[] {
 /** The argv the stand-in with this pid was started with. */
 export function readArgv(dir: string, pid: number): string[] {
   return JSON.parse(readFileSync(join(dir, `argv-${pid}`), "utf8")) as string[];
+}
+
+/**
+ * What the stand-in with this pid was started with (#7988): the names in its
+ * environment, and `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` (undefined: not there).
+ */
+export function readEnv(
+  dir: string,
+  pid: number
+): { names: string[]; accountDialog?: string } {
+  return JSON.parse(readFileSync(join(dir, `env-${pid}`), "utf8")) as {
+    names: string[];
+    accountDialog?: string;
+  };
 }
 
 /** True when the stand-in with this pid has fired its own wake. */

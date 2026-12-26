@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { open, type FileHandle } from "node:fs/promises";
+import { open, stat, type FileHandle } from "node:fs/promises";
+import { assertPlainFile } from "../sync/transcript/transcriptReader";
 import {
   SKIP_TYPES,
   contentBlocks,
@@ -436,6 +437,7 @@ export class ChunkedLineReader {
     if (this.status !== "new" && this.status !== "open") return this.status;
     if (this.status === "new") {
       try {
+        assertPlainFile(await stat(this.path));
         this.handle = await open(this.path, "r");
         const st = await this.handle.stat();
         this.size = st.size;

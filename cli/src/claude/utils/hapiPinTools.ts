@@ -95,7 +95,7 @@ const RULED_GUIDANCE =
 const NOT_MADE =
   "The pin's folder was NOT made. Tell the user, and put the pin's files under GeneratedFiles/ instead.";
 const FOLDER_NOTE =
-  "Write the pin's files in folder and list each as evidence by its path (folder + the file name). A file you will keep building on goes in savedFolder instead; commit it.";
+  "Write the pin's pictures and diffs in folder and list each as evidence by its path (folder + the file name). A pin cannot show an HTML page yet. A file you will keep building on goes in savedFolder instead; commit it.";
 /**
  * A write that timed out may still land: the server can accept the request and
  * answer after the deadline (seen with a stalled server on a worktree
@@ -131,6 +131,9 @@ const OPTIONS_DESCRIPTION =
   "On a decision or variants pin, the answers. On a steps pin, the choices the operator types in the chat: each id is the words to type.";
 const STEPS_DESCRIPTION =
   "Drawn on every kind, links and copy values included; only a steps pin's steps are ticked.";
+/** #7726: until #6457 can show a page in a pin. */
+const EVIDENCE_DESCRIPTION =
+  "The files the pin shows: pictures (image) and diffs (diff), each by its path. Of an HTML page (page) it shows only the name, because a pin cannot show one yet: attach pictures of it, put its text in context, or give an address the operator can open without a sign-in.";
 
 /** #6927 (R6): the most items the closing line names, and each one's length. */
 export const TEXT_ONLY_NOTE_ITEMS = 3;
@@ -167,6 +170,8 @@ export const pinPostInputSchema = PinContentObjectSchema.extend({
   ),
   options: PinContentObjectSchema.shape.options.describe(OPTIONS_DESCRIPTION),
   steps: PinContentObjectSchema.shape.steps.describe(STEPS_DESCRIPTION),
+  evidence:
+    PinContentObjectSchema.shape.evidence.describe(EVIDENCE_DESCRIPTION),
   reopen: z
     .boolean()
     .optional()
@@ -327,9 +332,10 @@ export const PIN_TOOL_SPECS = {
   pin_folder: {
     title: "Pin Folder",
     description:
-      "Get the folder for one pin's files (pages, images, mockups the pin shows), created for you. " +
+      "Get the folder for one pin's files (the pictures and diffs the pin shows), created for you. " +
       "Write them there and list them as evidence; Hapimatic keeps that folder out of git and deletes it with this session, " +
       "so it is the exception to the GeneratedFiles rule for pin files. " +
+      "A pin cannot show an HTML page yet: attach pictures of it, put its text in the pin's context, or give an address the operator can open without a sign-in. " +
       "A file you will keep building on (a mockup you are iterating), write in the saved folder this tool also names, " +
       "under GeneratedFiles/pins/, and commit it.",
     inputSchema: pinFolderInputSchema,
@@ -666,7 +672,8 @@ function stillOpenNote(rows: RepeatedBy[], more: number): string | undefined {
   if (more > 0) names.push(`${more} more`);
   const last = names.pop();
   const one = names.length === 0;
-  const listed = one ? last : `${names.join(", ")} and ${last}`;
+  const comma = names.length > 1 ? "," : "";
+  const listed = one ? last : `${names.join(", ")}${comma} and ${last}`;
   // A message to a session that is not running reaches nobody. Whether the sessions
   // that are only counted run is not known, so then the line names both ways.
   const stopped = rows.filter(row => !row.running).length;

@@ -455,6 +455,9 @@ export async function claudeLocalLauncher(
     // clear above (runScan does not re-check `stopped` once it has read the
     // file), so clear once more now that no scan can run.
     session.setRateLimited(null);
+    // Issue #7774 (R8): Claude has ended, and what it ran in the background with
+    // it. No scan can feed the tracker any more.
+    session.backgroundAgentTracker.reset();
   }
 
   // Return

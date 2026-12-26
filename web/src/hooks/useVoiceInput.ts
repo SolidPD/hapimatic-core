@@ -191,6 +191,7 @@ export function useVoiceInput(opts: {
   const startedAtRef = useRef(0);
   const tickRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const discardRef = useRef(false);
+  const mountedRef = useRef(true);
   const stateRef = useRef<VoiceInputState>("idle");
   const onTranscriptRef = useRef(opts.onTranscript);
   onTranscriptRef.current = opts.onTranscript;
@@ -250,7 +251,11 @@ export function useVoiceInput(opts: {
     setError(null);
     if (engineBlocker(status)) {
       // The cached status may be stale (installed from another tab): confirm.
+      // Busy while it asks, so a second press opens no second microphone.
+      setPhase("acquiring");
       const fresh = await refetchStatus();
+      if (!mountedRef.current) return;
+      setPhase("idle");
       const blocker = engineBlocker(
         (fresh as { data?: VoiceStatusResponse | null }).data ?? status
       );
@@ -289,6 +294,11 @@ export function useVoiceInput(opts: {
       } catch (err) {
         setPhase("idle");
         setError(voiceErrorFor(err));
+        return;
+      }
+      // #7464: the page was left before the microphone opened. Close it now.
+      if (!mountedRef.current) {
+        stream.getTracks().forEach(track => track.stop());
         return;
       }
       streamRef.current = stream;
@@ -402,16 +412,17 @@ export function useVoiceInput(opts: {
   }, [releaseStream, stopTicking]);
 
   // Unmount: drop any recording and release the microphone.
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       discardRef.current = true;
       stopTicking();
       const recorder = recorderRef.current;
       if (recorder && recorder.state !== "inactive") recorder.stop();
       releaseStream();
-    },
-    [releaseStream, stopTicking]
-  );
+    };
+  }, [releaseStream, stopTicking]);
 
   return {
     available: status !== null,

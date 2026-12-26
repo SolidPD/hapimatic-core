@@ -30,7 +30,7 @@ import { spawn, SpawnOptions, type ChildProcess } from "child_process";
 import { join } from "node:path";
 import { isBunCompiled, projectPath } from "@/projectPath";
 import { logger } from "@/ui/logger";
-import { existsSync } from "node:fs";
+import { accessSync, constants, existsSync } from "node:fs";
 
 /**
  * Resolve the TypeScript entrypoint for development mode.
@@ -80,9 +80,33 @@ export function getHappyCliCommand(args: string[]): HappyCliCommand {
   };
 }
 
+/** bash by its full path, or `null` off Linux and where neither path exists. */
+function findBash(): string | null {
+  if (process.platform !== "linux") return null;
+  return ["/bin/bash", "/usr/bin/bash"].find(path => existsSync(path)) ?? null;
+}
+
+/** May this user run the file? Behind bash a refusal is only an exit code. */
+function mayRun(path: string): boolean {
+  try {
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Start the CLI. With `extra.scopeText` (#7623, a session the daemon starts directly) bash
+ * runs that text first, which moves the process into a scope of its own, and then `exec`s
+ * the program: the process number, the pipes and `detached` stay those of this child. The
+ * program and its arguments travel as an array, never joined into the text. Without a text,
+ * off Linux or without bash the start is the plain one.
+ */
 export function spawnHappyCLI(
   args: string[],
-  options: SpawnOptions = {}
+  options: SpawnOptions = {},
+  extra: { scopeText?: string | null } = {}
 ): ChildProcess {
   let directory: string | URL | undefined;
   if ("cwd" in options) {
@@ -116,5 +140,21 @@ export function spawnHappyCLI(
     }
   }
 
+  // A program that may not run is started plainly, so its caller gets the reason (#7678).
+  const scopeText = mayRun(spawnCommand) ? extra.scopeText : null;
+  const bash = scopeText ? findBash() : null;
+  if (bash !== null) {
+    const script = `${scopeText}; exec "$@"`;
+    return spawn(
+      bash,
+      ["-c", script, "hapi", spawnCommand, ...spawnArgs],
+      options
+    );
+  }
+  if (scopeText) {
+    logger.warn(
+      "[SPAWN HAPI CLI] no bash at /bin/bash or /usr/bin/bash: this session starts without its own limits (#7623)"
+    );
+  }
   return spawn(spawnCommand, spawnArgs, options);
 }

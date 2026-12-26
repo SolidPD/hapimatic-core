@@ -183,12 +183,14 @@ export function EmojiPickerPopover({
         <>
           {/* Backdrop overlay */}
           <div
+            data-tap-layer=""
             className="fixed inset-0 z-50 bg-black/30"
             onClick={() => setIsOpen(false)}
           />
           {/* Picker positioned within the visual viewport */}
           <div
             ref={overlayRef}
+            data-tap-layer=""
             className="fixed z-50 rounded-lg shadow-2xl border border-[var(--app-border)] overflow-hidden bg-[var(--app-bg)]"
             style={{
               top: `${clampedTop}px`,

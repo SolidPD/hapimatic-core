@@ -8,6 +8,9 @@
  * POST   /voice/engine/install  { model? } → 202, installs in the background
  * DELETE /voice/engine          unload + delete the downloaded files
  * PUT    /voice/settings        { model?, idleUnloadSeconds?, threads? }
+ *
+ * The last three change the machine's own engine and answer the hub's owner
+ * (#7694); the others answer everybody who is signed in.
  */
 import { Hono, type Context } from "hono";
 import { defineCapability } from "@hapi/protocol";
@@ -22,10 +25,14 @@ import {
 } from "@hapi/protocol/voice";
 import { cataloged } from "../../capabilities/cataloged";
 import type { WebAppEnv } from "../../web/middleware/auth";
+import { ownerOnly } from "../../web/middleware/ownerOnly";
 import { VOICE_ATTRIBUTION, VOICE_MODELS } from "./artifacts";
 import type { VoiceInputConfig } from "./config";
 import { VoiceEngineError, type TranscriptionEngine } from "./engineManager";
 import type { VoiceInstaller } from "./installer";
+
+const CHANGE_SENTENCE =
+  "Only the owner of this hub can change its speech engine.";
 
 export const ENGINE_NOT_INSTALLED_MESSAGE =
   "The voice engine is not installed. Install it in Settings → Preferences → Voice input.";
@@ -240,6 +247,7 @@ export function createVoiceRoutes(deps: VoiceRoutesDeps): Hono<WebAppEnv> {
         availability: { scope: "user" },
       })
     ),
+    ownerOnly(CHANGE_SENTENCE),
     async c => {
       const raw = await c.req.json().catch(() => ({}));
       const parsed = VoiceInstallRequestSchema.safeParse(raw ?? {});
@@ -300,6 +308,7 @@ export function createVoiceRoutes(deps: VoiceRoutesDeps): Hono<WebAppEnv> {
         availability: { scope: "user" },
       })
     ),
+    ownerOnly(CHANGE_SENTENCE),
     async c => {
       if (deps.installer.installing) {
         return fail(c, "install_in_progress", "an install is running", 409);
@@ -330,6 +339,7 @@ export function createVoiceRoutes(deps: VoiceRoutesDeps): Hono<WebAppEnv> {
         availability: { scope: "user" },
       })
     ),
+    ownerOnly(CHANGE_SENTENCE),
     async c => {
       const raw = await c.req.json().catch(() => null);
       const parsed = VoiceSettingsUpdateSchema.safeParse(raw);
