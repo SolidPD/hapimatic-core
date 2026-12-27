@@ -52,7 +52,13 @@ export function computeThreadFade(
 export const THREAD_FADE_TOP_VAR = "--thread-fade-top";
 export const THREAD_FADE_BOTTOM_VAR = "--thread-fade-bottom";
 
-/** Write the fade edges onto the viewport as CSS variables (no re-render). */
+/**
+ * Write the fade edges onto the viewport as CSS variables (no re-render).
+ * `index.css` registers both as not inherited: every loaded message stands
+ * below this element, and an inherited variable would have the browser work
+ * out the style of all of them at each write (#8058). Register any further
+ * variable that is written here the same way.
+ */
 export function applyThreadFade(el: HTMLElement, fade: ThreadFade): void {
   el.style.setProperty(THREAD_FADE_TOP_VAR, `${fade.top}px`);
   el.style.setProperty(THREAD_FADE_BOTTOM_VAR, `${fade.bottom}px`);

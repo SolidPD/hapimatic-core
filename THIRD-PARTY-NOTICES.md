@@ -3390,6 +3390,8 @@ THE SOFTWARE.
 
 ### @novnc/novnc@1.7.0 (MPL-2.0)
 
+Changed by Hapimatic: the build replaces one statement of `core/util/browser.js`, so that the module no longer waits for its video test (noVNC's own later change, <https://github.com/novnc/noVNC/commit/7834e66733>, plus an answer for a test that fails). The changed statement stands in `web/src/lib/topLevelAwait.ts` of the Hapimatic source and stays under the MPL-2.0; the unchanged source is at <https://github.com/novnc/noVNC/tree/v1.7.0>.
+
 `LICENSE.txt`:
 
 ```text

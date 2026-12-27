@@ -30,6 +30,7 @@ import { AuthBindingSchema } from "@hapi/protocol/schemas";
 import { configuration } from "@/configuration";
 import { logger } from "@/ui/logger";
 import { runtimePath } from "@/projectPath";
+import { endInsideSession } from "@/utils/insideSession";
 import { readWorktreeEnv } from "@/utils/worktreeEnv";
 import { readClaudeAccountInfo } from "@/utils/claudeCredentials";
 import { accountStore } from "@/accounts/accountStore";
@@ -431,6 +432,9 @@ async function reportSessionStarted(
 export async function bootstrapSession(
   options: SessionBootstrapOptions
 ): Promise<SessionBootstrapResult> {
+  // Issue #5825: a tag from the environment belongs to the daemon's start. Above
+  // the write-back below, which would make a plain start look like a second one.
+  if (!options.tag) await endInsideSession(options.startedBy);
   const workingDirectory = options.workingDirectory ?? process.cwd();
   const startedBy = options.startedBy ?? "terminal";
   // Use provided tag, or HAPI_SESSION_ID env var (for reconnect/daemon spawn), or generate new UUID

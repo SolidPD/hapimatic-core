@@ -138,11 +138,26 @@ export const NodeDetailViewPage = lazyWithPreload<{ nodeId: string }>(
   { fallback: routeFallback("Loading node...") }
 );
 
+/**
+ * The desktop's viewer, and noVNC with it, asked for together with the page that
+ * shows it. A session page that stays open then has the desktop in memory, also
+ * after an update took the old file away and while the server is away (#8057).
+ * The page's module keeps the viewer, so a tap on Desktop shows it at once.
+ */
+const DesktopViewer = {
+  preload: (): Promise<void> =>
+    Promise.all([
+      import("@/routes/sessions/desktop"),
+      import("@/components/DesktopView"),
+    ]).then(([page]) => page.DesktopView.preload()),
+};
+
 /** The session views reached from a session's Chat/Terminal/Desktop/Files tabs. */
 const SESSION_VIEW_PAGES = [
   TerminalPage,
   ClaudePtyPage,
   DesktopPage,
+  DesktopViewer,
   FilesPage,
   FilePage,
 ];

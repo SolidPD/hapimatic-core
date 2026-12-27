@@ -4,6 +4,11 @@ import { VitePWA } from "vite-plugin-pwa";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { checkBuildVersionForm } from "./src/lib/app-version";
+import {
+  isNovncVideoTestFile,
+  topLevelAwaits,
+  withoutNovncWait,
+} from "./src/lib/topLevelAwait";
 import { findChunkCycle, vendorChunkFor } from "./src/lib/vendorChunks";
 
 const base = process.env.VITE_BASE_URL || "/";
@@ -108,6 +113,34 @@ function failOnChunkCycle(): Plugin {
   };
 }
 
+/**
+ * No chunk waits at its top level (#8057): WebKit hangs for good when a page is
+ * loaded anew during such a wait. The step takes the wait out of noVNC, and the
+ * check fails the build when any chunk holds one, noVNC's included.
+ */
+function noTopLevelAwait(): Plugin {
+  return {
+    name: "hapi-no-top-level-await",
+    apply: "build",
+    transform(code, id) {
+      if (!isNovncVideoTestFile(id)) return null;
+      return { code: withoutNovncWait(code), map: null };
+    },
+    generateBundle(_options, bundle) {
+      for (const output of Object.values(bundle)) {
+        if (output.type !== "chunk" || !/\bawait\b/.test(output.code)) continue;
+        const [first] = topLevelAwaits(this.parse(output.code));
+        if (first === undefined) continue;
+        this.error(
+          `Top-level await in ${output.fileName}: "${output.code.slice(first, first + 80)}". ` +
+            "Safari hangs when the page is reloaded meanwhile; wait inside a function " +
+            "(web/src/lib/topLevelAwait.ts)."
+        );
+      }
+    },
+  };
+}
+
 /** Everything but the per-build `define` (#3491). */
 const sharedConfig: UserConfig = {
   server: {
@@ -127,6 +160,7 @@ const sharedConfig: UserConfig = {
   plugins: [
     react(),
     failOnChunkCycle(),
+    noTopLevelAwait(),
     VitePWA({
       // Issue #1793: SW registration is fully MANUAL (lib/sw-update.ts
       // registerServiceWorker) — even prompt-mode virtual:pwa-register attaches

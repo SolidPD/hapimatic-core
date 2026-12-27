@@ -9,6 +9,7 @@ import { logger } from "@/ui/logger";
 import { initializeToken } from "@/ui/tokenInit";
 import { spawnHappyCLI } from "@/utils/spawnHappyCLI";
 import { maybeAutoStartServer } from "@/utils/autoStartServer";
+import { endInsideSession } from "@/utils/insideSession";
 import { withBunRuntimeEnv } from "@/utils/bunRuntime";
 import { describeDaemonBuildSkew, formatDaemonBuildSkew } from "@/version";
 import { recordedDaemonBuild } from "@hapi/protocol";
@@ -141,6 +142,10 @@ export const claudeCommand: CommandDefinition = {
 
       process.exit(0);
     }
+
+    // Issue #5825: inside a session nothing is begun. Before the first step that
+    // writes a setting or begins a server or a daemon.
+    await endInsideSession(options.startedBy);
 
     await initializeToken();
     await maybeAutoStartServer();

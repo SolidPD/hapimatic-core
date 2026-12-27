@@ -399,6 +399,26 @@ textarea[placeholder*="notes"] {
   display: none;
 }
 
+/* The two edges of the thread fade below, registered as NOT inherited (#8058).
+ * lib/threadFade.ts writes them onto the box that holds every loaded message,
+ * at each scroll and each time the thread grows. An ordinary variable is
+ * inherited, so each write made Safari's engine work out the style of every
+ * element of every message again: with 650 messages loaded, seconds of silence
+ * for one new line. Only the mask on the box itself reads them. The syntax is
+ * "*" on purpose: Safari scales a registered "<length>" by the page zoom once
+ * more, and the fade would grow and shrink with it. A browser without
+ * @property (Safari before 16.4) skips both rules and draws the same fade. */
+@property --thread-fade-top {
+  syntax: "*";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --thread-fade-bottom {
+  syntax: "*";
+  inherits: false;
+  initial-value: 0px;
+}
+
 /* Epic #3285 round 16: ambient thread fade. The chat thread's scroll viewport
  * (HappyThread.tsx, class `thread-fade`) fades its content where it slides
  * behind the session-info bar above and the dock below — no divider line, no

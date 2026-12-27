@@ -34,6 +34,11 @@ import { setupCodexHomeForTmux } from "@/extensions/agent-codex/codex/codexTmuxL
 import { projectSkills, isSkillProjectionEnabled } from "@/agent/projection";
 import { buildOpenCodeConfigContent } from "@/agent/runners/opencodeConfig";
 import { isProcessAlive } from "@/utils/process";
+import {
+  INSIDE_SESSION_EXIT,
+  REFUSED_START,
+  showsInsideSessionRefusal,
+} from "@/utils/insideSession";
 import { isPidDescendantOf } from "@/utils/processTree";
 import {
   createWorktree,
@@ -870,6 +875,14 @@ export function createSessionSpawner(
         ? `Another session runs in this session's tmux window "${window}". Nothing was ended. End that session first if you no longer need it, then reconnect.`
         : `Something runs in the tmux window "${window}" and Hapimatic cannot tell whether it is this session. Nothing was ended. End it in the terminal, then reconnect.`,
     });
+    // Issue #5825: the program of this very start took itself for a second one and
+    // ended. One row in the Error Log (as an error, its default) and in this log.
+    const refusedStart = (): SpawnSessionResult => {
+      const message = `The start of session ${hapiSessionId} was refused by its own program, which could not tell that this daemon had begun it (insideSessionGuard, #5825)`;
+      logger.warn(`[DAEMON RUN] ${message}`);
+      logger.reportError({ message, category: "daemon-start-refused" });
+      return REFUSED_START;
+    };
     if (typeof killLivePane === "boolean" && ctx.unread?.has(hapiSessionId)) {
       const look = await ctx.unread.read(hapiSessionId);
       if (look.outcome === "running") {
@@ -2917,6 +2930,21 @@ export function createSessionSpawner(
       // Issue #7463: from here on a Reconnect can see whether the launch is over.
       startup.underWay?.setShellPid(shellPid);
 
+      // Issue #5825: the end number of a program in a window is lost, so its
+      // refusal is read off the window. The visible lines only: the history of a
+      // window that is used again can hold an older one. An `@N` that cannot be
+      // read answers "", and so does a tmux that hangs, or the start would too.
+      const windowShowsRefusal = async (): Promise<boolean> => {
+        const id = tmuxResult.tmuxWindowId;
+        const name = configuration.tmuxSessionName;
+        const tmux = new TmuxManager({ sessionName: name, socketName: name });
+        const text = await Promise.race([
+          id ? tmux.capturePane(id, 0) : "",
+          new Promise<string>(r => setTimeout(r, TMUX_READ_TIMEOUT_MS, "")),
+        ]);
+        return showsInsideSessionRefusal(text);
+      };
+
       logger.debug(
         `[DAEMON RUN] Tmux shell PID: ${shellPid}, waiting for child processes...`
       );
@@ -2933,11 +2961,19 @@ export function createSessionSpawner(
       // never pre-empts it. A genuinely-stuck spawn still rolls back (R4) —
       // just after 45s instead of 20s.
       const childDetectTimeoutMs = awaitWebhook === false ? 45_000 : 20_000;
-      const hasChildren = await waitForAnyChild(shellPid, childDetectTimeoutMs);
+      // Issue #5825: the adapter answers 1.5 s after the launch, when a program that
+      // refused is mostly over. Without this look its start would wait here in vain.
+      const over = !startsUnderWay.isUnderWay(hapiSessionId);
+      const hasChildren =
+        !(over && (await windowShowsRefusal())) &&
+        (await waitForAnyChild(shellPid, childDetectTimeoutMs));
 
       if (!hasChildren) {
         logger.debug(`[DAEMON RUN] No child processes started within timeout`);
+        // Read before the clean-up ends the window.
+        const refused = await windowShowsRefusal();
         await cleanupTmuxStartupFailure("no-children", shellPid);
+        if (refused) return refusedStart();
         return {
           type: "error",
           errorMessage: "Claude process did not start within timeout",
@@ -3021,7 +3057,9 @@ export function createSessionSpawner(
         // produced spurious "spawn failed" while the session was actually
         // booting. The server-RPC ack (75s) and web request (90s) sit above
         // this so they never pre-empt a slow-but-valid spawn.
-        const timeout = setTimeout(() => {
+        const giveUp = async (): Promise<void> => {
+          clearTimeout(timeout);
+          clearInterval(looking);
           // Issue #7392 (R4): delete only this attempt's own entries; another
           // attempt on the same shell keeps its awaiter and its slot.
           releaseShellAttempt(shellPid, startupAttempt.id);
@@ -3031,17 +3069,29 @@ export function createSessionSpawner(
           logger.debug(
             `[DAEMON RUN] Session webhook timeout for tmux shell PID ${shellPid}`
           );
+          if (await windowShowsRefusal()) return resolve(refusedStart()); // #5825
           resolve({
             type: "error",
             errorMessage: `Session webhook timeout for tmux session`,
           });
-        }, 60_000);
+        };
+        const timeout = setTimeout(giveUp, 60_000);
+        // Issue #5825: once a second, is the launch over? Then the window is read
+        // once, and a refusal ends the wait now, by the limit's own steps. #7463's
+        // register reads the shell's command line: no fork, because a `pgrep` for
+        // each process below the shell held the daemon 0.1 to 0.3 s at each look.
+        const looking = setInterval(async () => {
+          if (startsUnderWay.isUnderWay(hapiSessionId)) return;
+          clearInterval(looking);
+          if (await windowShowsRefusal()) await giveUp();
+        }, 1_000);
 
         // Register this attempt's awaiter under the shell PID's dispatcher
         // (#7392 R3): a second attempt on the same shell neither replaces nor
         // deletes it, and the webhook resolves every attempt of its tag.
         addShellAwaiter(shellPid, startupAttempt, async completedSession => {
           clearTimeout(timeout);
+          clearInterval(looking);
           logger.debug(
             `[DAEMON RUN] Tmux session ${completedSession.happySessionId} fully spawned with webhook`
           );
@@ -4047,6 +4097,9 @@ export function createSessionSpawner(
           pidToAwaiter.delete(pid);
           const errorMessage = `The session process ended before it reported (PID ${pid}, ${how})`;
           logger.warn(`[DAEMON RUN] #7463: ${hapiSessionId}: ${errorMessage}`);
+          if (happyProcess?.exitCode === INSIDE_SESSION_EXIT) {
+            return resolve(refusedStart()); // #5825
+          }
           resolve({ type: "error", errorMessage });
         };
 

@@ -103,6 +103,10 @@ interface Settings {
    *  both transports). Overridden by `HAPI_CODEX_BIN`; absent → `codex` from
    *  PATH. */
   codexBin?: string;
+  /** Issue #5825: a `hapi` typed inside a session, which would take that session
+   *  over, is refused (the default) or let go on as before (`observe`). Read at
+   *  each such start, so no restart is needed. */
+  insideSessionGuard?: "refuse" | "observe";
 }
 
 /**
@@ -128,6 +132,7 @@ export const SETTINGS_DISPLAY = {
   defaultEffort: "public",
   codexTransport: "public",
   codexBin: "public",
+  insideSessionGuard: "public",
 } as const satisfies Record<keyof Settings, "public" | "secret">;
 
 const defaultSettings: Settings = {};
