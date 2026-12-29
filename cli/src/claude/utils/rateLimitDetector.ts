@@ -38,20 +38,18 @@
  * would show a misleading "resets {time}"). The session-limit gate below keys
  * off the "session limit" / "resets " text, not merely the 429 status.
  *
- * Latch semantics: the detector fires `onRateLimited` once on the RISING edge
- * (not-limited → limited) and stays latched while subsequent 429 records arrive
- * (a dead session re-emits the synthetic entry on each keepAlive). A
- * forward-progress signal (a normal assistant message or a success result)
- * clears the latch, so a session that resumes after the quota window resets and
- * later hits the limit again re-fires cleanly.
+ * Latch semantics (#4569): each refusal fires `onRateLimited`, a later one with
+ * its own, newer reset time. The limit stands until a forward-progress signal (a
+ * normal assistant message or a success result) that is NEWER than the refusal,
+ * or until the model changes under a limit of one model.
  *
  * Issue #3235: the FALLING edge (limited → not-limited) fires `onCleared` ONCE,
- * which launchers wire to `session.setRateLimited(null)`. This is the ONLY path
- * that clears the chip on genuine forward progress — `AgentSessionBase.
- * onThinkingChange` no longer nulls `rateLimited` (a bare turn-end, e.g. the
+ * which launchers wire to `session.setRateLimited(null)`. `AgentSessionBase.
+ * onThinkingChange` does not null `rateLimited` (a bare turn-end, e.g. the
  * #1742 TurnEndDetector firing on the SAME refusal turn, used to clobber the
- * just-set chip so monitors always read null; the incident). Process teardown
- * clears it separately via each launcher's `finally`.
+ * just-set chip so monitors always read null; the incident), and no launcher's
+ * end does (#4569): one session keeps one detector, and the hub clears the limit
+ * when the session ends.
  */
 
 import type { RawJSONLines } from "../types";
@@ -66,6 +64,7 @@ import {
   extractStructuredResetAt,
   isSyntheticAssistantRecord,
 } from "./apiLimitSignal";
+import { extractActivityEpochMs } from "./activityEpoch";
 
 /** HTTP status treated as a (potential) rate limit. */
 export const RATE_LIMIT_STATUS = 429;
@@ -96,18 +95,26 @@ export type RateLimitResetInfo = {
   resetAt: number | null;
 };
 
+/** A limit of one model names its family; session and weekly limits name none. */
+const ONE_MODELS_LIMIT = /\b(opus|sonnet|haiku|fable)\b[^·]*\blimit/i;
+
+const READ_LATE_MS = 10_000;
+
 export class RateLimitDetector {
-  /** Latched while a session-limit 429 has been seen with no forward progress since. */
-  private limited = false;
+  /** The words of the refusal that stands (no forward progress since), else null. */
+  private text: string | null = null;
+  /** #4569: when it was said, and when it was heard, by `performance.now()`. */
+  private refused = { stamp: 0, heard: 0 };
 
   /**
-   * @param onRateLimited Fired once on the rising edge of a session-limit 429.
-   *   Launchers wire this to `session.setRateLimited({ ...info, since: Date.now() })`.
+   * @param onRateLimited Fired for each session-limit 429 (#4569). `unanswered`:
+   *   the message it met had no answer yet.
    */
   constructor(
     private readonly onRateLimited?: (
       sessionId: string | null,
-      info: RateLimitResetInfo
+      info: RateLimitResetInfo & { fiveHour: boolean },
+      unanswered: boolean
     ) => void,
     /**
      * Issue #3235: fired ONCE on the FALLING edge (limited → not-limited) when a
@@ -126,12 +133,16 @@ export class RateLimitDetector {
      * clear the false "usage limit" match used to provide (`TurnEndDetector`
      * ignores synthetic records, and no Stop hook fires on API-error turns).
      */
-    private readonly onSpendLimit?: (sessionId: string | null) => void
+    private readonly onSpendLimit?: (sessionId: string | null) => void,
+    /** #8037: fired for each real answer of Claude's own, no helper's. */
+    private readonly onAnswer?: (message: RawJSONLines) => void,
+    /** #8191: fired for each refusal that Claude's own file records, of any kind. */
+    private readonly onOwnRefusal?: () => void
   ) {}
 
   /** True while a session-limit 429 is latched (no forward progress since). */
   rateLimitObserved(): boolean {
-    return this.limited;
+    return this.text !== null;
   }
 
   /**
@@ -145,7 +156,11 @@ export class RateLimitDetector {
    * nothing: a 429 seen before the id is known would never raise the chip, and
    * a recovery seen then would leave it stuck.
    */
-  processMessage(message: RawJSONLines, sessionId: string | null): void {
+  processMessage(
+    message: RawJSONLines,
+    sessionId: string | null,
+    unanswered = false
+  ): void {
     // #4936: a spend cap / user-set spend limit is not a usage window — no
     // latch, and not forward progress either. Clear "thinking" instead.
     const signal = extractApiLimitSignal(message);
@@ -154,49 +169,63 @@ export class RateLimitDetector {
       return;
     }
 
+    const own = message as { isApiErrorMessage?: unknown; uuid?: unknown };
+    if (own.isApiErrorMessage === true && own.uuid) this.onOwnRefusal?.();
+
     const text = matchSessionLimit429(message);
     if (text !== null) {
-      if (!this.limited) {
-        this.limited = true;
-        // #6065: the structured reset Claude Code recorded on the record is
-        // exact; the text parse is the fallback (older versions, Shape B).
-        const parsed = parseSessionLimitReset(text);
-        const structured = extractStructuredResetAt(message);
-        const info: RateLimitResetInfo = {
-          resetText: parsed.resetText,
-          resetAt: structured ?? parsed.resetAt,
-        };
-        logger.warn(
-          `[rateLimitDetector]: session-limit 429 observed${
-            sessionId ? ` for session ${sessionId}` : ""
-          } — resets ${info.resetText} (source: ${
-            structured !== null ? "structured" : "text"
-          }) (issue #1647)`
-        );
-        this.onRateLimited?.(sessionId, info);
-      }
+      this.text = text;
+      // #8191: Claude's own record of it (`uuid`) has a place in the transcript, and
+      // each answer read behind it is new. The hook tells of it earlier, without one.
+      const stamp = message.uuid ? 0 : (extractActivityEpochMs(message) ?? 0);
+      this.refused = { stamp, heard: performance.now() };
+      // #6065: the structured reset Claude Code recorded on the record is
+      // exact; the text parse is the fallback (older versions, Shape B).
+      const parsed = parseSessionLimitReset(text);
+      const structured = extractStructuredResetAt(message);
+      const info = {
+        resetText: parsed.resetText,
+        resetAt: structured ?? parsed.resetAt,
+        fiveHour: /session limit|5-hour limit/i.test(text),
+      };
+      logger.warn(
+        `[rateLimitDetector]: session-limit 429 observed${
+          sessionId ? ` for session ${sessionId}` : ""
+        } — resets ${info.resetText} (source: ${
+          structured !== null ? "structured" : "text"
+        }) (issue #1647)`
+      );
+      this.onRateLimited?.(sessionId, info, unanswered);
       return;
     }
 
-    // Forward progress clears the latch so a post-reset re-limit re-fires.
     // Issue #3235: fire onCleared ONLY on the FALLING edge (limited → not) so the
     // launcher clears the rate-limited chip on genuine recovery, guarded so it
     // does not fire on every forward-progress record.
-    if (isForwardProgress(message)) {
-      if (this.limited) {
-        this.limited = false;
-        this.onCleared?.(sessionId);
-      }
+    // #4569: a helper's own answer says nothing about it.
+    if (isForwardProgress(message) && !message.isSidechain) {
+      if (message.type === "assistant") this.onAnswer?.(message);
+      // #4569: a pane's transcript is read up to three seconds late, so the half
+      // answer from before the refusal can come after it. It ends nothing. Later each
+      // answer is new, whatever time a clock that went back wrote on it (#8191).
+      const { stamp, heard } = this.refused;
+      const late = performance.now() - heard > READ_LATE_MS;
+      if (late || (extractActivityEpochMs(message) ?? Infinity) > stamp)
+        this.clear(sessionId);
     }
   }
 
-  /**
-   * Clear the latch. Reserved for launchers with full session-restart loops
-   * (e.g. the SDK launcher's crash-restart path), mirroring the other detectors'
-   * reset().
-   */
-  reset(): void {
-    this.limited = false;
+  /** #4569: another model's family ends a limit of one model, and no other. */
+  modelChanged(model: string | undefined): void {
+    const limited = this.text?.match(ONE_MODELS_LIMIT)?.[1].toLowerCase();
+    const now = model?.match(/opus|sonnet|haiku|fable/i)?.[0].toLowerCase();
+    if (limited && now && limited !== now) this.clear(null);
+  }
+
+  private clear(sessionId: string | null): void {
+    if (this.text === null) return;
+    this.text = null;
+    this.onCleared?.(sessionId);
   }
 }
 

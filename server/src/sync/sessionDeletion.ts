@@ -3,30 +3,37 @@
  * Session deletion delegate (issue #2080 — extracted from syncEngine.ts).
  *
  * Owns the two deletion flows — `deleteSession` (single) and `deleteSessions`
- * (bulk). Each performs tmux-window cleanup (#1628 direct-reap ride-along),
- * worktree cleanup (with the #1364 sibling-ownership guard), DB/cache removal,
- * file-claim release (#1968/#2088), and MCP batch-coordinator state teardown
- * (#1102), then, last, the session's pin files (#6453, `reapPinFiles`).
+ * (bulk). Each performs DB/cache removal, file-claim release (#1968/#2088) and
+ * MCP batch-coordinator state teardown (#1102), then tmux-window cleanup (#1628
+ * direct-reap ride-along) and worktree cleanup (with the #1364 sibling-ownership
+ * guard), and, last, the session's pin files (#6453, `reapPinFiles`).
  * Refs #1349/#1364/#1628/#1968/#2088/#1102/#6453.
  *
  * 🔴 These are PARALLEL SIBLINGS, NOT an orchestration: `deleteSessions` runs its
  * own batch cleanup whose #1364 sibling check treats WITHIN-batch siblings as
  * non-blockers (a shared worktree of two co-deleted sessions IS cleaned up),
- * which differs from single-`deleteSession` semantics (any sibling blocks). Both
- * bodies are moved verbatim; `deleteSessions` is NEVER a loop over `deleteSession`.
+ * which differs from single-`deleteSession` semantics (any sibling blocks).
+ * `deleteSessions` is NEVER a loop over `deleteSession`.
  *
- * Behaviour-preserving move: bodies are byte-identical to the pre-extraction
- * `SyncEngine` methods; only the enclosing `this` changed. All collaborators are
- * the SAME object references the facade holds (so test spies on
+ * All collaborators are the SAME object references the facade holds (so test spies on
  * `engine.rpcGateway.cleanupTmuxSession` / `engine.mcpBatchCoordinator.clear`
  * still apply).
  *
- * Issue #6210 — `detachCleanup` (opt-in, both methods). It changes WHEN the
- * caller is answered, not the cleanups' order (tmux before worktree). With it,
- * the record is deleted first, the caller is answered, and tmux then worktree
+ * Issue #6656: the record goes first on EVERY path, then tmux, then the
+ * worktree. A delete that is refused (the session is connected) has therefore
+ * cleaned nothing. A session that comes back meanwhile is not listed under its id
+ * any more. A Reconnect that is already under way lists it again, as a new row;
+ * `sessionRespawn.ts` ends and deletes that row, however the start ends and also
+ * when its program registers later. A bulk delete cleans up only for the ids the
+ * cache really deleted. Right before the worktree step every path looks
+ * once more for a session that uses the folder, because the tmux step can take up
+ * to the 30 s RPC timeout: no path moves a folder in which it still sees a listed
+ * session. One that registers there while the move is already under way moves with
+ * it.
+ *
+ * Issue #6210 — `detachCleanup` (opt-in, both methods). It changes only WHEN the
+ * caller is answered: with it, once the record is gone, and tmux then worktree
  * cleanup continue in a detached chain that logs its failures and never rejects.
- * Because the caller is already answered, the detached path re-checks for a
- * session that took the worktree meanwhile and then keeps that worktree.
  *
  * Measured reason: on 2026-11-03 a hub sent 55 per-session deletes to one peer.
  * The peer's 55 concurrent `cleanup-worktree` RPCs ran past the 30 s ack
@@ -34,7 +41,7 @@
  * per-session call gives up at 10 s, so it reported failures for sessions the
  * peer then deleted.
  *
- * Callers that do not pass the option keep awaiting every cleanup exactly as before.
+ * Callers that do not pass the option are answered after every cleanup.
  */
 
 import type { WorktreeMetadata } from "@hapi/protocol/types";
@@ -72,7 +79,7 @@ type BulkWorktreeCleanup = {
     basePath: string;
     worktreePath?: string;
     branch: string;
-    sessionId?: string;
+    sessionId: string;
   };
 };
 
@@ -192,11 +199,12 @@ export class SessionDeletion {
       return;
     }
 
-    await this.runDeleteCleanups(sessionId, machineId, sessionTag, worktree);
+    // #6656: the same order here, so a delete that throws has cleaned nothing;
+    // only the answer waits for the cleanups.
     await this.sessionCache.deleteSession(sessionId);
     this.afterSessionDeleted(sessionId);
-    // #6453: only once the record delete succeeded, which throws for an active
-    // session, and after the worktree step.
+    await this.runDeleteCleanups(sessionId, machineId, sessionTag, worktree);
+    // #6453: after the worktree step.
     await this.reapPinFiles(pinReaps);
   }
 
@@ -205,10 +213,10 @@ export class SessionDeletion {
    * Always the last step of a delete: the record is gone (so a delete that threw
    * reaps nothing), and the worktree step has run, so a worktree moved to
    * `.worktrees/.trash/` took its pin files with it and its path no longer exists,
-   * which makes this a no-op. Never put this beside the `UserFileUploads`
-   * removal in `sessionCache.deleteSession`: the detached path deletes the record
-   * BEFORE the worktree soft-delete, so it would destroy a worktree session's pin
-   * files before they could ride to the trash. Never throws; failures are logged.
+   * which makes this a no-op. Never move this into `sessionCache.deleteSession`:
+   * the record goes BEFORE the worktree soft-delete, so it would destroy a
+   * worktree session's pin files before they could ride to the trash (as uploads
+   * once were, #6656). Never throws; failures are logged.
    */
   private async reapPinFiles(
     entries: readonly { sessionId: string; path: string }[]
@@ -247,8 +255,8 @@ export class SessionDeletion {
    * #6210: the single delete's tmux cleanup, then its worktree cleanup, moved
    * verbatim out of `deleteSession`. Neither RPC wrapper throws (rpcGateway
    * catches and returns `success: false`), and the #1364 sibling check reads
-   * the cache when the worktree step runs, so on the detached path a session
-   * spawned into the same cwd meanwhile still blocks the worktree cleanup.
+   * the cache when the worktree step runs, so a session spawned into the same
+   * cwd meanwhile still blocks the worktree cleanup.
    */
   private async runDeleteCleanups(
     sessionId: string,
@@ -272,8 +280,8 @@ export class SessionDeletion {
         );
       } else {
         // #1349: log at `error` severity so orphan accumulation is detectable
-        // in production logs. DB-row removal still proceeds — reconciliation
-        // backstops the orphan within one heartbeat cycle (~60s).
+        // in production logs. The row is already gone here (#6656);
+        // reconciliation backstops the orphan within one heartbeat cycle (~60s).
         this.errorLogger?.error(
           `Tmux cleanup failed for session ${sessionId} (tag: ${sessionTag}): ${result.errorKind ?? "unknown"} — orphan tmux window may exist; reconciliation will reclaim within ~60s`,
           {
@@ -293,8 +301,7 @@ export class SessionDeletion {
     if (machineId && worktree?.basePath && worktree?.branch) {
       // #1364: Refuse to destroy the worktree CWD when another live session
       // still owns it (via metadata.path or metadata.worktree.worktreePath).
-      // Tmux cleanup + DB cleanup still proceed below — only the on-disk
-      // worktree-cleanup RPC is skipped.
+      // Only the on-disk worktree-cleanup RPC is skipped then.
       const siblings = worktree.worktreePath
         ? sessionsUsingFolder(
             this.sessionCache.getSessions(),
@@ -467,15 +474,17 @@ export class SessionDeletion {
 
     // #6210: the cache delete above is done, so a `detachCleanup` caller is
     // answered now and the tmux + worktree cleanups below finish in the background.
-    // #6453: pin files are reaped last, and only for ids actually deleted.
+    // #6656: only for ids actually deleted. A skipped session is connected again
+    // (or another namespace's), so its window and its worktree stay.
+    // #6453: pin files are reaped last, for the same ids.
     const deleted = new Set(result.deleted);
     const pinReaps = pinReapsFor(
       pinCandidates.filter(({ sessionId }) => deleted.has(sessionId))
     );
     const cleanups = this.runBulkCleanups(
-      tmuxCleanups,
-      worktreeCleanups,
-      opts?.detachCleanup ? sessionIds : undefined
+      tmuxCleanups.filter(c => deleted.has(c.serverSessionId)),
+      worktreeCleanups.filter(c => deleted.has(c.worktreeInfo.sessionId)),
+      deleted
     ).then(() => this.reapPinFiles(pinReaps));
     if (opts?.detachCleanup) {
       void cleanups.catch(err => this.logDetachedCleanupFailure(err));
@@ -491,16 +500,15 @@ export class SessionDeletion {
    * `deleteSessions` — tmux for every gathered entry, then worktree, each
    * settled and logged per entry (#1349).
    *
-   * `recheckBatch` (the detached path only) re-runs the #1364 external-sibling
-   * check right before the worktree step: the caller has already been answered
-   * and the tmux step can take up to the 30 s RPC timeout, so a session spawned
-   * into one of these worktrees meanwhile must keep it. The awaited path passes
-   * nothing and is unchanged.
+   * The #1364 sibling check runs again right before the worktree step, against
+   * the ids the cache really deleted (#6656): the tmux step can take up to the
+   * 30 s RPC timeout, so a session spawned into one of these worktrees meanwhile
+   * must keep it, and so must a session of the same list that was skipped.
    */
   private async runBulkCleanups(
     tmuxCleanups: BulkTmuxCleanup[],
     worktreeCleanups: BulkWorktreeCleanup[],
-    recheckBatch?: readonly string[]
+    deleted: ReadonlySet<string>
   ): Promise<void> {
     // Fire tmux cleanup in parallel and surface failures (#1349).
     // Previously this was `void Promise.allSettled(...)` which discarded
@@ -545,27 +553,25 @@ export class SessionDeletion {
       });
     }
 
-    const worktreeTargets = recheckBatch
-      ? worktreeCleanups.filter(({ worktreeInfo }) => {
-          const { worktreePath, sessionId } = worktreeInfo;
-          if (!worktreePath || !sessionId) return true;
-          const siblings = sessionsUsingFolder(
-            this.sessionCache.getSessions(),
-            worktreePath,
-            sessionId
-          ).filter(s => !recheckBatch.includes(s.id));
-          if (siblings.length === 0) return true;
-          this.errorLogger?.warn(
-            `Bulk-delete: skipping worktree cleanup for ${sessionId} — ${siblings.length} session(s) took ${worktreePath} while the delete was finishing`,
-            {
-              category: "sync",
-              sessionId,
-              context: { siblings: siblings.map(s => s.id) },
-            }
-          );
-          return false;
-        })
-      : worktreeCleanups;
+    const worktreeTargets = worktreeCleanups.filter(({ worktreeInfo }) => {
+      const { worktreePath, sessionId } = worktreeInfo;
+      if (!worktreePath) return true;
+      const siblings = sessionsUsingFolder(
+        this.sessionCache.getSessions(),
+        worktreePath,
+        sessionId
+      ).filter(s => !deleted.has(s.id));
+      if (siblings.length === 0) return true;
+      this.errorLogger?.warn(
+        `Bulk-delete: skipping worktree cleanup for ${sessionId} — ${siblings.length} session(s) use ${worktreePath}`,
+        {
+          category: "sync",
+          sessionId,
+          context: { siblings: siblings.map(s => s.id) },
+        }
+      );
+      return false;
+    });
 
     // Fire worktree cleanup in parallel and surface failures (#1349 — same
     // observability treatment as tmuxCleanups above).

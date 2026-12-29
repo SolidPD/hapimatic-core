@@ -106,8 +106,8 @@ export function isWindowRefusal(message: unknown): boolean {
  * tmux and pty: watches the transcript for the refusal of a suffix that came
  * from us (`suffixedModel`). `true`: the message was that refusal, so the caller
  * keeps it from the detectors that report to auto-recovery. The first one is
- * recorded and answered with one chat line; no Stop hook ends such a turn, so
- * `thinking` is cleared here.
+ * recorded and answered with one chat line; no Stop hook ends such a turn, and
+ * `StopFailure` (#4684) may come later, so `thinking` is cleared here.
  */
 export function createTerminalRefusalWatch(session: {
   client: {

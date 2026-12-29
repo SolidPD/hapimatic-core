@@ -3,6 +3,7 @@ import type { Database } from "bun:sqlite";
 
 import {
   bucketKey,
+  COUNTED_TURNS,
   localDateForTimestamp,
   resolveNamespaceTimezone,
   type BucketKey,
@@ -82,8 +83,8 @@ export interface DerivedDailyBucket {
 
 /**
  * One per-session row of the turns-derived daily breakdown (issue #1892 Task 3B /
- * BD-2). `ms` is the summed `duration_ms` of that session's completed/orphaned turns
- * in the bucket; `projectDirectory` maps from the turn's `repo ?? cwd`.
+ * BD-2). `ms` is the summed `duration_ms` of that session's counted turns
+ * (`COUNTED_TURNS`) in the bucket; `projectDirectory` maps from the turn's `repo ?? cwd`.
  */
 export interface SessionBreakdownItem {
   sessionId: string;
@@ -241,11 +242,9 @@ export function deriveDailyTimeLog(
   // ── Load turns (auto side) — mirrors deriveNewPipelineDailyTime's filter. ──
   // #2248: swept orphans (status='orphaned' carrying a lower-bound duration_ms)
   // now participate, stopping the ~10% under-count from dropping orphan time.
-  // interrupted/errored + any residual NULL-duration row stay excluded.
-  const turnClauses = [
-    "status IN ('completed', 'orphaned')",
-    "duration_ms IS NOT NULL",
-  ];
+  // interrupted, errored but for tmux and pty (#4684) + any residual NULL-duration
+  // row stay excluded.
+  const turnClauses = [COUNTED_TURNS, "duration_ms IS NOT NULL"];
   const turnParams: (string | number)[] = [];
   if (opts.namespaces && opts.namespaces.length > 0) {
     const ph = opts.namespaces.map(() => "?").join(", ");
@@ -425,7 +424,7 @@ interface BreakdownTurnRow {
 
 /**
  * Task 3B (#1892, BD-2): turns-derived per-session daily breakdown, bucketed by
- * per-namespace LOCAL calendar day. Groups completed/orphaned turns by
+ * per-namespace LOCAL calendar day. Groups the counted turns by
  * (bucket, hapi_session_id) and sums `duration_ms` — the auto per-session
  * attribution the `TimeLogModal` breakdown uses post-cutover (with a read-only
  * `timelog_entries` archive fallback for pre-turns days, applied on the client).
@@ -445,10 +444,7 @@ export function deriveDailyBreakdown(
   db: Database,
   opts: DeriveTimelogOptions
 ): Map<BucketKey, SessionBreakdownItem[]> {
-  const clauses = [
-    "status IN ('completed', 'orphaned')",
-    "duration_ms IS NOT NULL",
-  ];
+  const clauses = [COUNTED_TURNS, "duration_ms IS NOT NULL"];
   const params: (string | number)[] = [];
   if (opts.namespaces && opts.namespaces.length > 0) {
     const ph = opts.namespaces.map(() => "?").join(", ");

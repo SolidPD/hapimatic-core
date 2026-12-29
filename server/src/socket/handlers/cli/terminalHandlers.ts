@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { z } from "zod";
 import type { StoredSession } from "../../../store";
+import type { ErrorLogger } from "../../../logging/errorLogger";
 import type { TerminalRegistry } from "../../terminalRegistry";
 import type { SocketServer, SocketWithData } from "../../socketTypes";
+import { safeOn, type SafeOnOptions } from "../safeOn";
 
 type AccessErrorReason = "namespace-missing" | "access-denied" | "not-found";
 
@@ -52,6 +54,8 @@ export type TerminalHandlersDeps = {
   terminalNamespace: SocketNamespace;
   resolveSessionAccess: ResolveSessionAccess;
   emitAccessError: EmitAccessError;
+  /** #3726: where a listener's failure is written. */
+  errorLogger?: ErrorLogger | null;
 };
 
 export function registerTerminalHandlers(
@@ -64,6 +68,7 @@ export function registerTerminalHandlers(
     resolveSessionAccess,
     emitAccessError,
   } = deps;
+  const net: SafeOnOptions = { errorLogger: deps.errorLogger };
 
   const forwardTerminalEvent = (
     event: string,
@@ -93,7 +98,7 @@ export function registerTerminalHandlers(
 
   // #6974: exempt from the runner identity gate (socket-bound), see
   // socketEventClasses.ts. D-T2: markActivity below runs before the owner test.
-  socket.on("terminal:ready", (data: unknown) => {
+  safeOn(socket, "terminal:ready", net, (data: unknown) => {
     const parsed = terminalReadySchema.safeParse(data);
     if (!parsed.success) {
       return;
@@ -119,7 +124,7 @@ export function registerTerminalHandlers(
   });
 
   // #6974: exempt (socket-bound), socketEventClasses.ts; D-T2 as above.
-  socket.on("terminal:output", (data: unknown) => {
+  safeOn(socket, "terminal:output", net, (data: unknown) => {
     const parsed = terminalOutputSchema.safeParse(data);
     if (!parsed.success) {
       return;
@@ -129,7 +134,7 @@ export function registerTerminalHandlers(
   });
 
   // #6974: exempt (socket-bound), see socketEventClasses.ts.
-  socket.on("terminal:exit", (data: unknown) => {
+  safeOn(socket, "terminal:exit", net, (data: unknown) => {
     const parsed = terminalExitSchema.safeParse(data);
     if (!parsed.success) {
       return;
@@ -151,7 +156,7 @@ export function registerTerminalHandlers(
   });
 
   // #6974: exempt (socket-bound), see socketEventClasses.ts.
-  socket.on("terminal:error", (data: unknown) => {
+  safeOn(socket, "terminal:error", net, (data: unknown) => {
     const parsed = terminalErrorSchema.safeParse(data);
     if (!parsed.success) {
       return;

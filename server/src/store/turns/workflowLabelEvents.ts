@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { Database } from "bun:sqlite";
+import { withBusyTimeout } from "../busyTimeout";
 
 /**
  * `workflow_label_events` (issue #7485): a small copy of the label events only,
@@ -571,14 +572,7 @@ export class WorkflowLabelFill {
 // As in throughput/factsStore.ts: bun:sqlite is synchronous, so a wait for the
 // lock stops the whole hub. The connection's own 5 s are far too long there.
 function withShortBusyTimeout<T>(db: Database, fn: () => T): T {
-  const row = firstRow(db, "PRAGMA busy_timeout");
-  const before = Number(row ? Object.values(row)[0] : 5000);
-  try {
-    firstRow(db, `PRAGMA busy_timeout = ${FILL_BUSY_TIMEOUT_MS}`);
-    return fn();
-  } finally {
-    firstRow(db, `PRAGMA busy_timeout = ${before}`);
-  }
+  return withBusyTimeout(db, FILL_BUSY_TIMEOUT_MS, fn);
 }
 
 const STEP_MS = 25;

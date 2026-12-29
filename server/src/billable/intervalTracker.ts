@@ -124,15 +124,21 @@ export class BillableIntervalTracker {
   private readonly pendingStale = new Map<string, Set<string>>();
   private liveAttaches = 0;
   private readonly newId: () => string;
+  private readonly turnFailed: (session: TrackedSession) => boolean;
 
   constructor(
     private readonly writeService: TrackerWriteService,
     readonly nodeId: string,
     readonly mode: BillableMode,
     private readonly errorLogger: TrackerLogger | null | undefined,
-    options?: { newId?: () => string }
+    options?: {
+      newId?: () => string;
+      /** #4684: did the session's newest turn end on an API error? */
+      turnFailed?: (session: TrackedSession) => boolean;
+    }
   ) {
     this.newId = options?.newId ?? newUuidV7;
+    this.turnFailed = options?.turnFailed ?? (() => false);
   }
 
   /**
@@ -206,6 +212,7 @@ export class BillableIntervalTracker {
         const cause = endCauseFor({
           thinking: entry.observedThinking,
           rateLimited: session.rateLimited,
+          failed: this.turnFailed(session),
         });
         const closed = this.closeOpen(session.id, entry, nowMs, cause);
         closedMs += closed.durationMs;

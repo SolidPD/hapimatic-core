@@ -1170,6 +1170,7 @@ export function query(config: {
       canCallTool,
       safeMode,
       forkSession,
+      allowAccountSwitch,
       bindingEnvVars,
       apiKeyHelperSession,
     } = {},
@@ -1219,6 +1220,7 @@ export function query(config: {
     permissionMode,
     fallbackModel,
   });
+  if (allowAccountSwitch) args.push("--allow-account-switch");
 
   // Handle prompt input
   if (typeof prompt === "string") {

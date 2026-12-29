@@ -18,6 +18,8 @@ import type { AgentState } from "@hapi/protocol/types";
  *
  * End causes, mapped to the issue's five causes:
  * - `stop`, `rate_limit` and `waiting_on_person` map one to one.
+ * - `api_error` (#4684): Claude gave the turn up on an API error. Only a tmux or pty
+ *   session tells it; the default launcher and Codex end such a turn as `stop`.
  * - `session_end` written for the CLI's own session-end event is "session end".
  * - `expired`, `session_deleted`, `hub_shutdown`, `hub_restart`, `superseded` and
  *   a hub-originated `session_end` are all "cut at last recorded activity".
@@ -31,6 +33,7 @@ import type { AgentState } from "@hapi/protocol/types";
 export const BILLABLE_END_CAUSES = [
   "stop",
   "rate_limit",
+  "api_error",
   "waiting_on_person",
   "session_end",
   "session_deleted",
@@ -95,15 +98,17 @@ export function isBillable(input: BillableInput): boolean {
 
 /**
  * Why an open interval stopped being billable. `thinking` is tested first, so a
- * turn that stops while a request is still pending ends as `stop` or
- * `rate_limit`, never as `waiting_on_person`.
+ * turn that stops while a request is still pending ends as `stop`, `rate_limit`
+ * or `api_error`, never as `waiting_on_person`.
  */
 export function endCauseFor(input: {
   thinking: boolean;
   rateLimited?: unknown;
+  failed?: boolean;
 }): BillableEndCause {
   if (!input.thinking) {
-    return input.rateLimited != null ? "rate_limit" : "stop";
+    if (input.rateLimited != null) return "rate_limit";
+    return input.failed ? "api_error" : "stop";
   }
   return "waiting_on_person";
 }

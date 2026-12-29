@@ -192,6 +192,12 @@ export function buildSuccessorHandoffDeps(args: {
       await syncEngine.archiveSession(sessionId);
     },
     reapSuccessor: async sessionId => {
+      // #6656: a delete refuses a connected session before it ends anything, and
+      // a successor that took the packet is connected. So it is archived first,
+      // as the scheduler does with the sessions of a deleted schedule.
+      if (syncEngine.getSession(sessionId)?.active) {
+        await syncEngine.archiveSession(sessionId, { reapRemoteWindow: true });
+      }
       await syncEngine.deleteSession(sessionId);
     },
     reapBoundaryClear: sessionId => {

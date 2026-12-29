@@ -11,7 +11,9 @@
 // the drag listeners live on the whole row/card, dnd-kit's sensors would otherwise
 // fire on a press that begins on a button/link/input; `isInteractiveTarget` (the SAME
 // selector the row/card tap guards use — SortableListEntry) is the shared exclusion,
-// belt-and-suspenders with the children's own stopPropagation.
+// belt-and-suspenders with the children's own stopPropagation. A press in a dialog,
+// a picker or a menu that the row opened reaches these handlers through React and
+// arms nothing either (`isInOwnBox`, #7551).
 import {
   PointerSensor,
   TouchSensor,
@@ -22,6 +24,7 @@ import type {
   PointerEvent as ReactPointerEvent,
   TouchEvent as ReactTouchEvent,
 } from "react";
+import { isInOwnBox } from "@/lib/ownBox";
 import { isInteractiveTarget } from "./SortableListEntry";
 
 // A single shared activation constant so on-device tuning of the press-and-hold
@@ -74,9 +77,11 @@ export class GuardedPointerSensor extends PointerSensor {
     {
       eventName: "onPointerDown" as const,
       handler: (
-        { nativeEvent: event }: ReactPointerEvent,
+        press: ReactPointerEvent,
         { onActivation }: PointerSensorOptions
       ): boolean => {
+        if (!isInOwnBox(press)) return false;
+        const { nativeEvent: event } = press;
         if (!event.isPrimary || event.button !== 0) return false;
         if (event.pointerType === "touch" && sendsTouchEvents(event.view))
           return false;
@@ -94,9 +99,11 @@ export class GuardedTouchSensor extends TouchSensor {
     {
       eventName: "onTouchStart" as const,
       handler: (
-        { nativeEvent: event }: ReactTouchEvent,
+        press: ReactTouchEvent,
         { onActivation }: TouchSensorOptions
       ): boolean => {
+        if (!isInOwnBox(press)) return false;
+        const { nativeEvent: event } = press;
         if (event.touches.length > 1) return false;
         const target = event.touches[0]?.target ?? event.target;
         if (isInteractiveTarget(target)) return false;

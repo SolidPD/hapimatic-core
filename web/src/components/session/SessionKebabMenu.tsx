@@ -20,7 +20,7 @@
  * (Radix clones a single focusable child there), so tap→menu and hover→panel
  * never contend for the same element.
  */
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactElement } from "react";
 import { createPortal } from "react-dom";
 import {
   DropdownMenu,
@@ -36,7 +36,8 @@ export type SessionKebabEntry = {
   /** Stable key for React + test targeting (`data-testid=kebab-entry-<key>`). */
   key: string;
   label: string;
-  icon?: ReactNode;
+  /** Required (#8127): every entry of this menu starts with an icon. */
+  icon: ReactElement;
   onSelect: () => void;
   disabled?: boolean;
 };

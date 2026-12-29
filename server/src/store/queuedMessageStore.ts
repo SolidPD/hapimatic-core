@@ -9,6 +9,7 @@ import {
   listQueuedMessages,
   popHeadQueuedMessage,
   removeQueuedMessageAt,
+  removeQueuedMessageById,
   takeQueuedMessageById,
   updateQueuedMessageAt,
   type EnqueueResult,
@@ -23,6 +24,8 @@ import {
  */
 export class QueuedMessageStore {
   private readonly db: Database;
+  /** #8229: the last place given out in each session since the start. */
+  private readonly lastPlace = new Map<string, number>();
 
   constructor(db: Database) {
     this.db = db;
@@ -37,8 +40,21 @@ export class QueuedMessageStore {
     /** #7669 (R3): given by a put-back alone; see enqueueQueuedMessage. */
     createdAt?: number;
     updatedAt?: number;
+    /** #8229: given by a put-back alone; see enqueueQueuedMessage. */
+    putBack?: { id: string; position: number };
   }): EnqueueResult {
-    return enqueueQueuedMessage(this.db, args);
+    const { sessionId, putBack } = args;
+    const done = enqueueQueuedMessage(
+      this.db,
+      args,
+      this.lastPlace.get(sessionId)
+    );
+    // A message back at its own place was given none.
+    const { position } = done.row;
+    if (done.result === "inserted" && position !== putBack?.position) {
+      this.lastPlace.set(sessionId, position);
+    }
+    return done;
   }
 
   list(sessionId: string, namespace: string): StoredQueuedMessage[] {
@@ -75,11 +91,17 @@ export class QueuedMessageStore {
     return removeQueuedMessageAt(this.db, sessionId, namespace, position);
   }
 
+  /** #8229: remove one row by its id; no other row moves. */
+  removeById(sessionId: string, namespace: string, id: string): boolean {
+    return removeQueuedMessageById(this.db, sessionId, namespace, id);
+  }
+
   clear(sessionId: string, namespace: string): number {
     return clearQueuedMessages(this.db, sessionId, namespace);
   }
 
   deleteForSession(sessionId: string): number {
+    this.lastPlace.delete(sessionId);
     return deleteQueuedMessagesForSession(this.db, sessionId);
   }
 }

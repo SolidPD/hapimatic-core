@@ -9,6 +9,7 @@ import {
   type ProviderUsageSnapshotWindow,
 } from "@hapi/protocol/schemas";
 import type { Store, StoredMessage, StoredSession } from "../../../store";
+import { databaseFailed } from "../../../sync/databaseLook";
 import type { SyncEvent } from "../../../sync/syncEngine";
 import { fitTurnTranscript } from "../../../sync/transcript/transcriptFit";
 import type { ErrorLogger } from "../../../logging/errorLogger";
@@ -20,6 +21,8 @@ import { extractTodoWriteTodosFromMessageContent } from "../../../sync/todos";
 import type { SocketWithData } from "../../socketTypes";
 import type { GatedReportKind } from "../../../sync/runnerIdentity";
 import type { MessageWriteRetryQueue } from "./messageWriteRetryQueue";
+import { safeOn, type SafeOnOptions } from "../safeOn";
+import { hasAnswer, type Answer } from "./answer";
 import { createReportGate } from "./reportGate";
 import {
   CONTEXT_RESET_EVENTS,
@@ -27,6 +30,7 @@ import {
   ContextResetArmRequestSchema,
   ContextResetDisarmSchema,
   ContextResetResultSchema,
+  PASTE_NOTE_META_KEY,
   type ContextResetArmRequest,
   type ContextResetArmResult,
   type ContextResetResult,
@@ -36,6 +40,9 @@ import {
   type ConsumedReportOutcome,
 } from "./consumedCursors";
 import {
+  type DeferredMessageWrite,
+  type Waited,
+  HELD_BACK,
   MESSAGE_WRITE_CATEGORY,
   errorMessage,
   isSqliteBusy,
@@ -177,6 +184,7 @@ const turnFinalizeSchema = z
     // Sub D (#1666, CLI-wire git): working-tree state captured by the CLI
     // reporter at turn-finalize. Optional — a dead session sends no finalize.
     gitShaEnd: z.string().optional(),
+    interruptOrigin: z.string().optional(),
     gitDirty: z.boolean().optional(),
     // Issue #3352: optional per-turn usage from a non-claude runner. Every field
     // is optional (R4 — an absent cache split is simply omitted, never a 0); the
@@ -217,12 +225,12 @@ const contextResetSidSchema = z
   .passthrough();
 
 /**
- * #6559 (binding 2): the reset flag is the server's alone (R9). The socket's
- * `message` path stores caller-written content with any `meta`, so strip
- * `meta.contextReset` before it is stored or rebroadcast. Returns the content
- * unchanged when it carries no such key; never mutates the caller's object.
+ * The socket's `message` path stores caller-written content with any `meta`, so a
+ * key that is the server's alone goes out before the content is stored or
+ * rebroadcast. Returns the content unchanged when it carries no such key; never
+ * mutates the caller's object.
  */
-export function stripContextResetMeta(content: unknown): unknown {
+function stripServerMeta(content: unknown, key: string): unknown {
   if (!content || typeof content !== "object" || Array.isArray(content)) {
     return content;
   }
@@ -232,15 +240,23 @@ export function stripContextResetMeta(content: unknown): unknown {
     !meta ||
     typeof meta !== "object" ||
     Array.isArray(meta) ||
-    !Object.prototype.hasOwnProperty.call(meta, CONTEXT_RESET_META_KEY)
+    !Object.prototype.hasOwnProperty.call(meta, key)
   ) {
     return content;
   }
-  const { [CONTEXT_RESET_META_KEY]: _dropped, ...restMeta } = meta as Record<
-    string,
-    unknown
-  >;
+  const { [key]: _dropped, ...restMeta } = meta as Record<string, unknown>;
   return { ...record, meta: restMeta };
+}
+
+/** #6559 (binding 2): the reset flag is the server's alone (R9). */
+export function stripContextResetMeta(content: unknown): unknown {
+  return stripServerMeta(content, CONTEXT_RESET_META_KEY);
+}
+
+/** #7908: a paste note says what the page's message box saw, and the hub writes
+ *  it; what a program writes over the socket stays "not known". */
+export function stripPasteNoteMeta(content: unknown): unknown {
+  return stripServerMeta(content, PASTE_NOTE_META_KEY);
 }
 
 export type SessionHandlersDeps = {
@@ -369,6 +385,9 @@ export function registerSessionHandlers(
     onMessageConsumed,
   } = deps;
 
+  // #3726: every listener below is put on with `safeOn`; a throw ends there.
+  const net: SafeOnOptions = { errorLogger };
+
   // Issue #6647 (Tasks 6 and 12, R7, R11): the runner identity backstop, after
   // a handler's access check; fail-open (`reportGate.ts`, #6974 Task 3).
   const { gate, dropped } = createReportGate(
@@ -405,8 +424,10 @@ export function registerSessionHandlers(
     }
   };
 
-  socket.on(
+  safeOn(
+    socket,
     CONTEXT_RESET_EVENTS.arm,
+    net,
     (data: unknown, cb?: (answer: ContextResetArmResult) => void) => {
       const answer = (result: ContextResetArmResult): void => {
         try {
@@ -450,7 +471,7 @@ export function registerSessionHandlers(
     }
   );
 
-  socket.on(CONTEXT_RESET_EVENTS.disarm, (data: unknown) => {
+  safeOn(socket, CONTEXT_RESET_EVENTS.disarm, net, (data: unknown) => {
     try {
       const sid = contextResetSessionOf(data);
       if (!sid) {
@@ -471,7 +492,7 @@ export function registerSessionHandlers(
     }
   });
 
-  socket.on(CONTEXT_RESET_EVENTS.result, (data: unknown) => {
+  safeOn(socket, CONTEXT_RESET_EVENTS.result, net, (data: unknown) => {
     try {
       const sid = contextResetSessionOf(data);
       if (!sid) {
@@ -509,7 +530,7 @@ export function registerSessionHandlers(
   // Issue #1664 (epic #1662, Sub B): per-turn telemetry boundaries. Both
   // handlers are FAIL-OPEN (R8) — a malformed/unknown payload is dropped
   // silently (tolerant Zod parse, no access-error noise) and any handler throw
-  // is swallowed. Turn telemetry is a rebuildable index and, since #6559, also
+  // is one line of the net's (#3726). Turn telemetry is a rebuildable index and, since #6559, also
   // decides a pending context reset, so both events pass the runner identity
   // backstop (#6974 O2). The server (turnLifecycle) allocates `seq`.
   // #6974 O7 (Task 4a; Matt Starfield's answer T1, 2026-11-26): a turn event
@@ -558,61 +579,54 @@ export function registerSessionHandlers(
     return fit;
   };
 
-  socket.on("turn:open", (data: unknown) => {
-    try {
-      const parsed = turnOpenSchema.safeParse(data);
-      if (!parsed.success) return;
-      if (turnEventRefused("turn:open", parsed.data.sid)) return;
-      if (!gate(parsed.data.sid, "turn:open")) {
-        dropped();
-        return;
-      }
-      const fit = fitting("turn:open", parsed.data);
-      onTurnOpen?.({
-        sid: parsed.data.sid,
-        turnLocalId: parsed.data.turnLocalId,
-        startedAtMs: parsed.data.startedAtMs,
-        ccSessionId: fit.ccSessionId,
-        launcher: parsed.data.launcher,
-        cwd: parsed.data.cwd,
-        transcriptPath: fit.transcriptPath,
-        gitShaStart: parsed.data.gitShaStart,
-        gitBranch: parsed.data.gitBranch,
-        gitDirty: parsed.data.gitDirty,
-      });
-    } catch {
-      // fail-open — never throw back to the socket
+  safeOn(socket, "turn:open", net, (data: unknown) => {
+    const parsed = turnOpenSchema.safeParse(data);
+    if (!parsed.success) return;
+    if (turnEventRefused("turn:open", parsed.data.sid)) return;
+    if (!gate(parsed.data.sid, "turn:open")) {
+      dropped();
+      return;
     }
+    const fit = fitting("turn:open", parsed.data);
+    onTurnOpen?.({
+      sid: parsed.data.sid,
+      turnLocalId: parsed.data.turnLocalId,
+      startedAtMs: parsed.data.startedAtMs,
+      ccSessionId: fit.ccSessionId,
+      launcher: parsed.data.launcher,
+      cwd: parsed.data.cwd,
+      transcriptPath: fit.transcriptPath,
+      gitShaStart: parsed.data.gitShaStart,
+      gitBranch: parsed.data.gitBranch,
+      gitDirty: parsed.data.gitDirty,
+    });
   });
 
-  socket.on("turn:finalize", (data: unknown) => {
-    try {
-      const parsed = turnFinalizeSchema.safeParse(data);
-      if (!parsed.success) return;
-      if (turnEventRefused("turn:finalize", parsed.data.sid)) return;
-      if (!gate(parsed.data.sid, "turn:finalize")) {
-        dropped();
-        return;
-      }
-      const fit = fitting("turn:finalize", parsed.data);
-      onTurnFinalize?.({
-        sid: parsed.data.sid,
-        turnLocalId: parsed.data.turnLocalId,
-        outcome: parsed.data.outcome,
-        endedAtMs: parsed.data.endedAtMs,
-        durationMs: parsed.data.durationMs,
-        spansSleep: parsed.data.spansSleep,
-        ccSessionId: fit.ccSessionId,
-        transcriptPath: fit.transcriptPath,
-        gitShaEnd: parsed.data.gitShaEnd,
-        gitDirty: parsed.data.gitDirty,
-        // Issue #3352: forward the optional non-claude usage block (undefined on
-        // claude → the finalize seam's cliUsageStep no-ops).
-        usage: parsed.data.usage,
-      });
-    } catch {
-      // fail-open — never throw back to the socket
+  safeOn(socket, "turn:finalize", net, (data: unknown) => {
+    const parsed = turnFinalizeSchema.safeParse(data);
+    if (!parsed.success) return;
+    if (turnEventRefused("turn:finalize", parsed.data.sid)) return;
+    if (!gate(parsed.data.sid, "turn:finalize")) {
+      dropped();
+      return;
     }
+    const fit = fitting("turn:finalize", parsed.data);
+    onTurnFinalize?.({
+      sid: parsed.data.sid,
+      turnLocalId: parsed.data.turnLocalId,
+      outcome: parsed.data.outcome,
+      endedAtMs: parsed.data.endedAtMs,
+      durationMs: parsed.data.durationMs,
+      spansSleep: parsed.data.spansSleep,
+      ccSessionId: fit.ccSessionId,
+      transcriptPath: fit.transcriptPath,
+      gitShaEnd: parsed.data.gitShaEnd,
+      interruptOrigin: parsed.data.interruptOrigin,
+      gitDirty: parsed.data.gitDirty,
+      // Issue #3352: forward the optional non-claude usage block (undefined on
+      // claude → the finalize seam's cliUsageStep no-ops).
+      usage: parsed.data.usage,
+    });
   });
 
   // Issue #3809: OpenAI/codex pacing-snapshot carrier. FAIL-OPEN (mirrors the
@@ -623,29 +637,25 @@ export function registerSessionHandlers(
   // and the Google turn-counter key identically) and forwarded to
   // ProviderUsageService, NEVER turnLifecycle — so provider usage stays out of
   // turns/history/alerts by construction (D5 = C).
-  socket.on("provider-usage-snapshot", (data: unknown) => {
-    try {
-      const parsed = ProviderUsageSnapshotMessageSchema.safeParse(data);
-      if (!parsed.success) return;
-      const access = resolveSessionAccess(parsed.data.sid);
-      if (!access.ok) return;
-      // session.metadata is the loosely-typed store blob; accountUuid is the SAME
-      // field turnEnrichment reads (turnEnrichment.ts: `m?.accountUuid`).
-      const accountUuid = (
-        access.value.metadata as { accountUuid?: string } | null | undefined
-      )?.accountUuid;
-      if (!accountUuid) return; // host-credential codex session — nothing to attribute
-      if (!gate(parsed.data.sid, "provider-usage-snapshot")) {
-        dropped();
-        return;
-      }
-      onProviderUsageSnapshot?.({
-        accountUuid,
-        windows: parsed.data.windows,
-      });
-    } catch {
-      // fail-open — never throw back to the socket
+  safeOn(socket, "provider-usage-snapshot", net, (data: unknown) => {
+    const parsed = ProviderUsageSnapshotMessageSchema.safeParse(data);
+    if (!parsed.success) return;
+    const access = resolveSessionAccess(parsed.data.sid);
+    if (!access.ok) return;
+    // session.metadata is the loosely-typed store blob; accountUuid is the SAME
+    // field turnEnrichment reads (turnEnrichment.ts: `m?.accountUuid`).
+    const accountUuid = (
+      access.value.metadata as { accountUuid?: string } | null | undefined
+    )?.accountUuid;
+    if (!accountUuid) return; // host-credential codex session: nothing to attribute
+    if (!gate(parsed.data.sid, "provider-usage-snapshot")) {
+      dropped();
+      return;
     }
+    onProviderUsageSnapshot?.({
+      accountUuid,
+      windows: parsed.data.windows,
+    });
   });
 
   // #3631: a store write that throws inside this socket.io listener is uncaught at
@@ -688,7 +698,8 @@ export function registerSessionHandlers(
     sid: string,
     namespace: string,
     content: unknown,
-    msg: StoredMessage
+    msg: StoredMessage,
+    waited: Waited = {}
   ): void => {
     // The todo index is ancillary: its write failing must not suppress the
     // broadcast of a message that has already been persisted.
@@ -745,6 +756,7 @@ export function registerSessionHandlers(
         localId: msg.localId,
         content: msg.content,
         createdAt: msg.createdAt,
+        ...waited,
       },
     });
   };
@@ -758,17 +770,20 @@ export function registerSessionHandlers(
     const { sid, localId } = parsed.data;
     const raw = parsed.data.message;
 
-    // #6559 (binding 2): strip the reset flag from socket-written content.
-    const content = stripContextResetMeta(
-      typeof raw === "string"
-        ? (() => {
-            try {
-              return JSON.parse(raw) as unknown;
-            } catch {
-              return raw;
-            }
-          })()
-        : raw
+    // #6559 (binding 2) and #7908: strip the server's own keys, the reset flag
+    // and the paste note, from socket-written content.
+    const content = stripPasteNoteMeta(
+      stripContextResetMeta(
+        typeof raw === "string"
+          ? (() => {
+              try {
+                return JSON.parse(raw) as unknown;
+              } catch {
+                return raw;
+              }
+            })()
+          : raw
+      )
     );
 
     // Extract generatedAt from message meta for chronological ordering (Issue #952)
@@ -797,11 +812,10 @@ export function registerSessionHandlers(
     const namespace = session.namespace;
     const writeMessage = (): StoredMessage =>
       store.messages.addMessage(sid, content, localId, generatedAt);
-    const publish = (msg: StoredMessage): void =>
-      publishStoredMessage(sid, namespace, content, msg);
 
     let msg: StoredMessage;
     const startedAt = performance.now();
+    const cameAt = Date.now();
     try {
       // ONE blocking attempt (ruling D1): addMessage runs BEGIN IMMEDIATE, so a
       // contended write sleeps the event loop up to busy_timeout (5 s, connection-
@@ -809,8 +823,28 @@ export function registerSessionHandlers(
       // multiply that stall across the whole server.
       msg = writeMessage();
     } catch (error) {
+      databaseFailed(error);
       const waitedMs = Math.round(performance.now() - startedAt);
       const busy = isSqliteBusy(error);
+      // #8191: a held one counts from when it was written, because it can have come late
+      // over the line. A stamp still to come (the clock went back on the way) says only
+      // that it is old: 1.12.1 lost every held one.
+      const age = cameAt - (generatedAt ?? cameAt);
+      const writtenAt = age < 0 ? 0 : startedAt - age;
+      const op: DeferredMessageWrite = {
+        sid,
+        localId: localId ?? null,
+        write: writeMessage,
+        // #8191: it waited; when it was taken in goes along.
+        publish: (msg, waited) =>
+          publishStoredMessage(sid, namespace, content, msg, {
+            [waited]: waited === HELD_BACK ? writtenAt : startedAt,
+          }),
+        content,
+        generatedAt,
+      };
+      // #8019: a full disk, or one that takes no writing, gives no message up.
+      if (!busy && messageWriteRetryQueue?.refused(op, error)) return;
       const deferred = busy && messageWriteRetryQueue != null;
       // A busy failure means the lock is STILL held → console-only (see
       // logMessageWrite). A non-busy failure is persisted: it is not a lock event.
@@ -830,12 +864,7 @@ export function registerSessionHandlers(
         !busy
       );
       if (busy && messageWriteRetryQueue) {
-        messageWriteRetryQueue.enqueue({
-          sid,
-          localId: localId ?? null,
-          write: writeMessage,
-          publish,
-        });
+        messageWriteRetryQueue.enqueue(op);
       }
       return;
     }
@@ -851,15 +880,16 @@ export function registerSessionHandlers(
         false
       );
     }
-    publish(msg);
+    publishStoredMessage(sid, namespace, content, msg);
   };
 
-  socket.on("message", (data: unknown) => {
+  safeOn(socket, "message", net, (data: unknown) => {
     try {
       handleMessage(data);
     } catch (error) {
       // Last-resort net for anything outside the write itself (parse, access
       // resolution, broadcast) — fail-open, never throw back to the socket.
+      databaseFailed(error);
       logMessageWrite(
         "error",
         `socket message listener failed: ${errorMessage(error)}`,
@@ -869,9 +899,12 @@ export function registerSessionHandlers(
     }
   });
 
-  socket.on(
+  safeOn(
+    socket,
     "update-metadata",
-    (data: unknown, cb: (answer: unknown) => void) => {
+    net,
+    (data: unknown, cb?: (answer: unknown) => void) => {
+      if (!hasAnswer(socket, "update-metadata", cb)) return;
       const parsed = updateMetadataSchema.safeParse(data);
       if (!parsed.success) {
         cb({ result: "error" });
@@ -942,7 +975,8 @@ export function registerSessionHandlers(
     }
   );
 
-  socket.on("update-state", (data: unknown, cb: (answer: unknown) => void) => {
+  safeOn(socket, "update-state", net, (data: unknown, cb?: Answer) => {
+    if (!hasAnswer(socket, "update-state", cb)) return;
     const parsed = updateStateSchema.safeParse(data);
     if (!parsed.success) {
       cb({ result: "error" });
@@ -1052,25 +1086,21 @@ export function registerSessionHandlers(
 
   // #4194 (Task 3): the wrapper's consumed watermark after a real push. Gated
   // like every report, then taken only from the cursor's own runner key.
-  // FAIL-OPEN: a throw here would end the server (#3631).
-  socket.on("message-consumed", (data: unknown) => {
-    try {
-      const parsed = consumedEventSchema.safeParse(data);
-      if (!parsed.success) return;
-      const { sid, id } = parsed.data;
-      const sessionAccess = resolveSessionAccess(sid);
-      if (!sessionAccess.ok) {
-        emitAccessError("session", sid, sessionAccess.reason);
-        return;
-      }
-      if (!gate(sid, "message-consumed")) {
-        dropped();
-        return;
-      }
-      consumedReport(sid, id, "ack");
-    } catch {
-      // fail open: the next keepalive repairs the cursor
+  // A failure is the net's one line; the next keepalive repairs the cursor.
+  safeOn(socket, "message-consumed", net, (data: unknown) => {
+    const parsed = consumedEventSchema.safeParse(data);
+    if (!parsed.success) return;
+    const { sid, id } = parsed.data;
+    const sessionAccess = resolveSessionAccess(sid);
+    if (!sessionAccess.ok) {
+      emitAccessError("session", sid, sessionAccess.reason);
+      return;
     }
+    if (!gate(sid, "message-consumed")) {
+      dropped();
+      return;
+    }
+    consumedReport(sid, id, "ack");
   });
 
   // #4657: sessions whose malformed `backgroundAgents` was already warned about
@@ -1083,7 +1113,7 @@ export function registerSessionHandlers(
   // at this boundary; an invalid one is dropped (the badge clears exactly as for
   // an absent field) and the rest of the keepalive is processed normally. No
   // store write may happen in the catch, hence `persist: false` (#3631).
-  socket.on("session-alive", (data: SessionAlivePayload) => {
+  safeOn(socket, "session-alive", net, (data: SessionAlivePayload) => {
     let sid: string | null = null;
     try {
       if (
@@ -1143,7 +1173,9 @@ export function registerSessionHandlers(
     }
   });
 
-  socket.on("session-end", (data: SessionEndPayload) => {
+  // #3726: sent once and never again, so no write on its way may lose the end:
+  // the cache takes it in whatever its own write does (`storeServerTime`).
+  safeOn(socket, "session-end", net, (data: SessionEndPayload) => {
     if (
       !data ||
       typeof data.sid !== "string" ||

@@ -10,6 +10,7 @@ import type {
   ToolPermission,
   UserTextBlock,
 } from "@/chat/types";
+import { hasResult } from "@/chat/waiting";
 
 export type ChatBlocksById = Map<string, ChatBlock>;
 
@@ -63,6 +64,7 @@ function arePermissionsEqual(
   return (
     left.id === right.id &&
     left.status === right.status &&
+    hasResult(left) === hasResult(right) &&
     left.reason === right.reason &&
     left.mode === right.mode &&
     left.decision === right.decision &&
@@ -192,6 +194,7 @@ function areToolCallsEqual(
     left.tool.result === right.tool.result &&
     left.tool.description === right.tool.description &&
     left.tool.changedByHook === right.tool.changedByHook &&
+    left.tool.notShown === right.tool.notShown &&
     left.tool.createdAt === right.tool.createdAt &&
     left.tool.startedAt === right.tool.startedAt &&
     left.tool.completedAt === right.tool.completedAt &&

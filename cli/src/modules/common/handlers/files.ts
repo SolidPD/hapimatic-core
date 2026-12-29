@@ -1,25 +1,32 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { constants } from "fs";
 import { logger } from "@/ui/logger";
 import {
   lstat,
   mkdir,
-  readFile,
   rename,
-  rm,
   rmdir,
   stat,
   unlink,
   writeFile,
 } from "fs/promises";
 import { createHash } from "crypto";
-import { resolve } from "path";
-import type { RpcHandlerManager } from "@/api/rpc/RpcHandlerManager";
+import type { FileStep } from "@hapi/protocol/closedPlaces";
 import {
-  isSafeMachinePath,
-  isWorkingDirectoryRoot,
-  validatePath,
-} from "../pathSecurity";
-import { getErrorMessage, rpcError } from "../rpcResponses";
+  isRemovedInPart,
+  NotOwnPlaceError,
+  openOwnFileHandle,
+  type OwnFolder,
+  removeOwnEntryInTurns,
+  withOrdinaryPath,
+} from "@hapi/protocol/ownFolder";
+import type { RpcHandlerManager } from "@/api/rpc/RpcHandlerManager";
+import { openFileStep, ownPlaces } from "../pathSecurity";
+import {
+  getErrorMessage,
+  rpcError,
+  type RpcErrorResponse,
+} from "../rpcResponses";
 import {
   READ_FILE_META,
   WRITE_FILE_META,
@@ -34,6 +41,10 @@ import {
 // stat().size BEFORE the read keeps oversized files out of the editor (R4) — the
 // UI shows a download affordance instead.
 const MAX_FILE_BYTES = 5 * 1024 * 1024; // 5 MB
+
+const NAME_TAKEN = "File already exists but was expected to be new";
+/** Before the disk's words, when a folder went only in part. */
+export const PART_DELETED = "Only part of this folder was deleted.";
 
 interface ReadFileRequest {
   path: string;
@@ -83,86 +94,151 @@ interface MutationResponse {
   error?: string;
 }
 
-/**
- * issue #2715: the shared pre-op guard for the three mutating file ops
- * (createDirectory / renamePath / deletePath). It runs V1's authoritative
- * CLI-side guard — `validatePath` (realpath symlink containment) +
- * `isSafeMachinePath` (secret deny-list) — then the R5 root-exclusion
- * (`isWorkingDirectoryRoot`). Returns the resolved absolute path on success or
- * an error string the caller maps to `rpcError`. Shared across all three ops so
- * the guard sequence cannot silently drift between them.
- */
-function guardMutationTarget(
-  targetPath: string,
-  workingDirectory: string
-): { resolved: string } | { error: string } {
-  const validation = validatePath(targetPath, workingDirectory);
-  if (!validation.valid) {
-    return { error: validation.error ?? "Invalid file path" };
+/** What a step says when it cannot be done, in place of the disk's or a helper's words. */
+interface FailureWords {
+  /** When the error has no words of its own. */
+  failed: string;
+  /**
+   * Something else stands at the name than was looked at: a link that came meanwhile, or
+   * no file. The helpers' own words are about Hapimatic's folders, not a person's.
+   */
+  exchanged: string;
+  /** The entry, or a folder above it, is not there. */
+  missing?: string;
+}
+
+const notAFile = (path: string): string => `Not a regular file: '${path}'`;
+const notVerified = (path: string): string =>
+  `Access denied: could not verify the real path of '${path}'`;
+
+const sha256 = (content: Buffer): string =>
+  createHash("sha256").update(content).digest("hex");
+
+/** What the plain file `name` holds. A link that came to the name is not followed. */
+async function readIn(folder: OwnFolder, name: string): Promise<Buffer> {
+  const file = await openOwnFileHandle(folder, name, constants.O_RDONLY);
+  try {
+    return await file.readFile();
+  } finally {
+    await file.close();
   }
+}
 
-  const resolved = resolve(workingDirectory, targetPath);
-
-  // issue #2518: deny-list secret/credential files even inside the cwd.
-  if (!isSafeMachinePath(resolved)) {
-    return { error: `Access denied: '${targetPath}' is a restricted path` };
+/** The text of a failed rename, with the ordinary path of the folder it goes to. */
+function inOrdinaryWords({ inside, path }: OwnFolder, error: unknown): unknown {
+  if (error instanceof Error) {
+    error.message = error.message.replaceAll(`${inside}/`, () => `${path}/`);
   }
+  return error;
+}
 
-  // issue #2715 / sweep finding 2715-1: validatePath permits target == cwd by
-  // design; a mutating op (above all a recursive delete) of the session root
-  // must not be allowed. Rejects "." / "./" / "a/.." and any alias of the root.
-  if (isWorkingDirectoryRoot(targetPath, workingDirectory)) {
-    return {
-      error: `Access denied: '${targetPath}' targets the session working directory root`,
-    };
+/** Save the plain file `name`: the file itself stays, with its mode and its owner. */
+async function overwriteIn(
+  folder: OwnFolder,
+  name: string,
+  content: Buffer
+): Promise<void> {
+  const { O_WRONLY, O_CREAT, O_TRUNC } = constants;
+  const flags = O_WRONLY | O_CREAT | O_TRUNC;
+  // The mode counts only when the file went away since it was read.
+  const file = await openOwnFileHandle(folder, name, flags, 0o666);
+  try {
+    await file.writeFile(content);
+  } finally {
+    await file.close();
   }
+}
 
-  return { resolved };
+/** The last turn at each file that is being saved, by its real folder and its name. */
+const turns = new Map<string, Promise<unknown>>();
+
+/** Take `act` at `file` once all that came before it have ended, well or not. */
+async function inTurn<T>(file: string, act: () => Promise<T>): Promise<T> {
+  const turn = (turns.get(file) ?? Promise.resolve()).then(act, act);
+  turns.set(file, turn);
+  return await turn.finally(() => {
+    if (turns.get(file) === turn) turns.delete(file);
+  });
 }
 
 export function registerFileHandlers(
   rpcHandlerManager: RpcHandlerManager,
-  workingDirectory: string
+  workingDirectory: string,
+  places = ownPlaces()
 ): void {
+  /**
+   * issue #8045: check the path of a step, and take the step in the folder that was
+   * looked at. Every step of this file goes through here, so the checks cannot drift
+   * apart, and an answer never shows the way through an opened folder.
+   */
+  async function inStep<T>(
+    path: string,
+    step: FileStep,
+    words: FailureWords,
+    act: (folder: OwnFolder, name: string) => Promise<T>,
+    options: { notTheRoot?: boolean } = {}
+  ): Promise<T | RpcErrorResponse> {
+    let folder: OwnFolder | undefined;
+    try {
+      const target = openFileStep(path, workingDirectory, step, {
+        places,
+        ...options,
+      });
+      if ("error" in target) return rpcError(target.error);
+      folder = target.folder;
+      return await act(folder, target.name);
+    } catch (thrown) {
+      const error = folder ? withOrdinaryPath(folder, thrown) : thrown;
+      logger.debug(`${words.failed}:`, error);
+      const part = isRemovedInPart(error) ? `${PART_DELETED} ` : "";
+      if (error instanceof NotOwnPlaceError) {
+        return rpcError(part + words.exchanged);
+      }
+      const { code } = error as NodeJS.ErrnoException;
+      if (code === "ENOENT" && words.missing) return rpcError(words.missing);
+      return rpcError(part + getErrorMessage(error, words.failed));
+    } finally {
+      folder?.close();
+    }
+  }
+
   rpcHandlerManager.registerHandler<ReadFileRequest, ReadFileResponse>(
     "readFile",
     async data => {
       logger.debug("Read file request:", data.path);
 
-      const validation = validatePath(data.path, workingDirectory);
-      if (!validation.valid) {
-        return rpcError(validation.error ?? "Invalid file path");
-      }
+      const words = {
+        failed: "Failed to read file",
+        exchanged: notAFile(data.path),
+      };
+      return await inStep<ReadFileResponse>(
+        data.path,
+        "read",
+        words,
+        async (folder, name) => {
+          // A look first, as before: to open a pipe lets go of who waits to write to it.
+          const looked = await stat(folder.at(name));
+          if (!looked.isFile()) return rpcError(words.exchanged);
+          const { O_RDONLY } = constants;
+          const file = await openOwnFileHandle(folder, name, O_RDONLY);
+          try {
+            // issue #2518: gate on size BEFORE reading (OOM guard, R4).
+            const { size } = await file.stat();
+            if (size > MAX_FILE_BYTES) {
+              return rpcError(
+                `File is too large to open in the browser (${size} bytes; limit ${MAX_FILE_BYTES}). Download it instead.`,
+                { tooLarge: true, size }
+              );
+            }
 
-      const resolvedPath = resolve(workingDirectory, data.path);
-
-      // issue #2518: deny-list secret/credential files even inside the cwd.
-      if (!isSafeMachinePath(resolvedPath)) {
-        return rpcError(`Access denied: '${data.path}' is a restricted path`);
-      }
-
-      try {
-        // issue #2518: gate on size BEFORE reading (OOM guard, R4).
-        const stats = await stat(resolvedPath);
-        if (!stats.isFile()) {
-          return rpcError(`Not a regular file: '${data.path}'`);
+            const buffer = await file.readFile();
+            const content = buffer.toString("base64");
+            return { success: true, content, hash: sha256(buffer), size };
+          } finally {
+            await file.close();
+          }
         }
-        const size = stats.size;
-        if (size > MAX_FILE_BYTES) {
-          return rpcError(
-            `File is too large to open in the browser (${size} bytes; limit ${MAX_FILE_BYTES}). Download it instead.`,
-            { tooLarge: true, size }
-          );
-        }
-
-        const buffer = await readFile(resolvedPath);
-        const content = buffer.toString("base64");
-        const hash = createHash("sha256").update(buffer).digest("hex");
-        return { success: true, content, hash, size };
-      } catch (error) {
-        logger.debug("Failed to read file:", error);
-        return rpcError(getErrorMessage(error, "Failed to read file"));
-      }
+      );
     },
     READ_FILE_META
   );
@@ -172,101 +248,88 @@ export function registerFileHandlers(
     async data => {
       logger.debug("Write file request:", data.path);
 
-      const validation = validatePath(data.path, workingDirectory);
-      if (!validation.valid) {
-        return rpcError(validation.error ?? "Invalid file path");
-      }
+      const expectedHash = data.expectedHash ?? null;
+      const words = {
+        failed: "Failed to write file",
+        exchanged: notAFile(data.path),
+        ...(expectedHash === null
+          ? {}
+          : { missing: "File does not exist but hash was provided" }),
+      };
+      return await inStep<WriteFileResponse>(
+        data.path,
+        "change",
+        words,
+        async (folder, name) => {
+          const buffer = Buffer.from(data.content, "base64");
+          // issue #2518: cap the write payload (defense-in-depth against a huge body).
+          if (buffer.length > MAX_FILE_BYTES) {
+            return rpcError(
+              `Content too large to write (${buffer.length} bytes; limit ${MAX_FILE_BYTES}).`,
+              { tooLarge: true, size: buffer.length }
+            );
+          }
 
-      // issue #2518: resolve against the session working directory. The read
-      // handler already does this; the write handler historically used the raw
-      // `data.path`, so a validated write landed relative to the CLI process cwd
-      // (silent wrong-location write). Resolve once and use it everywhere below.
-      const resolvedPath = resolve(workingDirectory, data.path);
-
-      // issue #2518: deny-list secret/credential files even inside the cwd.
-      if (!isSafeMachinePath(resolvedPath)) {
-        return rpcError(`Access denied: '${data.path}' is a restricted path`);
-      }
-
-      try {
-        const buffer = Buffer.from(data.content, "base64");
-        // issue #2518: cap the write payload (defense-in-depth against a huge body).
-        if (buffer.length > MAX_FILE_BYTES) {
-          return rpcError(
-            `Content too large to write (${buffer.length} bytes; limit ${MAX_FILE_BYTES}).`,
-            { tooLarge: true, size: buffer.length }
-          );
-        }
-
-        if (data.expectedHash !== null && data.expectedHash !== undefined) {
-          try {
-            const existingBuffer = await readFile(resolvedPath);
-            const existingHash = createHash("sha256")
-              .update(existingBuffer)
-              .digest("hex");
-
-            if (existingHash !== data.expectedHash) {
+          // issue #7979: without a hash the write makes a new file at this name, or
+          // none; a save (with a hash) writes the file that is there, as before.
+          if (expectedHash === null) {
+            try {
+              await writeFile(folder.at(name), buffer, { flag: "wx" });
+            } catch (error) {
+              const nodeError = error as NodeJS.ErrnoException;
+              if (nodeError.code === "EEXIST") return rpcError(NAME_TAKEN);
+              throw error;
+            }
+          } else {
+            // issue #8045: saves that come together are all judged by the text that
+            // stands, and then written whole in the order they came: the last one stays.
+            const file = `${folder.info.dev}:${folder.info.ino}/${name}`;
+            const there = await inTurn(file, () => readIn(folder, name));
+            const existingHash = sha256(there);
+            if (existingHash !== expectedHash) {
               // issue #2518: conflict → the route maps this to HTTP 409 and the
               // client offers a reload instead of clobbering the newer file.
               return rpcError(
-                `File changed on disk since it was opened. Expected hash ${data.expectedHash}, found ${existingHash}.`,
+                `File changed on disk since it was opened. Expected hash ${expectedHash}, found ${existingHash}.`,
                 { conflict: true, hash: existingHash }
               );
             }
-          } catch (error) {
-            const nodeError = error as NodeJS.ErrnoException;
-            if (nodeError.code !== "ENOENT") {
-              throw error;
-            }
-            return rpcError("File does not exist but hash was provided");
+            await inTurn(file, () => overwriteIn(folder, name, buffer));
           }
-        } else {
-          try {
-            await stat(resolvedPath);
-            return rpcError("File already exists but was expected to be new");
-          } catch (error) {
-            const nodeError = error as NodeJS.ErrnoException;
-            if (nodeError.code !== "ENOENT") {
-              throw error;
-            }
-          }
+
+          return { success: true, hash: sha256(buffer) };
         }
-
-        await writeFile(resolvedPath, buffer);
-
-        const hash = createHash("sha256").update(buffer).digest("hex");
-
-        return { success: true, hash };
-      } catch (error) {
-        logger.debug("Failed to write file:", error);
-        return rpcError(getErrorMessage(error, "Failed to write file"));
-      }
+      );
     },
     WRITE_FILE_META
   );
 
-  // issue #2715: create-folder. validatePath + isSafeMachinePath + R5 root
-  // check run inside guardMutationTarget before any fs op (fail closed).
+  // issue #2715: create-folder, rename and delete change the tree, so none of them
+  // takes the session's own folder (R5).
+  const notTheRoot = true;
+
   rpcHandlerManager.registerHandler<CreateDirectoryRequest, MutationResponse>(
     "createDirectory",
     async data => {
       logger.debug("Create directory request:", data.path);
 
-      const guard = guardMutationTarget(data.path, workingDirectory);
-      if ("error" in guard) {
-        return rpcError(guard.error);
-      }
-
-      try {
-        // recursive:false — the parent must already exist (the user creates a
-        // folder inside a directory they are browsing), and an existing target
-        // must fail loudly (EEXIST) rather than silently succeed.
-        await mkdir(guard.resolved, { recursive: false });
-        return { success: true };
-      } catch (error) {
-        logger.debug("Failed to create directory:", error);
-        return rpcError(getErrorMessage(error, "Failed to create directory"));
-      }
+      const words = {
+        failed: "Failed to create directory",
+        exchanged: notVerified(data.path),
+      };
+      return await inStep<MutationResponse>(
+        data.path,
+        "change",
+        words,
+        async (folder, name) => {
+          // recursive:false — the parent must already exist (the user creates a
+          // folder inside a directory they are browsing), and an existing target
+          // must fail loudly (EEXIST) rather than silently succeed.
+          await mkdir(folder.at(name), { recursive: false });
+          return { success: true };
+        },
+        { notTheRoot }
+      );
     },
     CREATE_DIRECTORY_META
   );
@@ -280,33 +343,40 @@ export function registerFileHandlers(
     async data => {
       logger.debug("Rename request:", data.path, "->", data.newPath);
 
-      const source = guardMutationTarget(data.path, workingDirectory);
-      if ("error" in source) {
-        return rpcError(source.error);
-      }
-      const destination = guardMutationTarget(data.newPath, workingDirectory);
-      if ("error" in destination) {
-        return rpcError(destination.error);
-      }
+      const failed = "Failed to rename";
+      return await inStep<MutationResponse>(
+        data.path,
+        "remove",
+        { failed, exchanged: notVerified(data.path) },
+        async (from, name) =>
+          await inStep<MutationResponse>(
+            data.newPath,
+            "change",
+            { failed, exchanged: notVerified(data.newPath) },
+            async (to, newName) => {
+              // No silent clobber: refuse to overwrite an existing destination.
+              try {
+                await lstat(to.at(newName));
+                return rpcError(`Destination '${data.newPath}' already exists`);
+              } catch (error) {
+                const nodeError = error as NodeJS.ErrnoException;
+                if (nodeError.code !== "ENOENT") {
+                  throw error;
+                }
+              }
 
-      try {
-        // No silent clobber: refuse to overwrite an existing destination.
-        try {
-          await lstat(destination.resolved);
-          return rpcError(`Destination '${data.newPath}' already exists`);
-        } catch (error) {
-          const nodeError = error as NodeJS.ErrnoException;
-          if (nodeError.code !== "ENOENT") {
-            throw error;
-          }
-        }
-
-        await rename(source.resolved, destination.resolved);
-        return { success: true };
-      } catch (error) {
-        logger.debug("Failed to rename:", error);
-        return rpcError(getErrorMessage(error, "Failed to rename"));
-      }
+              try {
+                await rename(from.at(name), to.at(newName));
+              } catch (error) {
+                // Its text names both folders, and `inStep` tells the path of one.
+                throw withOrdinaryPath(from, inOrdinaryWords(to, error));
+              }
+              return { success: true };
+            },
+            { notTheRoot }
+          ),
+        { notTheRoot }
+      );
     },
     RENAME_PATH_META
   );
@@ -319,34 +389,34 @@ export function registerFileHandlers(
     async data => {
       logger.debug("Delete request:", data.path, "recursive:", data.recursive);
 
-      const guard = guardMutationTarget(data.path, workingDirectory);
-      if ("error" in guard) {
-        return rpcError(guard.error);
-      }
+      const words = {
+        failed: "Failed to delete",
+        exchanged: notVerified(data.path),
+      };
+      return await inStep<MutationResponse>(
+        data.path,
+        "remove",
+        words,
+        async (folder, name) => {
+          // lstat (not stat) so a symlink is classified as a symlink, not the
+          // target it points at — we then unlink the LINK itself. (validatePath
+          // already rejects a symlink whose realpath escapes the cwd.)
+          const stats = await lstat(folder.at(name));
 
-      try {
-        // lstat (not stat) so a symlink is classified as a symlink, not the
-        // target it points at — we then unlink the LINK itself. (validatePath
-        // already rejects a symlink whose realpath escapes the cwd.)
-        const stats = await lstat(guard.resolved);
-
-        if (stats.isDirectory()) {
-          if (data.recursive === true) {
-            await rm(guard.resolved, { recursive: true, force: false });
+          if (!stats.isDirectory()) {
+            await unlink(folder.at(name));
+          } else if (data.recursive === true) {
+            await removeOwnEntryInTurns(folder, name);
           } else {
             // Empty-only: ENOTEMPTY surfaces loudly instead of silently wiping
             // the directory's contents.
-            await rmdir(guard.resolved);
+            await rmdir(folder.at(name));
           }
-        } else {
-          await unlink(guard.resolved);
-        }
 
-        return { success: true };
-      } catch (error) {
-        logger.debug("Failed to delete:", error);
-        return rpcError(getErrorMessage(error, "Failed to delete"));
-      }
+          return { success: true };
+        },
+        { notTheRoot }
+      );
     },
     DELETE_PATH_META
   );

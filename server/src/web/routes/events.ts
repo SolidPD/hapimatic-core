@@ -151,6 +151,10 @@ export function createEventsRoutes(
             await stream.write(": heartbeat\n\n");
           },
         });
+        // #8216: Bun sends the head of the answer only with the first byte, so
+        // on a quiet hub the page would count as connected, and read what it
+        // missed, only at the next heartbeat.
+        void stream.write(": heartbeat\n\n").catch(() => {});
 
         await new Promise<void>(resolve => {
           const done = () => resolve();

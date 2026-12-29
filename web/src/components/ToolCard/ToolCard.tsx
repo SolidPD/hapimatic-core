@@ -14,6 +14,16 @@ import {
 import { CodeBlock } from "@/components/CodeBlock";
 import { MarkdownRenderer } from "@/components/MarkdownRenderer";
 import { DiffView } from "@/components/DiffView";
+import { bounded, drawnNameOf, maskTexts } from "@/chat/reducerTools";
+import { AskedParts } from "@/components/ToolCard/AskedParts";
+import { askParts, plain } from "@/components/ToolCard/askParts";
+import {
+  isWaiting,
+  nameOf,
+  NotShown,
+  NotShownWall,
+} from "@/components/ToolCard/NotShown";
+import { isKeptFromAllow } from "@/lib/notShownReport";
 import {
   Dialog,
   DialogContent,
@@ -36,10 +46,12 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object";
 }
 
-function safeStringify(value: unknown): string {
+/** What cannot be written out is no word under an Allow (#8047). */
+function safeStringify(value: unknown, isAsked: boolean): string {
   try {
     return JSON.stringify(value, null, 2);
-  } catch {
+  } catch (error) {
+    if (isAsked) throw error;
     return String(value);
   }
 }
@@ -90,20 +102,25 @@ function formatTaskChildLabel(
   child: ToolCallBlock,
   metadata: SessionMetadataSummary | null
 ): string {
-  const presentation = getToolPresentation({
-    toolName: child.tool.name,
-    input: child.tool.input,
-    result: child.tool.result,
-    childrenCount: child.children.length,
-    description: child.tool.description,
-    metadata,
-  });
+  try {
+    const presentation = getToolPresentation({
+      toolName: child.tool.name,
+      input: child.tool.input,
+      result: child.tool.result,
+      childrenCount: child.children.length,
+      description: child.tool.description,
+      metadata,
+    });
 
-  if (presentation.subtitle) {
-    return truncate(`${presentation.title}: ${presentation.subtitle}`, 140);
+    if (presentation.subtitle) {
+      return truncate(`${presentation.title}: ${presentation.subtitle}`, 140);
+    }
+
+    return presentation.title;
+  } catch {
+    // The step says it in its own place; its Task stands (#8047)
+    return nameOf(child.tool.name);
   }
-
-  return presentation.title;
 }
 
 function TaskStateIcon(props: { state: ToolCallBlock["tool"]["state"] }) {
@@ -292,7 +309,9 @@ function renderToolInput(block: ToolCallBlock): ReactNode {
     }
   }
 
-  return <CodeBlock code={safeStringify(input)} language="json" />;
+  return (
+    <CodeBlock code={safeStringify(input, isWaiting(block))} language="json" />
+  );
 }
 
 function StatusIcon(props: { state: ToolCallBlock["tool"]["state"] }) {
@@ -393,32 +412,45 @@ type ToolCardProps = {
   disabled: boolean;
   onDone: () => void;
   block: ToolCallBlock;
+  /** A form of its own below the card; a lost card takes it with it (#8047). */
+  form?: ReactNode;
 };
 
 function ToolCardInner(props: ToolCardProps) {
+  const drawnName = drawnNameOf(props.block.tool);
+  const flavor = props.metadata?.flavor ?? "claude";
+  // A step of another agent has no line of its own (#8160)
+  const description = flavor === "claude" ? props.block.tool.description : null;
   const presentation = useMemo(
     () =>
       getToolPresentation({
-        toolName: props.block.tool.name,
+        toolName: drawnName,
         input: props.block.tool.input,
         result: props.block.tool.result,
         childrenCount: props.block.children.length,
-        description: props.block.tool.description,
+        description,
         metadata: props.metadata,
       }),
     [
-      props.block.tool.name,
+      drawnName,
       props.block.tool.input,
       props.block.tool.result,
       props.block.children.length,
-      props.block.tool.description,
+      description,
       props.metadata,
     ]
   );
 
   const toolName = props.block.tool.name;
-  const toolTitle = presentation.title;
-  const subtitle = presentation.subtitle ?? props.block.tool.description;
+  const permission = props.block.tool.permission;
+  // A question reads as it is sent: a sign that is drawn as nothing, or that
+  // turns the writing, stands there as its code (#7963).
+  const asSent = permission ? plain : (text: string): string => text;
+  const toolTitle = asSent(presentation.title);
+  const subtitle = truncate(
+    asSent(presentation.subtitle ?? description ?? ""),
+    160
+  );
   const taskSummary = renderTaskSummary(props.block, props.metadata);
   const runningFrom = props.block.tool.startedAt ?? props.block.tool.createdAt;
   const host = useExtensionHost();
@@ -434,8 +466,31 @@ function ToolCardInner(props: ToolCardProps) {
   const ResultToolView = toolName.startsWith("mcp__")
     ? GenericResultView
     : (host.getResultToolView(toolName) ?? GenericResultView);
-  const permission = props.block.tool.permission;
   const isAskUserQuestion = isAskUserQuestionToolName(toolName);
+  const body = !showInline ? "none" : CompactToolView ? "view" : "raw";
+  const { input } = props.block.tool;
+  const ask = useMemo(() => {
+    if (!permission) return null;
+    try {
+      return askParts({
+        toolName,
+        input,
+        askedKeys: permission.askedKeys,
+        pending: permission.status === "pending",
+        askedAgain: permission.askedAgain,
+        metadata: props.metadata,
+        title: toolTitle,
+        subtitle,
+        body,
+      });
+    } catch (error) {
+      // Nobody says yes to a question whose parts are unknown (#8047)
+      if (permission.status === "pending") throw error;
+      // A form that nobody foresaw: the card of a step without a question
+      return null;
+    }
+  }, [toolName, input, permission, props.metadata, toolTitle, subtitle, body]);
+  const lineBelow = ask?.line ?? subtitle;
   const showsPermissionFooter = showsPermissionFooterFor(props.block);
   const hasBody =
     showInline ||
@@ -476,17 +531,32 @@ function ToolCardInner(props: ToolCardProps) {
           <span className={stateColor}>
             <StatusIcon state={props.block.tool.state} />
           </span>
+          {(ask ? ask.more : permission?.status === "pending") ? (
+            <span className="text-xs text-[var(--app-hint)]">More</span>
+          ) : null}
           <span className="text-[var(--app-hint)]">
             <DetailsIcon />
           </span>
         </div>
       </div>
 
-      {subtitle ? (
+      {lineBelow ? (
         <CardDescription className="font-mono text-xs break-all opacity-80">
-          {truncate(subtitle, 160)}
+          {lineBelow}
         </CardDescription>
       ) : null}
+      {ask?.closed.map(({ text, warn }) => (
+        <div
+          key={text}
+          className={
+            warn
+              ? "overflow-hidden text-ellipsis whitespace-pre text-xs text-[var(--app-badge-warning-text)]"
+              : "overflow-hidden text-ellipsis whitespace-pre text-xs text-[var(--app-hint)]"
+          }
+        >
+          {text}
+        </div>
+      ))}
       {props.block.tool.changedByHook ? (
         <div className="text-xs text-[var(--app-badge-warning-text)]">
           A hook changed this command.
@@ -519,6 +589,8 @@ function ToolCardInner(props: ToolCardProps) {
                 isAskUserQuestion &&
                 permission?.answers &&
                 Object.keys(permission.answers).length > 0;
+              // Its own view holds the answers, whatever became of the questions
+              const box = isAskUserQuestionWithAnswers ? "view" : ask?.box;
 
               return (
                 <div className="mt-3 flex max-h-[75vh] flex-col gap-4 overflow-auto">
@@ -528,14 +600,31 @@ function ToolCardInner(props: ToolCardProps) {
                         ? "Questions & Answers"
                         : "Input"}
                     </div>
-                    {FullToolView ? (
-                      <FullToolView
-                        block={props.block}
-                        metadata={props.metadata}
+                    {ask && box === "note" ? (
+                      <div className="text-sm text-[var(--app-hint)]">
+                        {ask.note}
+                      </div>
+                    ) : FullToolView && box === "raw" ? (
+                      // Its own view would draw nothing of this input
+                      <CodeBlock
+                        code={safeStringify(
+                          maskTexts(toolName, bounded(input, toolName)),
+                          isWaiting(props.block)
+                        )}
+                        language="json"
                       />
+                    ) : FullToolView ? (
+                      // A long line without a space breaks, it is never cut
+                      <div className="[overflow-wrap:anywhere]">
+                        <FullToolView
+                          block={props.block}
+                          metadata={props.metadata}
+                        />
+                      </div>
                     ) : (
                       renderToolInput(props.block)
                     )}
+                    {permission ? <AskedParts parts={ask} /> : null}
                   </div>
                   {!isAskUserQuestionWithAnswers && (
                     <div>
@@ -637,4 +726,25 @@ function ToolCardInner(props: ToolCardProps) {
   );
 }
 
-export const ToolCard = memo(ToolCardInner);
+/**
+ * The one door to a yes: what could not be shown is a sentence, and a waiting
+ * request stays one as long as it waits, also when it could be drawn now.
+ */
+export const ToolCard = memo(function ToolCard(props: ToolCardProps) {
+  const { block, sessionId } = props;
+  const { notShown, permission } = block.tool;
+  if (notShown || isKeptFromAllow(sessionId, permission)) {
+    return <NotShown {...props} place="card" />;
+  }
+  return (
+    <NotShownWall
+      card={block.id}
+      of={block}
+      keeps={isWaiting(block)}
+      instead={error => <NotShown {...props} place="card" lost={{ error }} />}
+    >
+      <ToolCardInner {...props} />
+      {props.form}
+    </NotShownWall>
+  );
+});

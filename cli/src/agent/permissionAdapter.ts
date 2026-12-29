@@ -9,11 +9,19 @@ import type { ApiSessionClient } from "@/api/apiSession";
 import { logger } from "@/ui/logger";
 import { deriveToolName } from "@/agent/utils";
 import { NO_META_TEARDOWN } from "@/api/rpc/types";
+import {
+  FOR_EARLIER_REQUEST,
+  isForEarlierRequest,
+  timeOfRequest,
+  type PermissionRpcReply,
+} from "@/modules/common/permission/BasePermissionHandler";
 
 interface PermissionResponseMessage {
   id: string;
   approved: boolean;
   decision?: "approved" | "approved_for_session" | "denied" | "abort";
+  /** The stored time of the request that was read (#7975). */
+  askedAt?: number;
 }
 
 function deriveToolInput(request: PermissionRequest): unknown {
@@ -35,7 +43,12 @@ function pickOptionId(
 }
 
 export class PermissionAdapter {
-  private readonly pendingRequests = new Map<string, PermissionRequest>();
+  /** With the time that the state stores for each, taken once (#7975). */
+  private readonly pendingRequests = new Map<
+    string,
+    PermissionRequest & { createdAt: number }
+  >();
+  private lastCreatedAt = 0;
 
   constructor(
     private readonly session: ApiSessionClient,
@@ -46,18 +59,18 @@ export class PermissionAdapter {
     );
     this.session.rpcHandlerManager.registerHandler<
       PermissionResponseMessage,
-      void
+      PermissionRpcReply
     >(
       "permission",
-      async response => {
-        await this.handlePermissionResponse(response);
-      },
+      response => this.handlePermissionResponse(response),
       NO_META_TEARDOWN
     );
   }
 
   private handlePermissionRequest(request: PermissionRequest): void {
-    this.pendingRequests.set(request.id, request);
+    const createdAt = timeOfRequest(this.lastCreatedAt);
+    this.lastCreatedAt = createdAt;
+    this.pendingRequests.set(request.id, { ...request, createdAt });
 
     const toolName = deriveToolName({
       title: request.title,
@@ -73,7 +86,7 @@ export class PermissionAdapter {
         [request.id]: {
           tool: toolName,
           arguments: input,
-          createdAt: Date.now(),
+          createdAt,
         },
       },
     }));
@@ -85,14 +98,17 @@ export class PermissionAdapter {
 
   private async handlePermissionResponse(
     response: PermissionResponseMessage
-  ): Promise<void> {
+  ): Promise<PermissionRpcReply> {
     const pending = this.pendingRequests.get(response.id);
     if (!pending) {
       logger.debug(
         "[ACP] Permission response received for unknown request",
         response.id
       );
-      return;
+      return undefined;
+    }
+    if (isForEarlierRequest(response.askedAt, pending.createdAt)) {
+      return FOR_EARLIER_REQUEST;
     }
 
     this.pendingRequests.delete(response.id);
@@ -133,7 +149,6 @@ export class PermissionAdapter {
     }
 
     this.session.updateAgentState(currentState => {
-      const requestEntry = currentState.requests?.[response.id];
       const { [response.id]: _, ...remaining } = currentState.requests ?? {};
 
       const yes = outcome?.outcome === "cancelled" ? "canceled" : "approved";
@@ -147,7 +162,7 @@ export class PermissionAdapter {
           [response.id]: {
             tool: toolName,
             arguments: toolInput,
-            createdAt: requestEntry?.createdAt ?? Date.now(),
+            createdAt: pending.createdAt,
             completedAt: Date.now(),
             status,
             decision,
@@ -159,6 +174,7 @@ export class PermissionAdapter {
     logger.debug(
       `[ACP] Permission ${no ? "denied" : "approved"} for ${toolName}`
     );
+    return undefined;
   }
 
   private mapDecisionToOutcome(

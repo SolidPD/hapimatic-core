@@ -20,6 +20,7 @@ import type {
   McpBatchSnapshot,
   McpToggleResponse,
 } from "@hapi/protocol/types";
+import { inBackground } from "../utils/inBackground";
 
 /** Minimum delay between successive toggle RPCs to avoid stdin pressure. */
 export const MCP_BATCH_TOGGLE_DELAY_MS = 500;
@@ -137,7 +138,10 @@ export class McpBatchCoordinator {
       !state.workerActive &&
       this.computePending(sessionId, state).length > 0
     ) {
-      this.runWorker(sessionId, state);
+      inBackground(
+        `switching the tools of session ${sessionId}`,
+        this.runWorker(sessionId, state)
+      );
     }
 
     return snap;
@@ -233,10 +237,12 @@ export class McpBatchCoordinator {
     sessionId: string,
     state: InternalState
   ): Promise<void> {
-    state.workerActive = true;
-    this.deps.publish(this.snapshot(sessionId, state));
-
     try {
+      // Inside the `try`: the snapshot reads the session, and a worker that is
+      // marked as active and is not would never be started again (#7997).
+      state.workerActive = true;
+      this.deps.publish(this.snapshot(sessionId, state));
+
       while (true) {
         const pending = this.computePending(sessionId, state);
         if (pending.length === 0) break;

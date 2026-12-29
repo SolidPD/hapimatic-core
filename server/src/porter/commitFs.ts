@@ -39,6 +39,7 @@ import {
   type OwnFolder,
 } from "@hapi/protocol/ownFolder";
 import {
+  CommitRollbackError,
   SymlinkedSettingsError,
   type SymlinkedSettingsReason,
 } from "./importArchiveErrors";
@@ -135,9 +136,56 @@ export function commitFailureText(
 }
 
 /**
+ * The error a failed import ends with, once the restores are done: the one place
+ * that writes the rollback message and decides `partial`, so the two cannot
+ * disagree (#4135; #4315 item 4). PARTIAL when a file could not be restored, or
+ * when the failed write could not remove its temporary file: neither is the
+ * pre-import state. A leftover's path stands once, in the reason, which is the
+ * {@link AtomicWriteError}'s own message. `runCommit` closes the plan of every
+ * PARTIAL rollback (#7627), so every PARTIAL text says so.
+ *
+ * #4177 (L4) + #4246: `cause` is the original failure (or `applyOne`'s chmod
+ * error). #5787: an errno failure is its code + syscall (`<dest> (…)` when a
+ * destination resolves), never a backup/staged path.
+ */
+export function rollbackError(
+  err: unknown,
+  plan: CommitFailurePlan,
+  restoreFailures: readonly RestoreFailure[]
+): CommitRollbackError {
+  const reason = commitFailureText(err, plan);
+  const left: string[] = [];
+  if (restoreFailures.length > 0) {
+    left.push(
+      `${restoreFailures.length} file(s) ` +
+        `could not be restored and may be in an inconsistent state: ` +
+        restoreFailures.map(f => `${f.path} (${f.cause})`).join(", ")
+    );
+  }
+  if (err instanceof AtomicWriteError && err.leftover !== undefined) {
+    left.push("a temporary file could not be removed");
+  }
+  if (left.length === 0) {
+    return new CommitRollbackError(
+      `Import failed and was rolled back to the pre-import state: ${reason}`,
+      { cause: err, partial: false }
+    );
+  }
+  return new CommitRollbackError(
+    `Import failed and rollback was PARTIAL — ${left.join(", and ")}. ` +
+      `This plan is closed: review the archive again before another import. ` +
+      `Original failure: ${reason}`,
+    { cause: err, partial: true }
+  );
+}
+
+/**
  * #5787: the path a failure names, or undefined. A staged path is replaced by
- * its item's destination. {@link atomicWriteFile}'s tmp file stands for the
- * destination it replaces: the rename's target, else the tmp file's directory.
+ * its item's destination. A `.porter-tmp.*` file stands for the destination it
+ * replaces: the rename's target, else the tmp file's directory. Since #4135 a
+ * failed {@link atomicWriteFile} names its destination itself (it throws an
+ * {@link AtomicWriteError}, which has no `code`), so that mapping is the fallback
+ * for a raw errno error.
  * A path that holds the staging handle is never named (the handle is a
  * `randomUUID`, so no destination holds it), nor any path at or under
  * `<dataDir>/porter-backup` or `<dataDir>/porter-staging`: a recursive `mkdir`
@@ -651,7 +699,10 @@ export function importFileMode(m?: number): number {
   return ((m ?? 0o644) & 0o755) | 0o600;
 }
 
-/** The mode a `settings.json` the merge CREATES is committed with (#4130 D2). */
+/**
+ * The mode a `settings.json` the merge CREATES is committed with (#4130 D2), and
+ * the one used when the existing file's mode cannot be read (#4130 D3).
+ */
 const SETTINGS_CREATE_MODE = 0o600;
 
 /**
@@ -693,6 +744,98 @@ export async function settingsWriteMode(settingsPath: string): Promise<number> {
   }
 }
 
+/** The fs ops of a tmp + rename write: a test-only seam (#4135). */
+export interface AtomicWriteOps {
+  writeFile: typeof writeFile;
+  chmod: typeof chmod;
+  rename: typeof rename;
+  rm: typeof rm;
+  lstat: typeof lstat;
+}
+
+export const ATOMIC_WRITE_OPS: AtomicWriteOps = {
+  writeFile,
+  chmod,
+  rename,
+  rm,
+  lstat,
+};
+
+/**
+ * #4135: a tmp + rename write that failed. The text names the destination, the
+ * failed step as {@link restoreCause} renders it (#5787: never the fs message)
+ * and the mode. It carries no `code`, so {@link commitFailureText} keeps it whole.
+ */
+export class AtomicWriteError extends Error {
+  /** Set when the tmp file could not be removed and may still be on disk. */
+  readonly leftover?: RestoreFailure;
+  constructor(
+    destPath: string,
+    mode: number | undefined,
+    cause: unknown,
+    leftover?: RestoreFailure
+  ) {
+    const withMode = mode === undefined ? "" : `, mode 0${mode.toString(8)}`;
+    super(
+      `${destPath} (${restoreCause(cause)}${withMode})` +
+        (leftover
+          ? `; a temporary file may be left at ${leftover.path}: ` +
+            `it could not be removed (${leftover.cause})`
+          : ""),
+      { cause }
+    );
+    this.name = "AtomicWriteError";
+    this.leftover = leftover;
+  }
+}
+
+/** An `lstat`'s answers that mean no file can be at the path. */
+const NO_SUCH_FILE = new Set(["ENOENT", "ENOTDIR", "ENAMETOOLONG"]);
+
+/**
+ * Remove `tmp` (that one file, by its full name). Returns it when it is still
+ * there, or when the look that decides this fails too. A failed removal alone
+ * proves nothing: on a read-only drive `rm` with `force` also fails for a file
+ * that was never made.
+ */
+async function removeTmp(
+  tmp: string,
+  ops: AtomicWriteOps
+): Promise<RestoreFailure | undefined> {
+  try {
+    await ops.rm(tmp, { force: true });
+    return undefined;
+  } catch (err) {
+    const gone = await ops.lstat(tmp).then(
+      () => false,
+      (e: unknown) => hasErrnoCode(e) && NO_SUCH_FILE.has(e.code)
+    );
+    return gone ? undefined : { path: tmp, cause: restoreCause(err) };
+  }
+}
+
+/**
+ * Fill `tmp` and rename it onto `destPath`. When either fails, remove `tmp`
+ * ({@link removeTmp}) and throw an {@link AtomicWriteError} (#4135): a leftover
+ * holds the imported content, up to 0755, or a whole copy of a file with
+ * secrets. A process killed in between still leaves the file. `mode` is only
+ * named in the error; `fill` applies it.
+ */
+export async function replaceViaTmp(
+  tmp: string,
+  destPath: string,
+  mode: number | undefined,
+  fill: () => Promise<void>,
+  ops: AtomicWriteOps = ATOMIC_WRITE_OPS
+): Promise<void> {
+  try {
+    await fill();
+    await ops.rename(tmp, destPath);
+  } catch (err) {
+    throw new AtomicWriteError(destPath, mode, err, await removeTmp(tmp, ops));
+  }
+}
+
 /**
  * Atomic write via a dest-dir tmp file + rename (same-filesystem by construction).
  * With `mode`, the TMP file is chmod'ed before the rename (#3553) — umask-
@@ -705,24 +848,35 @@ export async function settingsWriteMode(settingsPath: string): Promise<number> {
  * that chmod (#4130), so secret-bearing content (settings.json `env` tokens,
  * `apiKeyHelper`) is never briefly group/other-readable at the umask default —
  * the same create-owner-only convention as mcpImport's tmp write.
+ * A failed step removes the tmp file ({@link replaceViaTmp}, #4135); folders the
+ * `mkdir` made stay.
  */
 export async function atomicWriteFile(
   destPath: string,
   content: Buffer,
-  mode?: number
+  mode?: number,
+  ops: AtomicWriteOps = ATOMIC_WRITE_OPS
 ): Promise<void> {
   await mkdir(dirname(destPath), { recursive: true });
   const tmp = join(
     dirname(destPath),
     `${PORTER_TMP_PREFIX}${process.pid}.${randomUUID()}`
   );
-  await writeFile(
+  await replaceViaTmp(
     tmp,
-    content,
-    mode !== undefined ? { mode: 0o600 } : undefined
+    destPath,
+    mode,
+    async () => {
+      // Keep the 0o600 creation: commitFs.test.ts (e) pins it (#4130).
+      await ops.writeFile(
+        tmp,
+        content,
+        mode !== undefined ? { mode: 0o600 } : undefined
+      );
+      if (mode !== undefined) await ops.chmod(tmp, mode);
+    },
+    ops
   );
-  if (mode !== undefined) await chmod(tmp, mode);
-  await rename(tmp, destPath);
 }
 
 /**

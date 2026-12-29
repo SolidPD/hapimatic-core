@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { ErrorLogger } from "../../../logging/errorLogger";
 import type { StoredMessage } from "../../../store";
+import type { HeldMessages } from "./heldMessages";
 
 /** ErrorLogger category for every log line the `message` write path emits (#3631). */
 export const MESSAGE_WRITE_CATEGORY = "socket-message-write";
@@ -15,7 +16,25 @@ export interface MessageWriteRetryQueueOptions {
   backoffBaseMs?: number;
   /** Injectable clock for deterministic test timestamps (mirrors ErrorLogger). */
   getNow?: () => number;
+  /** Where a message waits that this queue would drop (#8019); absent: dropped. */
+  room?: HeldMessages;
 }
+
+/**
+ * On the message of a `message-received` event that waited before it was stored
+ * (#8191): when the hub took it in, by the clock that it runs on
+ * (`performance.now()`). That one never goes back, as a machine's clock can.
+ * `HELD_BACK` is set for one out of `HeldMessages`, and earlier by what its stamp
+ * says that it was on its way; `BEHIND_A_LOCK` for one out of the queue below; without either a message comes as it is taken in. Symbols,
+ * so `JSON.stringify` keeps them inside the hub.
+ */
+export const HELD_BACK = Symbol("held back");
+export const BEHIND_A_LOCK = Symbol("behind a lock");
+export type Waited = { [HELD_BACK]?: number; [BEHIND_A_LOCK]?: number };
+
+/** When the hub took this message in, by the clock that it runs on. */
+export const takenInAt = (message: Waited): number =>
+  message[HELD_BACK] ?? message[BEHIND_A_LOCK] ?? performance.now();
 
 /** One deferred message write handed over by the `socket.on("message")` guard. */
 export type DeferredMessageWrite = {
@@ -26,7 +45,13 @@ export type DeferredMessageWrite = {
   /** Re-invokes `store.messages.addMessage` with the ORIGINAL arguments. */
   write: () => StoredMessage;
   /** Emits the `update` broadcast + `message-received` event for the LANDED row. */
-  publish: (msg: StoredMessage) => void;
+  publish: (
+    msg: StoredMessage,
+    waited: typeof HELD_BACK | typeof BEHIND_A_LOCK
+  ) => void;
+  /** For the waiting room: what the message holds, and when it was written. */
+  content?: unknown;
+  generatedAt?: number;
 };
 
 type QueuedOp = DeferredMessageWrite & { attempts: number; enqueuedAt: number };
@@ -37,6 +62,7 @@ type QueuedOp = DeferredMessageWrite & { attempts: number; enqueuedAt: number };
 const DEFAULT_MAX_ATTEMPTS = 3;
 const DEFAULT_QUEUE_CAP = 10_000;
 const DEFAULT_BACKOFF_BASE_MS = 50;
+const LOCKED = { code: "SQLITE_BUSY" };
 
 /**
  * True when `error` is SQLite's SQLITE_BUSY — primary result code 5, "the database
@@ -95,6 +121,8 @@ export function sqliteErrorContext(error: unknown): Record<string, unknown> {
  *   - FIFO per process; bounded capacity drops the OLDEST op and logs once.
  *   - Only SQLITE_BUSY is retried; any other write error drops immediately (it is
  *     not transient) and is logged with `code`/`errno`.
+ *   - With a room (#8019) an op that would be dropped waits there instead, unless
+ *     the error is the message's own.
  *   - Every drop/failure is logged through `ErrorLogger.error` under
  *     `MESSAGE_WRITE_CATEGORY` (rate-limited per category, #1141) — never silently.
  *   - `flush()` drains synchronously at shutdown (ONE attempt per op); `stop()`
@@ -119,6 +147,7 @@ export class MessageWriteRetryQueue {
   private readonly queueCap: number;
   private readonly backoffBaseMs: number;
   private readonly getNow: () => number;
+  private readonly room: HeldMessages | undefined;
 
   constructor(
     private readonly errorLogger: ErrorLogger | null,
@@ -128,6 +157,16 @@ export class MessageWriteRetryQueue {
     this.queueCap = options?.queueCap ?? DEFAULT_QUEUE_CAP;
     this.backoffBaseMs = options?.backoffBaseMs ?? DEFAULT_BACKOFF_BASE_MS;
     this.getNow = options?.getNow ?? Date.now;
+    this.room = options?.room;
+    this.room?.lookAt(() => this.queue);
+  }
+
+  /**
+   * A message that met something else than a lock (#8019). True: it waits in the
+   * room. False: it is lost, and the room, if there is one, tells the chat so.
+   */
+  refused(op: DeferredMessageWrite, error: unknown): boolean {
+    return this.room?.take(op, error) ?? false;
   }
 
   /** Synchronous, never-throwing: push the op and schedule the first deferred attempt. */
@@ -146,14 +185,16 @@ export class MessageWriteRetryQueue {
       }
       if (this.queue.length >= this.queueCap) {
         const dropped = this.queue.shift();
-        this.safeLog(
-          "error",
-          "message write retry queue overflow — dropped oldest message",
-          dropped,
-          { queueCap: this.queueCap, localId: dropped?.localId ?? null }
-        );
+        if (!dropped || !this.toRoom(dropped, LOCKED))
+          this.safeLog(
+            "error",
+            "message write retry queue overflow — dropped oldest message",
+            dropped,
+            { queueCap: this.queueCap, localId: dropped?.localId ?? null }
+          );
       }
       this.queue.push({ ...op, attempts: 0, enqueuedAt: this.getNow() });
+      this.room?.watch();
       // The lock was observed held a moment ago — wait one backoff step before the
       // first re-attempt rather than re-blocking the event loop immediately.
       this.scheduleDrain(this.backoffBaseMs);
@@ -181,11 +222,13 @@ export class MessageWriteRetryQueue {
     } finally {
       this.flushing = false;
     }
+    this.room?.flush();
   }
 
   /** Cancel the scheduled drain and refuse further enqueues. */
   stop(): void {
     this.stopped = true;
+    this.room?.stop();
     if (this.drainTimer) {
       clearTimeout(this.drainTimer);
       this.drainTimer = null;
@@ -237,6 +280,8 @@ export class MessageWriteRetryQueue {
         return "retry";
       }
       this.queue.shift();
+      // #8019: what a further try could still store waits in the room.
+      if (this.toRoom(op, error)) return "dropped";
       // Terminal drop = user-visible data loss: persist the row (bounded: if the
       // lock is still held this INSERT waits up to busy_timeout once more) —
       // except during shutdown flush, where the exit path must not block.
@@ -276,7 +321,7 @@ export class MessageWriteRetryQueue {
       }
     );
     try {
-      op.publish(msg);
+      op.publish(msg, BEHIND_A_LOCK);
     } catch (error) {
       // The row is persisted; a publish failure (e.g. an ancillary index write) must
       // not re-queue the message — clients converge on their next fetch/poll.
@@ -288,6 +333,11 @@ export class MessageWriteRetryQueue {
       );
     }
     return "applied";
+  }
+
+  private toRoom(op: QueuedOp, error: unknown): boolean {
+    const waitedMs = Math.max(0, this.getNow() - op.enqueuedAt);
+    return this.room?.take(op, error, waitedMs) ?? false;
   }
 
   /** errorLogger is non-throwing by contract, but wrap defensively. */

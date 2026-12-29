@@ -443,7 +443,7 @@ function AttachmentItem({
             {attachment.name}
           </Button>
         )}
-        <p className="text-xs text-[var(--app-fg)]/50">
+        <p className="text-xs text-[var(--app-fg)]/50 break-words">
           {file ? formatFileSize(file.size) : ""}
           {!attachment.isValid && (
             <span className="text-red-500 ml-2 font-medium">

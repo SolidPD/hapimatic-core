@@ -41,9 +41,24 @@ export type NodeRegistryOptions = {
   homeUrlGuard?: (url: string) => Promise<boolean>;
 };
 
+/**
+ * #7862: the request header by which a hub asks a machine to say whose each row
+ * of `GET /federation/sessions` is; the value is `1`. A machine sends the name
+ * only to a hub that asks, so a hub that does not ask gets the rows as they were.
+ */
+export const SESSION_NAMESPACES_HEADER = "X-Hapi-Session-Namespaces";
+
+/**
+ * A row as the hub stores it (#7862): the shared summary, and the name its
+ * machine said. Absent: the machine does not say it. The name stays on the hub:
+ * `getAllRemoteSessions` takes it off, and a caller of `locateSession` or
+ * `locateSessionByTag` puts it in no answer.
+ */
+export type StoredRemoteSession = SessionSummary & { namespace?: string };
+
 export type CachedRemoteSessions = {
   nodeId: string;
   nodeLabel: string;
-  sessions: SessionSummary[];
+  sessions: StoredRemoteSession[];
   fetchedAt: number;
 };

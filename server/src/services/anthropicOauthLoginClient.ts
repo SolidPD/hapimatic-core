@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { describeExpiresIn, finiteExpiresIn } from "@hapi/protocol";
+import {
+  describeExpiresIn,
+  finiteExpiresIn,
+  keepKnownPlan,
+  planFromOauthProfile,
+  type AccountPlan,
+} from "@hapi/protocol";
 
 /**
  * Anthropic OAuth login client — PKCE authorization-code flow for issue #1263
@@ -239,6 +245,12 @@ export interface OauthProfile {
   displayName: string;
   organizationUuid: string;
   organizationName: string;
+  /** Our word for the plan, `""` when the profile names none we know (#6113). */
+  subscriptionType: string;
+  /** Anthropic's tier text as it came, `""` beside an unknown plan. */
+  rateLimitTier: string;
+  /** Anthropic's name for a plan that is not in our table, else null. */
+  unrecognizedType: string | null;
 }
 
 interface OauthProfileResponse {
@@ -247,7 +259,8 @@ interface OauthProfileResponse {
 }
 
 /**
- * Fetch the OAuth profile for identity enrichment (display name + organization).
+ * Fetch the OAuth profile for identity enrichment (display name + organization)
+ * and for the plan (#6113). A plan that cannot be read never costs the identity.
  * Mirrors the wire contract of `cli/src/accounts/oauthProfile.ts`. Returns
  * `null` on ANY failure so the caller can fall back to the token response's
  * `account` fields. NEVER logs the access token.
@@ -275,8 +288,41 @@ export async function fetchOauthProfile(
       displayName: body.account?.display_name ?? "",
       organizationUuid: body.organization?.uuid ?? "",
       organizationName: body.organization?.name ?? "",
+      ...planFromOauthProfile(body),
     };
   } catch {
     return null;
   }
+}
+
+/**
+ * The plan a sign-in stores (#6113): the one its profile named, else, field by
+ * field, the one the replaced record knew, else `""`. It is always a new object
+ * with exactly these two texts. The caller spreads it into the record after the
+ * identity, so anything else in it (the profile's own null email, say) would
+ * fail a sign-in whose code is already spent. Never throws.
+ *
+ * A profile that names no plan of our table gets one log line with the short id
+ * and Anthropic's name for it, whether or not a known plan is kept: that line is
+ * how a new name comes to light. No token and no email.
+ */
+export function signInPlan(
+  profile: OauthProfile | null,
+  replaced: { subscriptionType?: unknown; rateLimitTier?: unknown } | null,
+  accountUuid: string
+): AccountPlan {
+  if (profile && !profile.subscriptionType) {
+    const named =
+      profile.unrecognizedType === null
+        ? "the profile names no plan type"
+        : `the profile names a plan type we do not know: ${JSON.stringify(profile.unrecognizedType.slice(0, 60))}`;
+    console.log(`[accounts] sign-in ${accountUuid.slice(0, 8)}: ${named}`);
+  }
+  return keepKnownPlan(
+    {
+      subscriptionType: profile?.subscriptionType ?? "",
+      rateLimitTier: profile?.rateLimitTier ?? "",
+    },
+    replaced
+  );
 }

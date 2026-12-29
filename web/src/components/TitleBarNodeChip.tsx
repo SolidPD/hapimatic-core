@@ -23,6 +23,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { MENU_TITLE } from "@/components/ui/menuPrimitives";
 import { useAppContext } from "@/lib/app-context";
+import { isInOwnBox } from "@/lib/ownBox";
 import {
   federationHealthAvailable,
   useFederationNodesInfo,
@@ -486,7 +487,10 @@ export function TitleBarNodeChip({
             data-testid="titlebar-node-chip"
             onPointerDownCapture={disarmSwallow}
             onKeyDownCapture={disarmSwallow}
-            onTouchStartCapture={() => {
+            // The chip's Node Health dialog sends its touches up here through
+            // React; a hold in it is not one on the chip (#7551).
+            onTouchStartCapture={e => {
+              if (!isInOwnBox(e)) return;
               longPressed.current = false;
               clearPressTimer();
               pressTimer.current = window.setTimeout(() => {
@@ -507,7 +511,9 @@ export function TitleBarNodeChip({
               }
               setHintOpen(false);
             }}
-            onContextMenu={e => e.preventDefault()}
+            onContextMenu={e => {
+              if (isInOwnBox(e)) e.preventDefault();
+            }}
           >
             <NodeBadge
               nodeId={localNode.nodeId}

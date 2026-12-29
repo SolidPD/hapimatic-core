@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /* eslint-disable max-lines -- Cohesive session-state cache; architecture-hotspot-review.md verdict is "Keep" (not a decomposition target). Crossed 1500 in #2862 (tag-keyed pending-parent map for the timeout-after-success fix); matches the grandfathering on sibling orchestrators syncEngine.ts / nodeRegistry.ts / store/index.ts. */
-import { lstat } from "node:fs/promises";
-import { join } from "node:path";
-import { AgentStateSchema, MetadataSchema } from "@hapi/protocol/schemas";
+import {
+  AgentStateSchema,
+  MetadataSchema,
+  SessionSchema,
+} from "@hapi/protocol/schemas";
 import {
   ASSUMED_SMALL_WINDOW_TOKENS,
   PromptCacheStateSchema,
@@ -30,9 +32,9 @@ import type {
   UiCollapseState,
 } from "@hapi/protocol/types";
 import type { EffortLevel } from "@hapi/protocol/effort";
-import { inOwnFolder, removeOwnEntryInTurns } from "@hapi/protocol/ownFolder";
 import type { Store } from "../store";
-import type { ErrorLogger } from "../logging/errorLogger";
+import type { ErrorLogger, ErrorLogOptions } from "../logging/errorLogger";
+import { isSqliteBusy } from "../socket/handlers/cli/messageWriteRetryQueue";
 import type { StoredSession } from "../store/types";
 import type { BillableIntervalTracker } from "../billable/intervalTracker";
 import type {
@@ -59,6 +61,7 @@ import {
 } from "../billableSwitch/trackingStart";
 import { clampAliveTime } from "./aliveTime";
 import { isHubArchiveHeld } from "./archiveHold";
+import { restartIsEnding } from "./cutTurnLine";
 import { EventPublisher } from "./eventPublisher";
 import { buildSessionRecord } from "./sessionRecord";
 import { TodosSchema } from "./todos";
@@ -163,6 +166,25 @@ type PendingParentLink = {
   operatorFacing?: true;
 };
 
+/** What the store could not take yet of a session's own values (#3726, #7998). */
+type OwedValues = {
+  /** A mark: the total is read when it is written. */
+  time?: true;
+  /**
+   * The refused value itself, as with the figures, because a record that is
+   * built anew fills what it does not know from the old row.
+   */
+  model?: { resolvedModel: string };
+  figures?: ContextFigures;
+  /** #4569's note of a usage limit; without `kept` it is to go. */
+  note?: OwedNote;
+};
+type OwedNote = { kept?: KeptLimit };
+type ContextFigures = Pick<
+  StoredSession,
+  "contextWindowTokens" | "contextUsedTokens" | "contextPercentage"
+>;
+
 /**
  * Issue #7225: who changed an operator-facing mark and through which door, for
  * the one change log line the owning node writes per applied change.
@@ -198,9 +220,50 @@ function mergeQueuedMark(
     : entry;
 }
 
+/**
+ * Issue #4569: in the session's stored record, as #7735's note on a cut turn: the
+ * limit that stood when a restart for a renewed sign-in ended the program. The next
+ * program of the same account knows nothing of it, nor does a hub that begins anew.
+ */
+const KEPT_LIMIT_KEY = "limitOverRestart";
+
+interface KeptLimit {
+  limit: NonNullable<Session["rateLimited"]>;
+  accountUuid?: string;
+  /** When the program ended; 0 once the next one is there and has the limit back. */
+  endedAt: number;
+  /**
+   * Whether a person had stopped the session, by his last word on it. The ledger
+   * cannot say: the restart's own interrupt closes an open turn as his does.
+   */
+  stopped?: boolean;
+  /** #8165: the program that names the limit itself, and when it attached (0: not
+   * known): the next one's first heartbeat still comes under the old number. */
+  hostPid?: number;
+  attachedAt?: number;
+  /** Beside the account: whose limit it is (#8165). */
+  apiKeyId?: string;
+}
+
+/** A note that nobody can read is none; what is owed of it is newer. */
+function keptLimit(session: Session, owed?: object): KeptLimit | null {
+  const all = session.metadata as Record<string, unknown> | null;
+  const { kept } = (owed ?? { kept: all?.[KEPT_LIMIT_KEY] }) as OwedNote;
+  const read = SessionSchema.shape.rateLimited.safeParse(kept?.limit);
+  return read.data && typeof kept?.endedAt === "number" ? kept : null;
+}
+
+/** #6113: one menu switch that waits, see `menuSwitches` in the cache. */
+type MenuSwitch = { ran?: string; begun: boolean; reported: boolean };
+
 export class SessionCache {
   private readonly sessions: Map<string, Session> = new Map();
   private readonly lastBroadcastAtBySessionId: Map<string, number> = new Map();
+  /** #4569: the limit of a session that fell silent, until its next heartbeat. */
+  private readonly limitAtSilence = new Map<string, KeptLimit["limit"]>();
+  /** #8165: whom `limitWaitsForPress` holds only because nobody can say. */
+  private readonly onlyDoubt = new Set<string>();
+  private readonly attachedAt: (session: Session) => number;
   /** Pending branch info for sessions that haven't registered yet */
   private readonly pendingBranchInfo: Map<
     string,
@@ -304,6 +367,18 @@ export class SessionCache {
    * tracker's state. Dropped where the session is removed.
    */
   private readonly leftoverRequestIds: Map<string, Set<string>> = new Map();
+  /** #3726, #7998: per session, what the store could not take yet (`storeNow`). */
+  private readonly owed: Map<string, OwedValues & { held: boolean }> =
+    new Map();
+  /**
+   * #6113: switches in the model menu that wait for their first answer, by
+   * session: the model reported before a turn began after the switch, whether one
+   * has begun, and whether usage was reported since. In such a turn another model
+   * reported ends the wait, or its end with its usage reported; the two come in
+   * either order. In memory only; a session's end keeps it, because a switch
+   * restarts a tmux or pty session. A move to another account waits the same way.
+   */
+  private readonly menuSwitches = new Map<string, MenuSwitch>();
   private onStallReset?: (gapMs: number, inactiveSessions: number) => void;
 
   /**
@@ -343,8 +418,19 @@ export class SessionCache {
       billableWrites?: IntervalWriteService;
       /** Issue #7225: the operator-facing change log's writer. */
       errorLogger?: ErrorLogger | null;
+      attachedAt?: (session: Session) => number;
     }
   ) {
+    // Unread is not known: his Stop goes on, and so does a heartbeat (#8165).
+    this.attachedAt = session => {
+      try {
+        return options?.attachedAt?.(session) ?? 0;
+      } catch (error) {
+        const what = `nobody can read when ${session.id} attached: ${error}`;
+        this.errorLogger?.warn(what, { category: "sync", persist: false });
+        return 0;
+      }
+    };
     this.errorLogger = options?.errorLogger ?? null;
     this.onForceKill = options?.onForceKill;
     this.onHeldArchivedHeartbeat = options?.onHeldArchivedHeartbeat;
@@ -459,22 +545,6 @@ export class SessionCache {
       scrubbed++;
     }
     return scrubbed;
-  }
-
-  /**
-   * Find all sessions (other than excludeId) that reference worktreePath
-   * as their CWD via either metadata.path or metadata.worktree.worktreePath.
-   * Used by SyncEngine to refuse worktree cleanup when siblings still own it.
-   * Bug context: #1364.
-   */
-  findOtherSessionsByCwd(worktreePath: string, excludeId: string): Session[] {
-    return this.getSessions()
-      .filter(s => s.id !== excludeId)
-      .filter(
-        s =>
-          s.metadata?.path === worktreePath ||
-          s.metadata?.worktree?.worktreePath === worktreePath
-      );
   }
 
   /**
@@ -977,8 +1047,12 @@ export class SessionCache {
     // in-memory value exists — the rebuild used to drop both on every store
     // write, which is what made the composer chip flash the "High" default
     // and show the previous turn's model after a pick.
+    // #7998: a value the store has not taken yet is newer than its row. The
+    // rebuild fills an unknown figure from the row, and the next write would
+    // store that old one again.
+    const owed = this.owed.get(sessionId);
     const session: Session = buildSessionRecord({
-      stored,
+      stored: owed ? { ...stored, ...owed.model, ...owed.figures } : stored,
       existing,
       metadata,
       agentState,
@@ -1116,6 +1190,8 @@ export class SessionCache {
     compactsAtSetting?: boolean;
     // Issue #1653: blocked-on-TUI-prompt state riding the keepAlive runtime.
     blockedOnTuiPrompt?: { message: string; since: number } | null;
+    signInRefused?: { since: number } | null; // #8037
+    noAnswer?: { since: number; trialAt: number | null } | null; // #8219
     // Issue #1647: rate-limited (429 session-limit) state riding the runtime.
     rateLimited?: {
       resetText: string;
@@ -1171,6 +1247,8 @@ export class SessionCache {
     const wasThinking = session.thinking;
     const previousBlockedOnTuiPrompt = session.blockedOnTuiPrompt;
     const previousRateLimited = session.rateLimited;
+    const refusedBefore = session.signInRefused?.since;
+    const noAnswerBefore = session.noAnswer?.since;
     const previousBackgroundAgents = session.backgroundAgents;
     const previousPermissionMode = session.permissionMode;
     const previousModelMode = session.modelMode;
@@ -1188,6 +1266,16 @@ export class SessionCache {
     session.active = true;
     session.activeAt = Math.max(session.activeAt, t);
     session.thinking = Boolean(payload.thinking);
+    // Issue #7735: the witness of the mark "open at a terminal" (`terminalHeld`),
+    // by the hub's own clock. It starts anew while no mark stands, so that a new
+    // one has its minute; at every word that is not "remote"; and at the first
+    // word after a silence, because another program can speak before the one at
+    // whose terminal somebody sits. The word before this one came no earlier than
+    // `thinkingAt` says, so no silence is missed.
+    const marked = session.agentState?.controlledByUser === true;
+    const silentMs = Date.now() - session.thinkingAt;
+    if (!marked || payload.mode !== "remote" || silentMs > 10_000)
+      session.terminalAt = Date.now();
     session.thinkingAt = t;
     // Issue #1653: always-assign (mirrors `thinking`) — the CLI sends this every
     // keepAlive tick, so a dropped emit self-heals and a clear (null) lands; an
@@ -1198,6 +1286,50 @@ export class SessionCache {
     // lands and a dropped emit self-heals next tick. An old CLI binary on a
     // mixed-version mesh omits the field → resolves to null (harmless).
     session.rateLimited = payload.rateLimited ?? null;
+    this.limitAtSilence.delete(session.id);
+    // Issue #4569: the limit that the note keeps stands on until this program works,
+    // or is refused itself. One that comes ten minutes late gets nothing back, but
+    // where he has stopped the session (#8165). Its own program speaks for itself.
+    const own = session.rateLimited;
+    const kept = this.limitNote(session);
+    const itself = this.isItsOwn(session, kept);
+    if (kept) {
+      const { limit, endedAt, stopped } = kept;
+      const now = Date.now();
+      const late = endedAt > 0 && !stopped && now - endedAt > 10 * 60_000;
+      const { accountUuid, apiKeyId } = session.metadata ?? {};
+      const moved =
+        kept.accountUuid !== accountUuid || kept.apiKeyId !== apiKeyId;
+      const gone = moved || (itself ? !own : session.thinking || !!own || late);
+      // Two hours behind the reset no nudge is set again, and the note goes. Not that
+      // of a session which sleeps until a press: its queue would open by itself. The
+      // first heartbeat at a new hub settles whether it does, so the second one asks.
+      // It still shows the limit: the queue goes when it hears the hold end.
+      const old =
+        !!previousRateLimited &&
+        !session.limitWaitsForPress &&
+        now - (limit.resetAt ?? now) > 2 * 60 * 60_000;
+      if (!gone) session.rateLimited ??= limit;
+      else if (moved || itself || (endedAt && !stopped))
+        session.limitWaitsForPress = null;
+      if (gone || old) this.keepLimit(session.id);
+      else if (endedAt) this.keepLimit(session.id, { ...kept, endedAt: 0 });
+    }
+    if (own && !itself && this.heStopped(session)) this.noteLimit(session);
+    // #8165: a doubt goes with its limit, or it would hold the next one's queue.
+    if (!session.rateLimited && this.onlyDoubt.delete(session.id))
+      session.limitWaitsForPress = null;
+    // Issue #8037: the same, before any event goes out: the queue's drain hears
+    // `thinking: false` in the first of them. A word nobody can read is none.
+    const refused = payload.signInRefused?.since;
+    session.signInRefused =
+      typeof refused === "number" ? { since: refused } : null;
+    const { since, trialAt } = payload.noAnswer ?? {}; // Issue #8219: the same.
+    session.noAnswer =
+      typeof since === "number" &&
+      (trialAt === null || typeof trialAt === "number")
+        ? { since, trialAt }
+        : null;
     // Issue #4383: K11 normalise — a null-on-the-wire becomes ABSENT on the
     // record (NOT null, unlike rateLimited). The absent key is dropped by the
     // whole-record `refreshSession` emit so a rebuild never clears the hub; the
@@ -1232,11 +1364,7 @@ export class SessionCache {
             (session.serverAccumulatedMs ?? 0) + elapsed;
           session.thinkingStartedAt = undefined;
           // Persist to DB on thinking stop (natural checkpoint)
-          this.store.sessions.updateSessionServerTime(
-            payload.sid,
-            session.serverAccumulatedMs,
-            session.namespace
-          );
+          this.storeServerTime(session, elapsed);
         }
       }
     }
@@ -1327,11 +1455,36 @@ export class SessionCache {
         console.log(
           `[sessionCache #3769] ${session.id} resolvedModel ${previousResolvedModel ?? "?"}->${payload.resolvedModel} ctxWin=${session.contextWindowTokens ?? "?"}`
         );
-        this.store.sessions.updateSessionResolvedModel(
-          session.id,
-          payload.resolvedModel,
-          session.namespace
-        );
+        this.storeValue(session, {
+          model: { resolvedModel: payload.resolvedModel },
+        });
+      }
+    }
+
+    // #6113: the wrapper's tick can tell a menu switch before the hub's own call
+    // returns. A first tick after a hub restart (no mode known) is no switch, but
+    // one that lost the pin is: a program that starts sets its pin a moment later.
+    if (
+      session.rawModel === undefined &&
+      ((previousModelMode !== undefined &&
+        session.modelMode !== previousModelMode) ||
+        (previousRawModel !== undefined &&
+          !this.isModelSwitchUnsettled(session.id)))
+    ) {
+      this.awaitModelSwitch(session.id, previousResolvedModel);
+    }
+    const waiting = this.menuSwitches.get(session.id);
+    if (waiting) {
+      if (!wasThinking && session.thinking) waiting.begun = true;
+      // The turn that ran at the switch still reports the old choice.
+      if (!waiting.begun) waiting.ran = session.resolvedModel;
+      const used = payload.contextUsedTokens ?? previousContextUsedTokens;
+      if (waiting.begun && used !== previousContextUsedTokens) {
+        waiting.reported = true;
+      }
+      const answered = waiting.reported && !session.thinking;
+      if (answered || session.resolvedModel !== waiting.ran) {
+        this.menuSwitches.delete(session.id);
       }
     }
 
@@ -1351,13 +1504,7 @@ export class SessionCache {
       session.contextUsedTokens !== previousContextUsedTokens ||
       session.contextPercentage !== previousContextPercentage
     ) {
-      this.store.sessions.updateSessionContextUsage(
-        session.id,
-        session.contextWindowTokens ?? null,
-        session.contextUsedTokens ?? null,
-        session.contextPercentage ?? null,
-        session.namespace
-      );
+      this.storeValue(session, { figures: contextFigures(session) });
     }
 
     const now = Date.now();
@@ -1451,6 +1598,22 @@ export class SessionCache {
           contextPercentage: session.contextPercentage,
           contextWindowSource: session.contextWindowSource,
         },
+      });
+    }
+    // Issue #8037: an event of its own, when it changes. A key more in the periodic
+    // one would make every open page read its lists again at each heartbeat.
+    if (refusedBefore !== session.signInRefused?.since) {
+      this.publisher.emit({
+        type: "session-updated",
+        sessionId: session.id,
+        data: { signInRefused: session.signInRefused },
+      });
+    }
+    if (noAnswerBefore !== session.noAnswer?.since) {
+      this.publisher.emit({
+        type: "session-updated",
+        sessionId: session.id,
+        data: { noAnswer: session.noAnswer }, // Issue #8219
       });
     }
     return {
@@ -1558,10 +1721,19 @@ export class SessionCache {
     // Clear inactive + force-kill escalation so expireInactive's 5-min watchdog
     // does not re-fire on this confirmed-alive session.
     this.firstInactiveAt.delete(sessionId);
+    // Issue #4569: it is the same program, still at its usage limit. This event
+    // opens the queue, and the heartbeat that names the limit comes later.
+    const limit =
+      this.limitAtSilence.get(sessionId) ?? this.limitNote(session)?.limit;
+    if (limit) session.rateLimited = limit;
     this.publisher.emit({
       type: "session-updated",
       sessionId,
-      data: { active: true, activeAt: session.activeAt },
+      data: {
+        active: true,
+        activeAt: session.activeAt,
+        ...(limit && { rateLimited: limit }),
+      },
     });
     return true;
   }
@@ -1569,8 +1741,8 @@ export class SessionCache {
   /**
    * #6559 (R12, Task 10 item 9): a context reset gave the session a fresh
    * conversation, so its last context figures are stale. Zero the used tokens and
-   * percentage (the window is unchanged), persist them through the same store
-   * call the alive handler uses, and broadcast. The alive handler keeps a figure
+   * percentage (the window is unchanged), persist them the way the alive
+   * handler does (`storeValue`), and broadcast. The alive handler keeps a figure
    * whenever a tick omits the field, so without this the old value would stand
    * until the fresh conversation's first report. Returns false for an unknown
    * session.
@@ -1583,17 +1755,39 @@ export class SessionCache {
       session.contextWindowSource === "unknown" ? undefined : 0;
     session.contextUsedTokens = 0;
     session.contextPercentage = percentage;
-    this.store.sessions.updateSessionContextUsage(
-      session.id,
-      session.contextWindowTokens ?? null,
-      0,
-      percentage ?? null,
-      session.namespace
-    );
+    this.storeValue(session, { figures: contextFigures(session) });
     this.publisher.emit({
       type: "session-updated",
       sessionId,
       data: { contextUsedTokens: 0, contextPercentage: percentage },
+    });
+    return true;
+  }
+
+  /**
+   * Issue #8019: set or clear the ephemeral `messagesNotSaved` field; the waiting
+   * room (`heldMessages.ts`) is its only writer and calls every five seconds.
+   * Returns false, with no emit, for an unknown session or when nothing changes.
+   * It is not in the session list, so no list asks for it.
+   */
+  setMessagesNotSaved(
+    sessionId: string,
+    value: { since: number; diskFull: boolean } | null
+  ): boolean {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+    const current = session.messagesNotSaved ?? null;
+    if (
+      current?.since === value?.since &&
+      current?.diskFull === value?.diskFull
+    ) {
+      return false;
+    }
+    session.messagesNotSaved = value;
+    this.publisher.emit({
+      type: "session-updated",
+      sessionId,
+      data: { messagesNotSaved: value },
     });
     return true;
   }
@@ -1631,6 +1825,270 @@ export class SessionCache {
     return true;
   }
 
+  /**
+   * Issue #7735 (R5): set or clear the ephemeral `signInRestartWait` field: the
+   * session's restart for a new sign-in waits, and why. `SyncEngine` writes it for
+   * every answer; `CutTurnLine.mark` takes it back when the end goes out. The SAME
+   * reason keeps the first `since` and emits nothing, because
+   * the daemon asks every 30 s and every event here makes every open page read
+   * its lists again. A session that is not active takes no word: nobody asks for
+   * its restart, and an answer can come after its end. Returns false, with no
+   * emit, when nothing changes. Never persisted, not part of the keepalive emit.
+   */
+  setSignInRestartWait(
+    sessionId: string,
+    value: { reason: string; since: number } | null
+  ): boolean {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+    const current = session.signInRestartWait ?? null;
+    let next = session.active ? value : null;
+    if (next && next.reason === current?.reason) next = current;
+    if (next === current) return false;
+    session.signInRestartWait = next;
+    this.publisher.emit({
+      type: "session-updated",
+      sessionId,
+      data: { signInRestartWait: next },
+    });
+    return true;
+  }
+
+  /**
+   * Issue #4569: see `limitWaitsForPress`. An event of its own, at a change. Not
+   * `said` (#8165): nobody can say whether he has stopped it, nor does a note.
+   */
+  setLimitWaitsForPress(sessionId: string, value: boolean, said = true): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    const changes = !!session.limitWaitsForPress !== value;
+    if (said) this.onlyDoubt.delete(sessionId);
+    else if (changes) this.onlyDoubt.add(sessionId);
+    session.limitWaitsForPress = value;
+    // The note tells it to a hub that begins anew. Not one that this heartbeat ends.
+    const kept = this.limitNote(session);
+    const { active, rateLimited } = session;
+    const itself = active && this.isItsOwn(session, kept);
+    const same = !active || rateLimited?.since === kept?.limit.since;
+    if (kept && !itself && same && said) {
+      const endedAt = active ? 0 : Date.now();
+      this.keepLimit(sessionId, { ...kept, endedAt, stopped: value });
+    } else if (kept && !value) this.keepLimit(sessionId);
+    else if (value && said) this.noteLimit(session);
+    if (!changes) return;
+    const data = { limitWaitsForPress: value };
+    this.publisher.emit({ type: "session-updated", sessionId, data });
+  }
+
+  /** #8165: whether a person has stopped it. Unset: nobody can say. */
+  private heStopped({ id, limitWaitsForPress }: Session): boolean | undefined {
+    const doubt = limitWaitsForPress && this.onlyDoubt.has(id);
+    return doubt ? undefined : !!limitWaitsForPress;
+  }
+
+  /** #8165: whether the note is of the program that lives now, by both its signs. */
+  private isItsOwn(session: Session, kept: KeptLimit | null): boolean {
+    if (kept?.hostPid !== (session.metadata?.hostPid ?? 0)) return false;
+    return (kept.attachedAt ?? 0) === this.attachedAt(session);
+  }
+
+  /** The limit in a new note: as he stops it (#8165), or over its program's end. */
+  private noteLimit(session: Session, endedAt = 0): void {
+    const limit = session.rateLimited ?? this.limitAtSilence.get(session.id);
+    if (!limit) return;
+    const { accountUuid, apiKeyId, hostPid = 0 } = session.metadata ?? {};
+    const stopped = this.heStopped(session);
+    const note = { limit, accountUuid, apiKeyId, endedAt, stopped };
+    const its = endedAt
+      ? {}
+      : { hostPid, attachedAt: this.attachedAt(session) };
+    this.keepLimit(session.id, { ...note, ...its });
+  }
+
+  /** Issue #4569: the note as it stands. Whoever reads it asks here: it can be owed. */
+  limitNote(session: Session): KeptLimit | null {
+    return keptLimit(session, this.owed.get(session.id)?.note);
+  }
+
+  /**
+   * Issue #4569: writes the note, or takes it away. Every write builds the session's
+   * record anew, so it comes behind the heartbeat or the end that asks for it.
+   */
+  private keepLimit(sessionId: string, kept?: KeptLimit): void {
+    queueMicrotask(() => {
+      const session = this.sessions.get(sessionId);
+      const refused = session && this.storeNow(session, { note: { kept } });
+      if (!refused) return;
+      const what = "the note of a usage limit over a restart";
+      this.sayOwed(session, refused.error, what, { category: "sync" });
+    });
+  }
+
+  /** #3726: a session's accumulated time, to which `pieceMs` was just added. */
+  private storeServerTime(session: Session, pieceMs: number): void {
+    const refused = this.storeNow(session, { time: true });
+    if (!refused) return;
+    this.sayOwed(
+      session,
+      refused.error,
+      `${pieceMs} ms of thinking time of session ${session.id}`,
+      {
+        category: "server-time",
+        context: { pieceMs, totalMs: session.serverAccumulatedMs ?? 0 },
+      }
+    );
+  }
+
+  /**
+   * #7998: a new model or new context figures. A refused one is named only when
+   * none was owed yet: a session at work changes them every few seconds.
+   */
+  private storeValue(
+    session: Session,
+    fresh: Pick<OwedValues, "model"> | Pick<OwedValues, "figures">
+  ): void {
+    const before = this.owed.get(session.id);
+    const refused = this.storeNow(session, fresh);
+    const [[key, value]] = Object.entries(fresh);
+    if (!refused || before?.[key as keyof OwedValues]) return;
+    const [[what, words]] = owedInWords(session, fresh);
+    this.sayOwed(
+      session,
+      refused.error,
+      `${what} of session ${session.id} (${words})`,
+      { category: "session-values", context: value }
+    );
+  }
+
+  /**
+   * #3726, #7998: writes what is new of a session, with what it owed before.
+   * Never throws and never waits, so these writes keep no sign of life, no
+   * session's end, no stop of a turn and no sweep from going on while the
+   * database is held. What is refused stays owed (`storeOwed`); a newer value
+   * takes the place of an owed one. An owed note is left to `storeOwed`: its write
+   * builds the record anew, and whoever stores here in the middle of a sign of life
+   * or of an end goes on with the one it holds.
+   */
+  private storeNow(
+    session: Session,
+    fresh: OwedValues
+  ): { error: unknown } | null {
+    const { note, ...before } = this.owed.get(session.id) ?? {};
+    const owed: OwedValues & { held: boolean } = {
+      ...before,
+      ...fresh,
+      held: false,
+    };
+    let refused: { error: unknown } | null = null;
+    try {
+      this.writeOwed(session, owed);
+    } catch (error) {
+      owed.held = isSqliteBusy(error);
+      refused = { error };
+    }
+    if (note && !fresh.note) owed.note = note;
+    if (refused || owed.note) this.owed.set(session.id, owed);
+    return refused;
+  }
+
+  /** One value after the other; throws at the first that the store refuses. */
+  private writeOwed(session: Session, owed: OwedValues): void {
+    const { id, namespace } = session;
+    if (owed.time) {
+      // The whole total, not a sum of pieces: written again, it counts nothing twice.
+      const total = session.serverAccumulatedMs ?? 0;
+      this.store.sessions.updateSessionServerTime(id, total, namespace);
+      delete owed.time;
+    }
+    if (owed.model) {
+      const { resolvedModel } = owed.model;
+      this.store.sessions.updateSessionResolvedModel(
+        id,
+        resolvedModel,
+        namespace
+      );
+      delete owed.model;
+    }
+    if (owed.figures) {
+      this.store.sessions.updateSessionContextUsage(
+        id,
+        owed.figures.contextWindowTokens,
+        owed.figures.contextUsedTokens,
+        owed.figures.contextPercentage,
+        namespace
+      );
+      delete owed.figures;
+    }
+    if (owed.note) {
+      const note = { [KEPT_LIMIT_KEY]: owed.note.kept };
+      const { turns } = this.store;
+      const stored = turns.withBusyTimeout(0, () =>
+        this.patchMetadata(id, old => ({ ...old, ...note }))
+      );
+      // The store says no more than that; a held database is what it is most often.
+      const code = stored || turns.tryWriteLock(0) ? undefined : "SQLITE_BUSY";
+      if (!stored) throw Object.assign(new Error("not written"), { code });
+      delete owed.note;
+    }
+    this.owed.delete(id);
+  }
+
+  /** One line in the log for what the store refused. */
+  private sayOwed(
+    session: Session,
+    error: unknown,
+    what: string,
+    options: Pick<ErrorLogOptions, "category" | "context">
+  ): void {
+    const reason = error instanceof Error ? error.message : String(error);
+    const message = `${what} could not be stored now, a later tick stores it: ${reason}`;
+    if (!this.errorLogger) {
+      console.warn(`[SessionCache] ${message}`);
+      return;
+    }
+    this.errorLogger.warn(message, {
+      ...options,
+      sessionId: session.id,
+      // A row is a store write: it would wait for the same lock.
+      persist: !isSqliteBusy(error),
+    });
+  }
+
+  /**
+   * #3726, #7998: what is owed, at each inactivity tick and at the hub's stop.
+   * `atStop`: no later tick comes, so what still cannot be stored is named,
+   * past the logger's rate limit.
+   */
+  storeOwed(atStop = false): void {
+    for (const [sid, owed] of this.owed) {
+      const session = this.sessions.get(sid);
+      if (!session) {
+        this.owed.delete(sid); // the session is removed
+        continue;
+      }
+      try {
+        this.writeOwed(session, owed);
+      } catch (error) {
+        // The next tick asks again.
+        owed.held = isSqliteBusy(error);
+        if (!atStop) continue;
+        for (const [what, words] of owedInWords(session, owed)) {
+          console.error(
+            `[SessionCache] the hub stops with ${what} of session ${sid} not stored: ${words}`
+          );
+        }
+      }
+    }
+  }
+
+  /**
+   * #7998: a held database keeps a value of this session out of the store, so
+   * whatever else would be written behind it waits too.
+   */
+  isHeldBack(sessionId: string): boolean {
+    return this.owed.get(sessionId)?.held ?? false;
+  }
+
   handleSessionEnd(payload: {
     sid: string;
     time: number;
@@ -1642,7 +2100,10 @@ export class SessionCache {
       this.sessions.get(payload.sid) ?? this.refreshSession(payload.sid);
     if (!session) return;
 
+    const renewed = restartIsEnding(session, Date.now());
     if (!session.active && !session.thinking) {
+      // #8165: it hung while the restart ended it, and counts as gone by now.
+      if (renewed) this.noteLimit(session, Date.now());
       return;
     }
 
@@ -1659,11 +2120,7 @@ export class SessionCache {
         session.serverAccumulatedMs =
           (session.serverAccumulatedMs ?? 0) + elapsed;
         session.thinkingStartedAt = undefined;
-        this.store.sessions.updateSessionServerTime(
-          payload.sid,
-          session.serverAccumulatedMs,
-          session.namespace
-        );
+        this.storeServerTime(session, elapsed);
       }
     }
     if (this.billableMode === "shadow") {
@@ -1705,9 +2162,23 @@ export class SessionCache {
     // Issue #1653 (dead-session clear): null the banner on session end so a
     // disconnected session never shows a stale "waiting on terminal prompt".
     session.blockedOnTuiPrompt = null;
+    // Issue #4569: a restart that the hub makes itself is no end of the limit, nor is
+    // any end where he has stopped the session (#8165), and his Stop stands on with it.
+    if (session.rateLimited && (renewed || this.heStopped(session))) {
+      this.noteLimit(session, Date.now());
+    } else {
+      session.limitWaitsForPress = null;
+      if (this.limitNote(session)) this.keepLimit(session.id);
+    }
     // Issue #1647 (dead-session clear): a disconnected session must not show a
     // stale rate-limited chip.
     session.rateLimited = null;
+    // Issue #7735 (dead-session clear): nobody asks for its restart any more.
+    session.signInRestartWait = null;
+    // Issue #8037: the next program tries anew. `expireInactive` leaves it: a gap
+    // in the heartbeats is no end, and must not open the queue's hold.
+    session.signInRefused = null;
+    session.noAnswer = null; // Issue #8219: the same.
     // Issue #4383 (dead-session clear): a disconnected session must not show a
     // stale agents badge. ABSENT on the record (K11); explicit null on the emit.
     session.backgroundAgents = undefined;
@@ -1735,6 +2206,9 @@ export class SessionCache {
         thinking: false,
         blockedOnTuiPrompt: null,
         rateLimited: null,
+        signInRestartWait: null,
+        signInRefused: null,
+        noAnswer: null,
         // Issue #4383: explicit null so #4387's bridge clears the hub count.
         backgroundAgents: null,
         // #6586: in `on` the end carries the live start and the timer.
@@ -1755,6 +2229,7 @@ export class SessionCache {
       this.lastExpireTickAt === null ? 0 : now - this.lastExpireTickAt;
     const afterStall = stallGapMs > SessionCache.STALL_RESET_MS;
     this.lastExpireTickAt = now;
+    this.storeOwed();
     let stallResets = 0;
 
     for (const session of this.sessions.values()) {
@@ -1790,11 +2265,7 @@ export class SessionCache {
             session.serverAccumulatedMs =
               (session.serverAccumulatedMs ?? 0) + elapsed;
             session.thinkingStartedAt = undefined;
-            this.store.sessions.updateSessionServerTime(
-              session.id,
-              session.serverAccumulatedMs,
-              session.namespace
-            );
+            this.storeServerTime(session, elapsed);
           }
         }
         if (this.billableMode === "shadow") {
@@ -1827,8 +2298,14 @@ export class SessionCache {
         // stale banner. If it was only falsely flagged inactive, reactivate()
         // preserves nothing here — the CLI's next keepAlive re-sets the banner.
         session.blockedOnTuiPrompt = null;
-        // Issue #1647 (dead-session clear): same for the rate-limited chip.
+        // Issue #1647 (dead-session clear): same for the rate-limited chip. #4569:
+        // it is kept aside, because a look can find the program alive.
+        if (session.rateLimited)
+          this.limitAtSilence.set(session.id, session.rateLimited);
         session.rateLimited = null;
+        // Issue #7735 (dead-session clear): same for the restart that waits; the
+        // daemon asks again once the session gives signs of life.
+        session.signInRestartWait = null;
         // Issue #4383 (dead-session clear): same for the agents badge.
         session.backgroundAgents = undefined;
         // Issue #6166 (dead-session clear): a CLI that died without a
@@ -1847,6 +2324,7 @@ export class SessionCache {
             thinking: false,
             blockedOnTuiPrompt: null,
             rateLimited: null,
+            signInRestartWait: null,
             backgroundAgents: null,
             // #6586: in `on` the expiry carries the live start and the timer.
             ...this.billableEndFields(session),
@@ -1914,6 +2392,15 @@ export class SessionCache {
     }
   }
 
+  /** #6113: whether the model on the record is the one from before a menu switch. */
+  isModelSwitchUnsettled(sessionId: string): boolean {
+    return this.menuSwitches.has(sessionId);
+  }
+
+  private awaitModelSwitch(sessionId: string, ran: string | undefined): void {
+    this.menuSwitches.set(sessionId, { ran, begun: false, reported: false });
+  }
+
   applySessionConfig(
     sessionId: string,
     config: {
@@ -1934,6 +2421,13 @@ export class SessionCache {
       session.permissionMode = config.permissionMode;
     }
     if (config.modelMode !== undefined) {
+      if (
+        config.rawModel === undefined &&
+        (config.modelMode !== session.modelMode ||
+          session.rawModel !== undefined)
+      ) {
+        this.awaitModelSwitch(sessionId, session.resolvedModel);
+      }
       session.modelMode = config.modelMode;
       // #3769 R3: a family pick supersedes a specific rawModel pin. The CLI drops
       // the cleared value from JSON, so clear the stale concrete pin here NOW
@@ -2034,6 +2528,9 @@ export class SessionCache {
     // survived here would ride the next respawn beside the new account and the
     // spawn choke point would refuse the two-credential payload.
     // Issue #5819: the cross-node placement marker goes with the key binding.
+    // #6113: the record names the model of the old account until the next answer.
+    const session = this.sessions.get(sessionId);
+    if (session) this.awaitModelSwitch(sessionId, session.resolvedModel);
     return this.updateSessionMetadataFields(sessionId, current => {
       const {
         apiKeyId: _droppedApiKeyId,
@@ -2160,6 +2657,13 @@ export class SessionCache {
     sessionId: string,
     patch: (current: Metadata) => Metadata
   ): Promise<boolean> {
+    return this.patchMetadata(sessionId, patch);
+  }
+
+  private patchMetadata(
+    sessionId: string,
+    patch: (current: Metadata) => Metadata
+  ): boolean {
     const MAX_ATTEMPTS = 5;
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       const session =
@@ -2280,40 +2784,11 @@ export class SessionCache {
     // #6586: below every refusal, so a refused delete closes no interval.
     this.billableRemoved(sessionId);
     this.sessions.delete(sessionId);
+    this.limitAtSilence.delete(sessionId);
     this.lastBroadcastAtBySessionId.delete(sessionId);
 
-    // #1075 (R7): cascade-delete the session's uploaded files (notes + prompt
-    // attachments live in <cwd>/UserFileUploads/). Because that directory is
-    // keyed by the working directory — NOT the session id — it is SHARED by any
-    // sessions that run in the same cwd. Only remove it when THIS was the last
-    // session owning that cwd, so deleting one session never wipes a sibling
-    // session's attachments. Best-effort: a leftover dir is disk-only, never
-    // user-facing data loss.
-    const deletedCwd = session.metadata?.path;
-    if (deletedCwd) {
-      // Reuse the worktree-aware sharing check (#1364). The deleted session was
-      // already removed from the map above, so excludeId is belt-and-suspenders.
-      const cwdStillOwned =
-        this.findOtherSessionsByCwd(deletedCwd, sessionId).length > 0;
-      if (!cwdStillOwned) {
-        try {
-          // Asked for off this thread first, because the open below is not: a
-          // network drive that is away must not hold the hub.
-          await lstat(join(deletedCwd, "UserFileUploads"));
-          // A real folder goes with what it holds; a link its owner made goes
-          // alone (#7627).
-          await inOwnFolder(deletedCwd, [], project =>
-            removeOwnEntryInTurns(project, "UserFileUploads")
-          );
-        } catch (error) {
-          // Best-effort cleanup: the project may be gone, and the rest is told.
-          const { code, message } = error as NodeJS.ErrnoException;
-          if (code !== "ENOENT") {
-            console.warn(`[SessionCache] uploads not removed: ${message}`);
-          }
-        }
-      }
-    }
+    // #6656: a delete removes no upload. `UserFileUploads` belongs to everybody
+    // who works in that folder, and the hub cannot know whose the files are.
 
     // Emit queue-changed before session-removed so any client still
     // showing the session sees the queue clear out first (cosmetic, but
@@ -2389,6 +2864,7 @@ export class SessionCache {
         // #6586: only ids that passed every refusal reach here.
         this.billableRemoved(id);
         this.sessions.delete(id);
+        this.limitAtSilence.delete(id);
         this.lastBroadcastAtBySessionId.delete(id);
 
         this.publisher.emit({
@@ -3075,6 +3551,7 @@ export class SessionCache {
   /** #6586: a session's row is gone; close its interval and drop its state. */
   private billableRemoved(sessionId: string): void {
     this.leftoverRequestIds.delete(sessionId);
+    this.menuSwitches.delete(sessionId);
     if (this.billableMode === "off") return;
     this.callBillableTracker("closeOnRemoval", sessionId, null, tracker =>
       tracker.closeOnRemoval(sessionId)
@@ -3271,6 +3748,38 @@ function completedBackgroundAgents(
     }
   }
   return out;
+}
+
+/** The context figures of a session as its row holds them. */
+function contextFigures(session: Session): ContextFigures {
+  return {
+    contextWindowTokens: session.contextWindowTokens ?? null,
+    contextUsedTokens: session.contextUsedTokens ?? null,
+    contextPercentage: session.contextPercentage ?? null,
+  };
+}
+
+/** #7998: what is owed of a session, in words: what it is, and its value. */
+function owedInWords(
+  session: Session,
+  owed: OwedValues
+): Array<[what: string, value: string]> {
+  const words: Array<[string, string]> = [];
+  if (owed.time) {
+    const total = session.serverAccumulatedMs ?? 0;
+    words.push(["the thinking time", `${total} ms in all`]);
+  }
+  if (owed.model) words.push(["the model", owed.model.resolvedModel]);
+  if (owed.note)
+    words.push(["the note of a usage limit", owed.note.kept ? "new" : "gone"]);
+  if (owed.figures) {
+    const { contextUsedTokens: used, contextWindowTokens: of } = owed.figures;
+    words.push([
+      "the context figures",
+      `${used ?? "unknown"} of ${of ?? "unknown"} tokens`,
+    ]);
+  }
+  return words;
 }
 
 /** An error's message, for a log line. */

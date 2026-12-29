@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { Fragment, useState } from "react";
+import { Fragment, useState, type ComponentType, type ReactNode } from "react";
 import {
   MessagePrimitive,
   useAssistantState,
@@ -20,10 +20,21 @@ import {
 } from "@/chat/reasoningPlaceholder";
 import { useStalePlaceholderLabel } from "@/hooks/useStalePlaceholderLabel";
 import {
+  HappyNestedBlockList,
   HappyToolMessage,
   isToolCallBlock,
+  LostBlock,
   mustAlwaysRender,
 } from "@/components/AssistantChat/messages/ToolMessage";
+import {
+  isWaiting,
+  Lost,
+  LostWords,
+  NotShown,
+  NotShownWall,
+  stepNotShown,
+  waitingIn,
+} from "@/components/ToolCard/NotShown";
 import {
   collectImagesDeep,
   renderHoistedImages,
@@ -36,7 +47,8 @@ import type {
   HappyChatMessageMetadata,
   TurnTokens,
 } from "@/lib/assistant-runtime";
-import type { AgentEvent, ChatBlock } from "@/chat/types";
+import type { AgentEvent, ChatBlock, ToolCallBlock } from "@/chat/types";
+import { outermostWaitingIn } from "@/chat/waiting";
 import {
   useTurnDuration,
   useTurnStatusText,
@@ -66,10 +78,6 @@ import {
   STOP_HOOK_BANNER_LABEL,
   AFTER_HOOK_BADGE_LABEL,
 } from "@/chat/stopHookFeedback";
-
-const TOOL_COMPONENTS = {
-  Fallback: HappyToolMessage,
-} as const;
 
 /**
  * Issues #3115 / #3146: wrap the Text/Reasoning parts so each rendered block's DOM
@@ -270,9 +278,143 @@ function NarrationAwareText() {
   );
 }
 
+/** A text or a reasoning that cannot be drawn is a sentence (#8047). */
+function safeText(Part: ComponentType) {
+  return function SafeText(props: { text?: string }) {
+    return (
+      <NotShownWall
+        card=""
+        of={props.text}
+        instead={error => <LostText error={error} />}
+      >
+        <Part />
+      </NotShownWall>
+    );
+  };
+}
+
+function LostText(props: { error: unknown }) {
+  const { sessionId } = useHappyChatContext();
+  const card = usePartBlock()?.id ?? "a text";
+  return (
+    <Lost sessionId={sessionId} card={card} place="part" error={props.error}>
+      <LostWords />
+    </Lost>
+  );
+}
+
+/** A step that cannot be drawn is a sentence, the parts beside it stand. */
+function safeStep(Part: ComponentType<ToolCallMessagePartProps>) {
+  return function SafeStep(props: ToolCallMessagePartProps) {
+    const block = props.artifact as ToolCallBlock | undefined;
+    return (
+      <NotShownWall
+        card={props.toolCallId}
+        of={block ?? props.result}
+        keeps={block !== undefined && isWaiting(block)}
+        instead={error =>
+          block?.tool ? (
+            <LostBlock block={block} error={error} place="part" />
+          ) : (
+            <LostWords>{stepNotShown(props.toolName)}</LostWords>
+          )
+        }
+      >
+        <Part {...props} />
+      </NotShownWall>
+    );
+  };
+}
+
+const PLAIN_PARTS = {
+  Text: safeText(NarrationAwareText),
+  Reasoning: safeText(AnchoredReasoning),
+  tools: { Override: safeStep(HappyToolMessage) },
+} as const;
+
+/**
+ * A row that cannot be drawn (#8047): an agent's parts again, each by itself,
+ * without the headings around them; else a sentence, with the No of each
+ * request that waits in it. It stays so, because an answer can be half given.
+ */
+export function LostRow(props: { error: unknown }) {
+  const { sessionId } = useHappyChatContext();
+  const { id, role } = useMessage();
+  return (
+    <Lost
+      sessionId={sessionId}
+      card={`row ${id}`}
+      place="row"
+      error={props.error}
+    >
+      <NotShownWall card={id} of={id} keeps instead={() => <RowSentence />}>
+        {role === "assistant" ? (
+          <MessagePrimitive.Root className="py-1 min-w-0 max-w-full overflow-x-hidden">
+            <MessagePrimitive.Content components={PLAIN_PARTS} />
+          </MessagePrimitive.Root>
+        ) : (
+          <RowSentence />
+        )}
+      </NotShownWall>
+    </Lost>
+  );
+}
+
+function useRowSteps(): ToolCallBlock[] {
+  return useMessage().content.flatMap(part =>
+    part.type === "tool-call" && part.artifact
+      ? [part.artifact as ToolCallBlock]
+      : []
+  );
+}
+
+/**
+ * A row that is one closed line (#8061). Its steps are not drawn, so what waits
+ * among them stands below the line, open and with its buttons, as long as it
+ * waits; the hidden words stay hidden. Any new closed row uses this frame.
+ */
+function ClosedRow(props: { dim?: string; children: ReactNode }) {
+  const { id } = useMessage();
+  const waiting = outermostWaitingIn(useRowSteps());
+  return (
+    <MessagePrimitive.Root
+      className={`py-1 flex min-w-0 max-w-full overflow-x-hidden${props.dim ?? ""}`}
+    >
+      <BookmarkGutter messageId={id} />
+      <div className="flex-1 min-w-0">
+        {props.children}
+        {waiting.length > 0 ? <HappyNestedBlockList blocks={waiting} /> : null}
+      </div>
+    </MessagePrimitive.Root>
+  );
+}
+
+function RowSentence() {
+  const { api, sessionId, metadata, disabled, onRefresh } =
+    useHappyChatContext();
+  const steps = useRowSteps();
+  return (
+    <div className="flex min-w-0 flex-col gap-2 py-1">
+      <LostWords />
+      {waitingIn(steps).map(block => (
+        <NotShown
+          key={block.id}
+          api={api}
+          sessionId={sessionId}
+          metadata={metadata}
+          disabled={disabled}
+          onDone={onRefresh}
+          block={block}
+          place="row"
+        />
+      ))}
+    </div>
+  );
+}
+
 const MESSAGE_PART_COMPONENTS = {
-  Text: NarrationAwareText,
-  Reasoning: AnchoredReasoning,
+  Text: PLAIN_PARTS.Text,
+  Reasoning: PLAIN_PARTS.Reasoning,
   ReasoningGroup: ReasoningGroup,
   // #2989 (S2): fold each run of consecutive tool-call parts under one
   // collapsible summary row. Deliberately NOT added to
@@ -282,7 +424,7 @@ const MESSAGE_PART_COMPONENTS = {
   // swaps to this full map inside a `mode:"full"` override, where ToolRunGroup
   // passes children through (no second ghost).
   ToolGroup: ToolRunGroup,
-  tools: TOOL_COMPONENTS,
+  tools: PLAIN_PARTS.tools,
 } as const;
 
 /** A message part rendered as nothing (used to hide reasoning in output-only). */
@@ -384,12 +526,12 @@ function OutputOnlyText() {
  * context, so every hidden part shares one reveal channel.
  */
 const OUTPUT_ONLY_COLLAPSED_COMPONENTS = {
-  Text: OutputOnlyText,
+  Text: safeText(OutputOnlyText),
   Reasoning: HiddenPart,
   ReasoningGroup: PlaceholderAwareHiddenGroup,
   // #3269: OutputOnlyToolPart (not SafetyFloorToolPart) — an AUTOMATIC output-only
   // hide surfaces a non-floor tool's image instead of swallowing it (ruling D4).
-  tools: { Fallback: OutputOnlyToolPart },
+  tools: { Override: safeStep(OutputOnlyToolPart) },
 } as const;
 
 /**
@@ -408,7 +550,7 @@ const MANUAL_COLLAPSED_COMPONENTS = {
   Text: HiddenPart,
   Reasoning: HiddenPart,
   ReasoningGroup: PlaceholderAwareHiddenGroup,
-  tools: { Fallback: SafetyFloorToolPart },
+  tools: { Override: safeStep(SafetyFloorToolPart) },
 } as const;
 
 /** Compact token count: 1234 → "1.2k", 1_200_000 → "1.2M" (issue #1671). */
@@ -658,43 +800,35 @@ export function HappyAssistantMessage() {
     // `CliOutputBlock` has no collapse affordance of its own to reuse.
     const terminalHint = getChatSectionRenderHints(chatSections).terminal;
     return (
-      <MessagePrimitive.Root
-        className={`py-1 flex min-w-0 max-w-full overflow-x-hidden${isInherited ? " opacity-50" : ""}`}
-      >
-        <BookmarkGutter messageId={messageId} />
-        <div className="flex-1 min-w-0">
-          {terminalHint === "full" ? (
-            <CliOutputBlock text={cliText} />
-          ) : (
-            <details className="min-w-0 max-w-full">
-              <summary className="cursor-pointer select-none py-0.5 text-xs text-[var(--app-hint)] hover:text-[var(--app-fg)]">
-                Terminal output
-              </summary>
-              <div className="mt-1">
-                <CliOutputBlock text={cliText} />
-              </div>
-            </details>
-          )}
-        </div>
-      </MessagePrimitive.Root>
+      <ClosedRow dim={isInherited ? " opacity-50" : ""}>
+        {terminalHint === "full" ? (
+          <CliOutputBlock text={cliText} />
+        ) : (
+          <details className="min-w-0 max-w-full">
+            <summary className="cursor-pointer select-none py-0.5 text-xs text-[var(--app-hint)] hover:text-[var(--app-fg)]">
+              Terminal output
+            </summary>
+            <div className="mt-1">
+              <CliOutputBlock text={cliText} />
+            </div>
+          </details>
+        )}
+      </ClosedRow>
     );
   }
 
   if (isTaskNotification && !toolOnly) {
     return (
-      <MessagePrimitive.Root className="py-1 flex min-w-0 max-w-full overflow-x-hidden">
-        <BookmarkGutter messageId={messageId} />
-        <div className="flex-1 min-w-0">
-          <details className="opacity-40 hover:opacity-60 transition-opacity text-xs">
-            <summary className="cursor-pointer select-none text-[var(--app-hint)] py-0.5">
-              Response to background agent
-            </summary>
-            <div className="mt-1 rounded-lg bg-[var(--app-subtle-bg)]/50 px-3 py-2 text-[var(--app-fg)]/60 text-xs">
-              {textContent}
-            </div>
-          </details>
-        </div>
-      </MessagePrimitive.Root>
+      <ClosedRow>
+        <details className="opacity-40 hover:opacity-60 transition-opacity text-xs">
+          <summary className="cursor-pointer select-none text-[var(--app-hint)] py-0.5">
+            Response to background agent
+          </summary>
+          <div className="mt-1 rounded-lg bg-[var(--app-subtle-bg)]/50 px-3 py-2 text-[var(--app-fg)]/60 text-xs">
+            {textContent}
+          </div>
+        </details>
+      </ClosedRow>
     );
   }
 
@@ -714,19 +848,16 @@ export function HappyAssistantMessage() {
       ? "Stop hook feedback"
       : "Hidden context";
     return (
-      <MessagePrimitive.Root className="py-1 flex min-w-0 max-w-full overflow-x-hidden">
-        <BookmarkGutter messageId={messageId} />
-        <div className="flex-1 min-w-0">
-          <details className="opacity-40 hover:opacity-60 transition-opacity text-xs">
-            <summary className="cursor-pointer select-none text-[var(--app-hint)] py-0.5">
-              {metaChipLabel}
-            </summary>
-            <div className="mt-1 whitespace-pre-wrap break-words rounded-lg bg-[var(--app-subtle-bg)]/50 px-3 py-2 text-[var(--app-fg)]/60 text-xs">
-              {metaTextContent}
-            </div>
-          </details>
-        </div>
-      </MessagePrimitive.Root>
+      <ClosedRow>
+        <details className="opacity-40 hover:opacity-60 transition-opacity text-xs">
+          <summary className="cursor-pointer select-none text-[var(--app-hint)] py-0.5">
+            {metaChipLabel}
+          </summary>
+          <div className="mt-1 whitespace-pre-wrap break-words rounded-lg bg-[var(--app-subtle-bg)]/50 px-3 py-2 text-[var(--app-fg)]/60 text-xs">
+            {metaTextContent}
+          </div>
+        </details>
+      </ClosedRow>
     );
   }
 

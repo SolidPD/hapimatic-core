@@ -86,7 +86,7 @@ export function classifyConflict(
  * relies on this stop: it holds each hop's last path entry, never a directory
  * link partway along the path.
  */
-async function existingFileHash(path: string): Promise<string | null> {
+export async function existingFileHash(path: string): Promise<string | null> {
   const r = await readDestination(path);
   if (r.kind === "absent") return null;
   if (r.kind === "special") return SPECIAL_FILE_HASH;

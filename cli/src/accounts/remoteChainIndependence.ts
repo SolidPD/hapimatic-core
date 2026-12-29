@@ -518,9 +518,31 @@ export function remoteChainFromAggregatorBody(body: {
 }
 
 /**
+ * #7862: the form of a CLI token that signs in as the hub's owner. A job of the
+ * machine that needs every row uses it, whatever name its runner carries:
+ * `<token>:<name>` becomes `<token>:default`. The rule is the server's own
+ * (`parseAccessToken`, server/src/utils/accessToken.ts): the name stands behind
+ * the last colon. A token without a name comes back unchanged, and so does one
+ * the server cannot read (an empty part, or a blank beside the colon): no form of
+ * a refused token signs in.
+ */
+export function ownerAccessToken(token: string): string {
+  const trimmed = token.trim();
+  const colon = trimmed.lastIndexOf(":");
+  if (colon === -1) return token;
+  const base = trimmed.slice(0, colon);
+  const name = trimmed.slice(colon + 1);
+  if (!base || !name || base.trim() !== base || name.trim() !== name) {
+    return token;
+  }
+  return `${base}:default`;
+}
+
+/**
  * Mint a JWT from the LOCAL server (`POST /api/auth` with the CLI token), as the
- * daemon's federation reads need. Throws `auth HTTP <status>` or `no JWT in
- * /api/auth response`; the callers log the message and fail safe.
+ * daemon's federation reads need: signed in as the owner (#7862), because they
+ * count every session. Throws `auth HTTP <status>` or `no JWT in /api/auth
+ * response`; the callers log the message and fail safe.
  */
 export async function mintLocalServerJwt(
   serverUrl: string,
@@ -529,7 +551,9 @@ export async function mintLocalServerJwt(
   const authResp = await fetch(`${serverUrl}/api/auth`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ accessToken: cliApiToken }),
+    body: JSON.stringify({
+      accessToken: cliApiToken === null ? null : ownerAccessToken(cliApiToken),
+    }),
   });
   if (!authResp.ok) throw new Error(`auth HTTP ${authResp.status}`);
   const { token } = (await authResp.json()) as { token?: string };

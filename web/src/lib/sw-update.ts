@@ -180,7 +180,7 @@ function notifyPinsHold(): void {
  * runs staging's own flush, the write the reload's pagehide would make a moment
  * later, so a working store saves a pending answer and nothing is held.
  */
-function pinsAnswersAtRisk(): boolean {
+export function pinsAnswersAtRisk(): boolean {
   flushStaging();
   return stagingOnlyInMemory();
 }

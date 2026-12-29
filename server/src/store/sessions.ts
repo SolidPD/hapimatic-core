@@ -9,6 +9,7 @@ import {
 } from "@hapi/protocol";
 
 import type { StoredSession, VersionedUpdateResult } from "./types";
+import { withBusyTimeout } from "./busyTimeout";
 import { safeJsonParse } from "./json";
 import { attachedMetadata, erasedArchiveLine } from "./sessionLifecycle";
 import {
@@ -622,25 +623,34 @@ export function updateSessionEmoji(
   return result.changes === 1;
 }
 
+/**
+ * #3726: never waits for the write lock: while another connection holds it,
+ * SQLITE_BUSY is thrown at once. The caller keeps the total and writes it again
+ * later (`SessionCache.storeNow`), so nothing is gained by blocking the hub's
+ * one thread for `busy_timeout`. #7998: the model and the context figures of a
+ * sign of life the same.
+ */
 export function updateSessionServerTime(
   db: Database,
   id: string,
   serverAccumulatedMs: number,
   namespace: string
 ): boolean {
-  const result = db
-    .prepare(
-      `
+  const result = withBusyTimeout(db, 0, () =>
+    db
+      .prepare(
+        `
         UPDATE sessions
         SET server_accumulated_ms = @server_accumulated_ms
         WHERE id = @id AND namespace = @namespace
     `
-    )
-    .run({
-      id,
-      server_accumulated_ms: serverAccumulatedMs,
-      namespace,
-    });
+      )
+      .run({
+        id,
+        server_accumulated_ms: serverAccumulatedMs,
+        namespace,
+      })
+  );
   return result.changes === 1;
 }
 
@@ -672,30 +682,34 @@ export function updateSessionLinkedIssue(
   return result.changes === 1;
 }
 
+/** Never waits for the write lock, as `updateSessionServerTime`. */
 export function updateSessionResolvedModel(
   db: Database,
   id: string,
   resolvedModel: string | null,
   namespace: string
 ): boolean {
-  const result = db
-    .prepare(
-      `
+  const result = withBusyTimeout(db, 0, () =>
+    db
+      .prepare(
+        `
         UPDATE sessions
         SET resolved_model = @resolved_model,
             seq = seq + 1
         WHERE id = @id AND namespace = @namespace
     `
-    )
-    .run({
-      id,
-      resolved_model: resolvedModel,
-      namespace,
-    });
+      )
+      .run({
+        id,
+        resolved_model: resolvedModel,
+        namespace,
+      })
+  );
   return result.changes === 1;
 }
 
 // Issue #1469: persist first-order context window + live usage.
+/** Never waits for the write lock, as `updateSessionServerTime`. */
 export function updateSessionContextUsage(
   db: Database,
   id: string,
@@ -704,9 +718,10 @@ export function updateSessionContextUsage(
   contextPercentage: number | null,
   namespace: string
 ): boolean {
-  const result = db
-    .prepare(
-      `
+  const result = withBusyTimeout(db, 0, () =>
+    db
+      .prepare(
+        `
         UPDATE sessions
         SET context_window_tokens = @context_window_tokens,
             context_used_tokens = @context_used_tokens,
@@ -714,14 +729,15 @@ export function updateSessionContextUsage(
             seq = seq + 1
         WHERE id = @id AND namespace = @namespace
     `
-    )
-    .run({
-      id,
-      context_window_tokens: contextWindowTokens,
-      context_used_tokens: contextUsedTokens,
-      context_percentage: contextPercentage,
-      namespace,
-    });
+      )
+      .run({
+        id,
+        context_window_tokens: contextWindowTokens,
+        context_used_tokens: contextUsedTokens,
+        context_percentage: contextPercentage,
+        namespace,
+      })
+  );
   return result.changes === 1;
 }
 

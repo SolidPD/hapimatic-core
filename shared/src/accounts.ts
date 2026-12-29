@@ -1169,6 +1169,80 @@ export function computePlanLabel(
   return subscriptionType.charAt(0).toUpperCase() + subscriptionType.slice(1);
 }
 
+/** The two plan fields of an account record. An empty text means "unknown". */
+export interface AccountPlan {
+  subscriptionType: string;
+  rateLimitTier: string;
+}
+
+/**
+ * Anthropic's word for a plan (`organization.organization_type` in the answer of
+ * `/api/oauth/profile`) to ours. Source: our own measurement of 2026-12-25, one
+ * read for each of two of our accounts, both on Max at 20 times (#6113). A new
+ * row needs a real reply that shows the name, or a page of Anthropic's that
+ * publishes it; until then the name is unknown and the sign-in logs it.
+ */
+const PROFILE_PLAN_TYPES: ReadonlyMap<string, string> = new Map([
+  ["claude_max", "max"],
+]);
+
+const isText = (value: unknown): value is string =>
+  typeof value === "string" && value.trim() !== "";
+
+/**
+ * The plan an answer of the profile address names (#6113). A type outside the
+ * table leaves BOTH fields empty, the tier too: beside a plan we kept, the tier
+ * of another plan would make a pair no profile ever sent. `unrecognizedType` is
+ * then the raw name; it is null when the type is known or missing. Never throws.
+ */
+export function planFromOauthProfile(
+  body: unknown
+): AccountPlan & { unrecognizedType: string | null } {
+  const organization = (
+    body as { organization?: Record<string, unknown> | null } | null | undefined
+  )?.organization;
+  const type = organization?.organization_type;
+  const subscriptionType = isText(type) ? PROFILE_PLAN_TYPES.get(type) : "";
+  if (!subscriptionType) {
+    return {
+      subscriptionType: "",
+      rateLimitTier: "",
+      unrecognizedType: isText(type) ? type : null,
+    };
+  }
+  const tier = organization?.rate_limit_tier;
+  return {
+    subscriptionType,
+    rateLimitTier: typeof tier === "string" ? tier : "",
+    unrecognizedType: null,
+  };
+}
+
+/**
+ * The rule every write of an account's plan goes through (#6113): a known plan
+ * type or rate-limit tier is never replaced by an empty one. Each field is
+ * decided alone: `next`'s value, else the known one, else `next`'s as it came (a
+ * null in a credentials file stays null). Null, undefined and blank text are
+ * empty. Changes no other field, and returns the SAME object when it has nothing
+ * to keep, so a write that names a plan writes what it always wrote.
+ */
+export function keepKnownPlan<
+  T extends { subscriptionType?: unknown; rateLimitTier?: unknown },
+>(
+  next: T,
+  known:
+    | { subscriptionType?: unknown; rateLimitTier?: unknown }
+    | null
+    | undefined
+): T {
+  const kept: Partial<AccountPlan> = {};
+  for (const field of ["subscriptionType", "rateLimitTier"] as const) {
+    const value = known?.[field];
+    if (!isText(next[field]) && isText(value)) kept[field] = value;
+  }
+  return Object.keys(kept).length === 0 ? next : { ...next, ...kept };
+}
+
 /**
  * Map a `StoredAccount` to the `ClaudeAccountInfo` shape used for the UI plan
  * badge + per-session account display. Mirrors the cli's

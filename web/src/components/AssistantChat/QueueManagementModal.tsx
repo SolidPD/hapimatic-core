@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState, useCallback, useRef, useEffect } from "react";
+import {
+  useState,
+  useCallback,
+  useRef,
+  useEffect,
+  useLayoutEffect,
+} from "react";
 import {
   Dialog,
   DialogContent,
@@ -94,6 +100,9 @@ function PlayIcon() {
 
 // Max height for edit textarea: ~5 rows of text-sm (20px line-height) + padding
 const TEXTAREA_MAX_HEIGHT = 116;
+
+/** #8229: how long after a message left the list no X counts (a double tap). */
+const ROW_SETTLE_MS = 400;
 
 export function QueueItemFullscreenEditor({
   isOpen,
@@ -262,6 +271,7 @@ function QueueMessageItem({
   hold,
   onUpdate,
   onDelete,
+  settled,
   disabled,
 }: {
   index: number;
@@ -269,6 +279,8 @@ function QueueMessageItem({
   hold: ProtectedSeatQueueHold | null;
   onUpdate: (message: string) => void | Promise<void>;
   onDelete: () => void;
+  /** #8229: false while the rows may just have moved under the finger. */
+  settled: () => boolean;
   disabled: boolean;
 }) {
   const [isEditing, setIsEditing] = useState(false);
@@ -471,7 +483,7 @@ function QueueMessageItem({
             </BareButton>
             <BareButton
               type="button"
-              onClick={onDelete}
+              onClick={() => settled() && onDelete()}
               disabled={disabled}
               className="p-1.5 rounded text-[var(--app-fg)]/50 hover:text-red-500 hover:bg-red-500/10 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               aria-label={`Delete message ${index + 1}`}
@@ -599,6 +611,25 @@ export function QueueManagementModal({
   const hasMessages = messages.length > 0;
   const canSendQueue = hasMessages && !isProcessingQueue && !threadIsRunning;
 
+  // #8229: when a message leaves the list, the others move under the finger:
+  // those below it up, and in a window that is centred or scrolled to its end
+  // those above it down. The second tap of a double tap then lands on the X of
+  // a message he did not mean, so for a moment no X counts. Measured in the
+  // page's running time, because a clock that is set back would last too long.
+  const idsRef = useRef<Array<string | null>>([]);
+  const leftAtRef = useRef(-Infinity);
+  useLayoutEffect(() => {
+    const ids = messages.map(message => queueRow(message).id);
+    if (idsRef.current.some(id => !ids.includes(id))) {
+      leftAtRef.current = performance.now();
+    }
+    idsRef.current = ids;
+  }, [messages]);
+  const settled = useCallback(
+    () => performance.now() - leftAtRef.current >= ROW_SETTLE_MS,
+    []
+  );
+
   return (
     <Dialog open={isOpen} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[80vh] flex flex-col border-2 border-amber-500/40 bg-[var(--app-bg)]">
@@ -640,6 +671,7 @@ export function QueueManagementModal({
                   hold={hold}
                   onUpdate={newMessage => onUpdateMessage(index, newMessage)}
                   onDelete={() => onDeleteMessage(index)}
+                  settled={settled}
                   disabled={isProcessingQueue}
                 />
               ))

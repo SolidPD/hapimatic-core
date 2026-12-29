@@ -2,7 +2,7 @@
 import { useMemo } from "react";
 import { useSessionDetailSessionId } from "@/ext/sessionDetailContext";
 import { useAppContext } from "@/lib/app-context";
-import { useMessages } from "@/hooks/queries/useMessages";
+import { useLoadedMessages } from "@/hooks/queries/useMessages";
 import { useSession } from "@/hooks/queries/useSession";
 import { useSessionTokenStats } from "@/hooks/queries/useSessionTokenStats";
 import { normalizeDecryptedMessage } from "@/chat/normalize";
@@ -41,10 +41,10 @@ import { formatCompactTokens } from "./formatCompactTokens";
  *
  * ## No new network
  *
- * All three queries (`useMessages`, `useSession`, `useSessionTokenStats`) share
- * TanStack Query keys that `SessionChat` — this field's own mount ancestor —
- * has already issued for the same session. Query dedup means this component
- * adds zero requests; it reads a warm cache.
+ * `useSession` and `useSessionTokenStats` share TanStack Query keys that
+ * `SessionChat` (this field's own mount ancestor) has already issued for the same
+ * session, so they read a warm cache. The messages are the ones the chat has
+ * loaded (`useLoadedMessages`): a field that is drawn anew asks for none (#8126).
  *
  * ## Other implementation choices (see issue #1285 directive Key Decisions)
  *  - Self-discovers the session via the router param (slot specs render with no
@@ -65,7 +65,7 @@ export function TokenUsageField() {
   // mechanism and the loose-param fallback it keeps underneath.
   const sessionId = useSessionDetailSessionId();
   const { api } = useAppContext();
-  const { messages } = useMessages(api, sessionId ?? null);
+  const messages = useLoadedMessages(api, sessionId ?? null);
   const { session } = useSession(api, sessionId ?? null, false);
   const serverStats = useSessionTokenStats(api, sessionId ?? null);
 

@@ -36,6 +36,10 @@ export const UpdateQueuedMessageSchema = z.object({
 });
 export type UpdateQueuedMessage = z.infer<typeof UpdateQueuedMessageSchema>;
 
+/** #8229: the 404 of an X whose message went out before it; shown as is. */
+export const QUEUED_MESSAGE_SENT_CODE = "queued_message_sent";
+export const QUEUED_MESSAGE_SENT_TEXT = "This message was already sent.";
+
 export const ListQueuedMessagesResponseSchema = z.object({
   messages: z.array(QueuedMessageSchema),
 });

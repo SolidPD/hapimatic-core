@@ -11,6 +11,7 @@ import {
   Gauge,
 } from "lucide-react";
 import { useAppContext } from "@/lib/app-context";
+import { isInOwnBox } from "@/lib/ownBox";
 import { ReloginDeepLink } from "@/components/AccountUsage/ReloginDeepLink";
 import type { ReloginSearch } from "@/lib/reloginLink";
 import { useFederatedSessions } from "@/hooks/queries/useFederatedSessions";
@@ -713,8 +714,9 @@ export default function AccountUsagePage(props?: { onBack?: () => void }) {
   const onTouchStart = useCallback((e: React.TouchEvent) => {
     // Suppress pull-to-refresh while a card drag is active (R5) — the drag and the
     // pull share this touch surface. The long-press TouchSensor means a normal pull
-    // still works until a drag actually starts.
-    if (isDraggingRef.current) {
+    // still works until a drag actually starts. A touch in a dialog that a card
+    // opened comes up here through React and is no pull (#7551).
+    if (isDraggingRef.current || !isInOwnBox(e)) {
       pulling.current = false;
       return;
     }

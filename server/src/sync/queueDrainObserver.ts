@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { SyncEvent } from "@hapi/protocol/types";
+import type { Session, SyncEvent } from "@hapi/protocol/types";
 import type { ErrorLogger } from "../logging/errorLogger";
+import { restartIsEnding } from "./cutTurnLine";
+import { terminalHeld } from "./restartLook";
 import type { SyncEngine } from "./syncEngine";
 
 /**
@@ -16,11 +18,63 @@ export type DispatchHoldSources = {
   engine: Pick<SyncEngine, "getSession"> | null;
 };
 
+export type QueueWaitReason =
+  | "restart"
+  | "sign-in"
+  | "usage-limit"
+  | "no-answer";
+
+const MINUTE_MS = 60_000;
+
+/**
+ * #8037: why the queue waits although the session is at rest, by what the
+ * session's own record says, or null. Every reason since then stands here, and the
+ * end of the hold wakes the queue, whatever the reason was.
+ *
+ * - `restart`: a restart for a new sign-in is ending the program (#7735). It holds
+ *   a press as well (`SyncEngine.isThere`), until the next program's first sign of
+ *   life, until it is given up, or for two minutes.
+ * - `sign-in`: Claude's last word is a refused sign-in. A press is a try.
+ * - `usage-limit` (#4569): until its reset, and then behind the nudge that takes
+ *   up the cut work, or, where none waits, a minute of the session's own between
+ *   the first and the fifth. Without a time, or when he has stopped the session,
+ *   until Claude answers. A press is a try.
+ * - `no-answer` (#8219, #8233): Claude could not answer. Until it answers,
+ *   or until the time of the word's trial, where it has one, and never while
+ *   somebody works at the terminal. A press is a try.
+ */
+export function whyQueueWaits(
+  session: Session,
+  now: number,
+  nudgeWaits = false
+): QueueWaitReason | null {
+  if (restartIsEnding(session, now)) return "restart";
+  if (session.signInRefused) return "sign-in";
+  if (limitHolds(session, now, nudgeWaits)) return "usage-limit";
+  if (!session.noAnswer) return null;
+  const { trialAt } = session.noAnswer;
+  const tries = trialAt !== null && now >= trialAt;
+  return tries && !terminalHeld(session, now) ? null : "no-answer";
+}
+
+function limitHolds(
+  session: Session,
+  now: number,
+  nudgeWaits: boolean
+): boolean {
+  if (!session.rateLimited) return false;
+  const { resetAt } = session.rateLimited;
+  const share = (parseInt(session.id.slice(-4), 16) || 0) / 0xffff;
+  const own = MINUTE_MS + share * 4 * MINUTE_MS;
+  const asleep = nudgeWaits || session.limitWaitsForPress;
+  return resetAt === null || !!asleep || now < resetAt + own;
+}
+
 /**
  * The dispatch HOLD predicate the server passes to {@link QueueDrainObserver}
  * (index.ts). True while a successor handoff is in flight (#2158), while a
- * context reset is pending or firing (#6559), or while the session's working
- * folder is gone (#7083, ruling D7: read from the CACHED field, because this
+ * context reset is pending or firing (#6559), while {@link whyQueueWaits} names a
+ * reason (#8037), or while the session's working folder is gone (#7083, ruling D7: read from the CACHED field, because this
  * predicate is synchronous and reads no disk; held rows stay queued and the
  * sweep wakes the drain when the folder returns). Exported so the queue-hold
  * tests run this line rather than a copy of it (#7083, ruling T14-R).
@@ -29,10 +83,12 @@ export function shouldHoldDispatch(
   sessionId: string,
   sources: DispatchHoldSources
 ): boolean {
+  const session = sources.engine?.getSession(sessionId);
   return (
     (sources.watermark?.isHeld(sessionId) ?? false) ||
     (sources.contextReset?.isPending(sessionId) ?? false) ||
-    sources.engine?.getSession(sessionId)?.workingFolderMissing != null
+    session?.workingFolderMissing != null ||
+    (!!session && whyQueueWaits(session, Date.now()) !== null)
   );
 }
 
@@ -60,6 +116,7 @@ export function readFolderForDispatch(
  *
  *   - `thinking: true → false`  (Claude finished a turn — R1)
  *   - `active: false → true`    (session reconnected — R2)
+ *   - a hold of {@link whyQueueWaits} ended (#8037)
  *
  * Maintains its own per-session delta map. On a qualifying transition,
  * pops the head of the queue via `engine.popHeadQueuedMessage` and
@@ -80,7 +137,7 @@ export function readFolderForDispatch(
 export class QueueDrainObserver {
   private readonly prevState = new Map<
     string,
-    { active: boolean; thinking: boolean }
+    { active: boolean; thinking: boolean; held: QueueWaitReason | null }
   >();
   // Issue #3235: per-session guard against a concurrent drain. Set in drainOnce
   // BEFORE popHead, released in its finally. Both the level-triggered
@@ -123,8 +180,34 @@ export class QueueDrainObserver {
      */
     private readonly readFolderBeforeDispatch:
       | ((sessionId: string) => Promise<{ missing: boolean }>)
-      | null = null
+      | null = null,
+    /** Issue #4569: whether the nudge at the reset still goes first. */
+    private readonly nudgeWaits: ((sessionId: string) => boolean) | null = null
   ) {}
+
+  /**
+   * #4569: at the terminal a queued message ends the Claude he works with, so a
+   * usage limit's hold goes on there, whatever the time says.
+   */
+  private why(session: Session): QueueWaitReason | null {
+    const nudge = this.nudgeWaits?.(session.id) ?? false;
+    const reason = whyQueueWaits(session, Date.now(), nudge);
+    if (reason || !terminalHeld(session)) return reason;
+    const stood = this.prevState.get(session.id)?.held === "usage-limit";
+    return stood || session.rateLimited ? "usage-limit" : null;
+  }
+
+  private isHeld(sessionId: string): boolean {
+    const session = this.engine.getSession(sessionId);
+    const reason = session ? this.why(session) : null;
+    if (reason === null) return this.isDispatchHeld?.(sessionId) ?? false;
+    // #8285: a hold can begin and end between two events of the session. It is
+    // noted where it stops a message, so that the event behind its end wakes the
+    // queue. What an event has noted stays.
+    const noted = this.prevState.get(sessionId);
+    if (noted) noted.held ??= reason;
+    return true;
+  }
 
   start(): void {
     if (this.unsubscribe) return;
@@ -196,7 +279,8 @@ export class QueueDrainObserver {
     if (!current) return;
 
     const prev = this.prevState.get(event.sessionId);
-    const next = { active: current.active, thinking: current.thinking };
+    const held = this.why(current);
+    const next = { active: current.active, thinking: current.thinking, held };
     this.prevState.set(event.sessionId, next);
 
     // Issue #3235 (R4): the CLI started a turn (thinking rose) — reset the
@@ -225,13 +309,18 @@ export class QueueDrainObserver {
       // Issue #2158: hold dispatch while a successor handoff is in flight for
       // this session — `drainOnce` pops-before-send, so a mid-handoff dispatch to
       // a soon-to-be-reaped predecessor would lose the message.
-      if (this.isDispatchHeld?.(event.sessionId)) return;
+      if (this.isHeld(event.sessionId)) return;
       // Issue #3235: skip if a level-triggered drain is already in flight for
       // this session (the edge-vs-level race).
       if (this.inFlight.has(event.sessionId)) return;
       void this.drainOnce(event.sessionId).catch(err =>
         this.logDrainError(event.sessionId, err)
       );
+    } else if (prev.held && !next.held) {
+      // #8037: in a pane the session comes to rest before the hold ends, and no
+      // edge follows. A living session gives an event at least every ten seconds,
+      // so a hold that ends by the clock needs no timer.
+      this.wake(event.sessionId);
     }
   }
 
@@ -281,7 +370,7 @@ export class QueueDrainObserver {
     const current = this.engine.getSession(sessionId);
     if (!current || current.thinking || !current.active) return;
     // Issue #2158: honor the dispatch hold (successor handoff in flight).
-    if (this.isDispatchHeld?.(sessionId)) return;
+    if (this.isHeld(sessionId)) return;
     void this.drainOnce(sessionId).catch(err =>
       this.logDrainError(sessionId, err)
     );
@@ -306,14 +395,15 @@ export class QueueDrainObserver {
           !current ||
           current.thinking ||
           !current.active ||
-          this.isDispatchHeld?.(sessionId)
+          this.isHeld(sessionId)
         ) {
           // Not a dispatch: the row stays queued. A missing folder's field
           // holds it until the sweep or a send-time read clears the field and
-          // wakes the drain; thinking and inactive end on their own edge; a
-          // context reset that ends with no turn wakes the drain (#6559), but a
-          // successor handoff that fails wakes nothing, so its row waits for
-          // the next enqueue or edge.
+          // wakes the drain; thinking and inactive end on their own edge; a hold
+          // of {@link whyQueueWaits} is noted by `isHeld` and wakes it at its end
+          // (#8285); a context reset that ends with no turn wakes the drain
+          // (#6559), but a successor handoff that fails wakes nothing, so its row
+          // waits for the next enqueue or edge.
           this.dispatchedSinceIdle.delete(sessionId);
           return;
         }
@@ -384,6 +474,7 @@ export class QueueDrainObserver {
             // #7669 (R3): a failed send does not make the words younger.
             createdAt: row.createdAt,
             updatedAt: row.updatedAt,
+            putBack: row, // #8229: an X on it still finds it.
             reason: "requeue",
           });
           this.logDrainError(sessionId, err, { reEnqueued: true });

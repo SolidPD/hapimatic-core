@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { useToast } from "@/components/Toast";
 import { summarizeBulkDelete } from "@/lib/bulkSessionToast";
+import { readDeleteFilesNote } from "@/lib/deleteFilesNote";
 import { isInOwnBox } from "@/lib/ownBox";
 import {
   archiveLeavingProtected,
@@ -28,6 +29,7 @@ import {
   runBulkDeleteRounds,
 } from "@/hooks/mutations/useBulkSessionAction";
 import { SESSION_NAME_MAX_LENGTH, validateSessionName } from "@hapi/protocol";
+import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Pin } from "lucide-react";
 import { NodeBadge, useNodeTone } from "@/components/NodeBadge";
@@ -137,6 +139,7 @@ export function ProjectHeader(props: {
   const [deleteDisconnectedOpen, setDeleteDisconnectedOpen] = useState(false);
   const [isPending, setIsPending] = useState(false);
   const { showToast, clearToast } = useToast();
+  const queryClient = useQueryClient();
 
   // Inline project name editing
   const [isEditingName, setIsEditingName] = useState(false);
@@ -668,6 +671,8 @@ export function ProjectHeader(props: {
           `Delete all ${disconnectedSessions.length} disconnected session${disconnectedSessions.length === 1 ? "" : "s"} in "${projectName}"?`,
           protectedSkipNote(disconnectedProtected),
           "This action cannot be undone.",
+          deleteDisconnectedOpen &&
+            readDeleteFilesNote(queryClient, disconnectedSessions),
         ]
           .filter(Boolean)
           .join(" ")}

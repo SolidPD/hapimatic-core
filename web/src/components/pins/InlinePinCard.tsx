@@ -19,6 +19,7 @@ import {
   useReopenPin,
   useStarPin,
 } from "@/hooks/queries/usePins";
+import { useKeptOpen } from "@/lib/pins/keptOpen";
 import { pinAge, toPinViewModel } from "@/lib/pins/ledger";
 import { useMinuteNow } from "@/lib/pins/useMinuteNow";
 import { resolvePinZone } from "@/lib/pins/zoneTime";
@@ -100,6 +101,12 @@ export default function InlinePinCard(props: {
   const toggle = useCallback(() => setExpanded(on => !on), []);
   const pin = record.data?.kind === "ready" ? record.data.pin : null;
   const model = useMemo(() => (pin ? toPinViewModel(pin) : null), [pin]);
+  // #8155: a pin that closes while he types on it, or with words of his on it,
+  // stays the open row, so its field stays.
+  const kept = useKeptOpen(
+    sessionId,
+    useMemo(() => (pin ? [pin] : null), [pin])
+  );
   const recordZone =
     record.data?.kind === "ready" ? (record.data.timeZone ?? null) : null;
   const timeZone = useMemo(() => resolvePinZone(recordZone), [recordZone]);
@@ -132,7 +139,10 @@ export default function InlinePinCard(props: {
   }
   if (model.pin.kind === "dashboard") return <>{fallback}</>;
 
-  const settled = model.pin.status !== "open" && model.pin.status !== "live";
+  const settled =
+    model.pin.status !== "open" &&
+    model.pin.status !== "live" &&
+    !kept.has(pinKey);
   return (
     <PinsContext.Provider value={context}>
       <div data-pin-card={model.pin.key} className="my-1 rounded-md">
@@ -154,6 +164,7 @@ export default function InlinePinCard(props: {
             armed={armed}
             onToggle={toggle}
             onStar={starPin}
+            onReopen={reopenPin}
             observe={observe}
             mode="chat"
           />

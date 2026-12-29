@@ -14,6 +14,7 @@ import type { ApiClient } from "@/api/client";
 import { SyntaxHighlighter } from "@/components/assistant-ui/shiki-highlighter";
 import { useOptionalHappyChatContext } from "@/components/AssistantChat/context";
 import type { ChatBlock, ToolCallBlock } from "@/chat/types";
+import { Lost, NotShownWall } from "@/components/ToolCard/NotShown";
 import { usePins } from "@/hooks/queries/usePins";
 import { useVersion } from "@/hooks/useVersion";
 import { lazyWithLoadError } from "@/lib/lazyWithPreload";
@@ -230,14 +231,38 @@ function ListedPinCard(props: {
   const listed = pins?.hasMore || pins?.pins.some(p => p.key === props.pinKey);
   if (pins && !listed) return <>{props.fallback}</>;
   if (list.isPending) return <Placeholder />;
-  return <PinCard pinKey={props.pinKey} fallback={props.fallback} />;
+  return <SafePinCard pinKey={props.pinKey} fallback={props.fallback} />;
+}
+
+/** A pin that cannot be drawn leaves its fallback, and the rest stands (#8047). */
+function SafePinCard(props: { pinKey: string; fallback: ReactNode }) {
+  const { pinKey, fallback } = props;
+  const sessionId = useOptionalHappyChatContext()?.sessionId ?? null;
+  return (
+    <NotShownWall
+      card={pinKey}
+      of={pinKey}
+      instead={error => (
+        <Lost
+          sessionId={sessionId}
+          card={`pin ${pinKey}`}
+          place="pin"
+          error={error}
+        >
+          {fallback}
+        </Lost>
+      )}
+    >
+      <PinCard pinKey={pinKey} fallback={fallback} />
+    </NotShownWall>
+  );
 }
 
 /** A pin tool call's card, below the tool row. Renders nothing when it cannot. */
 export const ToolPinCard = memo(function ToolPinCard(props: {
   pinKey: string;
 }) {
-  return <PinCard pinKey={props.pinKey} fallback={null} />;
+  return <SafePinCard pinKey={props.pinKey} fallback={null} />;
 });
 
 /** Pin cards for a list of keys (a collapsed tool run's strip). */

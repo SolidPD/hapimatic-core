@@ -472,6 +472,22 @@ export async function resolveAccountConfigDirForSession(
       });
     }
 
+    // Issue #8053: the one seed of all three callers below, so each tells the
+    // person when the account's own settings file had to be set aside.
+    //
+    // Issue #6980 (D3-19): on a test instance the folder's own path stands in for
+    // the host's `.claude.json`, so the host's is never opened: a missing or
+    // unreadable file becomes the minimal one. Reached only under the
+    // per-instance layout, where the folder is the instance's own (#7030).
+    const seedFn: typeof seedAccountConfigDir = (seeded, opts) =>
+      seedAccountConfigDir(seeded, {
+        ...opts,
+        ...(testInstance && {
+          hostClaudeConfigPath: isolatedConfigPath(seeded.accountUuid),
+        }),
+        onSettingsSetAside: keptAt => reportSettingsSetAside(keptAt, session),
+      });
+
     // Issue #1643 (R2): the isolated dir is now a machine-global SHARED dir. If
     // this account has no shared dir yet but legacy per-instance dirs exist
     // (prod/dev/worktree copies from before #1643), migrate the LIVE family head
@@ -487,7 +503,10 @@ export async function resolveAccountConfigDirForSession(
     // account from a legacy folder — a flagged account may be quarantined for
     // sharing the ~/.claude chain, and a legacy copy is that same chain.
     if (!account.unrefreshable && !(await hasIsolatedConfigDir(accountUuid))) {
-      await (deps.migrateLegacy ?? migrateLegacyIsolatedDir)(accountUuid);
+      const migrate =
+        deps.migrateLegacy ??
+        ((uuid: string) => migrateLegacyIsolatedDir(uuid, { seedFn }));
+      await migrate(accountUuid);
     }
 
     const sharesHost = deps.sharesHostChain ?? defaultSharesHostChain;
@@ -523,22 +542,7 @@ export async function resolveAccountConfigDirForSession(
             // process, so the lease lands in the wrapper's own manager singleton
             // and is NOT heartbeated by the daemon — it lapses at the hub TTL.
             acquireRotationLease: uuid => rotationLeaseManager.acquire(uuid),
-            // Issue #6980 (D3-19): a test instance's re-seed builds from the folder's
-            // OWN `.claude.json`, never the host's, and never a minimal one over a good
-            // file: without its MCP servers and project trust its next session crashes
-            // (#1551). Reached only under the per-instance layout, where the folder is
-            // the instance's own (#7030).
-            ...(testInstance
-              ? {
-                  seedFn: (seeded, opts) =>
-                    seedAccountConfigDir(seeded, {
-                      ...opts,
-                      hostClaudeConfigPath: isolatedConfigPath(
-                        seeded.accountUuid
-                      ),
-                    }),
-                }
-              : {}),
+            seedFn,
           }));
       const verdict = await validate(account);
       if (verdict === "ok") {
@@ -560,7 +564,7 @@ export async function resolveAccountConfigDirForSession(
 
     // Bootstrap: seed from the store token (overwrite:false is a no-op if a
     // concurrent spawn already seeded). On success, native takes over rotation.
-    await seedAccountConfigDir(account, { overwrite: false });
+    await seedFn(account, { overwrite: false });
     return dir;
   } catch (err) {
     // Transient (FS error, etc.) — fall back to the env-token path rather than
@@ -799,6 +803,30 @@ export function reportProvisionOutcome(report: ProvisionReport): void {
     // Reporting is best-effort; never affect the spawn.
     logger.debug(
       `[ACCOUNT_CONFIG_DIR] provision report failed: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+}
+
+/**
+ * Issue #8053: tell the person that this account's settings file was set aside,
+ * in the chat of the session that is starting and on `/error-logs` (category
+ * `account-settings-set-aside`). It names the kept file, and neither the
+ * account's address or nickname nor anything that stood in the file. NEVER
+ * throws: it must not change whether the session starts.
+ */
+export function reportSettingsSetAside(keptAt: string, session: Session): void {
+  const message = `This account's own settings file could not be read, so it was set up again from this machine's settings. MCP servers and trusted folders that only this account had may be missing. The old file is kept at ${keptAt}.`;
+  try {
+    logger.reportError({
+      message,
+      category: "account-settings-set-aside",
+      severity: "warn",
+      sessionId: session?.client?.sessionId ?? null,
+    });
+    session?.client?.sendSessionEvent({ type: "message", message });
+  } catch (err) {
+    logger.debug(
+      `[ACCOUNT_CONFIG_DIR] settings report failed: ${err instanceof Error ? err.message : String(err)}`
     );
   }
 }

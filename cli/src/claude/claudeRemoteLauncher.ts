@@ -24,6 +24,7 @@ import {
   createCleanupHandler,
   createRuntimeRemoteHandler,
 } from "./services/mcpToggleService";
+import { limitFrames } from "./services/sessionRateLimitDetector";
 import { createRuntimeRemoteHandler as createSetPermissionModeRuntimeHandler } from "./services/setPermissionModeService";
 import {
   createGetContextUsageHandler,
@@ -62,7 +63,6 @@ import {
   RefusalDetector,
   buildRefusalUserMessage,
 } from "./utils/refusalDetector";
-import { RateLimitDetector } from "./utils/rateLimitDetector";
 import {
   logExitDiagnostics,
   captureProcessTree,
@@ -489,26 +489,6 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
       }
     );
 
-    // Issue #1647: detect the 429 session-limit on the SDK path too. The SDK
-    // launcher is immune to the eternal-thinking bug (its thinking is stream-
-    // derived with a per-query reset), so here the detector's value is surfacing
-    // the rate-limited chip — the thinking-clear in setRateLimited is harmless/
-    // redundant. The 429 reaches this converted stream as either the synthetic
-    // assistant shape or a system/api_error record (the detector handles both).
-    const rateLimitDetector = new RateLimitDetector(
-      (sessionId, info) => {
-        session.setRateLimited({
-          resetText: info.resetText,
-          resetAt: info.resetAt,
-          since: Date.now(),
-        });
-      },
-      // Issue #3235: clear the chip on the FALLING edge (genuine forward
-      // progress) — onThinkingChange no longer clears `rateLimited`. Teardown
-      // clears it separately in the launch `finally` below.
-      () => session.setRateLimited(null)
-    );
-
     const messageQueue = new OutgoingMessageQueue(logMessage => {
       session.client.sendClaudeSessionMessage(logMessage);
       toolErrorDetector.processMessage(logMessage, session.sessionId);
@@ -526,8 +506,6 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
       surrogateErrorDetector.processMessage(logMessage, session.sessionId);
       // Surface model content-policy refusals in the chat thread (#1633)
       refusalDetector.processMessage(logMessage, session.sessionId);
-      // Surface the 429 session-limit rate-limited state (#1647)
-      rateLimitDetector.processMessage(logMessage, session.sessionId);
     });
 
     permissionHandler.setOnPermissionRequest((toolCallId: string) => {
@@ -1043,6 +1021,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
               session.queue.unshift(message, messageMode, { identity, ...how });
             },
             ...session.consumedAck(), // #4194 (Task 2, OD1-A): SDK only
+            ...limitFrames(session), // #4569
             onSessionFound: sessionId => {
               session.onSessionFound(sessionId);
             },
@@ -1421,9 +1400,6 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
           surrogateErrorDetector.reset();
           // Issue #1633: clear the refusal dedup set between cycles too.
           refusalDetector.reset();
-          // Issue #1647: clear the rate-limit latch between crash-restart cycles
-          // so a stale latch doesn't suppress a legitimate new 429 chip.
-          rateLimitDetector.reset();
           modeHash = null;
           mode = null;
         }
@@ -1432,10 +1408,6 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
       if (this.exitReason === "switch")
         unpark(session.queue, pending, { exceptReset: true }); // #7443
       session.contextReset?.onLauncherExit(pending);
-      // Issue #3235: the SDK launcher wires onCleared (falling-edge clear) but has
-      // no per-turn onThinkingChange(false) teardown, so clear the chip here on
-      // launch exit — a dead session must not show a stale rate-limited chip.
-      session.setRateLimited(null);
       if (this.permissionHandler) {
         this.permissionHandler.reset();
       }

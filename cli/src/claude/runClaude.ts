@@ -17,6 +17,11 @@ import { permissionNarrowingHolds } from "@/claude/spawnPermissionSeed";
 import { SdkRequestError } from "@/claude/sdk/types";
 import { readBackAppliedEffort } from "@/claude/claudeRemote";
 import { ContextResetActuator } from "@/claude/services/contextResetActuator";
+import {
+  createSessionRateLimitDetector,
+  noAnswerCause,
+  usageLimitRecord,
+} from "@/claude/services/sessionRateLimitDetector";
 import { getEnvironmentInfo } from "@/ui/doctor";
 import {
   autoApprovedHapiToolNames,
@@ -35,6 +40,10 @@ import {
 } from "@/claude/utils/helperMessageFit";
 import { resumeSessionIdFromArgs } from "@/claude/utils/resumeArgs";
 import { enqueueUserText } from "@/claude/utils/enqueueUserText";
+import {
+  SIGN_IN_REFUSED,
+  SIGN_IN_REFUSED_LINE,
+} from "@/claude/utils/signInRefusal";
 import { TurnReporter } from "@/claude/utils/turnReporter";
 import { createPinStopNudge } from "@/claude/utils/pinStopNudge";
 import { configuration } from "@/configuration";
@@ -443,6 +452,10 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     // session in onSessionReady) owns idempotency + the monotonic clock.
     onTurnOpen: (data: SessionHookData) => {
       pinNudge?.onTurnOpen();
+      const current = currentSessionRef.current;
+      // #8037: a background helper's report comes through this hook too.
+      const report = String(data.prompt).includes("<task-notification>");
+      if (current) current.promptUnanswered = !report;
       const [cwd, gitCwd] = turnFolder(workingDirectory, data.cwd);
       currentSessionRef.current?.turnReporter?.open({
         ccSessionId: data.session_id ?? data.sessionId,
@@ -452,11 +465,55 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
       });
     },
     onTurnFinalize: (data: SessionHookData) => {
+      currentSessionRef.current?.setSignInRefused(false); // #8037: Claude answered
+      currentSessionRef.current?.setNoAnswer(null); // #8219
       currentSessionRef.current?.turnReporter?.finalize("completed", {
         ccSessionId: data.session_id ?? data.sessionId,
         transcriptPath: data.transcript_path,
       });
     },
+    // Issue #4684: a turn that Claude gave up on. Terminal launchers alone, as
+    // the hook is registered for them alone.
+    onTurnFail:
+      activeLauncherKind === "sdk"
+        ? undefined
+        : (data: SessionHookData) => {
+            const current = currentSessionRef.current;
+            current?.turnReporter?.finalize("errored", {
+              ccSessionId: data.session_id ?? data.sessionId,
+              transcriptPath: data.transcript_path,
+            });
+            if (!current) return;
+            // Issue #8037: before `thinking` falls. The line is for a prompt that
+            // Claude had not begun to answer (`onTurnOpen`); one out of its own
+            // queue comes with no hook and gets none. At the terminal he reads
+            // Claude's words.
+            if (data.error === SIGN_IN_REFUSED) {
+              current.setSignInRefused(true);
+              if (current.promptUnanswered && current.mode === "remote") {
+                const message = SIGN_IN_REFUSED_LINE;
+                current.client.sendSessionEvent({ type: "message", message });
+              }
+            }
+            // Issue #4569: a usage limit, in the same words as the transcript's
+            // record of it, which is read later. At this moment, because the half
+            // answer from before it comes later too.
+            const limit = usageLimitRecord(
+              data.error,
+              { content: data.last_assistant_message },
+              { timestamp: new Date().toISOString() }
+            );
+            if (limit) {
+              createSessionRateLimitDetector(current).processMessage(
+                limit,
+                current.sessionId,
+                current.promptUnanswered && current.mode === "remote"
+              );
+            }
+            // Issue #8219: Claude could not answer, or (null) it did.
+            current.setNoAnswer(noAnswerCause(data, limit !== null));
+            current.promptUnanswered = false;
+          },
     onStopDecision: pinNudge ? data => pinNudge.onStop(data) : undefined,
     // Issue #7774: Claude's full list of what runs in the background.
     onBackgroundTasks: tasks => {
@@ -506,6 +563,7 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
       apiKeyBinding: readBoundApiKeyBinding() ?? undefined,
       mcpPolicy,
       env: compactionEnv,
+      stopFailure: activeLauncherKind !== "sdk",
     }
   );
   logger.debug(
@@ -744,7 +802,7 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
     // Unlike currentModelMode (overloaded to "opus" for display above), this
     // preserves the "[1m]" alias the launcher keys off to distinguish an
     // entitled pin from an explicit user selection.
-    sessionInstance.setModel(currentModel);
+    sessionInstance.setModel(currentModel, activeLauncherKind === "sdk");
     // Issue #2456: keep the session's effort carrier current so the keepAlive
     // tick reports the live effort and the launcher's --effort derivation is fresh.
     sessionInstance.setEffort(currentEffort);

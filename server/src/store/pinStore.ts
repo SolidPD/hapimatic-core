@@ -28,6 +28,7 @@ import {
   createDeadline,
   DEADLINE_ASSIGN,
   deadlineOf,
+  deadlineOffForMootAnswer,
   deadlineOffForQuestion,
   deadlineParams,
   isDeadlineReportPending,
@@ -189,7 +190,7 @@ export type PinAnswerInput = {
    * The operator dismissed the pin in a Submit (#6539). The entry is recorded
    * with `dismissed: true` and `resolves: false`, so it is never read as an
    * answer, and an open pin answered on its current revision closes as
-   * `dismissed`. A moot one changes nothing.
+   * `dismissed`. A moot one closes nothing.
    */
   dismisses?: true;
   /** #6456 (R7): a Project Manager's ruling: its session and name. */
@@ -876,13 +877,18 @@ export class PinStore {
       );
     // #6539: the history entry is written above; the close itself is the same
     // statement the dismiss route runs. A moot dismissal, or one on a dashboard
-    // (never dismissed by a Submit), leaves the pin as it is.
+    // (never dismissed by a Submit), does not close the pin.
     if (input.dismisses === true && !moot && row.status === "open") {
       // #6458 review D3: a `prompt:` pin (PROMPT_PIN_PREFIX) Submit may dismiss
       // only once its request looks gone, and closes withdrawn, so a request
       // still waiting re-posts it open; a sticky dismissal would hide it.
       const closed = key.startsWith("prompt:") ? "withdrawn" : "dismissed";
       this.closeRow(sessionId, key, closed, now);
+    }
+    // #8157: no automatic pick answers a pin against an answer the operator sent.
+    if (moot && input.by === "operator" && (resolves || input.dismisses)) {
+      const off = deadlineOffForMootAnswer(row, content);
+      if (off) this.writeDeadline(row, off);
     }
     return {
       pin: this.rowToPin(this.getRow(sessionId, key) as PinRow),

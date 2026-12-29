@@ -19,7 +19,8 @@
  * removal the meta gains `evictedAt`. The branch and the meta stay, so
  * `recoverWorktree` can recreate the worktree from the branch and restore the
  * snapshot, and the normal 10-day purge still owns branch deletion. Only ignored
- * files (node_modules, build output — the bulk of the size) are lost.
+ * files (node_modules, build output — the bulk of the size) are lost; an entry
+ * with an ignored file in a `UserFileUploads` folder is not evicted (#6656).
  *
  * Every side effect is injected (`EvictionDeps`), so this module imports
  * nothing from `worktree.ts`; `purgeExpiredWorktrees` wires the real ones.

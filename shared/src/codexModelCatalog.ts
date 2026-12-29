@@ -11,8 +11,10 @@
  *
  * A CURATED STATIC catalog by design (like {@link ./geminiModelCatalog.ts}, unlike
  * the live Claude catalog). The values below were read from the INSTALLED codex
- * binary's own model cache — `~/.codex/models_cache.json`, codex-cli 0.147.0,
- * fetched 2026-09-21 — the authoritative source, NOT guessed.
+ * binary's own model cache — `$CODEX_HOME/models_cache.json` (the bound OpenAI
+ * account's folder), codex-cli 0.167.0, fetched 2026-12-28 — the authoritative
+ * source, NOT guessed. A ChatGPT Plus and a ChatGPT Team account listed the same
+ * models, and each id below answered a one-word turn on both (#7283).
  *
  * ⚠️ VERSION DRIFT (the directive's #3216-class caveat, CONFIRMED): the codex
  * reasoning-effort set is VERSION-DEPENDENT. The web-sourced 2026-08 note claimed
@@ -20,15 +22,16 @@
  * 0.147.0 binary's cache instead reports `low|medium|high|xhigh|max` (+ `ultra`
  * for the top models) and NO `minimal`. This file follows the INSTALLED BINARY
  * (the directive's own instruction: "verify the exact accepted set against the
- * installed codex binary"). Re-verify against `~/.codex/models_cache.json` on a
- * codex upgrade and update {@link CODEX_CATALOG_VERIFIED_AGAINST}.
+ * installed codex binary"). Re-verify against `$CODEX_HOME/models_cache.json` when
+ * OpenAI ships or retires a model (the list comes from the account, so it changes
+ * without a codex upgrade) and update {@link CODEX_CATALOG_VERIFIED_AGAINST}.
  */
 import { z } from "zod";
 
 /**
  * Codex reasoning-effort levels — the UNION across the visible models below
- * (`gpt-5.6-sol`/`terra` support up to `ultra`; `luna` up to `max`; `gpt-5.5`
- * up to `xhigh`). This is codex's OWN vocabulary and is intentionally distinct
+ * (Astra, Sol and Terra support up to `ultra`; Luna up to `max`). This is
+ * codex's OWN vocabulary and is intentionally distinct
  * from the Claude `EffortLevel` set (`shared/src/effort.ts`): codex adds `ultra`
  * and (in this binary) has no `minimal`. The per-model narrowing lives in the
  * catalog entries' `effortLevels`; this superset is the schema-validation set.
@@ -53,9 +56,9 @@ export const CodexReasoningEffortSchema = z.enum(CODEX_REASONING_EFFORTS);
  * so the picker disables an unsupported level for the selected model.
  */
 export const CodexModelInfoSchema = z.object({
-  /** Raw model id / config.toml `model` value, e.g. "gpt-5.6-sol". */
+  /** Raw model id / config.toml `model` value, e.g. "gpt-6.3-astra". */
   id: z.string().min(1),
-  /** Human-friendly name, e.g. "GPT-5.6 Sol". */
+  /** Human-friendly name, e.g. "GPT-6.3 Astra". */
   displayName: z.string().min(1),
   /** Reasoning-effort levels this model supports (canonical order); [] = none. */
   effortLevels: z.array(CodexReasoningEffortSchema),
@@ -64,7 +67,7 @@ export type CodexModelInfo = z.infer<typeof CodexModelInfoSchema>;
 
 /** The `verifiedAgainst` version stamp (source + binary version + date). */
 export const CODEX_CATALOG_VERIFIED_AGAINST =
-  "codex ChatGPT-auth models + effort set read from ~/.codex/models_cache.json, codex-cli 0.147.0, fetched 2026-09-21";
+  "codex ChatGPT-auth models + effort set read from $CODEX_HOME/models_cache.json, codex-cli 0.167.0, fetched 2026-12-28";
 
 /** Empty string = "Default" (codex's own default model — omit the config bake). */
 export const CODEX_DEFAULT_MODEL_ID = "";
@@ -73,29 +76,57 @@ export const CODEX_DEFAULT_LABEL = "Default (ChatGPT)";
 
 /**
  * Curated static catalog — the VISIBLE (`visibility: "list"`) ChatGPT-auth models
- * from the installed binary's cache. Hidden models (`gpt-reserve`,
- * `codex-auto-review`) are intentionally omitted. Ordered newest/most-capable first.
+ * from the installed binary's cache, in the cache's own order (Codex's priority).
+ * Hidden models are intentionally omitted: `gpt-reserve`, `codex-auto-review`, and
+ * `gpt-5.6-sol` / `gpt-5.6-terra`, which Codex now hides in favor of
+ * `gpt-6.2-sol` / `gpt-6.1-terra`. `gpt-5.5` left the cache, and Codex refuses it
+ * on a ChatGPT account.
  */
 export const CODEX_MODEL_CATALOG: CodexModelInfo[] = [
   {
-    id: "gpt-5.6-sol",
-    displayName: "GPT-5.6 Sol",
+    id: "gpt-6.3-astra",
+    displayName: "GPT-6.3 Astra",
     effortLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
   },
   {
-    id: "gpt-5.6-terra",
-    displayName: "GPT-5.6 Terra",
+    id: "gpt-6.2-astra",
+    displayName: "GPT-6.2 Astra",
     effortLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  },
+  {
+    id: "gpt-6.2-sol",
+    displayName: "GPT-6.2 Sol",
+    effortLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  },
+  {
+    id: "gpt-6.1-terra",
+    displayName: "GPT-6.1 Terra",
+    effortLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  },
+  {
+    id: "gpt-6.1-sol",
+    displayName: "GPT-6.1 Sol",
+    effortLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  },
+  {
+    id: "gpt-6-astra",
+    displayName: "GPT-6 Astra",
+    effortLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  },
+  {
+    id: "gpt-6-sol",
+    displayName: "GPT-6 Sol",
+    effortLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  },
+  {
+    id: "gpt-6-luna",
+    displayName: "GPT-6 Luna",
+    effortLevels: ["low", "medium", "high", "xhigh", "max"],
   },
   {
     id: "gpt-5.6-luna",
     displayName: "GPT-5.6 Luna",
     effortLevels: ["low", "medium", "high", "xhigh", "max"],
-  },
-  {
-    id: "gpt-5.5",
-    displayName: "GPT-5.5",
-    effortLevels: ["low", "medium", "high", "xhigh"],
   },
 ];
 

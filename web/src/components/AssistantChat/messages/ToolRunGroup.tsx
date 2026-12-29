@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useMemo, useState, type ReactNode } from "react";
 import { useMessage } from "@assistant-ui/react";
+import { drawnNameOf } from "@/chat/reducerTools";
 import type { ChatBlock } from "@/chat/types";
 import type { MessageDetailMode } from "@/chat/presentation";
 import { useHappyChatContext } from "@/components/AssistantChat/context";
@@ -10,6 +11,7 @@ import {
 } from "@/components/AssistantChat/messages/HiddenToolSummary";
 import {
   isToolCallBlock,
+  hasNotShown,
   hasPermissionFloor,
 } from "@/components/AssistantChat/messages/ToolMessage";
 import {
@@ -46,7 +48,8 @@ export function summarizeToolRun(blocks: ChatBlock[]): ToolRunSummary {
   for (const b of blocks) {
     if (!isToolCallBlock(b)) continue;
     total += 1;
-    byTool[b.tool.name] = (byTool[b.tool.name] ?? 0) + 1;
+    const name = drawnNameOf(b.tool);
+    byTool[name] = (byTool[name] ?? 0) + 1;
   }
   const breakdown = Object.entries(byTool)
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
@@ -159,6 +162,7 @@ export function ToolRunGroup(props: {
         .length,
     [memberBlocks]
   );
+  const notShown = memberBlocks.filter(hasNotShown).length;
   // #3269: a collapsed group UNMOUNTS its members (CollapsibleSectionRow renders its
   // children only while open), so a member's — or a member's sub-tool's — hoisted
   // image never mounts. Deep-collect them here (recursive, finding 3269-4) and render
@@ -220,9 +224,19 @@ export function ToolRunGroup(props: {
     runState === "complete" ? null : (
       <RunStateChip state={runState} errorCount={errorCount} />
     );
+  // #8047: a closed run says that a step in it is only a sentence
+  const notShownChip =
+    notShown > 0 && !effectiveOpen ? (
+      <span
+        className="shrink-0 text-[11px] text-[var(--app-badge-warning-text)]" /* design-tokens-allow: as the chips beside it; the caption pair (11px) has a line height of 1 */
+      >
+        {notShown} not shown
+      </span>
+    ) : null;
   const trailing =
-    runChip || expandAllBtn ? (
+    notShownChip || runChip || expandAllBtn ? (
       <div className="flex items-center gap-2">
+        {notShownChip}
         {runChip}
         {expandAllBtn}
       </div>

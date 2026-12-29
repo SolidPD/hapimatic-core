@@ -1,157 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
- * Default Pre-Work and Closing Instructions for Scheduled Tasks
- *
- * A scheduled run hands its sign-in over in a private way (#7850). The page
- * holds the same two texts (web/src/lib/schedulerDefaults.ts). When one of them
- * changes, its form until then joins `savedInstructions.ts`, because each job
- * keeps the text it was saved with.
- *
- * These templates provide lifecycle management for non-heartbeat scheduled sessions:
- *   - Pre-work: authenticate, create guard file, resolve session UUID, clean stale sessions
- *     (a one-time job is sent it without the last step, #7907)
- *   - Closing: remove guard file, re-authenticate, self-archive
- *
- * Environment variables (set by tmuxSpawnAdapter.ts):
- *   HAPI_SESSION_ID — unique session tag
- *   HAPI_HOME       — data directory path (e.g., ~/.hapimatic-dev)
- *   HAPI_SERVER_URL  — server URL (e.g., http://localhost:3009)
+ * The text that a scheduled run is sent: the job's first instructions, its own
+ * text, the hub's completion signal and the closing instructions. The standard
+ * blocks themselves stand in `shared/src/scheduleInstructions.ts`, which the
+ * page reads too (#7938).
  */
 
-import {
-  OLDER_CLOSING_FORMS,
-  OLDER_PRE_WORK_FORMS,
-  exchangeLines,
-} from "./savedInstructions";
+import { currentInstructions, preWorkAsSent, runsOnce } from "@hapi/protocol";
 import type { ScheduledTask } from "./types";
-
-export const DEFAULT_PRE_WORK_INSTRUCTIONS = `
-# ── Pre-Work: Session Lifecycle Setup ──
-# Authenticates, signals active state, and cleans up stale sessions from previous cycles.
-# Run the whole block in ONE Bash call: each step uses what the steps before it read.
-
-# 1. Authenticate with Hapimatic API
-TOKEN=$(python3 -c "import json; print(json.load(open('\${HAPI_HOME}/settings.json'))['cliApiToken'])")
-JWT=$(printf '{"accessToken": "%s"}' "$TOKEN" \\
-    | curl -s --max-time 1800 -X POST -H "Content-Type: application/json" -d @- "\${HAPI_SERVER_URL}/api/auth" \\
-    | python3 -c "import json, sys; print(json.load(sys.stdin).get('token', ''))")
-
-# 2. Create guard file (signals this session is actively working)
-GUARD_FILE="/tmp/_hapi_task_done_\${HAPI_SESSION_ID}"
-touch "$GUARD_FILE"
-
-# 3. Resolve own session UUID and scheduleId, and the ended sessions of previous cycles
-MY_UUID=$(printf 'Authorization: Bearer %s\\n' "$JWT" \\
-    | curl -s --max-time 1800 -H @- "\${HAPI_SERVER_URL}/api/sessions" \\
-    | python3 -c "
-import json, os
-my_tag = os.environ.get('HAPI_SESSION_ID', '')
-sessions = json.load(open(0)).get('sessions', [])
-me = next((s for s in sessions if s.get('tag') == my_tag), None)
-schedule_id = ((me or {}).get('metadata') or {}).get('scheduleId') or ''
-ids = [me['id'], schedule_id] if me else []
-for s in sessions if schedule_id and os.path.exists('/tmp/_hapi_task_done_' + my_tag) else []:
-    if s.get('tag') == my_tag: continue       # Skip self
-    if s.get('active'): continue              # Skip active sessions
-    meta = s.get('metadata') or {}
-    if meta.get('scheduleId') != schedule_id: continue  # Different task
-    # Check if peer still has a guard file (might still be wrapping up)
-    peer_tag = s.get('tag', '')
-    if peer_tag and os.path.exists('/tmp/_hapi_task_done_' + peer_tag): continue
-    ids.append(s['id'])
-print(' '.join(ids))
-" || exit \${PIPESTATUS[1]})
-read -r MY_UUID MY_SCHEDULE_ID STALE_IDS <<< "$MY_UUID"
-
-# 4. Clean up archived sessions from previous cycles of the same task
-for SID in $STALE_IDS; do
-    printf 'Authorization: Bearer %s\\n' "$JWT" \\
-        | curl -s --max-time 1800 -X DELETE -H @- "\${HAPI_SERVER_URL}/api/sessions/$SID" > /dev/null
-done
-# A run of an older release that was cut off can have left these two; one beside this run may still read newer ones.
-find /tmp/_hapi_auth.json /tmp/_hapi_sessions.json -maxdepth 0 -type f -mmin +30 -delete 2>/dev/null || true
-`.trim();
-
-export const DEFAULT_CLOSING_INSTRUCTIONS = `
-# ── Post-Work: Clean Up and Self-Archive ──
-# Removes guard file, then terminates this scheduled session.
-# Run the whole block in ONE Bash call: each step uses what the steps before it read.
-
-# 1. Clean up guard file
-GUARD_FILE="/tmp/_hapi_task_done_\${HAPI_SESSION_ID}"
-rm -f "$GUARD_FILE"
-find /tmp/_hapi_auth.json /tmp/_hapi_sessions.json -maxdepth 0 -type f -mmin +30 -delete 2>/dev/null || true
-
-# 2. Authenticate with Hapimatic API
-TOKEN=$(python3 -c "import json; print(json.load(open('\${HAPI_HOME}/settings.json'))['cliApiToken'])")
-JWT=$(printf '{"accessToken": "%s"}' "$TOKEN" \\
-    | curl -s --max-time 1800 -X POST -H "Content-Type: application/json" -d @- "\${HAPI_SERVER_URL}/api/auth" \\
-    | python3 -c "import json, sys; print(json.load(sys.stdin).get('token', ''))")
-
-# 3. Resolve this session's UUID
-MY_UUID=$(printf 'Authorization: Bearer %s\\n' "$JWT" \\
-    | curl -s --max-time 1800 -H @- "\${HAPI_SERVER_URL}/api/sessions" \\
-    | python3 -c "
-import json, os
-tag = os.environ.get('HAPI_SESSION_ID', '')
-d = json.load(open(0))
-for s in d.get('sessions', []):
-    if s.get('tag') == tag:
-        print(s['id'])
-        break
-")
-
-if [ -z "$MY_UUID" ]; then
-    echo "WARNING: Could not resolve session UUID. Archive skipped."
-    exit 0
-fi
-
-# 4. Archive this session (terminates CLI process — MUST be last command)
-printf 'Authorization: Bearer %s\\n' "$JWT" \\
-    | curl -s --max-time 1800 -X POST -H @- "\${HAPI_SERVER_URL}/api/sessions/$MY_UUID/archive"
-# NOTE: Nothing after this line will execute.
-`.trim();
-
-/** A job's instructions as they are sent: each older block in its current form. */
-export function currentInstructions(saved: string): string {
-  let text = saved;
-  for (const older of OLDER_PRE_WORK_FORMS) {
-    text = exchangeLines(text, older, DEFAULT_PRE_WORK_INSTRUCTIONS);
-  }
-  for (const older of OLDER_CLOSING_FORMS) {
-    text = exchangeLines(text, older, DEFAULT_CLOSING_INSTRUCTIONS);
-  }
-  return text;
-}
-
-const steps = (block: string): string[] => block.split(/\n\n(?=# \d\. |if )/);
-
-/** The standard block without its delete: sign in, set the mark, find the id. */
-const ONE_TIME_PRE_WORK = [
-  ...steps(DEFAULT_PRE_WORK_INSTRUCTIONS).slice(0, 3),
-  steps(DEFAULT_CLOSING_INSTRUCTIONS)[3],
-]
-  .join("\n\n")
-  .replace(/, signals (.*), and cleans up .*/, " and signals $1.");
-
-/**
- * The instructions before a job's own text. The standard block deletes the ended
- * sessions of earlier runs, which is meant for a job that repeats: a one-time job
- * that is run again keeps the session of its first run, so it is sent the block
- * without that part (#7907). It keeps the mark, because the job can be saved as a
- * repeating one, whose runs pass by a session that still has it.
- */
-function preWorkOf(task: ScheduledTask): string {
-  let text = currentInstructions(task.preWorkInstructions?.trim() ?? "");
-  if (task.scheduleType !== "at") return text;
-  for (let before = ""; text !== before; ) {
-    before = text; // again, because one block can stand right behind another
-    text = currentInstructions(
-      exchangeLines(text, DEFAULT_PRE_WORK_INSTRUCTIONS, ONE_TIME_PRE_WORK)
-    );
-  }
-  return text;
-}
 
 const OLDER_SIGN_IN = /accessToken\\?"\s*:\s*\\?"\$|Authorization: Bearer \$/;
 
@@ -221,10 +77,14 @@ printf 'Authorization: Bearer %s\\n' "$JWT" \\
  *
  * Heartbeat tasks reuse one persistent session and must never be told to
  * signal completion, so they are rejected outright (review finding 2701-3).
+ *
+ * `once`: send the standard first block without its delete, as to a job that is
+ * meant to run once.
  */
 export function assembleScheduledPrompt(
   task: ScheduledTask,
-  executionId: string
+  executionId: string,
+  once: boolean = runsOnce(task)
 ): string {
   if (task.heartbeatMode) {
     throw new Error(
@@ -232,7 +92,7 @@ export function assembleScheduledPrompt(
     );
   }
   const sections: string[] = [];
-  const preWork = preWorkOf(task);
+  const preWork = preWorkAsSent(task.preWorkInstructions?.trim() ?? "", once);
   if (preWork) sections.push(preWork);
   sections.push(task.prompt);
   sections.push(buildCompletionInstruction(executionId));

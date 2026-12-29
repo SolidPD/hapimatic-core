@@ -9,6 +9,10 @@
  * dropUntouchedLimits(): takes the limits out of a save that changed none.
  */
 import {
+  DEFAULT_CLOSING_INSTRUCTIONS,
+  DEFAULT_PRE_WORK_INSTRUCTIONS,
+} from "@hapi/protocol";
+import {
   readExclusions,
   readOperatingSchedule,
   type ExclusionEntry,
@@ -19,10 +23,6 @@ import type { ScheduledTask, UpdateScheduledTaskRequest } from "@/types/api";
 import type { ScheduleState } from "@/components/NewSession/ScheduleSection";
 import type { ExclusionEntryUI } from "@/components/NewSession/ExclusionListEditor";
 import { defaultScheduleState } from "@/components/NewSession/ScheduleSection";
-import {
-  DEFAULT_PRE_WORK_INSTRUCTIONS,
-  DEFAULT_CLOSING_INSTRUCTIONS,
-} from "@/lib/schedulerDefaults";
 import { buttonsToHubDays, hubDaysToButtons } from "@/lib/scheduleDays";
 
 // ── Helpers ────────────────────────────────────────────────
@@ -143,8 +143,11 @@ export function scheduledTaskToScheduleState(
 
     responseSuppression: task.ackMaxChars ? String(task.ackMaxChars) : "100",
 
+    // Without first instructions a job deletes no session: a save must not give it
+    // the standard ones (#7938). A heartbeat job has no field for them.
     preWorkInstructions:
-      task.preWorkInstructions ?? DEFAULT_PRE_WORK_INSTRUCTIONS,
+      task.preWorkInstructions ??
+      (task.heartbeatMode ? DEFAULT_PRE_WORK_INSTRUCTIONS : ""),
     closingInstructions:
       task.closingInstructions ?? DEFAULT_CLOSING_INSTRUCTIONS,
 
@@ -207,8 +210,9 @@ export function scheduleStateToUpdateRequest(
     jitterMaxMs: state.jitterMs || undefined,
     heartbeatMode: state.heartbeatMode,
 
+    // Sent also when it is empty, or the job would keep its old text (#7938).
     preWorkInstructions: !state.heartbeatMode
-      ? state.preWorkInstructions || undefined
+      ? state.preWorkInstructions
       : undefined,
     closingInstructions: !state.heartbeatMode
       ? state.closingInstructions || undefined

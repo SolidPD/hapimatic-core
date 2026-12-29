@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { Database } from "bun:sqlite";
+import { withBusyTimeout } from "../busyTimeout";
 import { readThroughputState, writeThroughputState } from "./schema";
 
 /**
@@ -389,7 +390,6 @@ export class ThroughputFactsStore {
     const current = this.db.prepare(
       "SELECT throughput_json FROM turns WHERE id = ?"
     );
-    const previousTimeout = this.readBusyTimeout();
     const start = this.now();
     let written = 0;
     let unchanged = 0;
@@ -429,8 +429,9 @@ export class ThroughputFactsStore {
       return n;
     });
     try {
-      this.setBusyTimeout(busyTimeoutMs);
-      result.consumed = txn.immediate();
+      result.consumed = withBusyTimeout(this.db, busyTimeoutMs, () =>
+        txn.immediate()
+      );
       result.written = written;
       result.unchanged = unchanged;
       result.refused = refused;
@@ -438,8 +439,6 @@ export class ThroughputFactsStore {
     } catch (error) {
       if (!isBusyError(error)) throw error;
       result.busy = true;
-    } finally {
-      this.setBusyTimeout(previousTimeout);
     }
     return result;
   }
@@ -654,18 +653,5 @@ export class ThroughputFactsStore {
 
   setState(key: string, value: string): void {
     writeThroughputState(this.db, key, value, this.now());
-  }
-
-  private readBusyTimeout(): number {
-    const row = this.db.prepare("PRAGMA busy_timeout").get() as
-      | Record<string, unknown>
-      | undefined;
-    const value = row ? Object.values(row)[0] : undefined;
-    return typeof value === "number" ? value : 5000;
-  }
-
-  private setBusyTimeout(ms: number): void {
-    const safe = Math.max(0, Math.floor(ms));
-    this.db.prepare(`PRAGMA busy_timeout = ${safe}`).get();
   }
 }

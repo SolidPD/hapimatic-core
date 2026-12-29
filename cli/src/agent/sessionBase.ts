@@ -30,6 +30,7 @@ import {
   type PromptCacheState,
 } from "@hapi/protocol";
 import { BackgroundAgentTracker } from "@/claude/utils/backgroundAgentTracker";
+import type { RateLimitDetector } from "@/claude/utils/rateLimitDetector";
 import { isPlainId } from "@/claude/utils/backgroundTaskFiles";
 import { getProjectPath } from "@/claude/utils/path";
 import { join } from "node:path";
@@ -91,12 +92,16 @@ export class AgentSessionBase<Mode> {
   // since }` = rate-limited (resetText is the display string; resetAt is a
   // best-effort epoch ms or null; since = when the 429 fired). Held (not
   // one-shot) so it rides the 2s keepAlive tick and self-heals across dropped
-  // emits — mirrors `thinking` / `blockedOnTuiPrompt`.
+  // emits — mirrors `thinking` / `blockedOnTuiPrompt`. #4569: `unansweredAt` =
+  // when a message last met the limit before Claude had begun to answer it.
   rateLimited: {
     resetText: string;
     resetAt: number | null;
     since: number;
+    unansweredAt?: number;
   } | null = null;
+  /** Issue #4569: the one reader of the limit, whichever launcher runs. */
+  limits: RateLimitDetector | null = null;
 
   private sessionFoundCallbacks: ((sessionId: string) => void)[] = [];
   private readonly applySessionIdToMetadata: (
@@ -105,6 +110,22 @@ export class AgentSessionBase<Mode> {
   ) => Metadata;
   private readonly sessionLabel: string;
   private readonly sessionIdLabel: string;
+  /**
+   * Issue #8037: Claude's last word is a refused sign-in, since then. It rides
+   * every heartbeat while it stands, and the hub holds the session's queue.
+   */
+  signInRefused: { since: number } | null = null;
+  /**
+   * Issue #8219: Claude could not answer, since then. `trialAt`: when the hub may
+   * try one waiting message; null, never by itself. Else as `signInRefused`.
+   */
+  noAnswer: { since: number; trialAt: number | null } | null = null;
+  /**
+   * Issue #8037: tmux and pty: Claude has begun no answer to the last prompt yet,
+   * as far as its transcript has been read (up to three seconds behind).
+   */
+  promptUnanswered = false;
+
   private keepAliveInterval: NodeJS.Timeout | null = null;
   private credentialRefreshInterval: NodeJS.Timeout | null = null;
   // Issue #4383: the background-Agent tracker. Owned by SessionBase (the only
@@ -235,6 +256,7 @@ export class AgentSessionBase<Mode> {
 
   onThinkingChange = (thinking: boolean) => {
     this.thinking = thinking;
+    this.answeredAway = null;
     // Issue #4383: a turn END is the T1 "results consumed" clock. Reconcile first
     // (a drift-detected completion may land here), then clear any consumed agents.
     // This is launcher-agnostic — the Stop hook for tmux/pty, updateThinking for
@@ -269,8 +291,8 @@ export class AgentSessionBase<Mode> {
     // the SAME refusal turn that just set the 429 chip, so clearing here
     // clobbered it instantly (the incident: monitors always read null). The chip
     // now clears ONLY on genuine forward progress (RateLimitDetector.onCleared →
-    // session.setRateLimited(null), the FALLING edge) or on process teardown
-    // (each launcher's `finally` calls setRateLimited(null)). R3.
+    // session.setRateLimited(null), the FALLING edge); the hub clears it when the
+    // session ends (#4569: a launcher's end does not). R3.
     this.client.keepAlive(thinking, this.mode, this.getKeepAliveRuntime());
   };
 
@@ -290,14 +312,14 @@ export class AgentSessionBase<Mode> {
   // NO Stop hook fires to clear `thinking` (that missing hook IS the #1647 bug),
   // so we MUST clear it here at the turn boundary. Mirrors setBlockedOnTuiPrompt:
   // mutate held state + immediate keepAlive (the 2s tick re-sends for self-heal).
-  setRateLimited = (
-    state: { resetText: string; resetAt: number | null; since: number } | null
-  ) => {
-    this.rateLimited = state;
-    if (state !== null) {
+  // #4569: only the refusal that begins the limit: a later one can be a record
+  // that a pane's transcript gave late, while the next turn runs already.
+  setRateLimited = (state: AgentSessionBase<Mode>["rateLimited"]) => {
+    if (state !== null && this.rateLimited === null) {
       this.thinking = false;
       this.blockedOnTuiPrompt = null;
     }
+    this.rateLimited = state;
     this.client.keepAlive(this.thinking, this.mode, this.getKeepAliveRuntime());
   };
 
@@ -336,8 +358,43 @@ export class AgentSessionBase<Mode> {
     this.client.keepAlive(this.thinking, this.mode, this.getKeepAliveRuntime());
   };
 
+  /**
+   * Issue #8037: a refused sign-in, or a real answer. At the terminal an answer
+   * clears nothing: the hub would send a queued message, and that ends the Claude
+   * somebody works with there. His way back to the page clears it.
+   */
+  setSignInRefused = (refused: boolean): void => {
+    if (refused === (this.signInRefused !== null)) return;
+    if (!refused && this.mode === "local") return;
+    this.signInRefused = refused ? { since: Date.now() } : null;
+    this.client.keepAlive(this.thinking, this.mode, this.getKeepAliveRuntime());
+  };
+
+  /**
+   * #8233: the word that a half answer ended, while its turn runs: a failure goes on
+   * from it. A turn's good end, or an answer read late behind his Stop, keeps none.
+   */
+  private answeredAway: AgentSessionBase<Mode>["noAnswer"] = null;
+
+  /**
+   * Issue #8219: a turn that Claude could not answer, or (null) a real answer.
+   * `early` (#8233, the default launcher): the first trial after 1 minute, not 6.
+   */
+  setNoAnswer = (why: "trial" | "no-trial" | null, early = false): void => {
+    if (!why && (!this.noAnswer || this.mode === "local")) return;
+    const since = Date.now();
+    const last = this.noAnswer ?? this.answeredAway;
+    this.answeredAway = why || !this.thinking ? null : last;
+    const step = last?.trialAt ? last.trialAt - last.since : 0;
+    const wait = (step > 60_000 ? 30 : step || !early ? 6 : 1) * 60_000;
+    const trialAt = why === "trial" ? since + wait : null;
+    this.noAnswer = why ? { since, trialAt } : null;
+    this.client.keepAlive(this.thinking, this.mode, this.getKeepAliveRuntime());
+  };
+
   onModeChange = (mode: "local" | "remote") => {
     this.mode = mode;
+    if (mode === "remote") this.signInRefused = this.noAnswer = null; // #8037, #8219
     this.client.keepAlive(this.thinking, mode, this.getKeepAliveRuntime());
     const permissionLabel = this.permissionMode ?? "unset";
     const modelLabel = this.modelMode ?? "unset";
@@ -528,7 +585,10 @@ export class AgentSessionBase<Mode> {
       resetText: string;
       resetAt: number | null;
       since: number;
+      unansweredAt?: number;
     } | null;
+    signInRefused?: { since: number }; // Issue #8037: absent, there is none.
+    noAnswer?: { since: number; trialAt: number | null }; // Issue #8219: the same.
     // Issue #4383: always-present (null when no background agents), the same
     // always-assign contract as rateLimited — the server normalises null to
     // absent (K11) so a clear lands and a dropped tick self-heals next tick.
@@ -561,6 +621,8 @@ export class AgentSessionBase<Mode> {
       compactsAtSetting: this.compactsAtSetting,
       blockedOnTuiPrompt: this.blockedOnTuiPrompt,
       rateLimited: this.rateLimited,
+      ...(this.signInRefused ? { signInRefused: this.signInRefused } : {}),
+      ...(this.noAnswer ? { noAnswer: this.noAnswer } : {}),
       backgroundAgents: this.backgroundAgentTracker.snapshot(),
       promptCache: this.promptCacheReporter?.() ?? null,
       ...(this.consumedAckDeclared
@@ -583,13 +645,16 @@ export class AgentSessionBase<Mode> {
   /**
    * Issue #4194 (Task 2): the SDK launcher's claudeRemote callbacks. Declares
    * the ack (idempotent), so only a session that runs this launcher reports.
+   * Issue #8037: what Claude's frames say about the sign-in comes the same way.
    */
   consumedAck(): {
+    onSignInRefused: (refused: boolean) => void;
     onMessageConsumed: (identity: MessageIdentity | undefined) => void;
     onConsumedRewind: (first: MessageIdentity) => void;
   } {
     this.declareConsumedAck();
     return {
+      onSignInRefused: this.setSignInRefused,
       onMessageConsumed: this.noteMessageConsumed,
       onConsumedRewind: this.rewindConsumed,
     };

@@ -48,6 +48,7 @@ import type { TrackingReceiverDeps } from "./billableTrackingReceivers";
 import { observedTrackingStart } from "../../../billableSwitch/trackingStart";
 import { isManagerStampEnabled } from "../../../configuration";
 import { acceptForwardedManagerStamp } from "../../../sync/managerStamp";
+import { inBackground } from "../../../utils/inBackground";
 import type { ManagerStampWrite } from "../../../store/sessions";
 
 /** Issue #6918 (R7, V15): keep a forwarded pair, or drop it with one warning. */
@@ -506,7 +507,8 @@ export async function spawnForPeer(
   // spawnSession resolved (the node's own view of the raw spawn cost).
   // Additive; grep `[perf][spawn]`.
   const perfRemoteSpawnT0 = Date.now();
-  void engine
+  const start = ` (spawnCorrelationId=${spawnCorrelationId ?? "none"})`;
+  const started = engine
     .spawnSession({
       machineId,
       directory,
@@ -617,16 +619,19 @@ export async function spawnForPeer(
         // Notify the originating hub of the failure so it can surface
         // the error to the client immediately (issue #933). Issue #2150:
         // forward the refusal code too (K-4497-1 §3).
-        void notifyOriginatingHub({
-          originatingNodeId,
-          nodeId: deps.federationConfig?.nodeId ?? "",
-          directory,
-          spawnCorrelationId,
-          success: false,
-          error: result.message,
-          code: result.code,
-          deps,
-        });
+        inBackground(
+          `telling the asking machine that its start failed${start}`,
+          notifyOriginatingHub({
+            originatingNodeId,
+            nodeId: deps.federationConfig?.nodeId ?? "",
+            directory,
+            spawnCorrelationId,
+            success: false,
+            error: result.message,
+            code: result.code,
+            deps,
+          })
+        );
         return;
       }
 
@@ -660,17 +665,21 @@ export async function spawnForPeer(
                 callerNamespace
             )
           : ({ applied: false, cause: "gate-off" } as const);
-      void notifyOriginatingHub({
-        originatingNodeId,
-        nodeId: deps.federationConfig?.nodeId ?? "",
-        directory,
-        spawnCorrelationId,
-        success: true,
-        sessionId: result.sessionId,
-        ...(trackingStart ? { trackingStart } : {}),
-        deps,
-      });
+      inBackground(
+        `telling the asking machine that its session runs${start}`,
+        notifyOriginatingHub({
+          originatingNodeId,
+          nodeId: deps.federationConfig?.nodeId ?? "",
+          directory,
+          spawnCorrelationId,
+          success: true,
+          sessionId: result.sessionId,
+          ...(trackingStart ? { trackingStart } : {}),
+          deps,
+        })
+      );
     });
+  inBackground(`a start for another machine${start}`, started);
 
   // [perf] issue #2147 stage (b): remote accept — the hub's dispatch RTT ends
   // here; the raw spawn runs in the background above. grep `[perf][spawn]`.

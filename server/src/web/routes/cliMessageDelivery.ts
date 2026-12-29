@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { Store } from "../../store";
 import type { SyncEngine } from "../../sync/syncEngine";
 import { getCliConnectFloor } from "../../socket/handlers/cli/cliConnectFloors";
+import { goesOnFrom } from "../../sync/cutTurnLine";
 import { runnerKeyOf } from "../../sync/runnerIdentityRules";
 import {
   consumedFloorSeq,
@@ -143,7 +144,8 @@ function attachFloorSeq(
     const previous = getConsumedCursor(store, sessionId);
     const kept = recorded && afterSdk ? silentPlaceSeq(store, sessionId) : null;
     const place = consumedFloorSeq(store, sessionId) ?? kept;
-    const floor = place === null ? maxSeq : Math.min(maxSeq, place);
+    const goOn = goesOnFrom(store, sessionId); // #7735
+    const floor = Math.min(maxSeq, place ?? maxSeq, goOn);
     let floorMessageId: string | null = null;
     if (floor > 0) {
       const row = store.messages.getMessagesAfter(sessionId, floor - 1, 1)[0];

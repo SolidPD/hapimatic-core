@@ -27,6 +27,8 @@ type WorktreeDeleteDialogProps = {
   /** Secondary/destructive action: remove the whole group (cascade). */
   onDeleteAll: () => Promise<void>;
   isPending: boolean;
+  /** #6656: what becomes of the files of this session and its group. */
+  filesNote?: string;
 };
 
 export function WorktreeDeleteDialog(props: WorktreeDeleteDialogProps) {
@@ -38,6 +40,7 @@ export function WorktreeDeleteDialog(props: WorktreeDeleteDialogProps) {
     onDeleteThis,
     onDeleteAll,
     isPending,
+    filesNote,
   } = props;
 
   const [error, setError] = useState<string | null>(null);
@@ -89,7 +92,7 @@ export function WorktreeDeleteDialog(props: WorktreeDeleteDialogProps) {
             has {childLabel}. Deleting only this session leaves {themPronoun} as
             independent, top-level {childCount === 1 ? "session" : "sessions"}.
             Choose <strong className="text-[var(--app-fg)]">Delete all</strong>{" "}
-            to remove the whole group instead.
+            to remove the whole group instead. {filesNote}
           </DialogDescription>
         </DialogHeader>
 

@@ -550,7 +550,8 @@ export function endsTurn(content: unknown): boolean | null {
   if (isInterruptRow(content)) return true;
   const row = assistantRow(content);
   if (!row) return null;
-  if (row.error) return true; // no Stop hook and no idle follow it on tmux and pty
+  // No Stop hook follows it on tmux and pty, and before #4684 no idle either.
+  if (row.error) return true;
   return (
     !row.toolUse &&
     (row.stopReason === "end_turn" || row.stopReason === "stop_sequence")

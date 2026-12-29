@@ -2360,6 +2360,8 @@ export function createSessionSpawner(
           logger.debug(
             `[DAEMON RUN] Worktree creation failed: ${worktreeResult.error}`
           );
+          // #6656: a full disk ends here, and only the purge can clear one.
+          void kickExpiredWorktreePurge(directory);
           return {
             type: "error",
             errorMessage: worktreeResult.error,

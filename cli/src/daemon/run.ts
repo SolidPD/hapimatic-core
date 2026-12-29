@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT AND AGPL-3.0-only
+import { join } from "node:path";
 import { ApiClient } from "@/api/api";
 import { accountStore } from "@/accounts/accountStore";
 import { isIsolatedAccountAnywhere } from "@/accounts/accountConfigDir";
@@ -870,13 +871,16 @@ export async function startDaemon(
     // restart passes for the same account. Returns a RestartSummary (issue #1547)
     // so the force-refresh harness can assert step 3/4; the fire-and-forget
     // caller (`void restartBoundSessions(...)` below) ignores it.
-    // Issue #4679: extracted to `boundSessionRestart.ts`. A session the server
-    // defers (busy) is retried until it restarts, ends, or errors — never
-    // abandoned after 90s — and is forced after `tokenRestartForceAfterMs`.
+    // Issue #4679, #7735: `boundSessionRestart.ts`. The hub decides when a session
+    // may be ended; the daemon asks again until it is settled, also after its own
+    // restart (`restart-waits.json`).
     const boundSessionRestarter = createBoundSessionRestarter({
       serverUrl: configuration.serverUrl,
       cliApiToken: configuration.cliApiToken,
       forceAfterMs: configuration.tokenRestartForceAfterMs,
+      waitsFile: join(configuration.happyHomeDir, "restart-waits.json"),
+      machineId,
+      isConnected: apiMachine.isConnected,
       logger,
     });
     const restartBoundSessions = (

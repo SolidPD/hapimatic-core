@@ -73,7 +73,7 @@ export function checkIsWaitingForUserQuestion(
   agentState: AgentState | null | undefined
 ): boolean {
   const requests = agentState?.requests ?? {};
-  return Object.values(requests).some(r => isQuestionToolName(r.tool));
+  return Object.values(requests).some(r => isQuestionToolName(r?.tool));
 }
 
 /**
@@ -254,6 +254,17 @@ export type SessionSummary = {
    * the status dot's title. `null`/absent = present, unread, or an older peer.
    */
   workingFolderMissing?: { path: string; since: number } | null;
+  /**
+   * Issue #7735: set while the session's restart for its account's new sign-in
+   * waits, and why. The web shows a "restart waits" chip. `null`/absent = no
+   * restart waits, or an older peer.
+   */
+  signInRestartWait?: { reason: string; since: number } | null;
+  /**
+   * Issue #8037: set while Claude's sign-in is refused in this session, so that
+   * its queue waits. `null` too while somebody works at its terminal.
+   */
+  signInRefused?: { since: number } | null;
   /**
    * Issue #4383: background-Agent counts for the list badge (DD4–DD8). Counts
    * only — the full per-agent list the modal reads lives on the Session record,
@@ -455,6 +466,10 @@ export function toSessionSummary(
     rateLimited: session.rateLimited ?? null,
     // #7083: an unprojected field is invisible to the list (the #1616 lesson).
     workingFolderMissing: session.workingFolderMissing ?? null,
+    signInRestartWait: session.signInRestartWait ?? null, // #7735
+    signInRefused: session.agentState?.controlledByUser
+      ? null
+      : (session.signInRefused ?? null), // #8037
     // #4383: project counts only; the caller owns the null case.
     backgroundAgents: session.backgroundAgents
       ? projectBackgroundAgentsSummary(session.backgroundAgents)

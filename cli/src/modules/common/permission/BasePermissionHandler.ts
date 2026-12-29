@@ -24,6 +24,8 @@ export type PermissionHandlerClient = {
 };
 
 export type PendingPermissionRequest<TResult> = {
+  /** The time that the state stores for this request, taken once (#7975). */
+  createdAt: number;
   resolve: (value: TResult) => void;
   reject: (error: Error) => void;
   toolName: string;
@@ -49,8 +51,42 @@ export type PermissionCompletion = {
   answersDeclined?: string;
 };
 
-/** What the "permission" RPC returns: a declined answer set, or nothing. */
-export type PermissionRpcReply = { declined: true; reason: string } | undefined;
+/**
+ * What the "permission" RPC returns: a declined answer set, an answer that was
+ * meant for an earlier request (`earlier`, #7975), or nothing.
+ */
+export type PermissionRpcReply =
+  | { declined: true; reason: string; earlier?: true }
+  | undefined;
+
+/** The reply to an answer that was dropped, so that the hub can say so. */
+export const FOR_EARLIER_REQUEST: PermissionRpcReply = {
+  declined: true,
+  reason: "it belonged to an earlier request",
+  earlier: true,
+};
+
+/**
+ * The time of a new request, which with its id names it (#7975): always later
+ * than `last`, the time of the request before it in this session, because an
+ * agent can ask twice under one id within one millisecond.
+ */
+export function timeOfRequest(last: number): number {
+  return Math.max(Date.now(), last + 1);
+}
+
+/**
+ * Whether an answer was given to an earlier request with the same id (#7975):
+ * it carries the stored time of the request that was read, and that is not the
+ * stored time of the one that waits. Both are one value of this session, so no
+ * clock is read here. An answer with no time (the page) names none.
+ */
+export function isForEarlierRequest(
+  askedAt: number | undefined,
+  createdAt: number
+): boolean {
+  return askedAt !== undefined && askedAt !== createdAt;
+}
 
 export type CancelPendingRequestOptions = {
   completedReason: string;
@@ -58,7 +94,7 @@ export type CancelPendingRequestOptions = {
 };
 
 export abstract class BasePermissionHandler<
-  TResponse extends { id: string },
+  TResponse extends { id: string; askedAt?: number },
   TResult,
 > {
   protected readonly pendingRequests = new Map<
@@ -66,6 +102,7 @@ export abstract class BasePermissionHandler<
     PendingPermissionRequest<TResult>
   >();
   protected readonly client: PermissionHandlerClient;
+  private lastCreatedAt = 0;
 
   protected constructor(client: PermissionHandlerClient) {
     this.client = client;
@@ -97,7 +134,11 @@ export abstract class BasePermissionHandler<
       person?: boolean;
     }
   ): void {
-    this.pendingRequests.set(id, { ...handlers, toolName, input });
+    // Once: the change below runs again when the hub's reply was lost, and a
+    // later time would kill the button that is out already (#7975).
+    const createdAt = timeOfRequest(this.lastCreatedAt);
+    this.lastCreatedAt = createdAt;
+    this.pendingRequests.set(id, { ...handlers, toolName, input, createdAt });
     this.onRequestRegistered(id, toolName, input);
     this.client.updateAgentState(currentState => ({
       ...currentState,
@@ -106,7 +147,7 @@ export abstract class BasePermissionHandler<
         [id]: {
           tool: toolName,
           arguments: input,
-          createdAt: Date.now(),
+          createdAt,
         },
       },
     }));
@@ -185,6 +226,11 @@ export abstract class BasePermissionHandler<
         if (!pending) {
           this.handleMissingPendingResponse(response);
           return;
+        }
+
+        // Before anything keeps the answer under this id.
+        if (isForEarlierRequest(response.askedAt, pending.createdAt)) {
+          return FOR_EARLIER_REQUEST;
         }
 
         this.onResponseReceived(response);

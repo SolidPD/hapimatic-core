@@ -9,7 +9,7 @@
 import { InlineKeyboard } from "grammy";
 import { isQuestionToolName } from "@hapi/protocol";
 import type { Session } from "../../sync/syncEngine";
-import { ACTIONS, SHORT_REQUEST_ID } from "./callbacks";
+import { ACTIONS, requestKey } from "./callbacks";
 import { createCallbackData, truncate, getSessionName } from "./renderer";
 
 const MAX_TOOL_ARGS_LENGTH = 150;
@@ -54,34 +54,22 @@ export function formatSessionNotification(session: Session): string {
   return lines.join("\n");
 }
 
-/** Telegram's limit on a button's data, in bytes (not characters). */
-const CALLBACK_DATA_MAX_BYTES = 64;
-
 /**
- * A button's data, naming the request by its whole id, which a tap matches
- * exactly (#6606 round 9, F3: every Claude request id starts "toolu_01", so
- * a cut id named several). An id the data cannot carry whole is named by its
- * first `SHORT_REQUEST_ID` characters, as before (D1): one that does not fit
- * the 64 bytes, counted in bytes, or that holds a ":", which
- * `parseCallbackData` splits on.
+ * A button's data: the action, the session's first eight characters, and the
+ * key by which a tap finds this request and no other (`requestKey`, #7975).
+ * It fits Telegram's 64 bytes whatever the id looks like.
  */
 function requestButtonData(
   action: string,
-  sessionId: string,
+  session: Session,
   requestId: string
 ): string {
-  const data = createCallbackData(action, sessionId, requestId);
-  const whole =
-    !requestId.includes(":") &&
-    data.endsWith(`:${requestId}`) &&
-    new TextEncoder().encode(data).length <= CALLBACK_DATA_MAX_BYTES;
-  return whole
-    ? data
-    : createCallbackData(
-        action,
-        sessionId,
-        requestId.slice(0, SHORT_REQUEST_ID)
-      );
+  const createdAt = session.agentState?.requests?.[requestId]?.createdAt;
+  return createCallbackData(
+    action,
+    session.id,
+    requestKey(requestId, createdAt)
+  );
 }
 
 /**
@@ -97,8 +85,8 @@ export function createNotificationKeyboard(
 
   if (canControl && requestId !== null) {
     keyboard
-      .text("Allow", requestButtonData(ACTIONS.APPROVE, session.id, requestId))
-      .text("Deny", requestButtonData(ACTIONS.DENY, session.id, requestId));
+      .text("Allow", requestButtonData(ACTIONS.APPROVE, session, requestId))
+      .text("Deny", requestButtonData(ACTIONS.DENY, session, requestId));
     keyboard.row();
 
     keyboard.webApp(

@@ -288,6 +288,7 @@ function ownDaemonFacts(
 
 export class ApiMachineClient {
   private socket!: Socket<ServerToDaemonEvents, DaemonToServerEvents>;
+  readonly isConnected = (): boolean => this.socket?.connected === true; // #7735
   private keepAliveInterval: NodeJS.Timeout | null = null;
   private watchdogInterval: NodeJS.Timeout | null = null;
   private isShuttingDown = false;

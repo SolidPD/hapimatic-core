@@ -20,6 +20,9 @@
  * - answers every control request the wrapper sends with an error, so a
  *   get_context_usage or get_settings call settles at once;
  * - on the n-th user line plays `turns[n]` (past the end: "normal");
+ * - when its script has `stops`, stops a conversation of another sign-in before it
+ *   reads a line, as Claude Code's published notes say (#8010), and with
+ *   `refusesFlags` ends at a flag it does not know;
  * - when its script has a `wakeAfterMs`, arms its own timer at the end of each
  *   turn's output that writes `<cwd>/woke-<pid>` (the ms1 wake: a process that
  *   nobody reads still acts on its own schedule);
@@ -71,6 +74,14 @@ export interface StandInChildScript {
   ignoreControlRequests?: boolean;
   /** Space a bounce's three empty results this far apart (default: at once). */
   bounceGapMs?: number;
+  /**
+   * #8010: with `--resume`, end with 1 and the published words, unless
+   * `--allow-account-switch` or `--fork-session` is there; "key-on-plan" also goes
+   * on with CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1, "plan-on-key" does not.
+   */
+  stops?: "plan-on-key" | "key-on-plan";
+  /** #8010: end with 1 when one of these is among the arguments (an older version). */
+  refusesFlags?: string[];
 }
 
 export interface StandInScript {
@@ -98,6 +109,23 @@ fs.writeFileSync(path.join(cwd, "argv-" + pid), JSON.stringify(process.argv.slic
 const script = JSON.parse(fs.readFileSync(path.join(cwd, "script.json"), "utf8"));
 const me = (script.children && script.children[ordinal]) || {};
 const turns = me.turns || [];
+const given = process.argv.slice(2);
+
+function endWith(line) {
+  fs.writeSync(2, line + "\\n");
+  process.exit(1);
+}
+(me.refusesFlags || []).forEach(function (flag) {
+  if (given.includes(flag)) endWith("error: unknown option '" + flag + "'");
+});
+if (me.stops && given.includes("--resume") &&
+    !given.includes("--allow-account-switch") && !given.includes("--fork-session") &&
+    !(me.stops === "key-on-plan" && process.env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG === "1")) {
+  const names = ["a Claude plan", "an API key"];
+  if (me.stops === "key-on-plan") names.reverse();
+  endWith("This session was started with " + names[0] +
+    ", and this run would send its history using " + names[1]);
+}
 
 if (me.ignoreSigterm) process.on("SIGTERM", function () {});
 if (me.ignoreStdinEnd) setInterval(function () {}, 1 << 30);
@@ -228,6 +256,14 @@ export function writeStandInClaude(dir: string, script: StandInScript): string {
   chmodSync(executable, 0o755);
   writeFileSync(join(dir, "script.json"), JSON.stringify(script));
   return executable;
+}
+
+/** #8010: gives the stand-in in `dir` a version, where the product reads it. */
+export function writeStandInVersion(dir: string, version: string): void {
+  writeFileSync(
+    join(dir, "package.json"),
+    JSON.stringify({ name: "@anthropic-ai/claude-code", version })
+  );
 }
 
 /** Pre-creates the session's transcript, so the wait for it returns at once. */

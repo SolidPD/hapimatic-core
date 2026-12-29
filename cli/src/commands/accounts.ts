@@ -9,6 +9,7 @@ import { configuration } from "@/configuration";
 import { accountStore } from "@/accounts/accountStore";
 import {
   assessChainIndependenceDetailed,
+  ownerAccessToken,
   readLocalChainFacts,
   remoteChainFromAggregatorBody,
   type ChainAssessment,
@@ -329,8 +330,9 @@ async function runChainProbe(
   }
   try {
     // #6801: the house login (#5136), as sign-in-ages: CLI_API_TOKEN, else this
-    // instance's settings.json token, sent only to a loopback server URL.
-    const token = await authenticateCli();
+    // instance's settings.json token, sent only to a loopback server URL. #7862:
+    // as the owner, like the daemon, because the verdict counts every session.
+    const token = await authenticateCli(1, { signInAs: ownerAccessToken });
     const resp = await fetch(
       `${configuration.serverUrl}/api/federation/account-chain-fingerprints?accountUuid=${encodeURIComponent(uuid)}`,
       { headers: { Authorization: `Bearer ${token}` } }

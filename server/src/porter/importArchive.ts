@@ -47,6 +47,12 @@ import {
   type SectionField,
 } from "./plannedDestinations";
 import {
+  lookAtFiles,
+  lookAtServers,
+  lookAtSettings,
+  type SecondLook,
+} from "./sinceReview";
+import {
   classifyConflict,
   detectFileConflicts,
   detectKeyedConflicts,
@@ -76,7 +82,6 @@ import {
   SameFilesystemError,
   StagingExpiredError,
   RegistryDriftError,
-  CommitRollbackError,
 } from "./importArchiveErrors";
 import {
   assertSameFilesystem,
@@ -121,13 +126,13 @@ import {
   captureBackup,
   checkSettingsLink,
   classifySettingsLink,
-  commitFailureText,
   importFileMode,
   isLinkWithoutSettingsFile,
   isRegularFile,
   markTouched,
   onSettingsResolution,
   restoreBackups,
+  rollbackError,
   settingsResolutionNotice,
   settleMcpTouched,
   writeMergedSettings,
@@ -245,7 +250,10 @@ function warnStagingCleanup(stagingDir: string): (err: unknown) => void {
 
 /** Full internal plan (server-side). Held in a {@link PlanStore} keyed by handle. */
 export interface ImportPlan {
-  /** Set by a PARTIAL rollback: the plan's copies may be all there is of a file (#7627). */
+  /**
+   * Set by a PARTIAL rollback: the plan's copies may be all there is of a file
+   * (#7627). One rule for every PARTIAL, a temporary file left included (#4135).
+   */
   closed?: boolean;
   stagingHandle: string;
   stagingDir: string;
@@ -1023,7 +1031,7 @@ async function inPorterFolder<T>(
 
 async function runCommit(
   plan: ImportPlan,
-  overwrite: ReadonlySet<string>,
+  chosen: ReadonlySet<string>,
   excluded: ReadonlySet<string>,
   pluginExec: PluginExecOptions,
   restoreFileOps?: RestoreFileOps,
@@ -1032,16 +1040,32 @@ async function runCommit(
   keepModes: ReadonlySet<string> = new Set<string>(),
   acknowledgeSymlinkedSettings?: string
 ): Promise<EmittedImportResult> {
+  // #8050: what changed since the review is left alone (./sinceReview). The settings come
+  // first, because a script follows its setting: one that is left alone holds its script.
+  const look: SecondLook = { overwrite: new Set(chosen), leftAlone: [] };
+  const { overwrite, leftAlone: heldNotices } = look;
+  const settingsPath = join(plan.claudeDir, "settings.json");
+  const settingsNow = detectKeyedConflicts(
+    settingsPath,
+    plan.settingsToMerge,
+    await readJsonObject(settingsPath)
+  );
+  lookAtSettings(plan.settingsConflicts, settingsNow, look);
   // #3247: resolve the operator's selection ONCE — drives the writable filter,
   // the settings-backup precondition + merge, the hooks.imported count, validator
   // attribution, and MCP exclusion (folded in from the #2640/#2638 loop).
   // #4173 (D4): a carried script whose every referencing setting is kept is held.
   const held = heldSettingsScripts(plan.executableScripts, overwrite);
   const sel = resolveCommitExclusions(plan, excluded, new Set(held.keys()));
+  lookAtServers(
+    plan,
+    name => sel.excludedMcpNames.has(name),
+    await readMcpServers(plan.hostConfigPath),
+    look
+  );
   // #3590 (K4/D9): fail-loud belt — refuse an unacknowledged registry-drift
   // commit BEFORE any write (throws RegistryDriftError → typed 4xx).
   assertRegistryAcknowledged(plan, sel, acknowledgeMissingHooks);
-  const settingsPath = join(plan.claudeDir, "settings.json");
   const mergesSettings =
     Object.keys(plan.settingsToMerge).length > 0 ||
     sel.selectedHookEntries.length > 0;
@@ -1061,7 +1085,6 @@ async function runCommit(
     settingsLink,
     plan.files.map(item => item.destPath)
   );
-  const heldNotices: Omission[] = [];
   const backupDir = join(plan.dataDir, "porter-backup", plan.stagingHandle);
   await inPorterFolder(plan, "porter-backup", async () => undefined, true);
 
@@ -1071,7 +1094,13 @@ async function runCommit(
   const skippedConflicts: Conflict[] = [];
 
   // Which file items to write (skip conflicting differs unless overwrite chosen).
-  const conflictByPath = new Map(plan.fileConflicts.map(c => [c.destPath, c]));
+  // #8050: before the first copy. In the write loop, a file that this import has just
+  // written would read as changed when a second item reaches the same place.
+  const conflictByPath = await lookAtFiles(
+    plan,
+    item => sel.isItemExcluded(item) || heldBySettings.has(item.destPath),
+    look
+  );
   const existing: PlannedFileItem[] = [];
   const writable = plan.files.filter(item => {
     // #3247: user deselection composes BEFORE the conflict branch — a
@@ -1150,7 +1179,8 @@ async function runCommit(
         settingsPath,
         plan.settingsToMerge,
         sel.selectedHookEntries,
-        plan.settingsConflicts,
+        // The review's too: a file that is just being saved at the look reads as empty.
+        [...plan.settingsConflicts, ...settingsNow],
         overwrite,
         content =>
           writeMergedSettings(
@@ -1205,7 +1235,7 @@ async function runCommit(
 
     // #3590 (K6/D7): per-dimension expected-vs-written parity report.
     const parity = computeParity(
-      plan,
+      { ...plan, fileConflicts: [...conflictByPath.values()] },
       sel,
       filesWritten,
       skippedConflicts,
@@ -1315,25 +1345,9 @@ async function runCommit(
     // rollback as clean.
     const restoreFailures = await restoreBackups(backups, restoreFileOps);
     restoreFailures.push(...(await restoreModes(appliedModes)));
-    // #5787: an errno failure is its code + syscall (`<dest> (…)` when a
-    // destination resolves), never a backup/staged path.
-    const reason = commitFailureText(err, plan);
-    // #4177 (L4) + #4246: typed wrap; `cause` = original failure (or applyOne's chmod error).
-    if (restoreFailures.length > 0) {
-      plan.closed = true;
-      throw new CommitRollbackError(
-        `Import failed and rollback was PARTIAL — ${restoreFailures.length} file(s) ` +
-          `could not be restored and may be in an inconsistent state: ` +
-          `${restoreFailures.map(f => `${f.path} (${f.cause})`).join(", ")}. ` +
-          `This plan is closed: review the archive again before another import. ` +
-          `Original failure: ${reason}`,
-        { cause: err, partial: true }
-      );
-    }
-    throw new CommitRollbackError(
-      `Import failed and was rolled back to the pre-import state: ${reason}`,
-      { cause: err, partial: false }
-    );
+    const failure = rollbackError(err, plan, restoreFailures);
+    if (failure.partial) plan.closed = true;
+    throw failure;
   }
 }
 

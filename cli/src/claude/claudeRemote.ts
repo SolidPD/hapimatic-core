@@ -54,6 +54,7 @@ import {
   COMPACTION_UNFINISHED_LINE,
   CompactOutcomeReader,
 } from "./utils/compactOutcome";
+import { SIGN_IN_REFUSED_LINE, signInRefusal } from "./utils/signInRefusal";
 import { UnansweredMessages } from "./utils/unansweredMessages";
 import {
   ACCOUNT_DIALOG_ENV,
@@ -61,7 +62,7 @@ import {
 } from "./testInstanceConfigDir";
 import type { ClaudePermissionMode } from "@hapi/protocol/modes";
 import type { EffortLevel } from "@hapi/protocol/effort";
-import type { McpServerUsage } from "@hapi/protocol";
+import { isVersionAtLeast, type McpServerUsage } from "@hapi/protocol";
 import { delay } from "@/utils/time";
 import {
   checkWorkingFolder,
@@ -167,6 +168,13 @@ export async function claudeRemote(opts: {
    * first one, so the report is lowered to what was consumed before it.
    */
   onConsumedRewind?: (first: MessageIdentity) => void;
+  /** Issue #8037: Claude's own frame: its sign-in was refused, or it answered. */
+  onSignInRefused?: (refused: boolean) => void;
+  /**
+   * Issue #4569: Claude's own frame, and whether the message had no answer yet.
+   * True when a usage limit refused it, or (#8233) Claude could not answer it.
+   */
+  onAssistantFrame?: (frame: SDKMessage, unanswered: boolean) => boolean;
   /**
    * Issue #7449: whether the abort of `signal` is the hub's interrupt before it
    * kills this wrapper. While Claude is in no turn, a message with no answer (not
@@ -541,6 +549,13 @@ export async function claudeRemote(opts: {
         : opts.hookSettingsPath,
       safeMode: spawnTimeSafeMode,
       forkSession: spawnTimeForkSession,
+      // Issue #8010: since 2.1.348 `claude -p` stops a plan's conversation under
+      // an API key; this flag (2.1.341 or later) lets it go on. A fork needs none.
+      allowAccountSwitch:
+        opts.apiKeyHelperSession === true &&
+        startFrom != null &&
+        !spawnTimeForkSession &&
+        isVersionAtLeast(launch.running.program?.version, "2.1.341"),
       // Issue #3731 (R1/R2): the EXPLICIT binding set. query() rebuilds the child env
       // from it (buildSdkSpawnEnv) instead of trusting the ambient process.env, which
       // by now is ambient ∪ explicit (the write above) and may carry a stray
@@ -668,6 +683,7 @@ export async function claudeRemote(opts: {
     // the 1M option in this turn, and whether the next message starts a new child.
     let unreplied: QueuedMessage | null = initial;
     let windowRefused = false;
+    let refusedOutright = false; // Issue #8037, #4569: in this turn.
     let startOver = false;
 
     const handBack = (next: QueuedMessage, why: string): void => {
@@ -849,6 +865,17 @@ export async function claudeRemote(opts: {
 
         // Issue #7428: the raw message, because the converter drops the marks.
         if (message.type === "assistant") {
+          // Issue #8037: here, because the hub has to hear it no later than that
+          // the session is at rest. The line is for a message that Claude had not
+          // begun to answer; a background task's own turn has none.
+          const refused = signInRefusal(message);
+          if (refused !== null) opts.onSignInRefused?.(refused);
+          if (refused) {
+            refusedOutright = true;
+            if (unreplied) opts.onCompletionEvent?.(SIGN_IN_REFUSED_LINE);
+          }
+          if (opts.onAssistantFrame?.(message, unreplied !== null))
+            refusedOutright = true;
           const { suffixedModel } = launch.running;
           if (suffixedModel !== null && isWindowRefusal(message)) {
             launch.running.suffixedModel = null; // once per child
@@ -1016,7 +1043,11 @@ export async function claudeRemote(opts: {
 
           // Bounce detection: `duration_api_ms` (SDKResultMessage) 0 and an empty
           // result. What 0 means is observed (#635, utils/unansweredMessages.ts).
+          // Issue #8037: a refused sign-in is an answer, or its message would be
+          // handed back at the restart and go out a second time. #4569: a usage
+          // limit too.
           const isEmptyBounce =
+            !refusedOutright &&
             resultMsg.duration_api_ms === 0 &&
             (!resultMsg.result || resultMsg.result === "");
 
@@ -1064,6 +1095,8 @@ export async function claudeRemote(opts: {
             consecutiveEmptyResults = 0;
             unanswered.answered();
           }
+
+          refusedOutright = false;
 
           // Fallback: Extract session ID from result message if not found from system.init
           // SDKResultMessage always includes session_id (required field)

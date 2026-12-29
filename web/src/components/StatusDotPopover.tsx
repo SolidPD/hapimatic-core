@@ -5,6 +5,16 @@ import { Button } from "@/components/ui/button";
 import type { RecoveryStatus } from "@/types/api";
 import type { StalenessStatus } from "@/hooks/useSessionStaleness";
 
+/**
+ * Issue #8134: a closed padlock of 10 by 12 px, as a mask. It is cut out of the
+ * dot's own colored box, so the state's color and pulse need no second table.
+ */
+const PADLOCK_MASK = `url("data:image/svg+xml,${encodeURIComponent(
+  "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 12'>" +
+    "<path d='M2.6 5.4V3.4a2.4 2.4 0 0 1 4.8 0v2' fill='none' stroke='black' stroke-width='1.4'/>" +
+    "<rect x='.6' y='5' width='8.8' height='6.6' rx='1.6'/></svg>"
+)}") center / 100% 100% no-repeat`;
+
 type StatusDotPopoverProps = {
   active: boolean;
   thinking: boolean;
@@ -19,6 +29,11 @@ type StatusDotPopoverProps = {
    * class while the session is active, and its title names the folder.
    */
   workingFolderMissing?: { path: string } | null;
+  /**
+   * Issue #8134: the session is protected (#7405). Only `true` draws the
+   * padlock; a flag that is false or unread leaves the dot as it is.
+   */
+  protectedSeat?: boolean | null;
   onToggle: (action: "read" | "unread") => void;
   /** Position popover above ("top", default) or below ("bottom") the dot */
   popoverPosition?: "top" | "bottom";
@@ -33,6 +48,7 @@ export function StatusDotPopover({
   staleness,
   rateLimited,
   workingFolderMissing,
+  protectedSeat,
   onToggle,
   popoverPosition = "top",
 }: StatusDotPopoverProps) {
@@ -57,6 +73,19 @@ export function StatusDotPopover({
     rateLimited,
     !!workingFolderMissing
   );
+
+  const isProtected = protectedSeat === true;
+  // The padlock stands over the same 8 by 8 px box, so nothing beside it moves.
+  const dot = isProtected ? (
+    <span
+      className={`h-3 w-2.5 shrink-0 ${dotClass}`}
+      style={{ mask: PADLOCK_MASK, WebkitMask: PADLOCK_MASK }}
+    />
+  ) : (
+    <span className={`h-2 w-2 rounded-full ${dotClass}`} />
+  );
+  const sayProtected = (text: string | undefined): string | undefined =>
+    isProtected ? ["Protected", text].filter(Boolean).join(". ") : text;
 
   // Issue #7083: the folder sentence wins the title on both the static dot and
   // the toggle button, so the path is one hover (or long-press) away.
@@ -109,14 +138,16 @@ export function StatusDotPopover({
   // button so container width stays constant across state transitions
   // (prevents text shift when session moves from thinking → idle)
   if (!canToggle) {
+    const reason = sayProtected(folderTitle ?? stalenessTitle);
     return (
       <span
         className="flex h-2 w-2 items-center justify-center shrink-0"
-        title={folderTitle ?? stalenessTitle}
-        aria-hidden={!(folderTitle ?? stalenessTitle)}
-        aria-label={folderTitle ?? stalenessTitle}
+        title={reason}
+        role={isProtected ? "img" : undefined}
+        aria-hidden={!reason}
+        aria-label={reason}
       >
-        <span className={`h-2 w-2 rounded-full ${dotClass}`} />
+        {dot}
       </span>
     );
   }
@@ -135,12 +166,14 @@ export function StatusDotPopover({
         onTouchStart={e => e.stopPropagation()}
         onTouchEnd={e => e.stopPropagation()}
         className="flex h-2 w-2 items-center justify-center shrink-0 rounded transition-colors hover:bg-[var(--app-hover)]"
-        title={folderTitle ?? (needsReview ? "Mark as read" : "Mark as unread")}
-        aria-label={
+        title={sayProtected(
+          folderTitle ?? (needsReview ? "Mark as read" : "Mark as unread")
+        )}
+        aria-label={sayProtected(
           needsReview ? "Mark session as read" : "Mark session as unread"
-        }
+        )}
       >
-        <span className={`h-2 w-2 rounded-full ${dotClass}`} />
+        {dot}
       </button>
 
       {isOpen && (

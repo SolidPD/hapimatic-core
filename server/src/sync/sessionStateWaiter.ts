@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { Session, SyncEvent } from "@hapi/protocol/types";
 import type { SyncEventListener } from "./eventPublisher";
+import { isLocalMode } from "../services/autoSwitchOnRateLimit";
 
 /**
  * Issue #3816: the wait-until-state primitive.
@@ -24,8 +25,9 @@ import type { SyncEventListener } from "./eventPublisher";
  *   - `completed` keys on the CLI's archived lifecycle (or the session going
  *     away), never on `active:false`: inactivity expiry and reactivation flip
  *     `active` on a live session.
- *   - Every exit (match, timeout, abort) unsubscribes exactly once and clears
- *     both timers.
+ *   - Every exit (match, timeout, abort, a read that fails) unsubscribes
+ *     exactly once and clears both timers. A failed read is the caller's error
+ *     (#7997): thrown inside a timer it would end the hub.
  *
  * Same-node only: the route answers 409 `federation_unsupported` for a session
  * another node owns, so the caller falls back to polling.
@@ -129,10 +131,12 @@ export function deriveSessionState(
     return "blocked";
   }
   if (!session.active) return "inactive";
+  if (session.thinking) return "busy";
+  if (queuedCount === 0) return "idle";
   // Queued work that has not been dispatched yet means the session is not
-  // idle: the drain observer is about to start a turn.
-  if (session.thinking || queuedCount > 0) return "busy";
-  return "idle";
+  // idle: the drain observer is about to start a turn. #8037: unless the queue
+  // waits for a sign-in that works; not said while somebody is at the terminal.
+  return session.signInRefused && !isLocalMode(session) ? "blocked" : "busy";
 }
 
 /** An edge-only error signal for this session (not replayed from before the wait). */
@@ -162,7 +166,7 @@ export function waitForSessionState(
   const timeoutMs = clampWaitTimeout(options.timeoutMs);
   const settleMs = options.settleMs ?? IDLE_SETTLE_MS;
 
-  return new Promise(resolve => {
+  return new Promise((resolve, reject) => {
     let done = false;
     let seen = false;
     let removed = false;
@@ -188,13 +192,19 @@ export function waitForSessionState(
       );
     };
 
-    const onAbort = () => finish("aborted");
+    const onAbort = () => step(() => finish("aborted"));
 
-    function finish(
-      result: WaitForSessionStateResult["result"],
-      state?: DerivedSessionState
-    ): void {
-      if (done) return;
+    /** Everything that runs later: a read that fails in it ends this wait. */
+    function step(run: () => void): void {
+      try {
+        run();
+      } catch (error) {
+        cleanUp();
+        reject(error);
+      }
+    }
+
+    function cleanUp(): void {
       done = true;
       if (unsubscribe) {
         unsubscribe();
@@ -205,6 +215,14 @@ export function waitForSessionState(
       deadline = null;
       settle = null;
       signal?.removeEventListener("abort", onAbort);
+    }
+
+    function finish(
+      result: WaitForSessionStateResult["result"],
+      state?: DerivedSessionState
+    ): void {
+      if (done) return;
+      cleanUp();
       resolve({ result, state: state ?? current(), sessionId });
     }
 
@@ -222,7 +240,9 @@ export function waitForSessionState(
         if (!settle) {
           settle = setTimeout(() => {
             settle = null;
-            if (current() === "idle") finish("matched", "idle");
+            step(() => {
+              if (current() === "idle") finish("matched", "idle");
+            });
           }, settleMs);
         }
         return;
@@ -244,12 +264,12 @@ export function waitForSessionState(
       if (event.type === "session-removed") {
         removed = true;
         if (target === "completed") finish("matched", "completed");
-        else evaluate();
+        else step(evaluate);
         return;
       }
       if (isErrorEdge(event)) {
         if (target === "errored") finish("matched", "errored");
-        else evaluate();
+        else step(evaluate);
         return;
       }
       if (
@@ -257,12 +277,12 @@ export function waitForSessionState(
         event.type === "session-added" ||
         event.type === "queue-changed"
       ) {
-        evaluate();
+        step(evaluate);
       }
     });
     signal?.addEventListener("abort", onAbort, { once: true });
-    deadline = setTimeout(() => finish("timeout"), timeoutMs);
+    deadline = setTimeout(() => step(() => finish("timeout")), timeoutMs);
 
-    evaluate();
+    step(evaluate);
   });
 }

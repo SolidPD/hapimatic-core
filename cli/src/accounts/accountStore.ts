@@ -23,6 +23,7 @@ import {
   CAPTURED_AT_ADOPTED,
   HOST_CHAIN_SHARED_REASON,
   isEnvTokenAccount,
+  keepKnownPlan,
   validateAccountIndex,
   validateStoredAccount,
   validateAnyStoredAccount,
@@ -452,6 +453,8 @@ export class AccountStore {
    * or malformed (mirrors `TokenRefreshService.persistPatch`'s skip semantics
    * — never invents a record). Lock failures surface as
    * {@link AccountStoreLockTimeoutError}, consistent with `updateIndex`.
+   *
+   * Issue #6113: no merge empties a known plan type or tier ({@link keepKnownPlan}).
    */
   async update(
     accountUuid: string,
@@ -463,7 +466,8 @@ export class AccountStore {
       return await withFileLock({ lockPath }, async () => {
         const current = await this.get(accountUuid);
         if (!current || !current.ok) return false;
-        await this.put(mergeFn(current.account));
+        const merged = mergeFn(current.account);
+        await this.put(keepKnownPlan(merged, current.account));
         return true;
       });
     } catch (err) {

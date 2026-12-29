@@ -1162,6 +1162,7 @@ function SessionPage() {
   const {
     messages,
     warning: messagesWarning,
+    loadFailed,
     isLoading: messagesLoading,
     isLoadingMore: messagesLoadingMore,
     hasMore: messagesHasMore,
@@ -1304,6 +1305,7 @@ function SessionPage() {
       parentMessages={parentMessages}
       isLoadingParentMessages={parentMessagesLoading}
       messagesWarning={messagesWarning}
+      loadFailed={loadFailed}
       hasMoreMessages={messagesHasMore}
       isLoadingMessages={messagesLoading}
       isLoadingMoreMessages={messagesLoadingMore}

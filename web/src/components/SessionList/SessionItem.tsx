@@ -35,6 +35,7 @@ import { useBillableSessionSwitch } from "@/hooks/useBillableSwitch";
 import { SpawnStatusBadge } from "@/components/SpawnStatusBadge";
 import { Spinner } from "@/components/Spinner";
 import { StatusDotPopover } from "@/components/StatusDotPopover";
+import { RestartChip } from "@/components/SignInRestartWait";
 import { WorkingFolderMissingChip } from "@/components/WorkingFolderMissingChip";
 import { useToast } from "@/components/Toast";
 import { Button } from "@/components/ui/button";
@@ -98,6 +99,11 @@ import {
   openPinsArchiveNote,
   withOpenPinsNote,
 } from "@/lib/pins/archiveWarning";
+import {
+  readDeleteFilesNote,
+  withDescendants,
+  withFilesNote,
+} from "@/lib/deleteFilesNote";
 
 export function SessionItem(props: {
   session: SessionSummary;
@@ -442,6 +448,8 @@ export function SessionItem(props: {
     [s.id, localSessionsForCount, fedSessionsForCount]
   );
   const hasChildren = childCount > 0;
+  // #6656: read only while a delete question is asked; a group walks the list.
+  const readFilesNote = () => readDeleteFilesNote(queryClient, [s]);
   const [reconnectInitiated, setReconnectInitiated] = useState(false);
   useEffect(() => {
     if (reconnectInitiated && isOnline) {
@@ -694,6 +702,7 @@ export function SessionItem(props: {
                   staleness={staleness}
                   rateLimited={!!s.rateLimited}
                   workingFolderMissing={s.workingFolderMissing}
+                  protectedSeat={s.protectedSeat}
                   onToggle={async action => {
                     try {
                       await setNeedsReviewOverride(action);
@@ -753,7 +762,7 @@ export function SessionItem(props: {
                   // shrinks (min-w-0) and is clipped under a short right-edge FADE
                   // (round 10 — no `…`; see FadeTruncate) with the pencil one
                   // row-gap after the last visible pixel of the name.
-                  <FadeTruncate className="text-[length:var(--text-label-strong)] font-medium leading-tight">
+                  <FadeTruncate className="shrink-999 text-[length:var(--text-label-strong)] font-medium leading-tight">
                     {sessionName}
                   </FadeTruncate>
                 )}
@@ -774,6 +783,7 @@ export function SessionItem(props: {
                 <WorkingFolderMissingChip
                   workingFolderMissing={s.workingFolderMissing}
                 />
+                <RestartChip session={s} />
                 {/* Child branch indicator moved to right side for vertical alignment with parent indicator */}
               </div>
 
@@ -1098,6 +1108,7 @@ export function SessionItem(props: {
                 extraKebabEntries: [protectEntry],
                 sessionName,
                 isPending,
+                readFilesNote,
                 notesValue: s.metadata?.notes,
                 sessionTitle: sessionName,
               }}
@@ -1167,13 +1178,24 @@ export function SessionItem(props: {
           onDeleteThis={deleteSession}
           onDeleteAll={deleteSessionCascade}
           isPending={isPending}
+          filesNote={
+            deleteOpen
+              ? readDeleteFilesNote(
+                  queryClient,
+                  withDescendants(queryClient, s)
+                )
+              : undefined
+          }
         />
       ) : (
         <ConfirmDialog
           isOpen={deleteOpen}
           onClose={() => setDeleteOpen(false)}
           title="Delete Session"
-          description={`Are you sure you want to delete "${sessionName}"? This action cannot be undone.`}
+          description={withFilesNote(
+            `Are you sure you want to delete "${sessionName}"? This action cannot be undone.`,
+            deleteOpen ? readFilesNote() : undefined
+          )}
           confirmLabel="Delete"
           confirmingLabel="Deleting..."
           onConfirm={deleteSession}

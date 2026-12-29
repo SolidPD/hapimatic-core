@@ -107,6 +107,9 @@ type RigNamespace = {
   adapter: { rooms: Map<string, Set<string>> };
   sockets: Map<string, RigSocket>;
   to(): { emit: () => boolean };
+  in(
+    room: string
+  ): Record<"socketsJoin" | "socketsLeave", (room: string) => void>;
   emit(): boolean;
   on(): RigNamespace;
   use(): RigNamespace;
@@ -118,6 +121,14 @@ function namespaceOf(name: string): RigNamespace {
     adapter: { rooms: new Map() },
     sockets: new Map(),
     to: () => ({ emit: () => true }),
+    in: room => {
+      const members = () =>
+        [...(ns.adapter.rooms.get(room) ?? [])].map(id => ns.sockets.get(id));
+      return {
+        socketsJoin: other => members().forEach(s => s?.join(other)),
+        socketsLeave: other => members().forEach(s => s?.leave(other)),
+      };
+    },
     emit: () => true,
     on: () => ns,
     use: () => ns,
@@ -243,12 +254,14 @@ export class RunnerIdentityRig {
       to: () => ({ emit: () => true }),
       emit: () => true,
     } as unknown as Server;
-    // As `server/src/index.ts` binds it: the room's sockets, as `{ id, data }`.
+    // As `server/src/index.ts` binds it: both rooms' sockets, as `{ id, data }`.
     identity.bindLiveSockets(sessionId => {
       const out: RunnerSocketLike[] = [];
-      for (const id of cli.adapter.rooms.get(`session:${sessionId}`) ?? []) {
-        const socket = cli.sockets.get(id);
-        if (socket) out.push({ id: socket.id, data: socket.data });
+      for (const room of ["session", "ended"]) {
+        for (const id of cli.adapter.rooms.get(`${room}:${sessionId}`) ?? []) {
+          const socket = cli.sockets.get(id);
+          if (socket) out.push({ id: socket.id, data: socket.data });
+        }
       }
       return out;
     });

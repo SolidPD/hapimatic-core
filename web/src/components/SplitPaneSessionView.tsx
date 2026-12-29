@@ -51,6 +51,7 @@ export function SplitPaneSessionView(props: {
   const {
     messages,
     warning: messagesWarning,
+    loadFailed,
     isLoading: messagesLoading,
     isLoadingMore: messagesLoadingMore,
     hasMore: messagesHasMore,
@@ -188,6 +189,7 @@ export function SplitPaneSessionView(props: {
           parentMessages={parentMessages}
           isLoadingParentMessages={parentMessagesLoading}
           messagesWarning={messagesWarning}
+          loadFailed={loadFailed}
           hasMoreMessages={messagesHasMore}
           isLoadingMessages={messagesLoading}
           isLoadingMoreMessages={messagesLoadingMore}

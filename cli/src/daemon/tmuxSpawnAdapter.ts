@@ -3516,8 +3516,9 @@ async function removeSessionCodexHome(
 }
 
 /**
- * What `cleanup-tmux-session` tells the hub for each outcome (#4453). The hub drops
- * its row whatever it hears, and logs one error row when it is not "removed"; after
+ * What `cleanup-tmux-session` tells the hub for each outcome (#4453). The hub's row
+ * is gone before it asks (#6656; an older hub drops it afterwards, whatever it
+ * hears), and it logs one error row when the outcome is not "removed"; after
  * "kill-deferred" this daemon keeps its own record and tries again.
  */
 export const STOP_TEXTS: Record<StopTmuxSessionResult["outcome"], string> = {

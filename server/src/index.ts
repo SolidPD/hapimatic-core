@@ -125,6 +125,7 @@ import { readAutoSelectOptimalAccountPreference } from "./web/routes/preferences
 import { readDefaultSpawnPermissionModePreference } from "./web/routes/spawnPermissionPreference";
 import { getOrCreateJwtSecret } from "./config/jwtSecret";
 import { createSocketServer } from "./socket/server";
+import { HeldMessages } from "./socket/handlers/cli/heldMessages";
 import { MessageWriteRetryQueue } from "./socket/handlers/cli/messageWriteRetryQueue";
 import { SSEManager } from "./sse/sseManager";
 import { createWorktreePresenceTouch } from "./web/worktreePresence";
@@ -569,7 +570,10 @@ async function main() {
   // #3631: deferred re-attempt queue for a SQLITE_BUSY `socket.on("message")`
   // write (ruling D1) — constructed before the socket server so the CLI handlers
   // can hand busy writes to it; flushed at shutdown next to turnWriteService.
-  messageWriteRetryQueue = new MessageWriteRetryQueue(errorLogger);
+  // #8019: what it would drop waits in the room, whose engine comes later.
+  messageWriteRetryQueue = new MessageWriteRetryQueue(errorLogger, {
+    room: new HeldMessages(errorLogger, () => syncEngine),
+  });
 
   // #1963: one runtime job registry per process. The node-local services
   // below are constructed before federationConfig loads, so resolve the
@@ -772,15 +776,18 @@ async function main() {
     getContextReset: () => contextResetService,
   });
   // Issue #6647 (Task 4): the registry reads a session's sockets from the /cli
-  // room each time; it keeps no socket map of its own.
+  // rooms each time; it keeps no socket map of its own. #7735: a pane's program
+  // that has answered its end stands in `ended:<id>` until its socket closes.
   const runnerIdentityBindStartedAt = performance.now();
   const cliNamespace = socketServer.io.of("/cli");
   runnerIdentity.bindLiveSockets(sessionId => {
-    const room = cliNamespace.adapter.rooms.get(`session:${sessionId}`);
+    const { rooms } = cliNamespace.adapter;
     const sockets = [];
-    for (const id of room ?? []) {
-      const socket = cliNamespace.sockets.get(id);
-      if (socket) sockets.push({ id: socket.id, data: socket.data });
+    for (const room of ["session", "ended"]) {
+      for (const id of rooms.get(`${room}:${sessionId}`) ?? []) {
+        const socket = cliNamespace.sockets.get(id);
+        if (socket) sockets.push({ id: socket.id, data: socket.data });
+      }
     }
     return sockets;
   });
@@ -969,7 +976,9 @@ async function main() {
     // by the check a send takes (late-bound, as the hold above). The function
     // is `readFolderForDispatch` (queueDrainObserver.ts), so the drain tests
     // run this line.
-    sid => readFolderForDispatch(sid, syncEngine)
+    sid => readFolderForDispatch(sid, syncEngine),
+    // #4569: late-bound as well.
+    sid => autoRecoveryService?.nudgeWaits(sid) ?? false
   );
   queueDrainObserver.start();
 

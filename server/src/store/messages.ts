@@ -377,3 +377,45 @@ export function countPendingUserMessages(
     .get(sessionId, Number.isFinite(afterSeq) ? afterSeq : 0) as { n: number };
   return row.n;
 }
+
+/**
+ * #7735: the time of the newest message that `countPendingUserMessages` would
+ * count, 0 without one. By the role index it reads that row alone; a hub from
+ * before the index walks back from the end of the chat to it.
+ */
+export function lastPendingUserMessageAt(
+  db: Database,
+  sessionId: string
+): number {
+  const byRole = pendingUserCountSql(db) === PENDING_USER_COUNT_SQL;
+  const role = byRole
+    ? "json_extract(content, '$.role') = 'user'"
+    : "CASE WHEN json_valid(content) THEN json_extract(content, '$.role') END = 'user'";
+  const row = db
+    .prepare(
+      `SELECT created_at AS at FROM messages
+         INDEXED BY ${byRole ? "idx_messages_session_role" : "idx_messages_session"}
+        WHERE session_id = ? AND ${role}
+          AND COALESCE(json_extract(content, '$.meta.sentFrom'), '') != 'cli'
+        ORDER BY ${byRole ? "rowid" : "seq"} DESC LIMIT 1`
+    )
+    .get(sessionId) as { at: number } | null;
+  return row?.at ?? 0;
+}
+
+/**
+ * #7735: the time of the newest row that is not a user's (the agent's words, the
+ * program's own events), 0 without one. It walks back from the end of the chat
+ * and passes the user's rows that stand there, so it needs no index of its own.
+ */
+export function lastAgentRowAt(db: Database, sessionId: string): number {
+  const row = db
+    .prepare(
+      `SELECT created_at AS at FROM messages INDEXED BY idx_messages_session
+        WHERE session_id = ?
+          AND CASE WHEN json_valid(content) THEN json_extract(content, '$.role') END IS NOT 'user'
+        ORDER BY seq DESC LIMIT 1`
+    )
+    .get(sessionId) as { at: number } | null;
+  return row?.at ?? 0;
+}

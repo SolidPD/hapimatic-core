@@ -49,6 +49,17 @@ export function buildSessionRecord(input: {
     // and the prompt check). Carried so a store write (rename, notes, drafts)
     // does not wipe it until the next sweep.
     workingFolderMissing: existing?.workingFolderMissing ?? null,
+    // Issue #8019: carried for the same reason (set by the waiting room).
+    messagesNotSaved: existing?.messagesNotSaved ?? null,
+    // Issue #7735: why its restart for a new sign-in waits; same lifetime.
+    signInRestartWait: existing?.signInRestartWait ?? null,
+    terminalAt: existing?.terminalAt,
+    // Issue #8037: a restart's last look writes metadata, and that rebuilds the
+    // record: without this line the queue's hold would open in that very moment.
+    signInRefused: existing?.signInRefused ?? null,
+    noAnswer: existing?.noAnswer ?? null, // Issue #8219: the same.
+    // Issue #4569: he has stopped it under its usage limit; same lifetime.
+    limitWaitsForPress: existing?.limitWaitsForPress ?? null,
     // Issue #4383: ephemeral background-agents snapshot. K11 contract — carried as
     // ABSENT (undefined), NOT null: a rebuild (refreshSession emits the whole
     // record) must not CLEAR the hub's cached count, and the whole-record emit

@@ -443,18 +443,11 @@ export async function claudeLocalLauncher(
     );
     session.queue.setOnMessage(null);
 
-    // Issue #3235 / #6065: a dead or switched-away session must not show a
-    // stale chip. The remote launcher's fresh detector starts unlatched, so it
-    // could never fire the falling edge for a cap seen here.
-    session.setRateLimited(null);
-
     // Cleanup
     session.removeSessionFoundCallback(handleSessionFound);
     await scanner.cleanup();
-    // #6065: a scan in flight during cleanup can still deliver a 429 after the
-    // clear above (runScan does not re-check `stopped` once it has read the
-    // file), so clear once more now that no scan can run.
-    session.setRateLimited(null);
+    // #4569: a usage limit goes on behind this launcher (his way back to the
+    // page); the hub clears it when the session ends.
     // Issue #7774 (R8): Claude has ended, and what it ran in the background with
     // it. No scan can feed the tracker any more.
     session.backgroundAgentTracker.reset();

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   useQueryClient,
   type InfiniteData,
@@ -24,6 +24,7 @@ import { dropKeptNotes } from "@/lib/notesKept";
 import { notePinChange, noteSessionUpdate } from "@/lib/pins/dashboardEvents";
 import { upsertMessagesInCache } from "@/lib/messages";
 import { parseSseStream } from "@/lib/sse-stream";
+import { createStreamWatch } from "@/lib/stream-watch";
 import { updateLastSeenSeq } from "@/lib/seq-tracker";
 import { errorReporter } from "@/lib/error-reporter";
 import {
@@ -271,6 +272,9 @@ export function useSSE(options: {
   const connectedRef = useRef(false);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const attemptControllerRef = useRef<AbortController | null>(null);
+  // #8216: one watch for the life of the hook, so that a new token does not
+  // forget how long the last streams were quiet.
+  const [watch] = useState(createStreamWatch);
 
   useEffect(() => {
     onEventRef.current = options.onEvent;
@@ -851,6 +855,15 @@ export function useSSE(options: {
       // reconnects from the base delay, not from this attempt's backoff step.
       let connectedAt: number | null = null;
 
+      // #8216: the stream, or the connecting, brings nothing: end it here,
+      // because the network may never say so, and connect anew.
+      watch.start(() => {
+        attemptController.abort();
+        connectedRef.current = false;
+        onDisconnectRef.current?.("quiet");
+        scheduleReconnect(connectedAt === null ? attempt : 0);
+      });
+
       try {
         const response = await fetch(url, {
           signal: attemptSignal,
@@ -860,6 +873,7 @@ export function useSSE(options: {
         });
 
         if (attemptSignal.aborted) return;
+        watch.bytes();
 
         // Auth failure — stop reconnecting
         if (response.status === 401 || response.status === 403) {
@@ -904,14 +918,15 @@ export function useSSE(options: {
         try {
           await parseSseStream(reader, {
             onEvent: handleMessage,
+            onBytes: watch.bytes,
           });
         } finally {
           attemptSignal.removeEventListener("abort", onAbort);
         }
 
         // Stream ended normally — reconnect from the base delay (backoff reset)
-        connectedRef.current = false;
         if (!attemptSignal.aborted) {
+          connectedRef.current = false;
           onDisconnectRef.current?.("closed");
           scheduleReconnect(0);
         }
@@ -929,6 +944,8 @@ export function useSSE(options: {
         const stayedUp =
           connectedAt !== null && Date.now() - connectedAt >= STABLE_STREAM_MS;
         scheduleReconnect(stayedUp ? 0 : attempt);
+      } finally {
+        if (attemptControllerRef.current === attemptController) watch.stop();
       }
     };
 
@@ -957,20 +974,26 @@ export function useSSE(options: {
 
     // Issue #2854: force an immediate, state-preserving reconnect when the
     // browser reports it is back online — but ONLY while the stream is bad
-    // (connectedRef === false), never during a healthy session (R2). connect(0)
+    // (connectedRef === false). A stream that seems good gets a look (#8216). connect(0)
     // clears the pending backoff and supersedes any hung in-flight attempt, so
     // a dead-TCP fetch left over from the outage is aborted and replaced (R1)
     // rather than waited out, and exactly one stream survives (R4).
     const onOnline = () => {
-      if (connectedRef.current) return;
+      if (connectedRef.current) return watch.look();
       void connect(0);
     };
     window.addEventListener("online", onOnline);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") watch.wake();
+    };
+    document.addEventListener("visibilitychange", onVisible);
 
     void connect(0);
 
     return () => {
       window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onVisible);
+      watch.stop();
       unsubscribeQueryCache();
       pendingKeepalives.clear();
       pinRefetch.dispose();
@@ -990,5 +1013,6 @@ export function useSSE(options: {
     options.token,
     subscriptionKey,
     queryClient,
+    watch,
   ]);
 }

@@ -8,9 +8,10 @@ export interface PendingKill {
 }
 
 /**
- * Issue #4453: a mark this old on a session that the hub still lists is left over
- * from a delete that did not go through: the hub asks for the window's end before
- * it drops its own row, and can still refuse to drop it.
+ * Issue #4453: a mark this old on a session that the hub lists no longer counts.
+ * A hub from before #6656 asks for the window's end before it drops its row, and
+ * can still refuse to drop it; and a Reconnect that is already under way can bring
+ * the session back. A newer hub drops its row first.
  */
 export function isPendingKillStale(mark: PendingKill): boolean {
   return !(Date.now() - Date.parse(mark.since) < 5 * 60_000);

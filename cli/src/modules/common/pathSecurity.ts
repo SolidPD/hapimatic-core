@@ -2,6 +2,13 @@
 import { dirname, relative, resolve, sep } from "path";
 import { existsSync, realpathSync } from "fs";
 import { homedir } from "os";
+import {
+  type FileStep,
+  openForStep,
+  type PlacesAt,
+} from "@hapi/protocol/closedPlaces";
+import type { OwnFolder } from "@hapi/protocol/ownFolder";
+import { configuration } from "@/configuration";
 
 export interface PathValidationResult {
   valid: boolean;
@@ -194,6 +201,58 @@ export function isWorkingDirectoryRoot(
   const norm = (p: string) =>
     process.platform === "win32" ? p.toLowerCase() : p;
   return norm(resolvedTarget) === norm(resolvedWorkingDir);
+}
+
+/** Where this program's user has Hapimatic's own places (issue #8045). */
+export function ownPlaces(): PlacesAt {
+  return {
+    home: homedir(),
+    dataDir: configuration.happyHomeDir,
+    configHome: process.env.XDG_CONFIG_HOME?.trim(),
+  };
+}
+
+/**
+ * The checks for a step with a file or folder of the session, and the folder to take the
+ * step in (issue #8045): `validatePath`, the restricted names, for a step that changes the
+ * tree the session's own folder (`notTheRoot`), and last whether the path meets one of
+ * Hapimatic's own places. The folder is the one that was looked at, so act on
+ * `folder.at(name)` and close it when done.
+ *
+ * Throws what the disk answers when there is no folder for the step.
+ */
+export function openFileStep(
+  targetPath: string,
+  workingDirectory: string,
+  step: FileStep,
+  options: { places: PlacesAt; notTheRoot?: boolean }
+): { error: string } | { folder: OwnFolder; name: string } {
+  const validation = validatePath(targetPath, workingDirectory);
+  if (!validation.valid) {
+    return { error: validation.error ?? "Invalid file path" };
+  }
+
+  const resolved = resolve(workingDirectory, targetPath);
+
+  // issue #2518: deny-list secret/credential files even inside the cwd.
+  if (!isSafeMachinePath(resolved)) {
+    return { error: `Access denied: '${targetPath}' is a restricted path` };
+  }
+
+  // issue #2715 / sweep finding 2715-1: validatePath permits target == cwd by
+  // design; a mutating op (above all a recursive delete) of the session root
+  // must not be allowed. Rejects "." / "./" / "a/.." and any alias of the root.
+  if (
+    options.notTheRoot &&
+    isWorkingDirectoryRoot(targetPath, workingDirectory)
+  ) {
+    return {
+      error: `Access denied: '${targetPath}' targets the session working directory root`,
+    };
+  }
+
+  const looked = openForStep(resolved, step, options.places);
+  return "closed" in looked ? { error: looked.closed.file } : looked;
 }
 
 // ── Issue #3498: machine-level create-directory guard ─────────────────────────

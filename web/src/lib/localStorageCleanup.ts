@@ -26,6 +26,7 @@ import {
 } from "@/lib/pins/staging";
 import { prunePinsView } from "@/lib/pins/viewState";
 import { pruneHeldPicks } from "@/lib/pins/wordsGuard";
+import { pruneTyped } from "@/lib/typedDrafts";
 
 const DEFAULT_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const MAX_ENTRIES = 500;
@@ -267,4 +268,5 @@ export function safeSetItem(key: string, value: string): boolean {
 export function runScheduledCleanup(): void {
   cleanupStaleEntries("hapi:projectExpandState", DEFAULT_TTL_MS);
   enforceLRULimit("hapi:projectExpandState", MAX_ENTRIES);
+  pruneTyped();
 }

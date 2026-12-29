@@ -1,5 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState } from "react";
+import { useRef, useState } from "react";
+import {
+  DEFAULT_CLOSING_INSTRUCTIONS,
+  DEFAULT_PRE_WORK_INSTRUCTIONS,
+  KEEPING_PRE_WORK_INSTRUCTIONS,
+  holdsBlock,
+  preWorkAsSaved,
+  preWorkAsSent,
+  runsOnce,
+} from "@hapi/protocol";
+import { CLAUDE_DEFAULT_RETENTION_DAYS } from "@hapi/protocol/transcriptArchive";
 import type { ApiClient } from "@/api/client";
 import type { NotifyOn, OverlapPolicy } from "@/types/api";
 import { FormField } from "./FormField";
@@ -17,10 +27,6 @@ import {
 import { EventTimingSection } from "./EventTimingSection";
 import { HeartbeatModeSection } from "./HeartbeatModeSection";
 import { InstructionsTextarea } from "./InstructionsTextarea";
-import {
-  DEFAULT_PRE_WORK_INSTRUCTIONS,
-  DEFAULT_CLOSING_INSTRUCTIONS,
-} from "@/lib/schedulerDefaults";
 
 export type ScheduleState = {
   // Core
@@ -128,6 +134,50 @@ function formatIntervalBadge(ms: number): string {
   return parts.join(" ") || "0 min";
 }
 
+/**
+ * What the shown first instructions do with the ended sessions of earlier runs
+ * (#7938): the hint, and the word on the closed row (`null` for an empty text).
+ */
+function preWorkInfo(
+  shown: string,
+  once: boolean,
+  isOneTime: boolean
+): { hint: string; badge: string | null } {
+  if (!shown.trim()) {
+    return {
+      hint: "Nothing runs before your prompt, and no session is deleted.",
+      badge: null,
+    };
+  }
+  if (holdsBlock(shown, DEFAULT_PRE_WORK_INSTRUCTIONS)) {
+    return {
+      hint: `Runs before your prompt. It signs the session in, marks it as at work, and deletes the ended sessions of this job's earlier runs, with their conversations. A deleted conversation can be resumed under Settings, Transcripts, for as long as Claude Code keeps it, ${CLAUDE_DEFAULT_RETENTION_DAYS} days by default. With an Event Count Limit of 1 no session is deleted.`,
+      badge: "Deletes ended sessions",
+    };
+  }
+  if (once && holdsBlock(shown, KEEPING_PRE_WORK_INSTRUCTIONS)) {
+    // A person's own lines beside the block can hold a delete of their own.
+    if (/delete/i.test(shown)) {
+      const during = isOneTime ? "" : " while the Event Count Limit is 1";
+      return {
+        hint: `Runs before your prompt. The standard block in it deletes no session${during}. Your own lines beside it are sent as you wrote them.`,
+        badge: "Configured",
+      };
+    }
+    const deletesNone = isOneTime
+      ? "It deletes no session"
+      : "While the Event Count Limit is 1 it deletes no session";
+    return {
+      hint: `Runs before your prompt. It signs the session in and marks it as at work. ${deletesNone}: those of earlier runs stay, with their conversations.`,
+      badge: "Keeps sessions",
+    };
+  }
+  return {
+    hint: 'You changed this text, so every run is sent it as you wrote it, whatever the Event Count Limit: with its step that deletes ended sessions, or without it. "Reset to default" brings the standard text back.',
+    badge: "Configured",
+  };
+}
+
 /* ── Default state ────────────────────────────────────── */
 
 export const defaultScheduleState: ScheduleState = {
@@ -172,11 +222,35 @@ export function ScheduleSection(props: {
   state: ScheduleState;
   onChange: (state: ScheduleState) => void;
   isDisabled?: boolean;
+  /** The job has one time to run at, and does not repeat. */
+  isOneTime?: boolean;
   api?: ApiClient;
   machineId?: string | null;
   nodeId?: string | null;
 }) {
-  const { state, onChange, isDisabled = false } = props;
+  const { state, onChange, isDisabled = false, isOneTime = false } = props;
+
+  // The field shows the text that the hub will send, which changes with the
+  // limit, and stores the whole one (#7938). The limit is read as the save does.
+  const once = runsOnce({
+    scheduleType: isOneTime ? "at" : "every",
+    eventCountLimit: parseInt(state.eventCountLimit, 10),
+  });
+  const preWork = preWorkAsSent(state.preWorkInstructions, once);
+  // A stored block without its delete counts as a person's own, and stays. Any
+  // other text that follows the limit is the standard one, and so is what he makes
+  // of it while the job is to run once: `known` holds the last of that.
+  const known = useRef<string | null>(null);
+  const follows = preWork !== preWorkAsSent(state.preWorkInstructions, !once);
+  const ownKept = holdsBlock(
+    state.preWorkInstructions,
+    KEEPING_PRE_WORK_INSTRUCTIONS
+  );
+  const { hint: preWorkHint, badge: preWorkBadge } = preWorkInfo(
+    preWork,
+    once,
+    isOneTime
+  );
 
   // Collapsible layer states
   const [timezoneOpen, setTimezoneOpen] = useState(false);
@@ -309,25 +383,34 @@ export function ScheduleSection(props: {
             isOpen={lifecycleOpen}
             onToggle={() => setLifecycleOpen(!lifecycleOpen)}
             badge={
-              state.preWorkInstructions || state.closingInstructions
-                ? "Configured"
-                : "None"
+              preWorkBadge ??
+              (state.closingInstructions ? "Configured" : "None")
             }
           >
             <div className="flex flex-col gap-3">
               <div className="flex flex-col gap-1">
                 <InstructionsTextarea
                   label="Pre-Work Instructions"
-                  tooltip="Lifecycle setup that runs before your prompt: authentication, guard file creation, and stale session cleanup."
+                  tooltip={preWorkHint}
                   bookmarkId="schedule.preWork"
                   dialogTitle="Pre-Work Instructions"
-                  value={state.preWorkInstructions}
-                  onChange={v => update({ preWorkInstructions: v })}
+                  value={preWork}
+                  onChange={v => {
+                    const isStandard =
+                      once &&
+                      !ownKept &&
+                      (follows || state.preWorkInstructions === known.current);
+                    const text = preWorkAsSaved(v, isStandard);
+                    known.current = isStandard ? text : null;
+                    update({ preWorkInstructions: text });
+                  }}
                   isDisabled={isDisabled}
                   placeholder="# Pre-work instructions (bash/shell commands for Claude to run)"
                 />
-                {state.preWorkInstructions !==
-                  DEFAULT_PRE_WORK_INSTRUCTIONS && (
+                {preWork.trim() !==
+                  (once
+                    ? KEEPING_PRE_WORK_INSTRUCTIONS
+                    : DEFAULT_PRE_WORK_INSTRUCTIONS) && (
                   <Button
                     type="button"
                     variant="ghostStatic"

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { __resetOldWords, oldWordsLine, typedHere } from "@/lib/pins/oldWords";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import type { Pin, PinSubmissionRequest } from "@hapi/protocol";
 import {
@@ -359,6 +360,7 @@ function pruneStale(): void {
   } catch {
     // Storage disabled: nothing to prune.
   }
+  oldWordsLine(wordedSessions); // #8155
 }
 
 /**
@@ -618,7 +620,8 @@ function mutate(
   update: (
     entry: Readonly<StagedPin> | undefined,
     key: string
-  ) => StagedPin | undefined
+  ) => StagedPin | undefined,
+  typed?: boolean
 ): void {
   const current = load(sessionId);
   let next: Record<string, Readonly<StagedPin>> | null = null;
@@ -661,6 +664,9 @@ function mutate(
       removals?.delete(key);
     }
     changed.push(key);
+    // #8155: his letters mark the pin; a Submit from here takes the mark off.
+    if (typed) typedHere.add(keyId(sessionId, key));
+    else if (typed === false) typedHere.delete(keyId(sessionId, key));
   }
   if (!next) return;
   sessions.set(
@@ -772,15 +778,20 @@ export function setWriteIn(
   via: StagedVia
 ): void {
   const words = text.trim() ? text : undefined;
-  mutate(sessionId, [pin.key], entry => {
-    if (entry?.writeIn === words) return entry;
-    const { writeIn: _old, ...rest } = base(entry, pin, via);
-    return {
-      ...rest,
-      ...(words !== undefined ? { writeIn: words } : {}),
-      ...(rest.writeInChosen === true ? { rev: pin.revision } : {}),
-    };
-  });
+  mutate(
+    sessionId,
+    [pin.key],
+    entry => {
+      if (entry?.writeIn === words) return entry;
+      const { writeIn: _old, ...rest } = base(entry, pin, via);
+      return {
+        ...rest,
+        ...(words !== undefined ? { writeIn: words } : {}),
+        ...(rest.writeInChosen === true ? { rev: pin.revision } : {}),
+      };
+    },
+    true
+  );
 }
 
 /**
@@ -882,12 +893,17 @@ export function setNote(
   via: StagedVia
 ): void {
   const text = note.trim() ? note : "";
-  mutate(sessionId, [pin.key], entry => {
-    const current = base(entry, pin, via);
-    if ((current.note ?? "") === text) return entry;
-    const { note: _old, ...rest } = current;
-    return text ? { ...rest, note: text } : rest;
-  });
+  mutate(
+    sessionId,
+    [pin.key],
+    entry => {
+      const current = base(entry, pin, via);
+      if ((current.note ?? "") === text) return entry;
+      const { note: _old, ...rest } = current;
+      return text ? { ...rest, note: text } : rest;
+    },
+    true
+  );
 }
 
 /**
@@ -936,11 +952,16 @@ export function setQuestionDraft(
   via: StagedVia
 ): void {
   const draft = text.trim() ? text : undefined;
-  mutate(sessionId, [pin.key], entry => {
-    if (entry?.questionDraft === draft) return entry;
-    const { questionDraft: _old, ...rest } = base(entry, pin, via);
-    return draft !== undefined ? { ...rest, questionDraft: draft } : rest;
-  });
+  mutate(
+    sessionId,
+    [pin.key],
+    entry => {
+      if (entry?.questionDraft === draft) return entry;
+      const { questionDraft: _old, ...rest } = base(entry, pin, via);
+      return draft !== undefined ? { ...rest, questionDraft: draft } : rest;
+    },
+    true
+  );
 }
 
 export function removeQuestion(
@@ -1041,48 +1062,53 @@ export function clearSubmitted(
   submitted: Readonly<Record<string, Readonly<StagedPin>>>,
   keepQuestions: ReadonlySet<string> = new Set()
 ): void {
-  mutate(sessionId, Object.keys(submitted), (entry, key) => {
-    const sent = submitted[key];
-    // Round 18 (RULE K): only the version sent is cleared, by its identity, not
-    // its stamp alone (a pending Submit's record: its stamp and hash).
-    const isSent =
-      sent?.kind === undefined
-        ? stillSent(entry, sent?.updatedAt ?? NaN, sent?.sentHash)
-        : sameVersion(entry, sent);
-    if (!entry || !isSent) return entry;
-    // #6994: the drafts no Submit sends, by the one test the hold uses.
-    const unsent = unsentWords(entry);
-    const draft = {
-      ...(unsent?.writeIn !== undefined ? { writeIn: unsent.writeIn } : {}),
-      ...(unsent?.questionDraft !== undefined
-        ? { questionDraft: unsent.questionDraft }
-        : {}),
-      ...(keepQuestions.has(key) && (entry.questions?.length ?? 0) > 0
-        ? { questions: entry.questions }
-        : {}),
-    };
-    const ticks = entry.ticks ?? [];
-    if (ticks.length > 0) {
-      return {
-        rev: entry.rev,
-        kind: entry.kind,
-        via: entry.via,
-        ticks,
-        ticksSent: ticks.length,
-        ...draft,
-        updatedAt: entry.updatedAt,
+  mutate(
+    sessionId,
+    Object.keys(submitted),
+    (entry, key) => {
+      const sent = submitted[key];
+      // Round 18 (RULE K): only the version sent is cleared, by its identity, not
+      // its stamp alone (a pending Submit's record: its stamp and hash).
+      const isSent =
+        sent?.kind === undefined
+          ? stillSent(entry, sent?.updatedAt ?? NaN, sent?.sentHash)
+          : sameVersion(entry, sent);
+      if (!entry || !isSent) return entry;
+      // #6994: the drafts no Submit sends, by the one test the hold uses.
+      const unsent = unsentWords(entry);
+      const draft = {
+        ...(unsent?.writeIn !== undefined ? { writeIn: unsent.writeIn } : {}),
+        ...(unsent?.questionDraft !== undefined
+          ? { questionDraft: unsent.questionDraft }
+          : {}),
+        ...(keepQuestions.has(key) && (entry.questions?.length ?? 0) > 0
+          ? { questions: entry.questions }
+          : {}),
       };
-    }
-    return Object.keys(draft).length > 0
-      ? {
+      const ticks = entry.ticks ?? [];
+      if (ticks.length > 0) {
+        return {
           rev: entry.rev,
           kind: entry.kind,
           via: entry.via,
+          ticks,
+          ticksSent: ticks.length,
           ...draft,
           updatedAt: entry.updatedAt,
-        }
-      : undefined;
-  });
+        };
+      }
+      return Object.keys(draft).length > 0
+        ? {
+            rev: entry.rev,
+            kind: entry.kind,
+            via: entry.via,
+            ...draft,
+            updatedAt: entry.updatedAt,
+          }
+        : undefined;
+    },
+    false
+  );
 }
 
 /**
@@ -1334,6 +1360,10 @@ export function sessionsWithOwnWords(): string[] {
   );
 }
 
+/** #8155: those sessions, each with what is staged in it. */
+export const wordedSessions = (): Array<[string, StagedPins]> =>
+  sessionsWithOwnWords().map(sessionId => [sessionId, load(sessionId)]);
+
 const sessionSubscribers = new Map<string, (l: () => void) => () => void>();
 const keySubscribers = new Map<string, (l: () => void) => () => void>();
 
@@ -1461,6 +1491,7 @@ export function __resetStaging(): void {
   synced.clear();
   const loaded = [...sessions.entries()];
   sessions.clear();
+  __resetOldWords();
   pruned = false;
   pinsClient = null;
   failure = { failed: false, reported: false };

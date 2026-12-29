@@ -25,8 +25,8 @@
  * `orphanTrackedTurnsForSession` (account-switch / kill backstop), session
  * close/archive, and the {@link createOrphanGrantStep} FinalizeStep on a RAW CLI
  * `outcome !== "completed"`. `finalizeTurn` alone is NOT enough — a session-limit
- * 429 emits no `turn:finalize` under any launcher, which is the incident's own
- * trigger.
+ * 429 emits no `turn:finalize` in the default launcher, which is the incident's own
+ * trigger. In tmux and pty the hook `StopFailure` ends such a turn, since #4684.
  *
  * FAIL-OPEN by construction: a server restart between mint and signal loses the
  * record → no notice (documented). No verify/mint/consume/re-run of any grant
@@ -285,8 +285,9 @@ export interface OrphanGrantStepDeps {
  * the RAW `ctx.event.outcome` (which the server-synthesised `completed→errored`
  * upgrade can never reach — the status upgrade runs AFTER the step chain, at
  * `turnLifecycle.ts` `runFinalizeSteps` → status derivation). So `!== "completed"`
- * is a genuine abort (`interrupted` today; a raw CLI `errored` post-#3352), never
- * the "agent finished with a retried transient error" case (V4).
+ * is a genuine abort (`interrupted`, or a raw CLI `errored`: from Codex, and since
+ * #4684 from tmux and pty), never the "agent finished with a retried transient
+ * error" case (V4).
  *
  * On abort → {@link checkOrphanGrant} (post-if-orphan + drop). On a clean end →
  * R3 bind-first drop of records the finalized turn opened at/after. Both gated on
@@ -300,7 +301,7 @@ export function createOrphanGrantStep(deps: OrphanGrantStepDeps): FinalizeStep {
       const sid = ctx.hapiSessionId;
       if (!deps.hasRecords(sid)) return {}; // cheap early-out (common case)
       if (ctx.event.outcome !== "completed") {
-        // interrupted (or a future raw CLI errored) → abort → post-if-orphan + drop
+        // interrupted (or a raw CLI errored) → abort → post-if-orphan + drop
         deps.checkOrphanGrant(sid);
       } else {
         // clean end → R3 bind-first drop (never posts on a clean end)

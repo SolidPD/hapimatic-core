@@ -7,6 +7,7 @@ import {
   UtilizationSchema,
   computePlanLabel,
   computeUtilizationScore,
+  hasWeeklyPercentage,
   isEnvTokenAccount,
   withEffectiveFiveHour,
   type AccountUsage,
@@ -644,6 +645,11 @@ export class UsageService {
         // passthrough schema — preserves the live superset fields, never throws on
         // unknown keys (validated against the live response during research).
         const utilization = UtilizationSchema.parse(data);
+        // #6113: no weekly percentage, no usage known. As a failed read, so the
+        // last good meters stand in for a while and nothing reads it as free.
+        if (!hasWeeklyPercentage(utilization)) {
+          return this.buildUsage(account, "error", {});
+        }
         return this.buildUsage(account, "ok", utilization);
       }
     } catch {

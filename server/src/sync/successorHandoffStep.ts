@@ -35,6 +35,7 @@ import type { ContextWatermarkConfig } from "../config/contextWatermarkConfig";
 import { evaluateBoundary } from "../watermark/boundaryGate";
 import type { FinalizeStep, FinalizeStepContext } from "./turnLifecycle";
 import { logProtectedSeat, seatIsGuarded } from "./protectedSeat";
+import { inBackground } from "../utils/inBackground";
 
 /** The subset of ContextWatermarkService the step drives (fakeable in tests). */
 export interface WatermarkStateController {
@@ -153,13 +154,10 @@ export function createSuccessorHandoffStep(
       deps.service.beginHandoff(predecessorId);
 
       // Detach the async pipeline: fire-and-forget. It owns its own timeout and
-      // rejection handling; the runner must never await it.
-      void runSuccessorHandoffPipeline(
-        deps,
-        predecessorId,
-        session,
-        state,
-        config
+      // releases the hold on a failure; the runner must never await it.
+      inBackground(
+        `handing over session ${predecessorId}`,
+        runSuccessorHandoffPipeline(deps, predecessorId, session, state, config)
       );
       return {};
     } catch (error) {
@@ -183,7 +181,7 @@ export function createSuccessorHandoffStep(
  * The detached handoff pipeline. Runs R3's steps IN ORDER under the
  * `handoffTimeoutMs` bound, catches its own rejections, and on ANY failure leaves
  * the predecessor alive (R7). Exported for deterministic unit testing (the step
- * `void`-detaches it, so it cannot be awaited via the step's return).
+ * detaches it, so it cannot be awaited via the step's return).
  */
 export async function runSuccessorHandoffPipeline(
   deps: SuccessorHandoffDeps,
@@ -194,29 +192,8 @@ export async function runSuccessorHandoffPipeline(
 ): Promise<void> {
   let successorId: string | null = null;
   let rosterHandedOver = false;
-
-  // Resolve the initiative ONCE, up front, so the delivered packet carries the
-  // initiative ref + phase (R4) and step (d) reuses the same id.
-  const initiative = deps.roster
-    ? deps.roster.resolveInitiative(predecessorId)
-    : null;
-
-  const packet: HandoffPacket = {
-    version: 1,
-    predecessorSessionId: predecessorId,
-    successorSessionId: null,
-    initiativeId: initiative?.id ?? null,
-    phase: initiative?.phase ?? null,
-    pendingGates: deps.derivePendingGates
-      ? deps.derivePendingGates(predecessor)
-      : [],
-    // The server never authors a checkpoint narrative — nullable by design.
-    checkpointPath: null,
-    contextPercentageAtHandoff: state.contextPercentage,
-    createdAtMs: deps.now(),
-    // Successor's generation = predecessor's + 1 (anti-chain counter).
-    generation: state.generation + 1,
-  };
+  let packetWritten = false;
+  let initiative: { id: string; phase: string | null } | null = null;
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   const timeout = new Promise<never>((_, reject) => {
@@ -227,11 +204,36 @@ export async function runSuccessorHandoffPipeline(
   });
 
   try {
+    // Resolve the initiative ONCE, up front, so the delivered packet carries the
+    // initiative ref + phase (R4) and step (d) reuses the same id. Inside the
+    // `try` (#7997): the hold is set already, and only the `catch` releases it.
+    initiative = deps.roster
+      ? deps.roster.resolveInitiative(predecessorId)
+      : null;
+
+    const packet: HandoffPacket = {
+      version: 1,
+      predecessorSessionId: predecessorId,
+      successorSessionId: null,
+      initiativeId: initiative?.id ?? null,
+      phase: initiative?.phase ?? null,
+      pendingGates: deps.derivePendingGates
+        ? deps.derivePendingGates(predecessor)
+        : [],
+      // The server never authors a checkpoint narrative — nullable by design.
+      checkpointPath: null,
+      contextPercentageAtHandoff: state.contextPercentage,
+      createdAtMs: deps.now(),
+      // Successor's generation = predecessor's + 1 (anti-chain counter).
+      generation: state.generation + 1,
+    };
+
     await Promise.race([
       timeout,
       (async () => {
         // (a) Persist the packet FIRST — durable before anything else can fail.
         const path = deps.persistPacket(predecessor, packet);
+        packetWritten = true;
         deps.errorLogger?.info(
           `[SuccessorHandoff] packet persisted for ${predecessorId.slice(0, 8)} at ${path}`,
           { category: "context-watermark", sessionId: predecessorId }
@@ -308,7 +310,7 @@ export async function runSuccessorHandoffPipeline(
     deps.service.failHandoff(predecessorId);
     deps.errorLogger?.error(
       `[SuccessorHandoff] handoff FAILED for ${predecessorId.slice(0, 8)} — ` +
-        `predecessor left alive, packet on disk`,
+        `predecessor left alive, ${packetWritten ? "packet on disk" : "no packet written"}`,
       {
         category: "context-watermark",
         sessionId: predecessorId,

@@ -12,7 +12,12 @@ import type {
   NativeSessionConfigApplied,
   RelaunchRequest,
 } from "@hapi/protocol/schemas";
-import type { ApiClient } from "@/api/client";
+import {
+  ApiError,
+  NetworkError,
+  RequestTimeoutError,
+  type ApiClient,
+} from "@/api/client";
 import type {
   FederationAllSessionsResponse,
   ModelMode,
@@ -903,7 +908,20 @@ export function useSessionActions(
     }
     try {
       // Raw fetch promise — NOT observer-tied, so it settles after the unmount.
-      await api.deleteSession(sessionId, ...protectedConfirmArg(sessionId));
+      try {
+        await api.deleteSession(sessionId, ...protectedConfirmArg(sessionId));
+      } catch (err) {
+        // #6656: the hub deletes the record first and cleans up after it, so an
+        // answer that did not come (its time was over, or the connection dropped) is
+        // no failure when the session is gone.
+        const gone =
+          (err instanceof RequestTimeoutError || err instanceof NetworkError) &&
+          (await api.getSession(sessionId).then(
+            () => false,
+            look => look instanceof ApiError && look.status === 404
+          ));
+        if (!gone) throw err;
+      }
       // Success: drop the per-session caches (#1902; #2556 optimistic-bubble store).
       dropSessionDetailCaches(queryClient, [sessionId]);
     } catch (err) {

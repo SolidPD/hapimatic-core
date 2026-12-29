@@ -95,6 +95,8 @@ export interface TurnFinalizeEvent {
   // finalize event, so `git_sha_end` stays NULL via the orphan sweep.
   gitShaEnd?: string;
   gitDirty?: boolean;
+  /** #4193: who interrupted it. Not stored; #7735 reads `token-refresh`. */
+  interruptOrigin?: string;
   // Issue #3352: optional per-turn usage measured by a non-claude runner.
   // Consumed by the `cliUsageStep` finalize seam; absent on claude (R7).
   usage?: TurnUsageBlock;
@@ -293,10 +295,16 @@ const NOOP_WATERMARK: OrphanWatermarkResolver = () => null;
 export class TurnLifecycle {
   /** sid → highest seq this process has allocated (seeded from the DB lazily). */
   private readonly seqHighWater = new Map<string, number>();
+  /** #7735: by session, the last turn that a restart for a new sign-in stopped.
+   *  Memory only. */
+  readonly stoppedForSignIn = new Map<string, number>();
+  /** #4684: sessions whose newest turn their own program called `errored`.
+   *  Memory only. */
+  readonly failedTurns = new Set<string>();
   /** turnLocalId → the open turn's key, for finalize correlation + dedup. */
   private readonly openByLocalId = new Map<
     string,
-    { hapiSessionId: string; seq: number }
+    { hapiSessionId: string; seq: number; startedAtMs: number }
   >();
   /** "sid:seq" set of turns this process is actively tracking as open. */
   private readonly trackedKeys = new Set<string>();
@@ -449,6 +457,7 @@ export class TurnLifecycle {
   openTurn(event: TurnOpenEvent): void {
     try {
       if (this.openByLocalId.has(event.turnLocalId)) return; // replay dedup (R7)
+      this.failedTurns.delete(event.sid);
 
       const last =
         this.seqHighWater.get(event.sid) ?? this.turnStore.getMaxSeq(event.sid);
@@ -457,6 +466,7 @@ export class TurnLifecycle {
       this.openByLocalId.set(event.turnLocalId, {
         hapiSessionId: event.sid,
         seq,
+        startedAtMs: event.startedAtMs,
       });
       this.trackedKeys.add(turnKey(event.sid, seq));
 
@@ -515,6 +525,17 @@ export class TurnLifecycle {
       if (open === null || tracked.seq > open) open = tracked.seq;
     }
     return open;
+  }
+
+  /** #7735: when its newest open turn began; its row can come late, or never. */
+  getOpenTurnStartedAtMs(hapiSessionId: string): number | null {
+    const seq = this.getOpenTurnSeq(hapiSessionId);
+    for (const tracked of this.openByLocalId.values()) {
+      if (tracked.hapiSessionId === hapiSessionId && tracked.seq === seq) {
+        return tracked.startedAtMs;
+      }
+    }
+    return null;
   }
 
   /**
@@ -671,6 +692,10 @@ export class TurnLifecycle {
         events: [...(enrichment.events ?? []), ...events],
       });
 
+      if (event.interruptOrigin === "token-refresh") {
+        this.stoppedForSignIn.set(event.sid, seq);
+      }
+      if (event.outcome === "errored") this.failedTurns.add(event.sid);
       this.markFinalized(event.turnLocalId);
       this.openByLocalId.delete(event.turnLocalId);
       this.trackedKeys.delete(turnKey(event.sid, seq));
@@ -748,8 +773,14 @@ export class TurnLifecycle {
    * `finalizeTurn` (that path removes the turn from `openByLocalId` first — so this
    * finds nothing — and `markFinalized` here dedups a late-arriving finalize either way).
    * Per-turn fail-open; never throws (R8). Returns the number of turns orphaned.
+   *
+   * `begunBy` (#7998): a turn that began later is the next program's own. It stays
+   * open, and the grants of a session that has one are not looked at.
    */
-  orphanTrackedTurnsForSession(hapiSessionId: string): number {
+  orphanTrackedTurnsForSession(
+    hapiSessionId: string,
+    begunBy = Infinity
+  ): number {
     let orphaned = 0;
     try {
       // #2248: the in-memory map holds only session+seq, so fetch the still-open
@@ -762,6 +793,7 @@ export class TurnLifecycle {
       }
       for (const [turnLocalId, key] of [...this.openByLocalId.entries()]) {
         if (key.hapiSessionId !== hapiSessionId) continue;
+        if (key.startedAtMs > begunBy) continue;
         try {
           const row = rowsBySeq.get(key.seq);
           // Fall back to the sweep clock only when the row is absent (already
@@ -796,7 +828,7 @@ export class TurnLifecycle {
     // check here. Runs even when 0 turns were orphaned (a grant minted before the
     // kill is still orphaned). Fail-open — its own guard so a throwing check can
     // never surface to the caller (R8).
-    if (this.onSessionOrphaned) {
+    if (this.onSessionOrphaned && !this.hasOpenTurnForSession(hapiSessionId)) {
       try {
         this.onSessionOrphaned(hapiSessionId);
       } catch (error) {

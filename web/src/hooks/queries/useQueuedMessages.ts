@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useMemo, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import type { ApiClient } from "@/api/client";
+import { ApiError, type ApiClient } from "@/api/client";
+import {
+  QUEUED_MESSAGE_SENT_CODE,
+  QUEUED_MESSAGE_SENT_TEXT,
+} from "@hapi/protocol/queuedMessages";
 import type { QueuedMessage } from "@hapi/protocol/types";
 import type { DecryptedMessage } from "@/types/api";
 import {
@@ -50,7 +54,7 @@ export function useQueuedMessages(
   getLength: () => number;
   clear: () => Promise<void>;
   peek: () => string | undefined;
-  removeAt: (index: number) => Promise<void>;
+  removeAt: (index: number, say?: (text: string) => void) => Promise<void>;
   updateAt: (index: number, newMessage: string) => Promise<void>;
   isLoading: boolean;
   error: Error | null;
@@ -172,9 +176,10 @@ export function useQueuedMessages(
   });
 
   const removeMutation = useMutation({
-    mutationFn: async (position: number) => {
+    // #8229: the message itself, not what stands at its place by then.
+    mutationFn: async (message: QueuedMessage) => {
       if (!api || !sessionId) throw new Error("Session unavailable");
-      return await api.removeQueuedMessage(sessionId, position);
+      return await api.removeQueuedMessage(sessionId, message);
     },
     onSuccess: invalidate,
   });
@@ -208,11 +213,22 @@ export function useQueuedMessages(
   }, [clearMutation]);
 
   const removeAt = useCallback(
-    async (index: number) => {
-      // Position-based — translate UI index → server position.
+    async (index: number, say?: (text: string) => void) => {
       const target = rawMessages[index];
       if (!target) return;
-      await removeMutation.mutateAsync(target.position);
+      try {
+        await removeMutation.mutateAsync(target);
+      } catch (error) {
+        // #8229: a message that is not there any more is no error. `say` gets
+        // the one line when it went out; else there is nothing to tell. The
+        // list is not read anew here: the queue's own event does that.
+        if (!(error instanceof ApiError) || error.status !== 404) throw error;
+        if (error.code === QUEUED_MESSAGE_SENT_CODE) {
+          say?.(QUEUED_MESSAGE_SENT_TEXT);
+        } else if (error.code !== "Queued message not found") {
+          throw error;
+        }
+      }
     },
     [rawMessages, removeMutation]
   );

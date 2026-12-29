@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+/* eslint-disable max-lines -- One rule, every question it asks in one place (#4891); over the limit of #2077 since the question about uploads (#6656). */
 /**
  * The one check that stands before every removal of a worktree (#4891, PR 1).
  *
@@ -857,6 +858,41 @@ export const OPERATION_MARKERS = [
 ];
 
 /**
+ * #6656: a person's upload is work, also where git ignores it and so calls the
+ * folder clean. The first one in this folder, by its path; null: none. The first
+ * pathspec finds a link of that name. A repository inside is not looked into:
+ * `unsavedInside` asks each of them for itself.
+ */
+export async function ignoredUploads(
+  folder: string,
+  git: PurgeGuardDeps["git"]
+): Promise<Keep | null> {
+  const real = await realpath(folder);
+  const answer = await git(
+    [
+      "ls-files",
+      "--others",
+      "--ignored",
+      "--exclude-standard",
+      "-z",
+      "--",
+      ":(top,glob)**/UserFileUploads",
+      ":(top,glob)**/UserFileUploads/**",
+    ],
+    real,
+    // Set in the environment, "literal" would make the patterns plain names.
+    { GIT_CEILING_DIRECTORIES: dirname(real), GIT_LITERAL_PATHSPECS: "0" }
+  );
+  if (!answer.ok) return keep("cannot-prove", why(answer));
+  const upload = answer.stdout
+    .split("\0")
+    .find(path => path.split("/").includes("UserFileUploads"));
+  if (upload === undefined) return null;
+  const what = `${upload}: an uploaded file that git ignores`;
+  return keep("uncommitted-work", what);
+}
+
+/**
  * Why a worktree outside the trash must stay: it has work no commit holds. Every
  * call is pinned to the folder's own repository, because the folder lies inside
  * the main checkout and one that lost its `.git` would get that one's answer.
@@ -896,6 +932,8 @@ async function unsavedWork(
         `${files.length} changed or untracked: ${files[0].slice(3)}`
       );
     }
+    const upload = await ignoredUploads(real, deps.git);
+    if (upload !== null) return upload;
     const staged = await deps.git(["ls-files", "-s", "-z"], real, pinned);
     if (!staged.ok) return keep("cannot-prove", why(staged));
     const filled = await filledSubmoduleFolder(real, staged.stdout);

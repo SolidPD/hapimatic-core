@@ -5,7 +5,7 @@ import type { ApiClient } from "@/api/client";
 import type { DecryptedMessage, FeedbackCategory } from "@/types/api";
 import { makeClientSideId } from "@/lib/messages";
 import { normalizeDecryptedMessage } from "@/chat/normalize";
-import { useMessages } from "@/hooks/queries/useMessages";
+import { useLoadedMessages } from "@/hooks/queries/useMessages";
 import { useSession } from "@/hooks/queries/useSession";
 
 /**
@@ -194,9 +194,7 @@ export function useFeedbackDraftAssist(params: {
   const { session } = useSession(api, querySessionId, isDrafting, {
     enabled: isDrafting,
   });
-  const { messages } = useMessages(api, isDrafting ? querySessionId : null, {
-    enabled: false,
-  });
+  const messages = useLoadedMessages(api, isDrafting ? querySessionId : null);
 
   const available = gateOpen && session?.active === true;
 

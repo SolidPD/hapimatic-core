@@ -177,7 +177,13 @@ export class Session extends AgentSessionBase<EnhancedMode> {
   // Issue #1608: setter/getter for the runClaude-resolved spawn model. Kept in
   // sync by syncSessionModes() (startup + every set-session-config) so the
   // launcher's entitled-pin discriminator reflects the CURRENT effective model.
-  setModel = (model: string | undefined): void => {
+  // #4569: `takesIt`: the Claude that runs takes the new model. A pane's does not:
+  // the hub restarts it, and until then its limit stands.
+  setModel = (model: string | undefined, takesIt = true): void => {
+    if (takesIt && model !== this.model) {
+      this.limits?.modelChanged(model);
+      this.setNoAnswer(null); // #8233: it may answer where the last one could not
+    }
     this.model = model;
   };
 

@@ -19,7 +19,7 @@
  * Design decisions (directive D1–D4): a backward-compat UNION (no version field,
  * one-direction migration), attachments re-parent between prompt/notes by
  * metadata only (same `path`, no re-upload), and notes attachments share the
- * session's `UserFileUploads/` directory so session-delete cascades to them.
+ * folder's `UserFileUploads/` directory, which no session delete removes (#6656).
  */
 
 import { z } from "zod";

@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState, useEffect, useMemo, type ReactElement } from "react";
+import {
+  useState,
+  useEffect,
+  useMemo,
+  useCallback,
+  type ReactElement,
+} from "react";
 import {
   ShieldCheck,
   Check,
@@ -7,7 +13,11 @@ import {
   AlertTriangle,
   ChevronDown,
 } from "lucide-react";
-import { useMessage } from "@assistant-ui/react";
+import {
+  getExternalStoreMessages,
+  useMessage,
+  useMessagePart,
+} from "@assistant-ui/react";
 import type { SyntaxHighlighterProps } from "@assistant-ui/react-markdown";
 import {
   APPROVAL_OVERLAP_HEADING,
@@ -19,7 +29,7 @@ import {
 import { SyntaxHighlighter } from "@/components/assistant-ui/shiki-highlighter";
 import { useHappyChatContext } from "@/components/AssistantChat/context";
 import { useSendMessage } from "@/hooks/mutations/useSendMessage";
-import { useMessages } from "@/hooks/queries/useMessages";
+import { useLoadedMessages } from "@/hooks/queries/useMessages";
 import { useApprovalState } from "@/hooks/queries/useApprovalState";
 import { Button } from "@/components/ui/button";
 import { extractUserText, isUserMessage } from "@/lib/messages";
@@ -254,6 +264,28 @@ function overlapInThread(
 }
 
 /**
+ * #8126: his answer belongs to the message that asks and its code, not to the drawn card: the
+ * thread keys its messages by their place, so each one that comes in above a card has it
+ * drawn anew. The page keeps this beside the cards for as long as it lives, for the
+ * newest ones, and writes it nowhere. What became of a yes stands in the chat.
+ */
+interface KeptAnswer {
+  declinedAt?: number; // Decline tapped, at this time
+  approvedAt?: number; // Approve tapped, at this time
+  hub?: ApprovalState; // the last state the hub told
+}
+const KEPT_CARDS = 500;
+const keptAnswers = new Map<string, KeptAnswer>();
+
+function keepAnswer(card: string, change: KeptAnswer): void {
+  const next = { ...keptAnswers.get(card), ...change };
+  keptAnswers.delete(card); // so that the newest stand last
+  keptAnswers.set(card, next);
+  if (keptAnswers.size > KEPT_CARDS)
+    keptAnswers.delete(keptAnswers.keys().next().value!);
+}
+
+/**
  * The approval-card variant — a compact strip (collapsed one-line → expanded) with
  * Decline + Approve chips, receding to a status chip once a later message exists or
  * the challenge is acted on.
@@ -272,12 +304,13 @@ function ApprovalCard({ spec }: { spec: ApprovalSpec }): ReactElement {
     api,
     sessionId
   );
-  const { messages } = useMessages(api, sessionId);
+  const messages = useLoadedMessages(api, sessionId);
   // A later message exists when this assistant message is no longer the last in the
   // thread (reactive — flips when any message arrives after the card). `optional`
   // guards the deep-nested render position (the card is inside MarkdownText): it
   // returns null outside a message context (e.g. a standalone/test render).
-  const isLast = useMessage({ optional: true })?.isLast ?? null;
+  const message = useMessage({ optional: true });
+  const isLast = message?.isLast ?? null;
 
   // #3559 R6: the server-driven gate state (poll). DISABLED for a non-integer
   // challengeId (both routes 400) — then `serverState` is undefined and the card
@@ -294,17 +327,27 @@ function ApprovalCard({ spec }: { spec: ApprovalSpec }): ReactElement {
   // completion (grant minted → consumed → deleted) between polls, and a bare `none`
   // must NOT snap the card back to Pending (#3559 R6). `none` never overwrites a
   // prior consumed/used/… .
-  const [lastServerState, setLastServerState] = useState<ApprovalState | null>(
-    null
+  // #8126: held with his taps, so that a card that is drawn anew knows them.
+  // Known by its message and by no clock: the same code in a later one asks anew.
+  const part = useMessagePart({ optional: true });
+  const from = part && getExternalStoreMessages<{ id: string }>(part)[0]?.id;
+  const card = `${sessionId} ${code} ${from}`;
+  const [kept, setKept] = useState(() => keptAnswers.get(card) ?? {});
+  const keep = useCallback(
+    (change: KeptAnswer): void => {
+      keepAnswer(card, change);
+      setKept(old => ({ ...old, ...change }));
+    },
+    [card]
   );
   useEffect(() => {
-    if (serverState && serverState !== "none") setLastServerState(serverState);
-  }, [serverState]);
+    if (serverState && serverState !== "none") keep({ hub: serverState });
+  }, [serverState, keep]);
   const effectiveServer: ApprovalState | null =
-    serverState && serverState !== "none" ? serverState : lastServerState;
+    serverState && serverState !== "none" ? serverState : (kept.hub ?? null);
 
   const [tapped, setTapped] = useState(false); // Approve tapped (latched)
-  const [armedAt, setArmedAt] = useState<number | null>(null); // Decline tap time
+  const armedAt = kept.declinedAt; // Decline tap time
   const [expanded, setExpanded] = useState(false); // strip collapsed↔expanded
   const [reOpened, setReOpened] = useState(false); // re-opened a receded pending chip
 
@@ -322,6 +365,24 @@ function ApprovalCard({ spec }: { spec: ApprovalSpec }): ReactElement {
           sendResult.denied?.params ?? {}
         ))
       : null;
+
+  // #8126: his yes in the chat, on its way or through. One that failed or was refused
+  // is none: he may press again.
+  const yes = useMemo(
+    () =>
+      kept.approvedAt === undefined
+        ? undefined
+        : messages.find(
+            m =>
+              (m.status === "sending" ||
+                m.status === "sent" ||
+                wasChecked(m)) &&
+              firstCode(extractUserText(m) ?? "") === code
+          ),
+    [kept.approvedAt, messages, code]
+  );
+  const delivered =
+    sendResult?.ok === true || (yes !== undefined && yes.status !== "sending");
 
   // #3559 R6: the server poll is the authoritative state SOURCE; the tap response
   // is the IMMEDIATE signal until the first poll lands (the recede/re-open logic
@@ -346,15 +407,14 @@ function ApprovalCard({ spec }: { spec: ApprovalSpec }): ReactElement {
     approvedAtHub === null &&
     (inThread ??
       (sendResult?.notice?.code === STATE_OVERLAP_CODE ||
-        (sendResult?.ok === true &&
-          effectiveServer === "awaiting-overlap-decision")));
+        (delivered && effectiveServer === "awaiting-overlap-decision")));
   const sendState: ApprovalState =
     approvedAtHub ??
     (metOverlap
       ? "awaiting-overlap-decision"
       : sendError || sendResult?.ok === false
         ? "invalidated"
-        : sendResult && effectiveServer !== "invalidated"
+        : delivered && effectiveServer !== "invalidated"
           ? "consumed"
           : (effectiveServer ?? spec.state ?? "pending"));
 
@@ -362,7 +422,7 @@ function ApprovalCard({ spec }: { spec: ApprovalSpec }): ReactElement {
   // Decline tap. The armedAt timestamp scopes it to THIS card's decline action, so a
   // coincidental "Not approved" for a different card never marks this one declined.
   const declined =
-    armedAt != null &&
+    armedAt !== undefined &&
     messages.some(m => {
       if (!isUserMessage(m)) return false;
       if (m.createdAt < armedAt - DECLINE_MATCH_TOLERANCE_MS) return false;
@@ -373,12 +433,17 @@ function ApprovalCard({ spec }: { spec: ApprovalSpec }): ReactElement {
   // #7749: a code that was sent says more than a decline: Approve stays open until
   // the decline is sent, and a code can still be typed after it.
   const status: EffectiveStatus =
-    declined && approvedAtHub === null && !metOverlap && !sendResult?.ok
+    declined && approvedAtHub === null && !metOverlap && !delivered
       ? "declined"
       : sendState;
   const isActionable = status === "pending";
   const laterExists = isLast === false;
-  const acted = tapped || sendResult != null || sendError != null || declined;
+  const acted =
+    tapped ||
+    sendResult != null ||
+    sendError != null ||
+    yes !== undefined ||
+    declined;
 
   // Recede to a compact status chip once acted on, or once a later message exists —
   // unless the user re-opened a still-pending challenge (the challenge stays open).
@@ -389,6 +454,7 @@ function ApprovalCard({ spec }: { spec: ApprovalSpec }): ReactElement {
   const onApprove = (): void => {
     if (approveDisabled) return;
     setTapped(true);
+    keep({ approvedAt: Date.now() });
     sendMessage(spec.token);
   };
   const onDecline = (): void => {
@@ -396,7 +462,7 @@ function ApprovalCard({ spec }: { spec: ApprovalSpec }): ReactElement {
     // D1: prefill + focus the composer WITHOUT sending. Runs synchronously in the
     // tap so mobile Safari opens the keyboard.
     prefillComposer?.(DECLINE_PREFILL);
-    setArmedAt(Date.now());
+    keep({ declinedAt: Date.now() });
   };
 
   // ── Receded status chip ──────────────────────────────────────────────────────
@@ -506,7 +572,9 @@ function ApprovalCard({ spec }: { spec: ApprovalSpec }): ReactElement {
       className={cn(CHIP_CLASS, "gap-1")}
     >
       <Check className="h-3.5 w-3.5 flex-shrink-0" aria-hidden="true" />
-      <span>{isSending ? "Approving…" : "Approve"}</span>
+      <span>
+        {isSending || yes?.status === "sending" ? "Approving…" : "Approve"}
+      </span>
     </Button>
   );
   const toggle = (
@@ -634,8 +702,10 @@ export function QuickReplies({
 }: {
   spec: QuickRepliesSpec;
 }): ReactElement {
+  const { sessionId } = useHappyChatContext();
+  // #8126: keyed, so that a card that comes into another's place takes over none of it.
   return spec.variant === "approval" ? (
-    <ApprovalCard spec={spec} />
+    <ApprovalCard key={`${sessionId} ${spec.token}`} spec={spec} />
   ) : (
     <MenuReplies spec={spec} />
   );

@@ -4,12 +4,13 @@ import { HoverTooltipButton } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
 /**
- * `HealthStrip` — a fixed-width bar with ONE cell per member, coloured by the
- * member's health and drawn worst first, so it reads as a stacked bar (issue
- * #6161, NP-1 pattern C, proposed extension 5). Its width never follows the
- * member count: at 6 members each cell is ~18 px on a phone, at 25 ~3 px. A
- * card that lists an unbounded set of members (an account's nodes; #6884: a
- * node's accounts) keeps one height at 1, 6 and 25 members.
+ * `HealthStrip` — a bar with ONE cell per member, coloured by the member's
+ * health and drawn worst first, so it reads as a stacked bar (issue #6161, NP-1
+ * pattern C, proposed extension 5). It fills the free width of its row (#8127)
+ * and never follows the member count: one member's cell is the whole bar, and
+ * each further member makes the cells narrower. A card that lists an unbounded
+ * set of members (an account's nodes; #6884: a node's accounts) keeps one height
+ * at 1, 6 and 25 members.
  *
  * - **Anatomy**: one `HoverTooltipButton` holding the member count and the
  *   strip (a row of cells). The count and the strip are one indicator with one
@@ -21,8 +22,9 @@ import { cn } from "@/lib/utils";
  *   `--status-warn`), `held` (quarantined, `--status-sev-unknown`), `ok`
  *   (running, `--status-ok` at 70 %), `unknown` (not read, `--app-hint` at
  *   35 %). The order is the severity order.
- * - **Size**: the indicator takes `clamp(112px, 40%, 340px)` of its row; cells
- *   share it (2 px apart up to 24 members, 1 px up to 48, none beyond).
+ * - **Size**: in a flex row the indicator takes all the width that the row's
+ *   other parts leave (#8127), and gives way to them down to 48 px; cells share
+ *   it, 2 px apart, and the gaps never take more than a third of it.
  * - **States**: static; a tap or hover opens the tooltip. On touch a 3 px cell
  *   cannot be tapped on its own, so the strip is a summary only: the detail is
  *   the caller's (the account card's chevron expands its tiles in place).
@@ -57,15 +59,15 @@ export function orderHealthTones(tones: readonly HealthTone[]): HealthTone[] {
   );
 }
 
-/** The indicator's box: a fixed share of its row, whatever the member count. */
+/** The indicator's box: the free width of its row, whatever the member count. */
 const STRIP_BOX_CLASS =
-  "flex h-6 shrink-0 grow-0 basis-[clamp(112px,40%,340px)] items-center gap-1.5 rounded-sm hover:opacity-90"; /* design-tokens-allow: the strip's fixed share of its row (pattern C, #6161 NP-1); no spacing token expresses a clamp */
+  "flex h-6 min-w-12 flex-1 items-center gap-1.5 rounded-sm hover:opacity-90";
 
-/** The gap between cells: it narrows as members grow, so cells keep width. */
-function gapClass(count: number): string {
-  if (count <= 24) return "gap-0.5";
-  if (count <= 48) return "gap-px";
-  return "gap-0";
+/** The gap between cells: 2 px, and less where the gaps together would take more
+ *  than a third of the bar (many members, or the bar at its floor), so a cell
+ *  never shrinks to nothing (#8127). */
+export function healthStripGap(count: number): string {
+  return `min(2px, ${(100 / (3 * count)).toFixed(3)}%)`;
 }
 
 export interface HealthStripProps {
@@ -114,7 +116,8 @@ export function HealthStrip({
       <span
         aria-hidden="true"
         data-testid="health-strip-cells"
-        className={`flex h-2.5 min-w-0 flex-1 overflow-hidden rounded-xs ${gapClass(tones.length)}`}
+        className="flex h-2.5 min-w-0 flex-1 overflow-hidden rounded-xs"
+        style={{ columnGap: healthStripGap(tones.length) }}
       >
         {ordered.map((tone, i) => (
           <span

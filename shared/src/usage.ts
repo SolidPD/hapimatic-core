@@ -206,7 +206,8 @@ export type Utilization = z.infer<typeof UtilizationSchema>;
  *                   last-good meters are preserved and flagged, so the card shows
  *                   meters + "temporarily rate-limited" rather than a blank row.
  *  - `no_scope`   — the token lacks the `profile` scope (endpoint returned `{}`)
- *  - `error`      — the fetch threw or timed out
+ *  - `error`      - the fetch threw or timed out, or answered without a weekly
+ *                   percentage (#6113)
  */
 export const AccountUsageStatusSchema = z.enum([
   "ok",
@@ -633,13 +634,22 @@ export function findUsageRowHardLock(
 const finitePct = (v: number | null | undefined): v is number =>
   typeof v === "number" && Number.isFinite(v);
 
+/** True when an answer says how much of the week is used (#6113). Without a finite
+ *  weekly percentage an answer is unknown, whatever else it holds: with no window
+ *  in it the score would be 0, that of an account that is free. */
+export function hasWeeklyPercentage(
+  utilization: Utilization | null | undefined
+): boolean {
+  return finitePct(utilization?.seven_day?.utilization);
+}
+
 /** True when the 5-hour window is absent from an otherwise-successful read: the
  *  weekly percentage is finite, and the 5-hour window is null or missing, or has
  *  neither a finite percentage nor a reset time (#6095, narrowed by #6113). */
 export function isFiveHourAbsent(
   utilization: Utilization | null | undefined
 ): boolean {
-  if (!finitePct(utilization?.seven_day?.utilization)) return false;
+  if (!hasWeeklyPercentage(utilization)) return false;
   const win = utilization?.five_hour;
   return win == null || (!finitePct(win.utilization) && win.resets_at == null);
 }

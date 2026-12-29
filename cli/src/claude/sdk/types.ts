@@ -368,6 +368,8 @@ export interface QueryOptions {
    *  reusing the parent's (pushes --fork-session). Branch sessions set this so
    *  they fork the parent's transcript rather than sharing it. */
   forkSession?: boolean;
+  /** Issue #8010: pushes --allow-account-switch (Claude Code 2.1.341 or later). */
+  allowAccountSwitch?: boolean;
   /** Issue #3731 (R1/R2): the launcher's EXPLICIT env set (`claudeEnvVars` —
    *  the `withAccountToken` / `withAccountConfigDir` result). Authoritative over the
    *  ambient `process.env` for every `BINDING_ENV_VARS` key: the child env strips all

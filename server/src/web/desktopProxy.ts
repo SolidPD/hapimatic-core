@@ -36,6 +36,7 @@ import { DESKTOP_CLOSE_START_FAILED } from "@hapi/protocol";
 import { readVmTier } from "@hapi/protocol/tenantMode";
 import type { ServerWebSocket } from "bun";
 import type { Store } from "../store";
+import { inBackground } from "../utils/inBackground";
 import {
   dialUntilReady,
   type DesktopReadinessOptions,
@@ -242,7 +243,7 @@ export class DesktopLifecycle {
     if (remaining > 0) return;
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = setTimeout(() => {
-      void this.stop();
+      inBackground(`stopping the idle desktop (${this.unit})`, this.stop());
     }, this.idleMs);
     // Do not keep the event loop alive solely for the idle-stop timer.
     if (typeof this.idleTimer === "object" && "unref" in this.idleTimer) {

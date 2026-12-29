@@ -222,6 +222,8 @@ export type NormalizedMessage = (
 
 export type ToolPermission = {
   id: string;
+  /** Waits under an id whose request ended before, on a card of its own (#7975). */
+  askedAgain?: boolean;
   status: "pending" | "approved" | "denied" | "canceled";
   reason?: string;
   mode?: string;
@@ -233,6 +235,10 @@ export type ToolPermission = {
   completedAt?: number | null;
   /** Open, and the card masks a part of the request's words (#7942). */
   hidesWords?: boolean;
+  /** The names of the question's own parts; the line of the step can have more (#7963). */
+  askedKeys?: string[];
+  /** Before its step has come, where the card masks a part: what an answer names (#8160). */
+  asked?: unknown;
 };
 
 export type ChatToolCall = {
@@ -246,6 +252,8 @@ export type ChatToolCall = {
   description: string | null;
   /** The request's words stand here, and they differ from the message (#7942). */
   changedByHook?: true;
+  /** It could not be built or handed over: a sentence stands for it (#8047). */
+  notShown?: true;
   result?: unknown;
   permission?: ToolPermission;
   // Populated by the reducer for the `Skill` tool: the SKILL.md body that

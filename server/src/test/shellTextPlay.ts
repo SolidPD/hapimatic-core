@@ -37,25 +37,48 @@ export interface ShellTextPlay {
   exitCode: number;
 }
 
-/** What the made-up hub lists: this run, two ended ones, and four to leave alone. */
-function madeUpSessions(tag: string): unknown[] {
+/** A session in the made-up hub's list. In a tag, "<tag>" stands for this run's. */
+export interface ListedSession {
+  id: string;
+  tag: string;
+  active: boolean;
+  metadata: unknown;
+  /** Its guard file is still there. */
+  guarded?: boolean;
+}
+
+/** What the made-up hub lists: this run, two ended ones, and five to leave alone. */
+function madeUpSessions(): ListedSession[] {
   const mine = { scheduleId: "schedule-1" };
   return [
-    { id: "id-me", tag, active: true, metadata: mine },
-    { id: "id-ended-1", tag: `${tag}-1`, active: false, metadata: mine },
+    { id: "id-me", tag: "<tag>", active: true, metadata: mine },
+    { id: "id-ended-1", tag: "<tag>-1", active: false, metadata: mine },
     {
       id: "id-ended-2",
-      tag: `${tag}-2`,
+      tag: "<tag>-2",
       active: false,
       metadata: { ...mine, name: 'it\'s "odd" \\ \n 100% ü' },
     },
-    { id: "id-active", tag: `${tag}-3`, active: true, metadata: mine },
-    { id: "id-other", tag: `${tag}-4`, active: false, metadata: null },
+    { id: "id-active", tag: "<tag>-3", active: true, metadata: mine },
+    { id: "id-other", tag: "<tag>-4", active: false, metadata: null },
     // Ended, but its guard file is still there: it is wrapping up.
-    { id: "id-guarded", tag: `${tag}-6`, active: false, metadata: mine },
+    {
+      id: "id-guarded",
+      tag: "<tag>-6",
+      active: false,
+      metadata: mine,
+      guarded: true,
+    },
+    // Ended, and begun while the job was meant to run once (#7938).
+    {
+      id: "id-kept",
+      tag: "<tag>-7",
+      active: false,
+      metadata: { ...mine, scheduleKind: "at" },
+    },
     {
       id: "id-other-job",
-      tag: `${tag}-5`,
+      tag: "<tag>-5",
       active: false,
       metadata: { scheduleId: "schedule-2" },
     },
@@ -97,7 +120,11 @@ function standIns(text: string, home: string, values: string[]): string {
 
 export async function playShellText(
   text: string,
-  options: { hub?: MadeUpHub; env?: Record<string, string> } = {}
+  options: {
+    hub?: MadeUpHub;
+    env?: Record<string, string>;
+    sessions?: ListedSession[];
+  } = {}
 ): Promise<ShellTextPlay> {
   const hub = options.hub ?? "answers";
   const access = `made-up-access-${randomUUID()}:default`;
@@ -108,6 +135,10 @@ export async function playShellText(
       .replaceAll(access, "<access>")
       .replaceAll(shortLived, "<short>")
       .replaceAll(tag, "<tag>");
+  const listed = (options.sessions ?? madeUpSessions()).map(session => ({
+    ...session,
+    tag: session.tag.replace("<tag>", tag),
+  }));
   const asked: string[] = [];
   let open = 0;
 
@@ -133,7 +164,9 @@ export async function playShellText(
       }
       if (pathname === "/api/auth") return Response.json({ token: shortLived });
       if (pathname === "/api/sessions") {
-        return Response.json({ sessions: madeUpSessions(tag) });
+        return Response.json({
+          sessions: listed.map(({ guarded: _, ...session }) => session),
+        });
       }
       return Response.json({ ok: true });
     },
@@ -149,7 +182,9 @@ export async function playShellText(
     // Port 9 (discard) stands for a hub that is not there.
     const port = hub === "gone" ? 9 : server.port;
     // The files that a text names lie in the play's own folder, not beside a real run's.
-    writeFileSync(join(home, `_hapi_task_done_${tag}-6`), "");
+    for (const { guarded, tag: name } of listed) {
+      if (guarded) writeFileSync(join(home, `_hapi_task_done_${name}`), "");
+    }
     const bin = standIns(text, home, [access, shortLived]);
     const own = text
       .replaceAll("/tmp/_hapi_", join(home, "_hapi_"))

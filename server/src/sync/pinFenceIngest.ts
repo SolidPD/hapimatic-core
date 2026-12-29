@@ -49,7 +49,11 @@ import {
   scanPinFences,
 } from "@hapi/protocol";
 import type { ErrorLogger } from "../logging/errorLogger";
-import { isSqliteBusy } from "../socket/handlers/cli/messageWriteRetryQueue";
+import {
+  HELD_BACK,
+  isSqliteBusy,
+  type Waited,
+} from "../socket/handlers/cli/messageWriteRetryQueue";
 import { extractUserFacingAssistantTexts } from "./needsReviewContent";
 import { pagesNotShownNotice, pagesOf } from "./pinPages";
 import type { PinService } from "./pinService";
@@ -161,10 +165,12 @@ export class PinFenceIngest {
   onMessage(
     sessionId: string,
     namespace: string | undefined,
-    message: PinFenceMessage,
+    message: PinFenceMessage & Waited,
     flavor?: string | null
   ): void {
     try {
+      // #8191: what a full disk held back posts no pin, as in 1.12.1 (until #8206).
+      if (HELD_BACK in message) return;
       if (!this.options.pinsEnabled) return;
       // The substring check runs on the extracted text, not the raw content: a
       // session that discusses Pins mentions the word in tool output and notes.

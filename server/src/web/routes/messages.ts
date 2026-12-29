@@ -12,6 +12,7 @@ import {
 } from "../../federation/proxyFetchSignal";
 import type { WebAppEnv } from "../middleware/auth";
 import type { MessageOrigin } from "../../sync/sentFrom";
+import { takePasteNoteClaim } from "../../sync/messageService";
 import {
   ORIGIN_CLASSES,
   deriveCallerOrigin,
@@ -55,6 +56,10 @@ const sendMessageBodySchema = z.object({
   text: z.string().min(1),
   localId: z.string().min(1).optional(),
   origin: messageOriginSchema.optional(),
+  // #7908: which parts of `text` the page saw pasted. Any value passes here, so
+  // that a note the hub can not use never makes a 400; `takePasteNoteClaim`
+  // looks at it.
+  pasteNote: z.unknown().optional(),
 });
 
 /**
@@ -270,16 +275,22 @@ export function createMessagesRoutes(
           { id: sessionResult.sessionId },
           parsed.data.text,
           "POST /api/sessions/:id/messages",
-          () =>
-            engine.sendMessage(sessionResult.sessionId, {
-              text: parsed.data.text,
-              localId: parsed.data.localId,
+          () => {
+            // #3331 (Task 5): origin derived from the authenticated context,
+            // never the client body. The hardcoded sentFrom stays "webapp";
+            // the origin field fixes the CLI-mislabel and carries provenance.
+            const origin = deriveClientOrigin(c, engine);
+            const { text, localId, pasteNote } = parsed.data;
+            // #7908: only a browser's note, and only one that fits the text.
+            const claim = takePasteNoteClaim(pasteNote, text, origin);
+            return engine.sendMessage(sessionResult.sessionId, {
+              text,
+              localId,
               sentFrom: "webapp",
-              // #3331 (Task 5): origin derived from the authenticated context,
-              // never the client body. The hardcoded sentFrom stays "webapp";
-              // the origin field fixes the CLI-mislabel and carries provenance.
-              origin: deriveClientOrigin(c, engine),
-            })
+              origin,
+              ...(claim ? { pasteNote: claim } : {}),
+            });
+          }
         );
         if ("response" in sent) return sent.response;
         const result = sent.result;
@@ -360,6 +371,11 @@ export function createMessagesRoutes(
           }
 
           try {
+            // #7908: a paste note goes on only from a browser and only when it
+            // fits; the owning node looks at it again.
+            const { pasteNote, ...sent } = parsed.data;
+            const origin = deriveClientOrigin(c, engine);
+            const claim = takePasteNoteClaim(pasteNote, sent.text, origin);
             // [perf] issue #2147 (interaction, send-hop): time the hub→remote
             // message-proxy fetch — the send half of a remote session's TTFT.
             // (This bare fetch has NO timeout/AbortSignal — recorded as a Task 5
@@ -379,11 +395,9 @@ export function createMessagesRoutes(
                 // raw facts and sender the hub derived, plus the hub's node id
                 // (the forwarder, for the observe log).
                 body: JSON.stringify({
-                  ...parsed.data,
-                  origin: {
-                    ...deriveClientOrigin(c, engine),
-                    ...forwarderNodeOf(registry),
-                  },
+                  ...sent,
+                  ...(claim ? { pasteNote: claim } : {}),
+                  origin: { ...origin, ...forwarderNodeOf(registry) },
                 }),
               }
             );

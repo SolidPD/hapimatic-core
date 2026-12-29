@@ -21,6 +21,7 @@ import {
 } from "../../../sync/protectedSeat";
 import {
   RECORD_CHANGED_CODE,
+  RECORD_GONE_CODE,
   WINDOW_TAKEN_CODE,
   WINDOW_UNCLEAR_CODE,
   WINDOW_UNREAD_CODE,
@@ -42,9 +43,12 @@ import {
 } from "@hapi/protocol";
 import { cataloged } from "../../../capabilities/cataloged";
 import {
-  generateStoredFilename,
+  folderGoneAnswer,
   isSafeUploadFilename,
   removeUpload,
+  SessionFolderGoneError,
+  storedNames,
+  type StoredUpload,
   storeUpload,
   uploadServeHeaders,
   logUploadAudit,
@@ -54,6 +58,7 @@ import {
 /** Issue #7748: the refusals that the same machine's route answers with 409 too. */
 const EARLY_REFUSALS = new Set<string | undefined>([
   RECORD_CHANGED_CODE,
+  RECORD_GONE_CODE,
   WINDOW_UNREAD_CODE,
   WINDOW_UNCLEAR_CODE,
   "account_folders_not_kept", // #7522, #7607: the sandbox's refusal
@@ -802,12 +807,17 @@ export function createSessionLifecycleRoutes(
       const arrayBuffer = await file.arrayBuffer();
       const buffer = Buffer.from(arrayBuffer);
 
-      // Generate stored filename using shared helper
-      const storedName = generateStoredFilename(file.name, buffer);
-
       // Write the file and check it on the disk (issue #1442), with the main
       // route's own function: this is the write path for another node's session.
-      const relativePath = `UserFileUploads/${storedName}`;
+      // The answer and the audit name the file that was stored (#7957).
+      let stored: StoredUpload;
+      try {
+        stored = await storeUpload(cwd, storedNames(file.name, buffer), buffer);
+      } catch (error) {
+        if (!(error instanceof SessionFolderGoneError)) throw error;
+        return c.json(folderGoneAnswer(error), 409);
+      }
+      const { persisted, existed, storedName } = stored;
       const auditBase = {
         sessionId: session.id,
         cwd,
@@ -817,7 +827,6 @@ export function createSessionLifecycleRoutes(
         site: "federation" as const,
       };
 
-      const { persisted, existed } = await storeUpload(cwd, storedName, buffer);
       if (!persisted) {
         logUploadAudit(deps.errorLogger, {
           ...auditBase,
@@ -844,7 +853,7 @@ export function createSessionLifecycleRoutes(
         file: {
           name: file.name,
           storedName,
-          path: relativePath,
+          path: `UserFileUploads/${storedName}`,
           size: file.size,
           type: file.type,
         },

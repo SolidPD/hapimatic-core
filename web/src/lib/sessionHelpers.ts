@@ -9,6 +9,7 @@ import {
   MODEL_MODE_LABELS,
   HARNESS_MANIFESTS,
   isMaxClassSubscription,
+  runsAtSmallWindow,
   NATIVE_SESSION_ID_ABSENT,
   resolveNativeSessionIdAxis,
 } from "@hapi/protocol";
@@ -408,6 +409,10 @@ export function isModelDowngraded(session: SessionLike): boolean {
   if (session.modelMode === "fable") {
     return false;
   }
+  // #6113: so is Haiku from the menu; Haiku 4.5 has 200,000 by itself.
+  if (session.modelMode === "haiku") {
+    return false;
+  }
   const resolved = session.resolvedModel?.toLowerCase() ?? "";
 
   // #2882 iter AD — a PINNED model (rawModel, chosen via the model modal) is the
@@ -431,6 +436,8 @@ export function isModelDowngraded(session: SessionLike): boolean {
     const settled =
       resolved !== "" && (resolved.startsWith(raw) || raw.startsWith(resolved));
     if (!settled) return false;
+    // #6113: a chosen model whose own window is 200,000 (Opus 4.6, 4.5) runs as asked.
+    if (runsAtSmallWindow(getEffectiveRawModel(session))) return false;
   }
 
   const isSonnetFamily = resolved.includes("sonnet");

@@ -218,8 +218,14 @@ export function notHapimaticServerMessage(status: number): string {
  * reply without a non-empty string `token` (a server that is not Hapimatic)
  * throws {@link notHapimaticServerMessage} instead of returning `undefined`
  * (#5098).
+ *
+ * `options.signInAs` (#7862) gives the form in which the token found signs in;
+ * everything above holds for that form too. Absent: the token as it stands.
  */
-export async function authenticateCli(exitCode = 1): Promise<string> {
+export async function authenticateCli(
+  exitCode = 1,
+  options: { signInAs?: (token: string) => string } = {}
+): Promise<string> {
   const resolution = await resolveCliApiToken();
   if (
     resolution.kind === "missing" ||
@@ -229,7 +235,7 @@ export async function authenticateCli(exitCode = 1): Promise<string> {
     console.error(unusableTokenMessage(resolution));
     process.exit(exitCode);
   }
-  const { token } = resolution;
+  const token = options.signInAs?.(resolution.token) ?? resolution.token;
   const fromSettings = resolution.kind === "settings";
   const webappPort =
     resolution.kind === "settings" ? resolution.webappPort : undefined;

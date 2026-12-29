@@ -41,8 +41,21 @@ import {
 import { sessionModelFamily } from "../accounts/accountHeadroom";
 import type { AutoRecoveryConfig } from "../config/autoRecoveryConfig";
 import { readAutoRecoverPreferences } from "../web/routes/preferences";
+import { terminalHeld } from "../sync/restartLook";
 import { PROGRAMMATIC_SENT_FROM } from "../sync/sentFrom";
 import { isLocalMode } from "./autoSwitchOnRateLimit";
+import { inBackground } from "../utils/inBackground";
+import {
+  RECOVERY_LOG,
+  HisWords,
+  LimitsHere,
+  moveErrorSeq,
+  type ApiErrorEvent,
+  type MessageReceivedEvent,
+  type RecoveryAttempt,
+  type ResolvedReset,
+  type SessionRecoveryState,
+} from "./autoRecoveryState";
 import {
   canonicalizeErrorType,
   isRecoverByDefaultClass,
@@ -55,6 +68,16 @@ import {
 } from "@hapi/protocol";
 
 const ROLLING_HOUR_MS = 3_600_000;
+
+/** #4569: how long behind its reset a nudge that was lost is armed again. */
+const ARMED_AGAIN_MS = 2 * ROLLING_HOUR_MS;
+const MINUTE_MS = 60_000;
+
+/** #4569: the line at a message that met the limit. The Lead PM's words. */
+const NO_ANSWER =
+  "The last message sent to Claude got no answer, because the usage limit was reached. After the reset";
+const NUDGE_FOLLOWS = `${NO_ANSWER} Claude is asked to go on with it. If no answer comes, send that one again.`;
+const SEND_IT_AGAIN = `${NO_ANSWER}, send that one again if you still need it.`;
 
 /** #3612: the API class a usage-window 429 is normalized to. */
 const USAGE_WINDOW_CLASS = "rate_limit_error";
@@ -75,134 +98,6 @@ const WINDOW_LENGTH_MS: Record<HardLockWindow | "session", number> = {
   weekly_scoped: WEEK_MS,
   session: FIVE_HOUR_MS,
 };
-
-/**
- * #2485 (Sub-Issue B): the durable `auto-recovery-*` category family for the
- * error_logs accounting rows emitted at each recovery-lifecycle decision point.
- * Each lifecycle point gets a DISTINCT category so the per-category ErrorLogger
- * rate-limit (#1141, default 10/60s) bounds a storm per-point and keeps the
- * points independently queryable via `GET /api/error-logs?category=...` and
- * `hapi api error-logs --category ...`.
- *
- * `auto-recovery-dispatch-failed` (dispatch error) is retained UNCHANGED at its
- * call site — it is already queried/known and MUST NOT be renamed.
- *
- * #2487 (Sub-Issue D) reconciliation of B's skip vocabulary under catch-all:
- *   - `auto-recovery-skip-nonoverload` (B's R5 allow-list skip) is RETIRED — D
- *     removes the `overloaded_error`-only allow-list, so that call site is gone.
- *     Its single skip cause is REPLACED by two class-granular causes below:
- *       · `auto-recovery-skip-class-optout` — the class was explicitly opted out
- *         (an absolute veto, even over a per-session `autoRecoverFromApiError`).
- *       · `auto-recovery-notify-only` — a notify-only-by-default class (auth /
- *         invalid-request / billing) that was NOT force-enabled: resolved but
- *         NOT dispatched (the notification is the existing exhausted-event toast).
- *   - `auto-recovery-skip-disabled` (B's two-cause `{globalEnabled,
- *     sessionOverride}` row) is PRESERVED VERBATIM — the master/session gate is
- *     unchanged; D's class opt-out is a distinct third cause.
- * The full set (this map + `auto-recovery-dispatch-failed`) is the durable
- * accounting deliverable published verbatim in the closing summary.
- *
- * #4936 adds `auto-recovery-terminal`: a TERMINAL class (`spend_limit_error` —
- * an API spend cap or a user-set spend limit) was received. Nothing is ever
- * scheduled for it, whatever the preferences say, and any outstanding recovery
- * for the session is abandoned. The durable stop notice is written by
- * `SpendLimitNoticeObserver`, not here.
- */
-const RECOVERY_LOG = {
-  trigger: "auto-recovery-trigger",
-  scheduled: "auto-recovery-scheduled",
-  dispatched: "auto-recovery-dispatched",
-  recovered: "auto-recovery-outcome-recovered",
-  again: "auto-recovery-outcome-again",
-  giveup: "auto-recovery-giveup",
-  skipDisabled: "auto-recovery-skip-disabled",
-  skipClassOptOut: "auto-recovery-skip-class-optout",
-  notifyOnly: "auto-recovery-notify-only",
-  terminal: "auto-recovery-terminal",
-  skipRemote: "auto-recovery-skip-remote",
-  skipNoSession: "auto-recovery-skip-no-session",
-  skipUserActivity: "auto-recovery-skip-user-activity",
-  // #6065 (D7): the user drives a local-mode session from its terminal; any
-  // message would switch it to remote and abort that terminal session.
-  skipLocalMode: "auto-recovery-skip-local-mode",
-  // #3612: the usage-window reset nudge. Skips that share a cause with the
-  // ladder (remote owner, no session, preference, class opt-out) reuse the
-  // ladder's categories with `context.trigger: "usage-window"`.
-  usageWindowScheduled: "auto-recovery-usage-window-scheduled",
-  usageWindowRescheduled: "auto-recovery-usage-window-rescheduled",
-  usageWindowDispatched: "auto-recovery-usage-window-dispatched",
-  usageWindowSkip: "auto-recovery-usage-window-skip",
-  usageWindowEnded: "auto-recovery-usage-window-ended",
-  usageWindowFallback: "auto-recovery-usage-window-fallback",
-  ladderSuppressed: "auto-recovery-ladder-suppressed-usage-window",
-  ladderReplayed: "auto-recovery-ladder-replayed-usage-window",
-} as const;
-
-type ApiErrorEvent = Extract<SyncEvent, { type: "api-error" }>;
-type MessageReceivedEvent = Extract<SyncEvent, { type: "message-received" }>;
-
-/** One recovery attempt within a session's rolling-hour window. */
-interface RecoveryAttempt {
-  /** Timestamp the recovery prompt was dispatched (Date.now()). */
-  at: number;
-  /**
-   * "pending"          — prompt dispatched, awaiting the success window
-   * "recovered"        — success window elapsed with no new exhausted event
-   * "api-error-again"  — a new exhausted event latched while this was pending
-   */
-  result: "pending" | "recovered" | "api-error-again";
-}
-
-/** Per-session in-memory recovery state. Lost on restart (acceptable per epic). */
-interface SessionRecoveryState {
-  attempts: RecoveryAttempt[];
-  /**
-   * Message store `seq` watermark captured at the LATEST exhausted-event time.
-   * R3 aborts recovery if any message with `seq > errorSeq` is real user input.
-   * This is a small per-session monotonic int — NEVER a Date.now() value.
-   */
-  errorSeq: number | null;
-  lastExhaustionAt: number | null;
-  /** Set while a recovery prompt is outstanding (drives latch-first R9). */
-  lastRecoveryPromptAt: number | null;
-  /** Cooldown timer awaiting dispatch. */
-  pendingTimer: ReturnType<typeof setTimeout> | null;
-  /** R9 success-window timer awaiting the "recovered" verdict. */
-  successTimer: ReturnType<typeof setTimeout> | null;
-  /**
-   * #3612: the usage-window reset nudge. Its own field, never `pendingTimer`:
-   * the ladder clears `pendingTimer` before it schedules, so sharing it would
-   * let each path cancel the other. Cleared by `clearTimers`, not by
-   * `clearPending`. While it is set, the ladder is suppressed for the session.
-   */
-  usageWindowTimer: ReturnType<typeof setTimeout> | null;
-  /** #3612: the reset time the armed nudge is for (dedup key with the session). */
-  usageWindowResetAt: number | null;
-  /** #3612: the account the armed nudge's session is bound to (stagger index). */
-  usageWindowAccount: string | null;
-  /** #3612 R5: the nudge already moved once to a later reset; it will not again. */
-  usageWindowRescheduled: boolean;
-  /**
-   * #3612 W13: the exhausted event the ladder skipped because a nudge was armed,
-   * with the seq watermark of the FIRST skip. Suppression is a deferral, never a
-   * drop: if the nudge ends without sending its prompt (cancelled, skipped,
-   * session gone), this replays into the ladder so it runs exactly as it would
-   * have without the nudge — later. Dropped when the nudge sends its prompt.
-   * Not cleared by `clearUsageWindow` (re-arming must keep it).
-   */
-  deferredLadder: {
-    errorType: string;
-    errorSeq: number;
-    namespace: string | undefined;
-  } | null;
-}
-
-/** #3612: where a usage-window reset time came from. */
-interface ResolvedReset {
-  resetAt: number;
-  source: "account" | "session";
-  window: HardLockWindow | "session";
-}
 
 /**
  * #3612: what the usage-window nudge needs beyond the ladder's dependencies.
@@ -231,6 +126,9 @@ export interface AutoRecoveryUsageWindowDeps {
 export class AutoRecoveryService {
   private readonly states = new Map<string, SessionRecoveryState>();
   private unsubscribe: (() => void) | null = null;
+  private startedAt = 0; // #4569: since when this hub knows of a person's Stop
+  private readonly limits = new LimitsHere(); // #8191
+  private readonly words = new HisWords(); // #8191
 
   constructor(
     private readonly syncEngine: SyncEngine,
@@ -267,6 +165,7 @@ export class AutoRecoveryService {
 
   start(): void {
     if (this.unsubscribe) return; // already started
+    this.startedAt = this.now();
     this.unsubscribe = this.syncEngine.subscribe(event =>
       this.handleEvent(event)
     );
@@ -292,12 +191,92 @@ export class AutoRecoveryService {
 
   private handleEvent(event: SyncEvent): void {
     if (event.type === "api-error") {
-      // async policy flow — errors are contained inside handleApiError so a
-      // throw never escapes into the EventPublisher fan-out.
-      void this.handleApiError(event);
+      // async policy flow — nobody waits for it, so a throw never escapes into
+      // the EventPublisher fan-out.
+      this.recover(event.sessionId, this.handleApiError(event));
     } else if (event.type === "message-received") {
       this.handleMessageReceived(event);
+    } else if (event.type === "session-updated") {
+      this.limits.hear(event);
+      this.handleSessionUpdated(event.sessionId);
     }
+  }
+
+  /** #4569: whether the queue still waits for the nudge (`usageWindowUntil`). */
+  nudgeWaits(sessionId: string): boolean {
+    return (this.states.get(sessionId)?.usageWindowUntil ?? 0) > this.now();
+  }
+
+  /** #4569: at a usage limit his Stop ends what would wake the session; the line. */
+  private handleSessionUpdated(sessionId: string): void {
+    const session = this.syncEngine.getSession(sessionId);
+    if (!session?.rateLimited) return;
+    const state = this.states.get(sessionId);
+    if (state && session.limitWaitsForPress)
+      this.abandonOutstandingRecovery(sessionId, state);
+    const met = session.rateLimited.unansweredAt;
+    if (!met || state?.limitJustHeard || terminalHeld(session)) return;
+    // `since` stands from the first refusal on, so a later one is no edge: after
+    // one at the terminal, or one without a time, the nudge is asked for here.
+    const heard = state?.limitHeardAt ?? 0;
+    if (!state || (met > heard && !state.usageWindowTimer))
+      return this.onUsageWindowRisingEdge(sessionId, session);
+    // A second behind the refusal and behind the asking, whichever this hub heard
+    // later: the nudge is set by then.
+    if (this.now() - Math.max(met, heard) < 1000) return;
+    const line = state.usageWindowTimer ? NUDGE_FOLLOWS : SEND_IT_AGAIN;
+    this.syncEngine.tryNoticeOnce(sessionId, `usage-limit-${met}`, line);
+  }
+
+  /** Nobody waits for it: what fails is one line, and the hub goes on (#7997). */
+  private recover(sessionId: string, work: Promise<void>): void {
+    inBackground(`recovering session ${sessionId} from an API error`, work);
+  }
+
+  /**
+   * #7997: a read of the database failed, and without it nobody knows whether
+   * the person has spoken since. The session makes no further error by itself,
+   * so the step is done `again` after the ladder's first rung, as a pending one
+   * that a word of the person cancels; and when that fails too, or `again` is
+   * null, the person is told that the resume gave up.
+   */
+  private readFailed(
+    sessionId: string,
+    state: SessionRecoveryState,
+    namespace: string | undefined,
+    error: unknown,
+    again: (() => Promise<void>) | null
+  ): void {
+    this.errorLogger.error(
+      `recovery ${again ? "is tried once more" : "gave up"}: the database did not answer (${
+        error instanceof Error ? error.message : String(error)
+      })`,
+      {
+        category: again ? RECOVERY_LOG.readFailed : RECOVERY_LOG.giveup,
+        sessionId,
+        context: { reason: "read-failed" },
+        persist: false,
+      }
+    );
+    if (!again) {
+      this.abortPendingRecovery(state);
+      // An armed nudge still resumes the session, at its reset time.
+      if (!state.usageWindowTimer)
+        this.broadcastPhase(sessionId, namespace, "give-up");
+      return;
+    }
+    this.clearPending(state);
+    state.pendingTimer = setTimeout(() => {
+      state.pendingTimer = null;
+      // Not when it was ended meanwhile. `active` would not do, a silent session
+      // loses it too; nor would a check at every rung: a session that changes its
+      // account is archived as well. Inside `recover`: a deleted one is read anew.
+      const unlessEnded = async (): Promise<void> => {
+        const { metadata } = this.syncEngine.getSession(sessionId) ?? {};
+        if (metadata?.lifecycleState !== "archived") await again();
+      };
+      this.recover(sessionId, unlessEnded());
+    }, this.config.cooldownLadderMs[0] ?? 0);
   }
 
   // ---------- R1/R5: subscription guard + policy decision ----------
@@ -305,7 +284,10 @@ export class AutoRecoveryService {
   private async handleApiError(
     event: ApiErrorEvent,
     /** #3612 W13: a replayed deferred event keeps its original seq watermark (R3). */
-    errorSeqOverride?: number
+    errorSeqOverride?: number,
+    exhaustedAt?: number, // #8191: a replayed one keeps its `errorAt`
+    /** #7997: the one more try after a read that failed. */
+    secondTry = false
   ): Promise<void> {
     // Defensive runtime narrowing (LC-1): B's payload nests {phase, errorType}
     // under `data`. The discriminated union gives static safety, but guard at
@@ -402,6 +384,11 @@ export class AutoRecoveryService {
     // never cached).
     const pref = await readAutoRecoverPreferences(this.settingsFile);
     const classOverride = pref.classOverrides?.[canonicalClass]; // bool | undef
+    const errorAt = exhaustedAt ?? performance.now(); // #8191: beside `errorSeq`
+
+    // #4569: he has stopped it under its limit: nothing wakes it by itself.
+    const stopped = this.syncEngine.getSession(sessionId)?.limitWaitsForPress;
+    if (stopped && canonicalClass === USAGE_WINDOW_CLASS) return;
 
     // (1) A per-class opt-out is an ABSOLUTE veto — it wins over the per-session
     // tri-state `session.autoRecoverFromApiError === true`, because that
@@ -469,6 +456,26 @@ export class AutoRecoveryService {
       return;
     }
 
+    const readMaxSeq = (state: SessionRecoveryState): number | null => {
+      try {
+        return this.syncEngine.getMaxSeq(sessionId);
+      } catch (error) {
+        // Not known from where on: each new word of the person counts.
+        state.lastExhaustionAt = errorAt;
+        state.errorSeq = 0;
+        const again = (): Promise<void> =>
+          this.handleApiError(event, errorSeqOverride, errorAt, true);
+        this.readFailed(
+          sessionId,
+          state,
+          event.namespace,
+          error,
+          secondTry ? null : again
+        );
+        return null;
+      }
+    };
+
     // #3612 Task 2b(a): a usage-window nudge is armed for this session, so the
     // reset time owns its recovery — the ladder would retry a locked account at
     // 60 s / 5 min / 15 min and give up long before the reset. Only an ARMED
@@ -477,11 +484,16 @@ export class AutoRecoveryService {
     // the nudge ends without sending its prompt, it replays into the ladder.
     const armed = this.states.get(sessionId);
     if (armed?.usageWindowTimer) {
-      armed.deferredLadder ??= {
-        errorType: data.errorType,
-        errorSeq: this.syncEngine.getMaxSeq(sessionId),
-        namespace: event.namespace,
-      };
+      if (!armed.deferredLadder) {
+        const errorSeq = readMaxSeq(armed);
+        if (errorSeq === null) return;
+        armed.deferredLadder = {
+          errorType: data.errorType,
+          errorSeq,
+          exhaustedAt: errorAt,
+          namespace: event.namespace,
+        };
+      }
       this.errorLogger.info(
         "recovery ladder suppressed: usage-window nudge armed",
         {
@@ -521,8 +533,10 @@ export class AutoRecoveryService {
 
     // Record exhaustion + capture the seq watermark (R3). getMaxSeq is a small
     // per-session monotonic int — NOT a timestamp.
-    state.lastExhaustionAt = now;
-    state.errorSeq = errorSeqOverride ?? this.syncEngine.getMaxSeq(sessionId);
+    const maxSeq = errorSeqOverride ?? readMaxSeq(state);
+    if (maxSeq === null) return;
+    state.lastExhaustionAt = errorAt;
+    state.errorSeq = maxSeq;
 
     // Prune BEFORE the caps so both are "per rolling hour", not lifetime.
     state.attempts = state.attempts.filter(a => a.at > now - ROLLING_HOUR_MS);
@@ -598,11 +612,9 @@ export class AutoRecoveryService {
     };
     state.pendingTimer = setTimeout(() => {
       state.pendingTimer = null;
-      void this.dispatchRecoveryPrompt(
+      this.recover(
         sessionId,
-        errorSeq ?? 0,
-        namespace,
-        rung
+        this.dispatchRecoveryPrompt(sessionId, errorSeq ?? 0, namespace, rung)
       );
     }, cooldown);
   }
@@ -614,10 +626,14 @@ export class AutoRecoveryService {
     errorSeq: number,
     namespace: string | undefined,
     /** #3612 W13: the rung's class, and whether it replays a deferred event. */
-    rung: { errorType: string; replayed: boolean }
+    rung: { errorType: string; replayed: boolean },
+    /** #7997: the one more try after a read that failed. */
+    secondTry = false
   ): Promise<void> {
     const state = this.states.get(sessionId);
     if (!state) return;
+    errorSeq = state.errorSeq ?? errorSeq; // #8191: a row below it has moved it
+    const errorAt = state.lastExhaustionAt ?? performance.now();
 
     // #3612 Task 2b(b): the rising edge can land AFTER the exhausted event (the
     // keepAlive carrying the latch can lose the race to the error report), so a
@@ -631,6 +647,7 @@ export class AutoRecoveryService {
       state.deferredLadder ??= {
         errorType: rung.errorType,
         errorSeq,
+        exhaustedAt: errorAt,
         namespace,
       };
       this.errorLogger.info(
@@ -678,11 +695,26 @@ export class AutoRecoveryService {
 
     // R3 authoritative re-check at dispatch time: abort if the user has spoken
     // since the exhausted event. This is the load-bearing safety guard.
-    const messages = this.syncEngine.getMessagesAfter(sessionId, {
-      afterSeq: errorSeq,
-      limit: 200,
-    });
-    if (messages.some(m => this.isUserInput(m.content))) {
+    let messages: ReturnType<SyncEngine["getMessagesAfter"]>;
+    try {
+      messages = this.syncEngine.getMessagesAfter(sessionId, {
+        afterSeq: errorSeq,
+        limit: 200,
+      });
+    } catch (error) {
+      const again = (): Promise<void> =>
+        this.dispatchRecoveryPrompt(sessionId, errorSeq, namespace, rung, true);
+      this.readFailed(
+        sessionId,
+        state,
+        namespace,
+        error,
+        secondTry ? null : again
+      );
+      return;
+    }
+    const his = messages.filter(m => this.isUserInput(m.content));
+    if (this.words.spokeAfter(sessionId, errorAt, his)) {
       // R5 (#2485): the user took control since the exhausted event — record
       // the skip (the abort is now durably accounted, not silent). This is the
       // AUTHORITATIVE dispatch-time re-check; the handleMessageReceived fast
@@ -793,10 +825,27 @@ export class AutoRecoveryService {
       });
       return;
     }
+    // #4569: a hub that has begun anew since the limit wakes only a session of
+    // which the ledger says that nobody has stopped it; in tmux and pty it cannot.
+    // Behind a restart for a renewed sign-in the note says it: that restart's own
+    // interrupt has closed the turn.
+    const since = current.rateLimited?.since ?? Infinity;
+    const note = this.syncEngine.limitNote(current);
+    if (this.limits.inDoubt(sessionId, since, this.startedAt)) {
+      const pane = /^(tmux|pty)$/.test(current.metadata?.launcherKind ?? "");
+      const turn = pane ? "" : this.syncEngine.newestTurnStatus(sessionId);
+      const open = turn === "open" || turn === "orphaned";
+      const said = note?.stopped && note.limit.since === since;
+      if (pane || (note?.stopped ?? !open))
+        this.syncEngine.setLimitWaitsForPress(sessionId, true, said ?? false);
+    } else if (note?.stopped && !current.limitWaitsForPress) {
+      // #8165: his word at this hub came before the program that shows the limit.
+      this.syncEngine.setLimitWaitsForPress(sessionId, false);
+    }
     // #6065 (D7): never arm a nudge for a local-mode session. Arming tells the
     // user "Auto-resume in …", which a terminal-driven session must not be
     // promised; the fire-time check catches a switch to local mode later.
-    if (isLocalMode(current)) {
+    if (terminalHeld(current)) {
       this.errorLogger.info("usage-window nudge not scheduled: local mode", {
         category: RECOVERY_LOG.usageWindowSkip,
         sessionId,
@@ -804,6 +853,12 @@ export class AutoRecoveryService {
       });
       return;
     }
+    // #4569: the drain has heard this heartbeat first, and asks once more behind
+    // its folder read: until it is settled whether a nudge comes, the queue waits.
+    const state = this.getOrCreateState(sessionId);
+    this.limits.asks(state, this.now());
+    if (!state.usageWindowTimer)
+      state.usageWindowUntil = state.limitHeardAt + MINUTE_MS;
     if (!(await this.usageWindowAllowed(sessionId, current))) return;
 
     const now = this.now();
@@ -820,12 +875,12 @@ export class AutoRecoveryService {
       return;
     }
 
-    const state = this.getOrCreateState(sessionId);
     // Dedup: a repeated rising edge for the same reset while the nudge is armed
     // is a no-op. A clear → re-arm cycle (a keepAlive gap nulls `rateLimited`,
     // the next keepAlive restores it) cancels on the clear and re-arms here; its
     // notification coalesces on the reset time.
-    if (state.usageWindowTimer && state.usageWindowResetAt === reset.resetAt) {
+    // So it is while it goes out, and once it went out (#8165).
+    if (state.usageWindowResetAt === reset.resetAt) {
       this.errorLogger.info("usage-window nudge already scheduled", {
         category: RECOVERY_LOG.usageWindowSkip,
         sessionId,
@@ -873,14 +928,18 @@ export class AutoRecoveryService {
       sessionId,
       context: { reason, errorSeq: deferred.errorSeq },
     });
-    void this.handleApiError(
-      {
-        type: "api-error",
-        sessionId,
-        namespace: deferred.namespace,
-        data: { phase: "exhausted", errorType: deferred.errorType },
-      } as ApiErrorEvent,
-      deferred.errorSeq
+    this.recover(
+      sessionId,
+      this.handleApiError(
+        {
+          type: "api-error",
+          sessionId,
+          namespace: deferred.namespace,
+          data: { phase: "exhausted", errorType: deferred.errorType },
+        } as ApiErrorEvent,
+        deferred.errorSeq,
+        deferred.exhaustedAt
+      )
     );
   }
 
@@ -917,7 +976,7 @@ export class AutoRecoveryService {
       });
       return false;
     }
-    return true;
+    return !this.syncEngine.getSession(sessionId)?.limitWaitsForPress; // #4569
   }
 
   /**
@@ -933,9 +992,27 @@ export class AutoRecoveryService {
     if (account) return account;
     const resetAt = session.rateLimited?.resetAt;
     if (typeof resetAt !== "number" || !Number.isFinite(resetAt)) return null;
-    return this.inRange(resetAt, "session", now)
+    // #4569: a new hub or a gap in the heartbeats took the nudge away.
+    const again =
+      resetAt <= now &&
+      now - resetAt <= ARMED_AGAIN_MS &&
+      (session.rateLimited?.since ?? resetAt) < resetAt &&
+      !this.nudged(session.id, resetAt);
+    return again || this.inRange(resetAt, "session", now)
       ? { resetAt, source: "session", window: "session" }
       : null;
+  }
+
+  /** #8165: it has had its wake-up for this reset: a new hub finds it in the chat. */
+  private nudged(sessionId: string, resetAt: number): boolean {
+    const afterSeq = this.syncEngine.getMaxSeq(sessionId) - 200;
+    const page = { afterSeq, limit: 200 };
+    return this.syncEngine.getMessagesAfter(sessionId, page).some(row => {
+      const { text } =
+        (row.content as { content?: { text?: unknown } } | null)?.content ?? {};
+      const at = row.createdAt + 10 * MINUTE_MS; // #8191: a clock can go back
+      return at >= resetAt && text === this.config.resetNudgePrompt;
+    });
   }
 
   /** #3612: the session's bound account's lock, from the cached snapshot. */
@@ -986,13 +1063,28 @@ export class AutoRecoveryService {
     rescheduled: boolean
   ): void {
     const accountUuid = session.metadata?.accountUuid ?? null;
+    // #4569: one with waiting messages counts only its like in front of it. A read
+    // that fails counts as none waiting: without a timer nothing wakes the session.
+    const failed: unknown[] = [];
+    const waits = (id: string): boolean => {
+      try {
+        const one = id === sessionId ? session : this.syncEngine.getSession(id);
+        if (!one) return false;
+        return this.syncEngine.listQueuedMessages(id, one.namespace).length > 0;
+      } catch (error) {
+        failed.push(error);
+        return false;
+      }
+    };
+    const first = waits(sessionId);
     let index = 0;
     if (accountUuid) {
       for (const [id, other] of this.states) {
         if (
           id !== sessionId &&
           other.usageWindowTimer &&
-          other.usageWindowAccount === accountUuid
+          other.usageWindowAccount === accountUuid &&
+          (!first || waits(id))
         ) {
           index++;
         }
@@ -1002,8 +1094,7 @@ export class AutoRecoveryService {
     const delayMs = Math.max(
       0,
       Math.round(
-        reset.resetAt -
-          now +
+        Math.max(reset.resetAt - now, 0) +
           index * this.config.resetNudgeAccountStaggerMs +
           random * this.config.resetNudgeJitterMs
       )
@@ -1012,17 +1103,24 @@ export class AutoRecoveryService {
     state.usageWindowResetAt = reset.resetAt;
     state.usageWindowAccount = accountUuid;
     state.usageWindowRescheduled = rescheduled;
+    state.usageWindowUntil = now + delayMs + MINUTE_MS;
     // One live timer per session, whatever the caller did first.
     if (state.usageWindowTimer) clearTimeout(state.usageWindowTimer);
     state.usageWindowTimer = setTimeout(() => {
       state.usageWindowTimer = null;
       void this.fireUsageWindowNudge(sessionId).catch(err => {
+        state.usageWindowResetAt = null;
         this.errorLogger.error(
           err instanceof Error ? err.message : String(err),
           { category: "auto-recovery-dispatch-failed", sessionId }
         );
       });
     }, delayMs);
+    if (failed.length > 0)
+      this.errorLogger.warn(
+        `usage-window nudge set; a failed read counts as no waiting message: ${failed[0]}`,
+        { category: RECOVERY_LOG.readFailed, sessionId, persist: false }
+      );
 
     this.usageWindow.onUsageWindowNudgeScheduled?.(
       sessionId,
@@ -1119,7 +1217,13 @@ export class AutoRecoveryService {
     // #6065 (D7): the user drives a local-mode session; a nudge would switch it
     // to remote and abort their terminal session. The replayed ladder rung is
     // skipped at its own dispatch for the same reason.
-    if (isLocalMode(session)) return skip("local-mode");
+    if (terminalHeld(session)) return skip("local-mode");
+    // #4569: it waits for his answer on a card, and the ladder is not to wake it.
+    const cards = Object.keys(session.agentState?.requests ?? {}).length;
+    if (cards > 0 || session.blockedOnTuiPrompt) {
+      this.abandonOutstandingRecovery(sessionId, state);
+      return skip("open-card");
+    }
     // A turn is running, so the session is already working again.
     if (session.thinking) return skip("busy");
 
@@ -1133,13 +1237,17 @@ export class AutoRecoveryService {
     }
 
     this.clearUsageWindow(state);
+    state.usageWindowResetAt = resetAt; // #8165: nobody asks for it again
+    state.usageWindowUntil = now + MINUTE_MS;
     try {
       // Direct engine call with a programmatic sender, like the ladder, so the
       // nudge is never mistaken for user input.
-      await this.syncEngine.sendMessage(sessionId, {
+      const sent = await this.syncEngine.sendMessage(sessionId, {
         text: this.config.resetNudgePrompt,
         sentFrom: "auto-recovery",
       });
+      // #8165: a message hook refused it. That is not sent either.
+      if (sent?.delivered === false) throw new Error("the nudge was refused");
     } catch (err) {
       this.errorLogger.error(err instanceof Error ? err.message : String(err), {
         category: "auto-recovery-dispatch-failed",
@@ -1147,12 +1255,17 @@ export class AutoRecoveryService {
         context: { trigger: "usage-window" },
       });
       // The prompt never landed, so the ladder takes the lock back.
+      state.usageWindowResetAt = null;
       this.replayDeferredLadder(sessionId, state, "dispatch-failed");
       return;
     }
-    // The nudge was the recovery; the ladder work it deferred is no longer owed.
+    // The nudge was the recovery; the ladder work it deferred is no longer owed,
+    // nor a step that a gap in the heartbeats had handed back (#4569), nor a try
+    // that still waits (#7997): the session would hear two prompts.
     state.deferredLadder = null;
-    // One nudge only. If the account is still locked, the new 429's exhausted
+    this.clearPending(state);
+    // One nudge for each reset. If the account is still locked, a refusal that
+    // names a time sets the next (#4569); without one the new 429's exhausted
     // event finds no armed nudge and the ladder takes over as the backstop.
     this.errorLogger.info("usage-window nudge dispatched", {
       category: RECOVERY_LOG.usageWindowDispatched,
@@ -1165,7 +1278,41 @@ export class AutoRecoveryService {
 
   private handleMessageReceived(event: MessageReceivedEvent): void {
     const sessionId = event.sessionId;
+    // #4569: a word wakes a session that he had stopped, and arms its nudge again.
+    // The end of the session's own background task is nobody's word.
+    const said = event.message.content as {
+      content?: { text?: unknown };
+      meta?: { sentFrom?: unknown; generatedAt?: unknown };
+    } | null;
+    const own = String(said?.content?.text).startsWith("<task-notification>");
+    const his = this.isUserInput(said);
+    const at =
+      his || !said ? this.words.hear(sessionId, event.message, his) : 0;
+    if (!own && his) {
+      // #8019: one taken in before his Stop lifts nothing. The program keeps words
+      // while its line is down: its own have their stamp too, and without one the Stop
+      // wins. A hub begun anew knows no Stop: what is older than itself is doubt.
+      const { sentFrom, generatedAt } = said?.meta ?? {};
+      const writtenAt = sentFrom === "cli" ? Number(generatedAt) : Infinity;
+      if (writtenAt > this.startedAt) this.limits.spokenTo.add(sessionId);
+      const session = this.syncEngine.getSession(sessionId);
+      const stop = () => this.syncEngine.stoppedAt.get(sessionId);
+      if (
+        session?.limitWaitsForPress &&
+        at > (stop()?.running ?? -Infinity) && // #8191
+        writtenAt > (stop()?.wall ?? this.startedAt)
+      ) {
+        // Behind the reset his word is the try, and the queue waits behind it.
+        const state = this.getOrCreateState(sessionId);
+        state.usageWindowUntil = this.now() + MINUTE_MS;
+        this.syncEngine.setLimitWaitsForPress(sessionId, false);
+        const limit = session.rateLimited;
+        if (limit && (limit.resetAt ?? Infinity) > this.now())
+          this.onUsageWindowRisingEdge(sessionId);
+      }
+    }
     const state = this.states.get(sessionId);
+    if (state) moveErrorSeq(state, event.message); // #8191
     // Only relevant while a recovery is scheduled and we have a watermark.
     if (
       !state ||
@@ -1176,13 +1323,9 @@ export class AutoRecoveryService {
       return;
     }
 
-    const seq =
-      typeof event.message.seq === "number" ? event.message.seq : null;
-    if (seq === null || seq <= state.errorSeq) return; // watermark respected
-
     // The SyncEvent-layer content may be opaque; when role/meta are visible this
     // is an optimization over the authoritative dispatch-time re-check.
-    if (this.isUserInput(event.message.content)) {
+    if (his && this.words.isNew(event.message, at, state)) {
       // User took control before cooldown elapsed — cancel the pending recovery.
       this.abortPendingRecovery(state);
     }
@@ -1241,6 +1384,8 @@ export class AutoRecoveryService {
         usageWindowTimer: null,
         usageWindowResetAt: null,
         usageWindowAccount: null,
+        usageWindowUntil: null,
+        limitHeardAt: 0,
         usageWindowRescheduled: false,
         deferredLadder: null,
       };
@@ -1264,6 +1409,7 @@ export class AutoRecoveryService {
     state.usageWindowTimer = null;
     state.usageWindowResetAt = null;
     state.usageWindowAccount = null;
+    state.usageWindowUntil = null;
     state.usageWindowRescheduled = false;
   }
 

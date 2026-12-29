@@ -8,6 +8,13 @@
  * stays where it was. Content that changes below it (a tool row the user opens on screen, an
  * image decoding in view) moves nothing, as with the browser's own scroll anchoring.
  *
+ * The rule (#8126): the reader's place is held by a message's block, by its id: the block at
+ * the reading line or, for a row there that has none of its own (a tool card, the head of a
+ * group), the last block before it in the same turn. An element only stands for that block
+ * while it still shows it; after each draw that is checked, and when the block now stands
+ * elsewhere it is found again by its id. The rows of one turn are drawn by their number, so
+ * rows that come in above them put another block into the same element.
+ *
  * Two elements are held. The line element is the one at the reading line (the first content
  * visible below the viewport's top edge), found by hit-testing; it decides. The candidate is the
  * first block or user message (a bookmark strip only in a thread with neither) at or below the
@@ -47,6 +54,8 @@ export const READING_ANCHOR_ATTRS = [
 ] as const;
 export type ReadingAnchorAttr = (typeof READING_ANCHOR_ATTRS)[number];
 const STABLE_CANDIDATE_SELECTOR = "[data-bookmark-anchor], [data-message-id]";
+// The head of a thought or a narration has no block of its own: it stands for the first below it.
+const SECTION_SELECTOR = '[data-cat="reasoning"], [data-cat="narration"]';
 const STRIP_SELECTOR = "[data-bookmark-message]";
 
 /**
@@ -73,8 +82,8 @@ const CANDIDATES_MAX_AGE_MS = 1000;
 // are read live, so a height change alone never makes the list wrong.
 const CANDIDATES_DIRTY_MIN_AGE_MS = 100;
 
-/** What a scrolled-up reader is reading. */
-export interface ReadingAnchor {
+/** A block or message that is held by its id. */
+interface HeldBlock {
   /** The candidate's identity attribute and id; null holds `el` by identity alone. */
   attr: ReadingAnchorAttr | null;
   id: string;
@@ -84,8 +93,22 @@ export interface ReadingAnchor {
    * changes it; only content above the element does.
    */
   baseline: number;
-  /** The element at the reading line, which decides while it is still in the thread. */
-  line: { el: HTMLElement; baseline: number } | null;
+}
+
+/** What a scrolled-up reader is reading. */
+export interface ReadingAnchor extends HeldBlock {
+  /**
+   * The element at the reading line, which decides while it still stands for `block`: the
+   * row's own block, or (`before`) the last one before a row that has none.
+   */
+  line: {
+    el: HTMLElement;
+    baseline: number;
+    block?: HeldBlock | null;
+    before?: boolean;
+  } | null;
+  /** The next candidate: it holds the place when the first one is gone by its id. */
+  next?: HeldBlock | null;
 }
 
 /** A short label for the scroll recorder: the element's block or message id. */
@@ -140,7 +163,7 @@ export function collectReadingAnchorCandidates(
  */
 export function resolveReadingAnchor(
   content: HTMLElement,
-  anchor: ReadingAnchor
+  anchor: HeldBlock
 ): HTMLElement | null {
   const held = anchor.el;
   const inThread = held.isConnected && content.contains(held);
@@ -158,6 +181,28 @@ export function resolveReadingAnchor(
 // over the top of the thread (an info bar, the text-size control) is looked past.
 const READING_LINE_PROBE_STEP_PX = 24;
 const READING_LINE_PROBE_MAX_PX = 240;
+
+function isBefore(a: HTMLElement, b: HTMLElement): boolean {
+  const position = a.compareDocumentPosition(b);
+  return (position & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+}
+
+/**
+ * The line, held by its block. When that block stands elsewhere now, the element at the line
+ * shows another one, and the block itself is the line; null when it is folded away or gone.
+ */
+function lineByBlock(
+  content: HTMLElement,
+  line: NonNullable<ReadingAnchor["line"]>
+): ReadingAnchor["line"] {
+  const { el, block, before } = line;
+  const now = block && resolveReadingAnchor(content, block);
+  if (!block || now === block.el) return line;
+  if (before && (!now || isBefore(now, el))) return line;
+  return now && isLiveLineElement(content, now)
+    ? { el: now, baseline: block.baseline }
+    : null;
+}
 
 function isLiveLineElement(content: HTMLElement, el: HTMLElement): boolean {
   return (
@@ -280,10 +325,14 @@ export function useReadingAnchor(
     // Following: new content is followed to the bottom, never compensated.
     if (followingRef.current) return 0;
     const el = resolveReadingAnchor(content, anchor);
-    const line =
+    let line =
       anchor.line && isLiveLineElement(content, anchor.line.el)
-        ? anchor.line
+        ? lineByBlock(content, anchor.line)
         : null;
+    if (!el && !line && anchor.next) {
+      const next = resolveReadingAnchor(content, anchor.next);
+      if (next) line = { el: next, baseline: anchor.next.baseline };
+    }
     if (!el && !line) {
       recordEvent(
         "anchor-lost",
@@ -398,7 +447,29 @@ export function useReadingAnchor(
       carry && carry.el === target
         ? carry.baseline
         : target.getBoundingClientRect().top - contentTop;
-    const line = lineEl ? { el: lineEl, baseline: baselineOf(lineEl) } : null;
+    const hold = (target?: HTMLElement | null): HeldBlock | null =>
+      target?.isConnected
+        ? {
+            ...readingAnchorIdentity(target),
+            el: target,
+            baseline: target.getBoundingClientRect().top - contentTop,
+          }
+        : null;
+    const own =
+      lineEl?.closest<HTMLElement>(STABLE_CANDIDATE_SELECTOR) ??
+      lineEl
+        ?.closest(SECTION_SELECTOR)
+        ?.querySelector<HTMLElement>(STABLE_CANDIDATE_SELECTOR);
+    const line = lineEl
+      ? {
+          el: lineEl,
+          baseline: baselineOf(lineEl),
+          block: hold(
+            own ?? [el, straddler].find(row => row && isBefore(row, lineEl))
+          ),
+          before: !own,
+        }
+      : null;
     if (el) {
       readingAnchorRef.current = {
         ...readingAnchorIdentity(el),
@@ -407,6 +478,7 @@ export function useReadingAnchor(
           ? el.getBoundingClientRect().top - contentTop
           : baselineOf(el),
         line,
+        next: hold(list[index + 1]),
       };
     } else if (line) {
       // No candidates (a thread with none rendered yet): hold the line element alone.

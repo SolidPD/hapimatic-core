@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { z } from "zod";
 import type { StoredSession } from "../../../store";
+import type { ErrorLogger } from "../../../logging/errorLogger";
 import type { ClaudePtyRegistry } from "../../claudePtyRegistry";
 import type { SocketServer, SocketWithData } from "../../socketTypes";
+import { safeOn, type SafeOnOptions } from "../safeOn";
 import {
   createReportGate,
   type AfterDroppedReportFn,
@@ -39,6 +41,8 @@ export type ClaudePtyCliHandlersDeps = {
   gateReport?: GateReportFn;
   /** Issue #6974 (Task 5): after a drop, cut its socket off (R5). */
   afterDroppedReport?: AfterDroppedReportFn;
+  /** #3726: where a listener's failure is written. */
+  errorLogger?: ErrorLogger | null;
 };
 
 export function registerClaudePtyCliHandlers(
@@ -51,13 +55,14 @@ export function registerClaudePtyCliHandlers(
     resolveSessionAccess,
     emitAccessError,
   } = deps;
+  const net: SafeOnOptions = { errorLogger: deps.errorLogger };
   const { gate, dropped } = createReportGate(
     socket,
     deps.gateReport,
     deps.afterDroppedReport
   );
 
-  socket.on("claude:pty-output", (data: unknown) => {
+  safeOn(socket, "claude:pty-output", net, (data: unknown) => {
     const parsed = claudePtyOutputSchema.safeParse(data);
     if (!parsed.success) {
       return;

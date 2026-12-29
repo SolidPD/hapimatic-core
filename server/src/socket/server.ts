@@ -9,6 +9,7 @@ import { verifyWebSocketToken } from "./webSocketAuth";
 import { registerCliHandlers, type OnSessionConnected } from "./handlers/cli";
 import { registerTerminalHandlers } from "./handlers/terminal";
 import { registerClaudePtyWebHandlers } from "./handlers/claudePty";
+import { closeFailed, safeConnections } from "./handlers/safeOn";
 import { RpcRegistry } from "./rpcRegistry";
 import type { SyncEvent } from "../sync/syncEngine";
 import type { BackgroundAgentsSnapshot } from "@hapi/protocol/schemas";
@@ -133,11 +134,13 @@ export function createSocketServer(deps: SocketServerDeps): {
   });
 
   // maxHttpBufferSize controls Bun.serve's maxRequestBodySize (via
-  // socketEngine.handler() in web/server.ts) and also gates the Socket.IO WS
-  // message size. Default is 1MB which is too small for file uploads.
-  // Set to 220MB (issue #2030) to support video uploads — strictly greater than
-  // the 200MB application MAX_FILE_SIZE (upload.ts) so the friendly app-level
-  // 400 fires before this bare transport 413.
+  // socketEngine.handler() in web/server.ts), so it holds for plain HTTP only.
+  // A websocket message has a smaller limit of its own, 16 MiB, set in
+  // web/server.ts (SOCKET_MESSAGE_LIMIT_BYTES, #7897). Default is 1MB which is
+  // too small for file uploads. Set to 220MB (issue #2030) to support video
+  // uploads, strictly greater than the 200MB application MAX_FILE_SIZE
+  // (upload.ts) so the friendly app-level 400 fires before this bare transport
+  // 413.
   const engine = new Engine({
     path: "/socket.io/",
     maxHttpBufferSize: 220 * 1024 * 1024,
@@ -185,16 +188,29 @@ export function createSocketServer(deps: SocketServerDeps): {
     ) {
       return next(new Error("Invalid token"));
     }
-    socket.data.namespace = parsedToken.namespace;
+    const { namespace } = parsedToken;
+    socket.data.namespace = namespace;
     // Issue #6647 (Tasks 6 and 12, R6, R11): the runner identity at handshake.
     // `off` adds nothing. The step calls `next` once: with the
     // `runner-superseded` refusal only in `enforce`, and a plain `next()` on a
     // throw (a throw here exits the server).
-    runnerHandshakeStep(socket, auth, deps.runnerIdentity, next);
+    runnerHandshakeStep(socket, auth, deps.runnerIdentity, refusal => {
+      // #3726: the read its taking begins with, once before it. Told that it is
+      // taken, a runner empties its waiting words into the line. So a line that
+      // cannot be taken is closed before that: the words stay with the runner
+      // and go out once, in their order, when it is. `next` sees it closed.
+      try {
+        if (!refusal && typeof auth?.sessionId === "string")
+          deps.store.sessions.getSessionByNamespace(auth.sessionId, namespace);
+      } catch (error) {
+        closeFailed(socket, error, deps.errorLogger);
+      }
+      next(refusal);
+    });
   });
   // Issue #6647 (Task 12, R5): a cut-off acts on the namespace's own socket.
   deps.runnerIdentity?.bindSocketLookup(id => cliNs.sockets.get(id));
-  cliNs.on("connection", socket =>
+  safeConnections(cliNs, deps.errorLogger, socket =>
     registerCliHandlers(socket, {
       io,
       store: deps.store,
@@ -229,9 +245,10 @@ export function createSocketServer(deps: SocketServerDeps): {
     socket.data.namespace = result.ns;
     next();
   });
-  terminalNs.on("connection", socket =>
+  safeConnections(terminalNs, deps.errorLogger, socket =>
     registerTerminalHandlers(socket, {
       io,
+      errorLogger: deps.errorLogger,
       getSession: sessionId =>
         deps.getSession?.(sessionId) ??
         deps.store.sessions.getSession(sessionId),
@@ -255,9 +272,10 @@ export function createSocketServer(deps: SocketServerDeps): {
     socket.data.namespace = result.ns;
     next();
   });
-  claudePtyNs.on("connection", socket =>
+  safeConnections(claudePtyNs, deps.errorLogger, socket =>
     registerClaudePtyWebHandlers(socket, {
       io,
+      errorLogger: deps.errorLogger,
       getSession: sessionId =>
         deps.getSession?.(sessionId) ??
         deps.store.sessions.getSession(sessionId),

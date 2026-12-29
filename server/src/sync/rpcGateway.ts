@@ -27,10 +27,12 @@ import { spawnSuccessFromRpc, type SpawnSuccess } from "./spawnSuccess";
 import {
   isRetriableSpawnFailure,
   spawnCapacityCause,
+  type CapacityRetryMode,
   type SpawnCapacityCause,
 } from "./spawnFailureClass";
 export {
   isRetriableSpawnFailure,
+  type CapacityRetryMode,
   type SpawnFailureKind,
 } from "./spawnFailureClass";
 
@@ -178,7 +180,8 @@ export class RpcGateway {
     allowTools?: string[],
     decision?: "approved" | "approved_for_session" | "denied" | "abort",
     answers?: Record<string, string[]>,
-    answeredBy?: "session"
+    answeredBy?: "session",
+    askedAt?: number
   ): Promise<unknown> {
     return await this.sessionRpc(sessionId, "permission", {
       id: requestId,
@@ -188,18 +191,21 @@ export class RpcGateway {
       decision,
       answers,
       ...(answeredBy ? { answeredBy } : {}),
+      ...(askedAt === undefined ? {} : { askedAt }),
     });
   }
 
   async denyPermission(
     sessionId: string,
     requestId: string,
-    decision?: "approved" | "approved_for_session" | "denied" | "abort"
-  ): Promise<void> {
-    await this.sessionRpc(sessionId, "permission", {
+    decision?: "approved" | "approved_for_session" | "denied" | "abort",
+    askedAt?: number
+  ): Promise<unknown> {
+    return await this.sessionRpc(sessionId, "permission", {
       id: requestId,
       approved: false,
       decision,
+      ...(askedAt === undefined ? {} : { askedAt }),
     });
   }
 
@@ -262,6 +268,12 @@ export class RpcGateway {
     config: ApplySessionConfig & { modelEffortLevels?: EffortLevel[] }
   ): Promise<unknown> {
     return await this.sessionRpc(sessionId, "set-session-config", config);
+  }
+
+  /** Issue #6656: whether the session's program has registered its stop by now. */
+  canTakeStop(sessionId: string): boolean {
+    const method = this.sessionMethodKey(sessionId, "killSession");
+    return this.rpcRegistry.getSocketIdForMethod(method) !== null;
   }
 
   async killSession(sessionId: string): Promise<void> {
@@ -1276,19 +1288,6 @@ export class RpcGateway {
 // ---------------------------------------------------------------------------
 // Issue #2301: bounded retry / wait-for-slot around spawn (reconnect + switch)
 // ---------------------------------------------------------------------------
-
-/** Issue #2301 (Task 2): the capacity-retry regime, chosen per call site. */
-export type CapacityRetryMode =
-  // Poll until `capacityDeadlineMs` (reconnect — the session is already
-  // disconnected, so the full 30-60s poll-until-slot is safe).
-  | "full"
-  // A SHORT residual-slot-steal-race tail (switchAccount post-kill respawn —
-  // the primary wait is #2299's PRE-kill loop; a long post-kill wait widens the
-  // disconnected window, R6). Uses CAPACITY_TAIL_DEADLINE_MS.
-  | "tail"
-  // Transient-RPC only; a capacity failure fails fast (the R4 rollback — a
-  // rollback must never wait for a slot).
-  | "none";
 
 export interface SpawnWithRetryOptions {
   /** Regime for capacity failures. Default "full". */

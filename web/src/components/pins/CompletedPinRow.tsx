@@ -55,7 +55,8 @@ const ROW_STYLE: CSSProperties = { minHeight: "28px" };
 const CELL = "min-w-0 truncate";
 const TITLE_STYLE: CSSProperties = { fontSize: "12px" };
 
-function Receipt(props: { model: PinViewModel; armed: boolean }) {
+/** Who settled the pin; #8155: a kept closed pin's open row carries it too. */
+export function Receipt(props: { model: PinViewModel; armed: boolean }) {
   const receipt = completedReceipt(props.model.pin);
   // Withdrawn and Dismissed carry no glyph: no one answered them.
   const Icon =
@@ -150,11 +151,13 @@ function SummaryLine(props: {
   );
 }
 
-/** #6456 (R8): Reopen, and the server's refusal when it says no. */
-function useReopenAction(
-  pinKey: string,
-  onReopen: ((key: string) => Promise<unknown>) | undefined
+/** #6456 (R8): Reopen of a superseded pin, and the server's refusal when it says no. */
+export function useReopenAction(
+  pin: PinViewModel["pin"],
+  allowed: ((key: string) => Promise<unknown>) | undefined
 ) {
+  const pinKey = pin.key;
+  const onReopen = supersededView(pin) ? allowed : undefined;
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   if (!onReopen) return { button: null, error: null };
@@ -208,10 +211,7 @@ export const CompletedPinRow = memo(function CompletedPinRow(
   const { model, expanded, armed, onToggle, observe, onFindPin } = props;
   const { pin } = model;
   const superseded = supersededView(pin);
-  const reopen = useReopenAction(
-    pin.key,
-    superseded ? props.onReopen : undefined
-  );
+  const reopen = useReopenAction(pin, props.onReopen);
   const toggle = useCallback(() => onToggle(pin.key), [onToggle, pin.key]);
   const register = useCallback(
     (element: HTMLDivElement | null) => observe(pin.key, element),

@@ -57,6 +57,12 @@ export function createFederationEventRoutes(
           });
         });
 
+        // #8215: the hub's fetch answers at the first byte only, so without a line it
+        // learns of the connect at the next event or heartbeat. Hubs skip comments.
+        void stream.write(": connected\n\n").catch(err => {
+          console.warn("[Federation] Failed to write SSE greeting:", err);
+        });
+
         // Heartbeat every 30s to keep connection alive
         const heartbeat = setInterval(() => {
           void stream.write(": heartbeat\n\n").catch(err => {

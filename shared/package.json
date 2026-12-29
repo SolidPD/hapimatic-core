@@ -18,6 +18,7 @@
     "./apiKeyRef": "./src/apiKeyRef.ts",
     "./apiErrorClasses": "./src/apiErrorClasses.ts",
     "./claudeConfigDirs": "./src/claudeConfigDirs.ts",
+    "./closedPlaces": "./src/closedPlaces.ts",
     "./bulkSessionResult": "./src/bulkSessionResult.ts",
     "./sessionBusy": "./src/sessionBusy.ts",
     "./scheduleLimits": "./src/scheduleLimits.ts",

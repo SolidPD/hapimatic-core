@@ -2,6 +2,8 @@
 export interface SseStreamCallbacks {
   onEvent: (data: string) => void;
   onHeartbeat?: () => void;
+  /** Each piece that arrives, also a part of a frame (#8216). */
+  onBytes?: () => void;
 }
 
 export async function parseSseStream(
@@ -15,6 +17,7 @@ export async function parseSseStream(
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
+      callbacks.onBytes?.();
 
       buffer += decoder.decode(value, { stream: true });
 

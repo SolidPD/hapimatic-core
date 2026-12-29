@@ -85,6 +85,19 @@ export const SHARED_API_KEYS_CAPABILITY = "api-keys:shared";
 export const SESSION_API_KEY_SWITCH_CAPABILITY = "sessions:api-key-switch";
 
 /**
+ * Issue #6656: advertised by every hub whose own deletion removes no file under
+ * `UserFileUploads`. An older one wipes that folder with the last session listed
+ * there, so a page may promise that uploads stay only for a machine that shows
+ * this tag. It speaks for the hub alone: it says nothing about an older daemon
+ * beside it, whose trash can still drop an upload that git ignores. It promises
+ * uploads and nothing else, in an own copy for ten days: until #4891's second
+ * pull request the copy's other files can go earlier on a nearly full disk. So a
+ * page that promises more than uploads needs a tag of its own. A machine with the
+ * first word, `sessions:uploads-outlive-delete`, counts as older.
+ */
+export const UPLOADS_OUTLIVE_DELETE_CAPABILITY = "sessions:deleted-files-kept";
+
+/**
  * Issue #6978: advertised by every binary that serves
  * `POST /api/federation/api-keys/out-of-credit`. A node reports a peer's key as
  * out of credit only to a home that advertises it; an older home is skipped

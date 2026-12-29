@@ -18,8 +18,8 @@
  * id, not in a footer (round 8).
  *
  * The hold is kept per card (round 8): a card is held while any OTHER card's
- * hold runs, never by its own, and one card's hold never ends or replaces
- * another's. A card's leave can tear another card's footer down and mount it
+ * hold runs, never by its own (but for the approval card of a request that is
+ * asked again, #7975), and one card's hold never ends or replaces another's. A card's leave can tear another card's footer down and mount it
  * again in the same commit (why is not known). The leaving card's hold, which
  * exists only when this page sent an answer for the leaving card, then holds
  * the replaced card too; and when this page sent an answer for the replaced
@@ -27,7 +27,9 @@
  * row is outside the footer, so a tap there still opens that card's read-only
  * "Full details" dialog (a named limit). An approval card (`PermissionFooter`:
  * a server's field-less confirm, a Codex command or patch) is held too, but
- * its own answer and leave start no hold (round 9, F1).
+ * its own answer and leave start no hold (round 9, F1), except on the card of
+ * a request that is asked again under an id that has ended: it holds itself and
+ * the others when it comes and when it goes (#7975).
  *
  * It is timed from the answer landing and from the card's footer going (its
  * leave, or a remount another card's leave causes), never from the press: it
@@ -86,8 +88,8 @@ export function otherCardHeld(requestId: string): boolean {
  * opens a select from it) and the click are cancelled, so the press never
  * reaches a control. An elicitation card's footer spreads them, and so does
  * an approval card's (`PermissionFooter`, round 9, F1): an approval card
- * honours a hold that another card started, though nothing it does starts
- * one.
+ * honours a hold that another card started, and starts one only when its
+ * request is asked again (#7975).
  */
 export function heldPressProps(requestId: string) {
   const ignore = (event: SyntheticEvent): void => {

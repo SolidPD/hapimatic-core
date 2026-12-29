@@ -1,12 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 /**
  * How a failed spawn should be treated by the bounded retry loop (#2301), split out
- * of `rpcGateway.ts` (which re-exports both names) to keep that file under its
+ * of `rpcGateway.ts` (which re-exports these names) to keep that file under its
  * line limit when #6156 added the `insufficient_memory` code.
  */
 
 /** Issue #2301 (Task 1): how a failed spawn should be treated by the retry loop. */
 export type SpawnFailureKind = "capacity" | "transient-rpc" | "deterministic";
+
+/** Issue #2301 (Task 2): the capacity-retry regime, chosen per call site. */
+export type CapacityRetryMode =
+  // Poll until `capacityDeadlineMs` (reconnect — the session is already
+  // disconnected, so the full 30-60s poll-until-slot is safe).
+  | "full"
+  // A SHORT residual-slot-steal-race tail (switchAccount post-kill respawn —
+  // the primary wait is #2299's PRE-kill loop; a long post-kill wait widens the
+  // disconnected window, R6). Uses CAPACITY_TAIL_DEADLINE_MS.
+  | "tail"
+  // Transient-RPC only; a capacity failure fails fast (the R4 rollback — a
+  // rollback must never wait for a slot).
+  | "none";
 
 /** Which limit a "capacity" refusal hit: the session count, or free memory (#6156). */
 export type SpawnCapacityCause = "slots" | "memory";

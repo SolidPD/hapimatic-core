@@ -4,6 +4,7 @@ import {
   useContext,
   useState,
   useCallback,
+  useMemo,
   useEffect,
   useRef,
   type MouseEvent,
@@ -417,8 +418,14 @@ export function ToastProvider({ children }: ToastProviderProps) {
     };
   }, []);
 
+  // #8129: one object for good, because every message row reads it.
+  const context = useMemo(
+    () => ({ showToast, clearToast }),
+    [showToast, clearToast]
+  );
+
   return (
-    <ToastContext.Provider value={{ showToast, clearToast }}>
+    <ToastContext.Provider value={context}>
       {children}
       {toasts.length > 0 &&
         createPortal(

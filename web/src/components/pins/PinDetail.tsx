@@ -10,8 +10,8 @@ import {
   type FC,
   type ReactNode,
 } from "react";
-import { Star, TextAlignStart } from "lucide-react";
-import { hasPinTextOnly, pinTextOnly } from "@hapi/protocol";
+import { Copy, Star, TextAlignStart, X } from "lucide-react";
+import { answerOnRecord, hasPinTextOnly, pinTextOnly } from "@hapi/protocol";
 import { SimpleMarkdown } from "@/components/SimpleMarkdown";
 import {
   DecisionOptions,
@@ -55,7 +55,9 @@ import {
   isPromptPinKey,
   PromptPinBody,
 } from "@/components/pins/ReservedPinParts";
+import { useCopyToClipboard } from "@/hooks/useCopyToClipboard";
 import {
+  COMPLETED_STATUSES,
   isPinNew,
   mootNotice,
   mootSentence,
@@ -67,6 +69,8 @@ import { flushNoteDrafts } from "@/lib/pins/noteDrafts";
 import {
   chooseWriteIn,
   clearUnsent,
+  clearWords,
+  getStagedPins,
   hasChosenWriteIn,
   stageChoice,
   unsentWords,
@@ -140,7 +144,8 @@ export function GenericPinBody(props: PinBodyProps) {
 /**
  * Decision and variants pins (#6450 answers both by choice, KD12): an open pin
  * stages the chosen option; a closed or server-owned one is read-only, and so
- * is one with a dismissal staged (#6539).
+ * is one with a dismissal staged (#6539). #8155: a closed pin a list kept draws
+ * the same tree with its options locked, so its own-answer field stays.
  */
 function DecisionBody(props: PinBodyProps) {
   const { model } = props;
@@ -152,7 +157,8 @@ function DecisionBody(props: PinBodyProps) {
   const options = orderedOptions(model);
   // #6803: no words yet on a chosen write-in, so the row says what sending needs.
   const writeInEmpty = !staged?.writeIn?.trim();
-  const choosable = isChoosablePin(model);
+  const closed = COMPLETED_STATUSES.has(pin.status);
+  const choosable = closed ? options.length > 0 : isChoosablePin(model);
   // #6994 (RM4): forgets the field's own text, so its Clear is not undone.
   const discardWriteIn = useRef<(() => void) | null>(null);
   const field = (
@@ -161,13 +167,21 @@ function DecisionBody(props: PinBodyProps) {
       pin={pin}
       via={via}
       staged={staged?.writeIn ?? ""}
-      describedBy={writeInEmpty ? writeInHint : undefined}
+      describedBy={writeInEmpty && !closed ? writeInHint : undefined}
       discardRef={discardWriteIn}
     />
   );
   // #6994 (R7): words typed under Something else and not chosen stay on screen.
+  const unsent = choosable && unsentWords(staged)?.writeIn !== undefined;
+  // #8155: the field stood on screen when the pin was last open, or has held
+  // words since; emptying it on a closed pin must not take it away.
+  const stood = useRef(false);
+  if (!closed) stood.current = unsent || staged?.writeInChosen === true;
+  else if (!writeInEmpty) stood.current = true;
   const kept =
-    choosable && unsentWords(staged)?.writeIn !== undefined ? (
+    closed && stood.current ? (
+      <></>
+    ) : unsent ? (
       <WriteInKeptCaption
         onClear={() => {
           discardWriteIn.current?.();
@@ -181,7 +195,8 @@ function DecisionBody(props: PinBodyProps) {
         <DecisionOptions
           options={options}
           recommendedId={pin.recommended}
-          selectedId={staged?.choice}
+          selectedId={closed ? answerOnRecord(pin)?.option : staged?.choice}
+          disabled={closed}
           name={name}
           onSelect={id => {
             const option = options.find(o => o.id === id);
@@ -192,7 +207,7 @@ function DecisionBody(props: PinBodyProps) {
             stageChoice(sessionId, pin, option, via);
           }}
           writeIn={{
-            selected: staged?.writeInChosen === true,
+            selected: !closed && staged?.writeInChosen === true,
             onSelect: () => chooseWriteIn(sessionId, pin, via),
             empty: writeInEmpty,
             hintId: writeInHint,
@@ -279,6 +294,56 @@ function pinBodyFor(pin: { key: string; kind: string }): FC<PinBodyProps> {
   return pinBodyRenderers[pin.kind] ?? GenericPinBody;
 }
 
+export const KEPT_WORDS_COPY = "Copy words";
+export const KEPT_WORDS_CLEAR = "Clear words";
+
+/**
+ * #8155: what a closed pin that keeps its words offers in place of its answer
+ * buttons. Both stage what a field still holds first. Copy takes nothing away;
+ * Clear forgets the words, and the pin goes to Completed.
+ */
+function KeptWordsActions(props: { pin: PinViewModel["pin"] }) {
+  const { key } = props.pin;
+  const { sessionId } = usePinsContext();
+  const { copied, copy } = useCopyToClipboard();
+  return (
+    <>
+      <PinActionButton
+        rank={ACTION_COLLAPSE_RANK.ask}
+        content="Copy the words you typed on this pin"
+        aria-label={KEPT_WORDS_COPY}
+        onClick={() => {
+          flushNoteDrafts();
+          const words = getStagedPins(sessionId)[key];
+          const text = [
+            words?.writeIn,
+            words?.note,
+            ...(words?.questions ?? []),
+            words?.questionDraft,
+          ]
+            .filter(part => part?.trim())
+            .join("\n\n");
+          if (text) void copy(text);
+        }}
+        icon={<Copy style={ACTION_ICON} aria-hidden />}
+        label={copied ? "Copied" : KEPT_WORDS_COPY}
+      />
+      <PinActionButton
+        rank={ACTION_COLLAPSE_RANK.clear}
+        content="Forget the words you typed on this pin; it goes to Completed"
+        aria-label={KEPT_WORDS_CLEAR}
+        onClick={() => {
+          (document.activeElement as HTMLElement | null)?.blur();
+          flushNoteDrafts();
+          clearWords(sessionId, key);
+        }}
+        icon={<X style={ACTION_ICON} aria-hidden />}
+        label={KEPT_WORDS_CLEAR}
+      />
+    </>
+  );
+}
+
 /**
  * #6449: an expanded pin (mockup v6 :288-318, :704-728): its context as
  * markdown, its body, its evidence, the "cannot be shown" line when parts were
@@ -288,6 +353,8 @@ function pinBodyFor(pin: { key: string; kind: string }): FC<PinBodyProps> {
  * from the pin itself rather than `actions`, so a completed pin has them too.
  * #6539: the actions row is one line at every width (`PinActionRow`), and an
  * open ordinary pin ends it with Dismiss, or Undo once a dismissal is staged.
+ * #8155: a closed pin without a `summary` is one a list kept for its words: its
+ * fields stay, and Copy words and Clear words take the answer buttons' place.
  */
 export function PinDetail(props: {
   model: PinViewModel;
@@ -344,6 +411,7 @@ export function PinDetail(props: {
     !isPromptPinKey(pin.key) &&
     !isDetectedPinKey(pin.key);
   const answerable = summary === undefined && isAnswerablePin(pin);
+  const closed = summary === undefined && COMPLETED_STATUSES.has(pin.status);
   const staged = useStagedPin(sessionId, pin.key);
   // #6803: a chosen write-in with words answers the pin again, as a choice does.
   const moot =
@@ -353,13 +421,22 @@ export function PinDetail(props: {
   const markdown = usePinMarkdownProps();
   const dismissable = summary === undefined && isDismissablePin(pin);
   const dismissal = useDismissStaging(pin);
-  const { asking, toggleAsk } = panels;
+  const { asking, toggleAsk, openAsk, openNote } = panels;
 
   // #6539: a question cannot go with a dismissal, so staging one closes an open
   // question field for good (Undo does not re-open it).
   useEffect(() => {
-    if (dismissal.staged && asking) toggleAsk();
-  }, [dismissal.staged, asking, toggleAsk]);
+    if (!closed && dismissal.staged && asking) toggleAsk();
+  }, [closed, dismissal.staged, asking, toggleAsk]);
+
+  // #8155: a closed pin has no Ask or Note button, so its words open their
+  // field themselves, and nothing shuts it again under the operator.
+  const hasNote = Boolean(staged?.note);
+  const hasDraft = Boolean(staged?.questionDraft);
+  useEffect(() => {
+    if (closed && hasNote) openNote();
+    if (closed && hasDraft) openAsk();
+  }, [closed, hasNote, hasDraft, openNote, openAsk]);
 
   useEffect(() => {
     if (isPinNew(pin)) markSeen(pin);
@@ -447,6 +524,7 @@ export function PinDetail(props: {
       {dismissable ? <WillDismissLine flow={dismissal} /> : null}
       <PinActionRow className="mt-2">
         {answerable ? <PinAnswerButtons model={model} panels={panels} /> : null}
+        {closed ? <KeptWordsActions pin={pin} /> : null}
         <PinSaveButton pin={pin} />
         {actions}
         <PinActionButton
@@ -461,7 +539,9 @@ export function PinDetail(props: {
         {dismissable ? <PinDismissAction flow={dismissal} /> : null}
       </PinActionRow>
       {dismissable ? dismissal.dialog : null}
-      {answerable ? <PinAnswerFields model={model} panels={panels} /> : null}
+      {answerable || closed ? (
+        <PinAnswerFields model={model} panels={panels} />
+      ) : null}
       {/* #6803 (R1): what was sent on this pin that left it open. */}
       {answerable ? <PinSentAnswers pin={pin} /> : null}
     </div>

@@ -635,12 +635,27 @@ export function CoinIcon(props: IconProps) {
   );
 }
 
-/** #6646 (ROW-C): the lock shown where a session's billable switch cannot be read. */
+/**
+ * #6646 (ROW-C): the lock shown where a session's billable switch cannot be read.
+ * #8127: also the icon of the menu entry "Protect this session".
+ */
 export function LockIcon(props: IconProps) {
   return createIcon(
     <>
       <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
       <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+    </>,
+    props,
+    2
+  );
+}
+
+/** #8127: the open lock of the menu entry "Remove protection". */
+export function LockOpenIcon(props: IconProps) {
+  return createIcon(
+    <>
+      <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
+      <path d="M7 11V7a5 5 0 0 1 9.9-1" />
     </>,
     props,
     2

@@ -108,6 +108,15 @@ export interface DeriveTimeOptions {
   endMs?: number;
 }
 
+/**
+ * Whose time a day counts, for all three daily readers. An `errored` turn counts under tmux
+ * and pty alone (#4684): there the hook `StopFailure` closes a turn that dies on an API error
+ * at once. In the default launcher it stays open and counts as an orphan. A row without a
+ * launcher stays out.
+ */
+export const COUNTED_TURNS =
+  "(status IN ('completed', 'orphaned') OR (status = 'errored' AND launcher IN ('tmux', 'pty')))";
+
 interface TurnTimeRow {
   namespace: string | null;
   started_at_ms: number;
@@ -120,7 +129,7 @@ interface TurnTimeRow {
  * `duration_ms` participate (issue #2248): a swept orphan now carries a lower-bound
  * `duration_ms` (its transcript last-message watermark, else the `started_at_ms`
  * floor), so including it stops the ~10% under-count that dropping orphan time
- * caused. Still excluded: `interrupted`/`errored` turns (status clause) and any
+ * caused. Still excluded: `interrupted`/`errored` turns (but see {@link COUNTED_TURNS}) and any
  * residual NULL-duration row (the null clause). NULL namespaces coalesce to `""`
  * so they still diff against the legacy `""` bucket. Participation is kept
  * CONSISTENT with the user-facing read path `deriveDailyTimeLog` (same filter);
@@ -131,10 +140,7 @@ export function deriveNewPipelineDailyTime(
   db: Database,
   opts: DeriveTimeOptions
 ): Map<BucketKey, DailyTimeBucket> {
-  const clauses = [
-    "status IN ('completed', 'orphaned')",
-    "duration_ms IS NOT NULL",
-  ];
+  const clauses = [COUNTED_TURNS, "duration_ms IS NOT NULL"];
   const params: (string | number)[] = [];
   if (opts.namespaces && opts.namespaces.length > 0) {
     const placeholders = opts.namespaces.map(() => "?").join(", ");

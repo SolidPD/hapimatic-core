@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { chmod, rename, writeFile, readdir, mkdir } from "node:fs/promises";
+import { readdir, mkdir } from "node:fs/promises";
 import { existsSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, posix } from "node:path";
@@ -14,6 +14,11 @@ import {
 } from "./conflictDetection";
 import type { Conflict } from "./conflictDetection";
 import { readDestination } from "./regularFile";
+import {
+  ATOMIC_WRITE_OPS,
+  replaceViaTmp,
+  type AtomicWriteOps,
+} from "./commitFs";
 import type {
   McpFileMergeResult,
   McpImportResult,
@@ -419,7 +424,8 @@ async function mergeIntoConfigFile(
   configPath: string,
   items: readonly McpMergeItem[],
   overwrite: ReadonlySet<string>,
-  createIfMissing: boolean
+  createIfMissing: boolean,
+  ops: AtomicWriteOps = ATOMIC_WRITE_OPS
 ): Promise<McpFileMergeResult | null> {
   if (!createIfMissing && !existsSync(configPath)) return null;
 
@@ -516,9 +522,18 @@ async function mergeIntoConfigFile(
         // file is preserved by rename; the chmod after is umask-defense (mirrors
         // writeSettings, #1955). This TIGHTENS a pre-existing config from whatever
         // mode it had — deliberate, per the ADR file-mode decision.
-        await writeFile(tmpPath, serialized, { mode: 0o600 });
-        await rename(tmpPath, configPath);
-        await chmod(configPath, 0o600).catch(() => {});
+        // #4135: a failed write or rename removes the tmp file, a copy of this
+        // whole config. Its name stays `.claude.json.tmp.*`, because the golden
+        // image build deletes and then checks that name; and the chmod stays out
+        // of the write, because a file system that refuses it must not fail the merge.
+        await replaceViaTmp(
+          tmpPath,
+          configPath,
+          0o600,
+          () => ops.writeFile(tmpPath, serialized, { mode: 0o600 }),
+          ops
+        );
+        await ops.chmod(configPath, 0o600).catch(() => {});
       }
 
       return { configPath, imported, skipped };
@@ -583,12 +598,20 @@ export async function importMcpServers(opts: {
   hostConfigPath?: string;
   accountConfigBases?: readonly string[];
   overwrite?: ReadonlySet<string>;
+  /** #4135 test seam: the fs ops of each merge's write. */
+  writeOps?: AtomicWriteOps;
 }): Promise<McpImportResult> {
   const hostConfigPath = opts.hostConfigPath ?? join(homedir(), ".claude.json");
   const overwrite = opts.overwrite ?? new Set<string>();
 
   const host =
-    (await mergeIntoConfigFile(hostConfigPath, opts.items, overwrite, true)) ??
+    (await mergeIntoConfigFile(
+      hostConfigPath,
+      opts.items,
+      overwrite,
+      true,
+      opts.writeOps
+    )) ??
     ({
       configPath: hostConfigPath,
       imported: [],
@@ -605,7 +628,8 @@ export async function importMcpServers(opts: {
         configPath,
         opts.items,
         overwrite,
-        false
+        false,
+        opts.writeOps
       );
       if (result) perAccount.push(result);
     }

@@ -10,6 +10,7 @@ import {
 import type { QueueDrainAnswer, SyncEngine } from "../sync/syncEngine";
 import type { PaymentMethodTarget } from "../sync/accountRestart";
 import { protectedSeatForwardHeaders } from "../sync/protectedSeat";
+import { queuePath, type QueuePlace } from "../sync/queuePlace";
 import type { NodeRegistry } from "../federation/nodeRegistry";
 import { resolveLocalNodeIdentity } from "../config/nodeLabel";
 import {
@@ -1417,20 +1418,17 @@ export class SessionService {
   async removeQueuedMessageAt(
     sessionId: string,
     namespace: string,
-    position: number
+    place: QueuePlace
   ): Promise<SessionMutationResult> {
     if (this.isLocalSession(sessionId)) {
-      const removed = this.engine.removeQueuedMessageAt(
-        sessionId,
-        namespace,
-        position
-      );
-      return removed ? { type: "success" } : { type: "not-found" };
+      return this.engine.removeQueuedMessageAt(sessionId, namespace, place)
+        ? { type: "success" }
+        : { type: "not-found" };
     }
 
     const result = await this.proxyToNode(
       sessionId,
-      `/queue/${encodeURIComponent(String(position))}`,
+      queuePath(place),
       "DELETE",
       namespace
     );

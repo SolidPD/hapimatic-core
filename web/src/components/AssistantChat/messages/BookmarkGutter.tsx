@@ -5,6 +5,7 @@ import { useHappyChatContext } from "@/components/AssistantChat/context";
 import { usePlatform } from "@/hooks/usePlatform";
 import { useDoubleTap } from "@/hooks/useDoubleTap";
 import { useLongPress } from "@/hooks/useLongPress";
+import { isInOwnBox } from "@/lib/ownBox";
 import {
   bookmarkSpotOffsetPx,
   resolveBookmarkAnchor,
@@ -175,7 +176,10 @@ export function BookmarkGutter({ messageId }: { messageId: string }) {
   // runs the (optimistic, fire-and-forget) clearAll().
   const [showClearConfirm, setShowClearConfirm] = useState(false);
 
+  // Whether the last press since the menu opened began beside it (#7551).
+  const pressedBeside = useRef(false);
   const openMenu = useCallback(() => {
+    pressedBeside.current = false;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     setMenuPos({
@@ -194,6 +198,17 @@ export function BookmarkGutter({ messageId }: { messageId: string }) {
     },
     [hoverCapable]
   );
+
+  // A press in the menu or the dialog below comes up here through React (#7551).
+  // What begins something asks, and so does the end of a touch, which always
+  // comes to where the touch began: in the menu it would find the hold that
+  // opened it still noted, and take the tap away. The end of a mouse's press
+  // does not ask: one that began on the strip must still clear its timer.
+  const own =
+    <E extends React.SyntheticEvent<Element>>(handle: (event: E) => void) =>
+    (event: E): void => {
+      if (isInOwnBox(event)) handle(event);
+    };
 
   return (
     <div
@@ -216,21 +231,21 @@ export function BookmarkGutter({ messageId }: { messageId: string }) {
       // are width-agnostic, so double-tap placement (#3146) is unaffected.
       className="relative w-5 shrink-0 touch-manipulation select-none [-webkit-touch-callout:none]"
       data-bookmark-message={messageId}
-      onPointerDown={e => {
+      onPointerDown={own(e => {
         lastPointRef.current = { x: e.clientX, y: e.clientY };
         doubleTap.onPointerDown(e);
-      }}
-      onMouseDown={longPress.onMouseDown}
+      })}
+      onMouseDown={own(longPress.onMouseDown)}
       onMouseUp={longPress.onMouseUp}
       onMouseLeave={e => {
         setGhostY(null);
         longPress.onMouseLeave(e);
       }}
-      onMouseMove={handleMouseMove}
-      onTouchStart={longPress.onTouchStart}
-      onTouchEnd={longPress.onTouchEnd}
+      onMouseMove={own(handleMouseMove)}
+      onTouchStart={own(longPress.onTouchStart)}
+      onTouchEnd={own(longPress.onTouchEnd)}
       onTouchMove={longPress.onTouchMove}
-      onContextMenu={longPress.onContextMenu}
+      onContextMenu={own(longPress.onContextMenu)}
       title={
         isBookmarked
           ? "Bookmarked (double-tap a bookmark to remove — hold for options)"
@@ -285,10 +300,15 @@ export function BookmarkGutter({ messageId }: { messageId: string }) {
               // content-bounds-allow: invisible click-away layer behind the bookmark menu; it draws nothing
               className="fixed inset-0 z-[70] select-none [-webkit-touch-callout:none]"
               data-tap-layer=""
+              onPointerDown={e => {
+                pressedBeside.current = e.target === e.currentTarget;
+              }}
               onClick={() => setMenuPos(null)}
+              // Android sends this for the hold that opened the menu too, and
+              // after our own timer it lands here: that one closes nothing.
               onContextMenu={e => {
                 e.preventDefault();
-                setMenuPos(null);
+                if (pressedBeside.current) setMenuPos(null);
               }}
             >
               <div

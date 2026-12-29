@@ -82,9 +82,9 @@ const updateParentSchema = z.object({
 // Issue #1507: body for the daemon-triggered token-refresh restart endpoint.
 const tokenRefreshSchema = z.object({
   accountUuid: z.string().uuid(),
-  // Issue #4679: the daemon forces the restart of a session still busy past its
-  // ceiling after a rotation (skips only the busy guard). Optional, so an older
-  // daemon's body parses unchanged.
+  // Issue #4679: the daemon sends it once a session has waited past its ceiling.
+  // Since #7735 it skips nothing: it only brings the notice about a protected seat
+  // that waits. Optional, so an older daemon's body parses unchanged.
   force: z.boolean().optional(),
 });
 

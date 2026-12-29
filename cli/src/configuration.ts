@@ -195,13 +195,12 @@ class Configuration {
   public readonly boundRotationLeadMs: number;
 
   /**
-   * Issue #4679: how long a post-rotation restart may stay deferred by a busy
-   * session before the daemon forces it, in ms
-   * (HAPI_TOKEN_RESTART_FORCE_AFTER_MS, default 600_000 = 10 min). After a
-   * rotation the session's token is revoked, so its turn cannot complete; the
-   * ceiling also covers a frozen `thinking:true` session or a stuck background
-   * count. `0` disables forcing (the restart then waits for idle indefinitely);
-   * a non-numeric or negative value falls back to the default.
+   * Issue #4679: after how long of waiting the daemon says so in its log and
+   * sends `force` with its question, in ms (HAPI_TOKEN_RESTART_FORCE_AFTER_MS,
+   * default 600_000 = 10 min). Since #7735 the hub skips nothing for it: no clock
+   * ends a session, and `force` only brings the notice about a protected session
+   * that waits. A hub of v1.10.1 still skips its busy guard for it. `0` never
+   * sends it; a non-numeric or negative value falls back to the default.
    */
   public readonly tokenRestartForceAfterMs: number;
 

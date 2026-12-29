@@ -633,7 +633,8 @@ export class ContextResetService {
   }
 
   /**
-   * A turn ended. Claude wrappers send only `completed` and `interrupted`.
+   * A turn ended. Claude wrappers send `completed` and `interrupted`, and under tmux
+   * and pty, where no reset is armed, `errored` as well (#4684).
    * `labelEvents` is the turn's parsed label events, or null when the turn was
    * not parsed (an orphan of a restart).
    */

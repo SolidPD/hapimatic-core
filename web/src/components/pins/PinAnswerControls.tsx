@@ -37,7 +37,12 @@ import {
   useActionRowFit,
   type ActionCollapseRank,
 } from "@/lib/pins/actionRowFit";
-import { recommendedOption, type PinViewModel } from "@/lib/pins/ledger";
+import { closedLine, useTypingOn } from "@/lib/pins/keptOpen";
+import {
+  COMPLETED_STATUSES,
+  recommendedOption,
+  type PinViewModel,
+} from "@/lib/pins/ledger";
 import { registerNoteDraft } from "@/lib/pins/noteDrafts";
 import { textLimitState, type TextLimitWhat } from "@/lib/pins/textLimit";
 import { cn } from "@/lib/utils";
@@ -186,6 +191,9 @@ export type AnswerPanels = {
   noting: boolean;
   toggleAsk: () => void;
   toggleNote: () => void;
+  /** #8155: open a field one way, for the words of a pin that has closed. */
+  openAsk: () => void;
+  openNote: () => void;
 };
 
 /** Which answer fields are open under a pin's action row. */
@@ -197,6 +205,8 @@ export function useAnswerPanels(): AnswerPanels {
     noting,
     toggleAsk: useCallback(() => setAsking(on => !on), []),
     toggleNote: useCallback(() => setNoting(on => !on), []),
+    openAsk: useCallback(() => setAsking(true), []),
+    openNote: useCallback(() => setNoting(true), []),
   };
 }
 
@@ -285,6 +295,41 @@ export function PinAnswerButtons(props: {
   );
 }
 
+/** #8155: closes the line above the words of a pin that has closed. */
+export const WORDS_STILL_HERE = "Your words are still here.";
+
+/**
+ * #8155: the line directly above a field, in a slot that is always there, so
+ * the field under it is never drawn anew: what closed the pin, from its own
+ * record; or that the pin changed since `typed`, the revision of the last
+ * letter in this field; or, where the field does not know (a reload, another
+ * copy), since the revision staging keeps the words with and Submit sends.
+ */
+function FieldLine(props: { pin: Pin; hasWords: boolean; typed?: number }) {
+  const { pin, hasWords, typed } = props;
+  const { sessionId, timeZone } = usePinsContext();
+  const kept = useStagedPin(sessionId, pin.key)?.rev;
+  const older = (rev: number | undefined) =>
+    hasWords && rev !== undefined && rev < pin.revision;
+  const now = `this pin is now revision ${pin.revision}.`;
+  const line = COMPLETED_STATUSES.has(pin.status)
+    ? `${closedLine(pin, timeZone)}${hasWords ? ` ${WORDS_STILL_HERE}` : ""}`
+    : older(typed)
+      ? `Typed on revision ${typed}; ${now}`
+      : older(kept)
+        ? `Kept with revision ${kept}; ${now}`
+        : null;
+  return (
+    <div role="status" data-pin-field-line="">
+      {line ? (
+        <span className="mb-1 block text-[length:var(--text-body-dense)] text-[var(--status-warn)]">
+          {line}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 /**
  * A staged text field: the note (#6450) and the write-in (#6803) share it, so
  * both keep every #6768 rule. Its text lives in local state and is staged about
@@ -339,6 +384,7 @@ export function StagedTextField(props: {
   target.current = { pin: props.pin, save: props.save };
   /** #6803 (R4): the pin on screen at the last keystroke. */
   const typedPin = useRef<Pin | null>(null);
+  const typing = useTypingOn(props.sessionId, props.pin.key);
   // #6994 (R14, RM1): text here not yet staged turns a running automatic pick
   // off at once, through the words guard; dictation engages it on its start.
   const holdWords = useFieldWords(props.sessionId, props.pin.key);
@@ -359,6 +405,7 @@ export function StagedTextField(props: {
     if (latest.current.trim() === staged.trim()) return;
     latest.current = staged;
     dirty.current = false;
+    typedPin.current = null;
     setText(staged);
     holdWords(false);
   }, [staged, holdWords]);
@@ -397,6 +444,11 @@ export function StagedTextField(props: {
       .join(" ") || undefined;
   return (
     <div className={props.className}>
+      <FieldLine
+        pin={props.pin}
+        hasWords={text.trim() !== ""}
+        typed={typedPin.current?.revision}
+      />
       <Textarea
         rows={3}
         value={text}
@@ -424,7 +476,11 @@ export function StagedTextField(props: {
           latest.current = event.currentTarget.value;
           commit();
         }}
-        onBlur={commit}
+        onFocus={typing.on}
+        onBlur={event => {
+          commit();
+          typing.off(event);
+        }}
       />
       <TextLimitCounter
         length={text.length}
@@ -555,6 +611,10 @@ function QuestionField(props: {
   const dirty = useRef(false);
   const target = useRef({ sessionId, pin, via });
   target.current = { sessionId, pin, via };
+  // #8155: as in `StagedTextField`; a closed pin takes no more questions.
+  const typedOn = useRef<number | undefined>(undefined);
+  const typing = useTypingOn(sessionId, pin.key);
+  const closed = COMPLETED_STATUSES.has(pin.status);
   const counterId = useId();
   // #6994 (R14, SR2): a question typed here and not yet staged turns a running
   // automatic pick off at once, as the note's field does, dictation included.
@@ -576,6 +636,7 @@ function QuestionField(props: {
     if (latest.current.trim() === staged.trim()) return;
     latest.current = staged;
     dirty.current = false;
+    typedOn.current = undefined;
     setDraft(staged);
     holdWords(false);
   }, [staged, holdWords]);
@@ -592,6 +653,10 @@ function QuestionField(props: {
   }, [commit]);
 
   const full = count >= STAGED_QUESTIONS_MAX;
+  // A field that locks itself runs no blur.
+  useEffect(() => {
+    if (full) typing.drop();
+  }, [full, typing]);
   const length = draft.trim().length;
   const limit = textLimitState(length, STAGED_QUESTION_MAX_CHARS);
   const over = limit.over > 0;
@@ -611,6 +676,11 @@ function QuestionField(props: {
   };
   return (
     <div className="mt-1.5">
+      <FieldLine
+        pin={pin}
+        hasWords={draft.trim() !== ""}
+        typed={typedOn.current}
+      />
       <Textarea
         rows={2}
         value={draft}
@@ -625,6 +695,7 @@ function QuestionField(props: {
             : "Your question about this pin"
         }
         onChange={event => {
+          typedOn.current = pin.revision;
           setDraft(event.target.value);
           latest.current = event.target.value;
           dirty.current = true;
@@ -642,14 +713,16 @@ function QuestionField(props: {
           latest.current = event.currentTarget.value;
           commit();
         }}
-        onBlur={() => {
+        onFocus={typing.on}
+        onBlur={event => {
           if (dirty.current) commit();
           else holdWords(false);
+          typing.off(event);
         }}
         onKeyDown={event => {
           if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
             event.preventDefault();
-            add();
+            if (!closed) add();
           }
         }}
       />
@@ -659,22 +732,24 @@ function QuestionField(props: {
         what="question"
         id={counterId}
       />
-      <div className="mt-1 flex">
-        <HoverTooltipButton
-          type="button"
-          content={
-            over
-              ? "Shorten the question to add it"
-              : "Stage this question; it goes with your next Submit"
-          }
-          disabled={full || !draft.trim() || over}
-          onClick={add}
-          className={`${GO_CLASS} disabled:opacity-50`}
-          style={PIN_ACTION_STYLE}
-        >
-          Add question
-        </HoverTooltipButton>
-      </div>
+      {closed ? null : (
+        <div className="mt-1 flex">
+          <HoverTooltipButton
+            type="button"
+            content={
+              over
+                ? "Shorten the question to add it"
+                : "Stage this question; it goes with your next Submit"
+            }
+            disabled={full || !draft.trim() || over}
+            onClick={add}
+            className={`${GO_CLASS} disabled:opacity-50`}
+            style={PIN_ACTION_STYLE}
+          >
+            Add question
+          </HoverTooltipButton>
+        </div>
+      )}
     </div>
   );
 }
@@ -851,13 +926,18 @@ export function PinAnswerFields(props: {
   const questions = staged?.questions ?? [];
   // #6539: no question beside a dismissal, so its field is closed while one is
   // staged (`PinDetail` also closes the panel, so Undo does not re-open it).
-  const asking = panels.asking && staged?.dismiss !== true;
+  const closed = COMPLETED_STATUSES.has(pin.status);
+  const asking = panels.asking && (closed || staged?.dismiss !== true);
   // #6994 (RM3): a question typed but not added stays in sight with Ask closed.
   const draft = asking ? undefined : staged?.questionDraft?.trim() || undefined;
   return (
     <>
-      <PickStillOnLine sessionId={sessionId} pin={pin} />
-      <UnsentMarkLine sessionId={sessionId} pinKey={pin.key} />
+      {closed ? null : (
+        <>
+          <PickStillOnLine sessionId={sessionId} pin={pin} />
+          <UnsentMarkLine sessionId={sessionId} pinKey={pin.key} />
+        </>
+      )}
       {panels.noting ? (
         <NoteField
           sessionId={sessionId}
@@ -903,6 +983,10 @@ export function PinAnswerFields(props: {
           </HoverTooltipButton>
         </div>
       ) : null}
+      {/* #8155: only added questions stand on it, so no field says it. */}
+      {closed && !panels.noting && !asking && !staged?.writeIn ? (
+        <FieldLine pin={pin} hasWords={questions.length > 0} />
+      ) : null}
       {questions.length > 0 ? (
         <ul className="mt-1.5 grid gap-1">
           {questions.map((question, index) => (
@@ -916,7 +1000,7 @@ export function PinAnswerFields(props: {
                   {question}
                 </span>
                 <span className="block text-[length:var(--text-caption)] text-[var(--app-hint)]">
-                  Goes with your next Submit
+                  {closed ? "Not sent" : "Goes with your next Submit"}
                 </span>
               </span>
               <HoverTooltipButton

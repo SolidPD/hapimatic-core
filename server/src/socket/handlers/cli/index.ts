@@ -14,6 +14,8 @@ import type { SocketServer, SocketWithData } from "../../socketTypes";
 import type { ErrorLogger } from "../../../logging/errorLogger";
 import type { MessageWriteRetryQueue } from "./messageWriteRetryQueue";
 import type { ContextResetSocketPort } from "./sessionHandlers";
+import { safeOn } from "../safeOn";
+import { hasAnswer } from "./answer";
 import { recordFirstCliConnect } from "./cliConnectFloors";
 import { registerMachineHandlers } from "./machineHandlers";
 import { registerRpcHandlers } from "./rpcHandlers";
@@ -139,6 +141,7 @@ export function registerCliHandlers(
     onSessionEnd,
     onMachineAlive,
     onWebappEvent,
+    errorLogger,
   } = deps;
   const terminalNamespace = io.of("/terminal");
   const claudePtyNamespace = io.of("/claude-pty");
@@ -240,7 +243,7 @@ export function registerCliHandlers(
       ? s => deps.runnerIdentity?.afterDroppedReport(s)
       : undefined;
 
-  registerRpcHandlers(socket, rpcRegistry);
+  registerRpcHandlers(socket, rpcRegistry, errorLogger);
   registerSessionHandlers(socket, {
     store,
     resolveSessionAccess,
@@ -255,7 +258,7 @@ export function registerCliHandlers(
     onTurnOpen: deps.onTurnOpen,
     onTurnFinalize: deps.onTurnFinalize,
     onProviderUsageSnapshot: deps.onProviderUsageSnapshot,
-    errorLogger: deps.errorLogger,
+    errorLogger,
     messageWriteRetryQueue: deps.messageWriteRetryQueue,
     gateReport,
     afterDroppedReport,
@@ -268,12 +271,14 @@ export function registerCliHandlers(
     emitAccessError,
     onMachineAlive,
     onWebappEvent,
+    errorLogger,
   });
   registerTerminalHandlers(socket, {
     terminalRegistry,
     terminalNamespace,
     resolveSessionAccess,
     emitAccessError,
+    errorLogger,
   });
   registerClaudePtyCliHandlers(socket, {
     claudePtyRegistry,
@@ -282,13 +287,15 @@ export function registerCliHandlers(
     emitAccessError,
     gateReport,
     afterDroppedReport,
+    errorLogger,
   });
 
-  socket.on("ping", (callback: () => void) => {
-    callback();
+  safeOn(socket, "ping", { errorLogger }, (...args: unknown[]) => {
+    const answer = args.at(-1);
+    if (hasAnswer(socket, "ping", answer)) answer();
   });
 
-  socket.on("disconnect", () => {
+  safeOn(socket, "disconnect", { errorLogger }, () => {
     rpcRegistry.unregisterAll(socket);
     cleanupTerminalHandlers(socket, { terminalRegistry, terminalNamespace });
     cleanupClaudePtyCliHandlers(socket, {
@@ -322,7 +329,14 @@ export function registerCliHandlers(
           );
           return;
         }
-        archiveCallback(sessionId);
+        // #7997: a throw inside a timer would end the hub.
+        try {
+          archiveCallback(sessionId);
+        } catch (error) {
+          console.error(
+            `[hub] archiving session ${sessionId} after its lost connection failed: ${error instanceof Error ? error.message : String(error)}`
+          );
+        }
       }, DISCONNECT_GRACE_MS);
       disconnectGraceTimers.set(sessionId, timer);
     }

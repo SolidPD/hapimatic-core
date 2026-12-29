@@ -39,7 +39,7 @@ function OmissionGroup({
       </h3>
       <ul className="flex flex-col gap-0.5 text-[length:var(--text-body-dense)] text-[var(--app-hint)]">
         {rows.map((o, i) => (
-          <li key={i}>
+          <li key={i} className="break-words">
             <span className="font-medium text-[var(--app-fg)]">
               {o.surface}
             </span>{" "}

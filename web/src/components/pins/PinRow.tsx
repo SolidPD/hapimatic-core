@@ -4,6 +4,11 @@ import { Check, PenLine, RefreshCw, Star, X } from "lucide-react";
 import { isReservedPinKey } from "@hapi/protocol";
 import { tokens } from "@/design/tokens";
 import { FadeTruncate } from "@/components/session/FadeTruncate";
+import {
+  KEPT_DRAFTS_TOOLTIP,
+  Receipt,
+  useReopenAction,
+} from "@/components/pins/CompletedPinRow";
 import { PinDetail } from "@/components/pins/PinDetail";
 import {
   DISMISS_LABEL,
@@ -26,6 +31,7 @@ import {
   useTitleWraps,
 } from "@/components/pins/pinsShared";
 import {
+  COMPLETED_STATUSES,
   isPinNew,
   isPinRevised,
   mootNotice,
@@ -223,6 +229,8 @@ export type PinRowProps = {
   armed: boolean;
   onToggle: (key: string) => void;
   onStar: (key: string, starred: boolean) => void;
+  /** #6456 (R8), #8155: Reopen on a kept pin that was superseded. */
+  onReopen?: (key: string) => Promise<unknown>;
   /** Registers the row with the list's one IntersectionObserver. */
   observe: (key: string, element: Element | null) => void;
   /** Extra actions in the expanded pin (a slot; G adds links). */
@@ -255,11 +263,16 @@ export type PinRowProps = {
  * edge (`FadeTruncate`), never an ellipsis. An expanded pin whose title does
  * not fit shows it whole: the title wraps, the star, kind, pill and chevron
  * keep the first line, and the signals move to the end of the facts line.
+ * #8155: a closed pin is drawn here only when a list kept it for the words typed
+ * on it (`useKeptOpen`). It has no star and no signals, and the Completed
+ * receipt stands in place of the answer pill, so it never looks open.
  */
 export const PinRow = memo(function PinRow(props: PinRowProps) {
   const { model, expanded, armed, onToggle, onStar, observe } = props;
   const { pin } = model;
-  const isNew = isPinNew(pin);
+  const closed = COMPLETED_STATUSES.has(pin.status);
+  const isNew = !closed && isPinNew(pin);
+  const reopen = useReopenAction(pin, props.onReopen);
   // #6994 (the Pins PM's Q2): a failed turn-off may leave the automatic pick
   // armed beside the operator's words, or let one be added (round 4, BH1), so
   // the collapsed row shows it; the expanded pin shows the line itself, with
@@ -269,7 +282,9 @@ export const PinRow = memo(function PinRow(props: PinRowProps) {
   // #6994 PR-C round 14: the same dot while the pin's unsent-words mark has not
   // reached its node for the bound; one dot whatever holds.
   const markLag = useUnsentMarkLag(sessionId, pin.key);
-  const markerLabel = pinRowMarkerLabel(pickFailure, markLag);
+  const markerLabel = closed
+    ? KEPT_DRAFTS_TOOLTIP
+    : pinRowMarkerLabel(pickFailure, markLag);
   const toggle = useCallback(() => onToggle(pin.key), [onToggle, pin.key]);
   const register = useCallback(
     (element: HTMLDivElement | null) => observe(pin.key, element),
@@ -300,32 +315,34 @@ export const PinRow = memo(function PinRow(props: PinRowProps) {
         style={ROW_STYLE}
       >
         <span onClick={stopRowToggle} className="flex">
-          <PinTipButton
-            armed={armed}
-            type="button"
-            tooltip={
-              pin.starred
-                ? "Starred: kept at the top. Click to unstar"
-                : "Star to keep it at the top"
-            }
-            aria-label={pin.starred ? "Unstar pin" : "Star pin"}
-            aria-pressed={pin.starred}
-            onClick={() => onStar(pin.key, !pin.starred)}
-            className="grid place-items-center"
-            style={{
-              width: "18px",
-              height: "28px",
-              color: pin.starred
-                ? tokens.pins.star
-                : "color-mix(in srgb, var(--app-hint) 70%, transparent)",
-            }}
-          >
-            <Star
-              style={STAR_ICON}
-              fill={pin.starred ? "currentColor" : "none"}
-              aria-hidden
-            />
-          </PinTipButton>
+          {closed ? null : (
+            <PinTipButton
+              armed={armed}
+              type="button"
+              tooltip={
+                pin.starred
+                  ? "Starred: kept at the top. Click to unstar"
+                  : "Star to keep it at the top"
+              }
+              aria-label={pin.starred ? "Unstar pin" : "Star pin"}
+              aria-pressed={pin.starred}
+              onClick={() => onStar(pin.key, !pin.starred)}
+              className="grid place-items-center"
+              style={{
+                width: "18px",
+                height: "28px",
+                color: pin.starred
+                  ? tokens.pins.star
+                  : "color-mix(in srgb, var(--app-hint) 70%, transparent)",
+              }}
+            >
+              <Star
+                style={STAR_ICON}
+                fill={pin.starred ? "currentColor" : "none"}
+                aria-hidden
+              />
+            </PinTipButton>
+          )}
         </span>
         <PinKindBadge
           kind={pin.kind}
@@ -377,12 +394,14 @@ export const PinRow = memo(function PinRow(props: PinRowProps) {
             <PinRowMarker armed={armed} label={markerLabel} />
           ) : null}
         </div>
-        <PinSignals {...signals} stowed={wraps} />
+        {closed ? <span /> : <PinSignals {...signals} stowed={wraps} />}
         <span
           onClick={stopRowToggle}
           className={`flex justify-end${wraps ? " h-7 items-center" : ""}`}
         >
-          {isReservedPinKey(pin.key) ? (
+          {closed ? (
+            <Receipt model={model} armed={armed} />
+          ) : isReservedPinKey(pin.key) ? (
             <ReservedPinPill
               pin={pin}
               armed={armed}
@@ -403,10 +422,18 @@ export const PinRow = memo(function PinRow(props: PinRowProps) {
       {expanded ? (
         <PinDetail
           model={model}
-          actions={props.actions}
+          actions={reopen.button ?? props.actions}
           mode={props.mode}
-          factsEnd={wraps ? <PinSignals {...signals} /> : undefined}
+          factsEnd={wraps && !closed ? <PinSignals {...signals} /> : undefined}
         />
+      ) : null}
+      {reopen.error ? (
+        <p
+          role="status"
+          className="px-2 pb-1 text-[length:var(--text-body-dense)] text-[var(--status-warn)]"
+        >
+          {reopen.error}
+        </p>
       ) : null}
     </div>
   );

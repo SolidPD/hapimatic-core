@@ -141,7 +141,7 @@ type Queued = QueuedOp & {
 
 type ErrorClass = "busy" | "table" | "own";
 
-function classify(error: unknown): ErrorClass {
+export function classify(error: unknown): ErrorClass {
   if (isSqliteBusy(error)) return "busy";
   const code =
     error && typeof error === "object"

@@ -9,6 +9,7 @@ import {
 import { detectCapabilities } from "./capabilityDetector";
 import { MAX_PEERS } from "./nodeRegistry";
 import { isValidPeerUrl } from "../utils/urlValidator";
+import { inBackground } from "../utils/inBackground";
 import type { PeerStore, StoredPeer } from "../store/peerStore";
 
 const FETCH_TIMEOUT_MS = 10_000;
@@ -97,7 +98,7 @@ export class PeerAnnouncer {
     // Delay startup to let the server fully initialize
     this.startupTimer = setTimeout(() => {
       this.startupTimer = null;
-      void this.discoverFromSeeds();
+      inBackground("looking for the known machines", this.discoverFromSeeds());
       this.loop.start();
     }, STARTUP_DELAY_MS);
   }

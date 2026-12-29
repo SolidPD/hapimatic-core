@@ -18,6 +18,7 @@ import {
   fetchOauthProfile,
   generatePkce,
   OauthLoginError,
+  signInPlan,
   type FetchLike,
 } from "./anthropicOauthLoginClient";
 import {
@@ -571,6 +572,7 @@ export class AccountLoginService {
         this.predictReplacedDeadline(replaced, accountUuid, nowMs, folder),
       { ...folder, nowMs }
     );
+    const plan = signInPlan(profile, replaced, accountUuid);
     const candidate = {
       schema_version: 1 as const,
       accountUuid,
@@ -579,11 +581,7 @@ export class AccountLoginService {
       organizationName: profile?.organizationName ?? "",
       displayName: profile?.displayName ?? "",
       billingType: "",
-      // subscriptionType/rateLimitTier are display-only (plan badge) and are NOT
-      // part of the token/profile contract Hapimatic captures — they populate on
-      // the next token refresh. Default "" (matches AccountStore migration).
-      subscriptionType: "",
-      rateLimitTier: "",
+      ...plan,
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
       expiresAt: tokens.expiresAt,
@@ -626,6 +624,8 @@ export class AccountLoginService {
             expiresAt: tokens.expiresAt,
             scopes: tokens.scopes,
             refreshTokenExpiresAt: deadline.at,
+            subscriptionType: profile?.subscriptionType,
+            rateLimitTier: profile?.rateLimitTier,
           },
           layout
         );

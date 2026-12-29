@@ -28,6 +28,7 @@ import {
   INTERVAL_FEED_CAPABILITY,
   SESSION_API_KEY_SWITCH_CAPABILITY,
   SHARED_API_KEYS_CAPABILITY,
+  UPLOADS_OUTLIVE_DELETE_CAPABILITY,
   MCP_SET_CAPABILITY,
   NATIVE_SELECTION_CAPABILITY,
   OPERATOR_FACING_CAPABILITY,
@@ -254,6 +255,9 @@ export function detectCapabilities(opts?: {
       // Issue #6740: static too — this binary's session-account receiver takes a
       // key by qualified reference. An older owner answers it with a 400.
       SESSION_API_KEY_SWITCH_CAPABILITY,
+      // Issue #6656: static too: this binary's deletion removes no upload. An
+      // older one wipes the folder with its last session.
+      UPLOADS_OUTLIVE_DELETE_CAPABILITY,
       // Issue #6978: static too — this binary serves the out-of-credit report
       // receiver. A requester skips a home without it, so the key stays unstamped.
       API_KEY_CREDIT_REPORT_CAPABILITY,

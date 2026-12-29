@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { z } from "zod";
+import type { ErrorLogger } from "../../../logging/errorLogger";
 import type { RpcRegistry } from "../../rpcRegistry";
 import type { SocketWithData } from "../../socketTypes";
+import { safeOn } from "../safeOn";
 
 /**
  * Runtime guard for the optional `meta` field carried on `rpc-register`
@@ -38,10 +40,11 @@ const rpcUnregisterSchema = z.object({
 
 export function registerRpcHandlers(
   socket: SocketWithData,
-  rpcRegistry: RpcRegistry
+  rpcRegistry: RpcRegistry,
+  errorLogger?: ErrorLogger | null
 ): void {
   // #6974: exempt from the runner identity gate, see socketEventClasses.ts.
-  socket.on("rpc-register", (data: unknown) => {
+  safeOn(socket, "rpc-register", { errorLogger }, (data: unknown) => {
     const parsed = rpcRegisterSchema.safeParse(data);
     if (!parsed.success) {
       return;
@@ -50,7 +53,7 @@ export function registerRpcHandlers(
   });
 
   // #6974: exempt (removes only its own registration), socketEventClasses.ts.
-  socket.on("rpc-unregister", (data: unknown) => {
+  safeOn(socket, "rpc-unregister", { errorLogger }, (data: unknown) => {
     const parsed = rpcUnregisterSchema.safeParse(data);
     if (!parsed.success) {
       return;

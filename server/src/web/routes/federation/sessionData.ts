@@ -6,6 +6,7 @@ import {
 } from "../../../sync/openPinCountReads";
 import { Hono } from "hono";
 import type { WebAppEnv } from "../../middleware/auth";
+import { SESSION_NAMESPACES_HEADER } from "../../../federation/types";
 import type { FederationDeps } from "./shared";
 import { checkCallerNamespaceIfPresent, checkFederationToken } from "./shared";
 import {
@@ -25,6 +26,7 @@ import {
 } from "@hapi/protocol";
 import { cataloged } from "../../../capabilities/cataloged";
 import type { MessageOrigin } from "../../../sync/sentFrom";
+import { takePasteNoteClaim } from "../../../sync/messageService";
 import { computeApprovalState } from "../../../services/approvalTokens";
 import { loadApprovalHygieneConfig } from "../../../config/approvalHygieneConfig";
 import { loadApprovalTokensConfig } from "../../../config/approvalTokensConfig";
@@ -105,8 +107,10 @@ export function createSessionDataRoutes(
         deps.pinsEnabled === true ? readOpenPinCounts(engine) : null;
       // #7485: one pass over memory for the whole list, never a query per session.
       const branchCounts = engine.getChildBranchCounts();
-      const sessions = allSessions.map(s =>
-        toSessionSummary(
+      // #7862: whose a row is, said only to a hub that asks.
+      const namesAsked = c.req.header(SESSION_NAMESPACES_HEADER) === "1";
+      const sessions = allSessions.map(s => {
+        const row = toSessionSummary(
           s,
           engine.getMessageCountForSession(s.id),
           branchCounts.get(s.id) ?? 0,
@@ -114,8 +118,9 @@ export function createSessionDataRoutes(
           // so they propagate through the existing federation all-sessions poll.
           engine.getSessionWorkflowBadge(s.id),
           pinCounts ? (pinCounts.get(s.id) ?? 0) : undefined
-        )
-      );
+        );
+        return namesAsked ? { ...row, namespace: s.namespace } : row;
+      });
 
       // #6778 PR-A (R12; review H7, plan section 6.2): an EMPTY header report,
       // present in every gate state. No header decides a start any more; the
@@ -201,10 +206,10 @@ export function createSessionDataRoutes(
   // Answers the passthrough from the hub's GET /api/sessions/:id/capabilities
   // (issue #2418) for a session that lives on THIS node. Returns the same
   // {ok,data:{sessionId,capabilities}} envelope the local route returns, so the
-  // hub relays the body verbatim. The hub cannot assert ownership of a remote
-  // session itself (its cached summary carries no namespace), so it names the
-  // caller and this node checks the name, as for the other reads of one session
-  // here (#7676).
+  // hub relays the body verbatim. The hub does not assert ownership of a remote
+  // session itself (it knows the name only from a machine that says it, #7862),
+  // so it names the caller and this node checks the name, as for the other reads
+  // of one session here (#7676).
   app.get(
     "/federation/sessions/:id/capabilities",
     cataloged(
@@ -400,6 +405,13 @@ export function createSessionDataRoutes(
       // sessionId stay on top. A forward without a valid verdict reads `none`.
       const federationOrigin: MessageOrigin | undefined =
         receiveForwardedOrigin(body.origin, "send");
+      // #7908: a paste note is looked at again here, and taken only beside the
+      // first hub's own verdict that a browser sent it (`via.evidence`).
+      const pasteNote = takePasteNoteClaim(
+        body.pasteNote,
+        body.text,
+        federationOrigin
+      );
 
       // #7083 (R3): this owning node reads the session's folder; a gone folder
       // answers the 200 denial body, which the hub relays unchanged.
@@ -421,6 +433,7 @@ export function createSessionDataRoutes(
               typeof body.localId === "string" ? body.localId : undefined,
             sentFrom: "webapp",
             origin: federationOrigin,
+            ...(pasteNote ? { pasteNote } : {}),
           })
       );
       if ("response" in sent) return sent.response;

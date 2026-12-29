@@ -562,10 +562,10 @@ export function HappyComposer(props: {
 
   const handleDeleteQueuedMessage = useCallback(
     (index: number) => {
-      void removeAt(index);
+      void removeAt(index, showToast);
       haptic("light");
     },
-    [removeAt, haptic]
+    [removeAt, haptic, showToast]
   );
 
   const handleUpdateQueuedMessage = useCallback(

@@ -5,8 +5,9 @@
  * forward view is `AccountUsage/AccountNodeRow`).
  *
  * Collapsed it is ONE line whatever the account count, so the card keeps one
- * height at 1, 6 and 25 accounts: a chevron, the account count with a strip of
- * one cell per account (`HealthStrip`, worst first), then the attention text.
+ * height at 1, 6 and 25 accounts: a chevron, the label "Accounts" (#8127), the
+ * account count with a strip of one cell per account (`HealthStrip`, worst
+ * first) that fills the free width, then the attention text.
  * A state with one account names it as its chip, a state with more shows a
  * count, and a node with one account shows that account's chip and age.
  *
@@ -54,6 +55,7 @@ import { Button } from "@/components/ui/button";
 import { HealthStrip } from "@/components/ui/HealthStrip";
 import { HoverTooltipButton } from "@/components/ui/tooltip";
 import { ChevronIcon } from "@/components/icons";
+import { FadeTruncate } from "@/components/session/FadeTruncate";
 import {
   AccountChip,
   accountShortName,
@@ -734,6 +736,13 @@ export function NodeAccountRow(props: NodeAccountRowProps) {
             collapsed={!open}
           />
         </Button>
+        <span
+          data-testid="node-account-label"
+          aria-hidden="true"
+          className="shrink-0 text-[length:var(--text-caption)] leading-none text-[var(--app-hint)]"
+        >
+          Accounts
+        </span>
         <HealthStrip
           tones={members.map(m => memberHealthTone(m.state))}
           tooltip={
@@ -746,11 +755,13 @@ export function NodeAccountRow(props: NodeAccountRowProps) {
           aria-label={`${members.length} ${word}: ${tipLines.slice(1).join("; ")}`}
           data-testid="node-account-strip"
         />
-        <span
+        {/* As wide as its words, so the strip gets the rest (#8127). A chip the
+            line cannot fit fades out at the edge instead of being cut. The side
+            padding holds a chip's ring (2 px outside it) and the age token's
+            touch area (4 px past its text), which are not cut text. */}
+        <FadeTruncate
           data-testid="node-account-summary-text"
-          // A chip the line cannot fit fades out at the edge (CSS ellipsis
-          // only applies to text), instead of being cut mid-label.
-          className="block min-w-0 flex-1 truncate text-[length:var(--text-caption)] leading-7 [mask-image:linear-gradient(90deg,black_calc(100%_-_1rem),transparent)]"
+          className="block pl-0.5 pr-1 text-[length:var(--text-caption)] leading-7"
         >
           <AttentionText
             members={members}
@@ -759,7 +770,7 @@ export function NodeAccountRow(props: NodeAccountRowProps) {
             defaultUuid={defaultUuid}
             rejected={rejected}
           />
-        </span>
+        </FadeTruncate>
       </div>
       {open ? (
         <div

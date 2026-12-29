@@ -1161,9 +1161,6 @@ export async function claudeTmuxRemoteLauncher(
     // Issue #1653 clear-site (iii): onThinkingChange(false) also clears any
     // pending blocked-on-TUI-prompt banner on teardown (see sessionBase).
     session.onThinkingChange(false);
-    // Issue #3235: onThinkingChange no longer clears `rateLimited`, so clear the
-    // chip explicitly on teardown — a dead session must not show a stale chip.
-    session.setRateLimited(null);
 
     session.client.rpcHandlerManager.registerHandler(
       "abort",
@@ -1191,10 +1188,8 @@ export async function claudeTmuxRemoteLauncher(
     }
 
     await scanner.cleanup();
-    // #6065: a scan in flight during cleanup can still deliver a 429 after the
-    // clear above (runScan does not re-check `stopped` once it has read the
-    // file), so clear once more now that no scan can run.
-    session.setRateLimited(null);
+    // #4569: a usage limit goes on behind this launcher (his way to the terminal);
+    // the hub clears it when the session ends.
     // Issue #7774 (R8): Claude has ended, and what it ran in the background with
     // it. No scan can feed the tracker any more.
     session.backgroundAgentTracker.reset();

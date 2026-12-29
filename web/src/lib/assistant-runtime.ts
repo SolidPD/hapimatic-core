@@ -9,6 +9,12 @@ import {
 import { renderEventLabel } from "@/chat/presentation";
 import type { ChatBlock, CliOutputBlock } from "@/chat/types";
 import type { AgentEvent, ToolCallBlock } from "@/chat/types";
+import {
+  isWaiting,
+  MESSAGE_NOT_SHOWN,
+  nameOf,
+} from "@/components/ToolCard/NotShown";
+import { reportNotShown } from "@/lib/notShownReport";
 import type { MessageStatus as HappyMessageStatus, Session } from "@/types/api";
 import type {
   GateDenialOutcome,
@@ -228,6 +234,58 @@ export function isTurnDerivedTitleChange(block: ChatBlock): boolean {
 // AssistantMessage.test.tsx (which stubs assistant-ui wholesale), so the role
 // decision is asserted directly against this pure function.
 export function toThreadMessageLike(block: ChatBlock): ThreadMessageLike {
+  try {
+    // Without a name it would be no card, and nobody could say no to it
+    if (isWaiting(block) && typeof block.tool.name !== "string") {
+      throw new TypeError("no name");
+    }
+    return convertBlock(block);
+  } catch (error) {
+    // No session is known here; the card's id is its own in every one (#8047)
+    const tool =
+      block.kind === "tool-call" ? nameOf(block.tool.name) : undefined;
+    const card = block.id;
+    const place = "handing over";
+    reportNotShown({ sessionId: null, card, place, tool, error });
+    return convertBlock(standInOf(block));
+  }
+}
+
+/** The block without its words: a sentence is drawn in its place. */
+function standInOf(block: ChatBlock): ChatBlock {
+  const { id, createdAt } = block;
+  if (block.kind === "tool-call") {
+    const { tool, children } = block;
+    const lost = {
+      id: tool.id,
+      name: typeof tool.name === "string" ? tool.name : "",
+      state: tool.state,
+      input: null,
+      createdAt,
+      startedAt: tool.startedAt,
+      completedAt: tool.completedAt,
+      description: null,
+      permission: tool.permission,
+      notShown: true,
+    } as const;
+    return {
+      kind: block.kind,
+      id,
+      localId: null,
+      createdAt,
+      tool: lost,
+      children,
+    };
+  }
+  if (block.kind === "agent-event") {
+    const event = { type: "message", message: MESSAGE_NOT_SHOWN };
+    return { kind: block.kind, id, createdAt, event };
+  }
+  const kind = block.kind === "user-text" ? block.kind : "agent-text";
+  return { kind, id, localId: null, createdAt, text: MESSAGE_NOT_SHOWN };
+}
+
+function convertBlock(block: ChatBlock): ThreadMessageLike {
   if (block.kind === "user-text") {
     const messageId = `user:${block.id}`;
     return {

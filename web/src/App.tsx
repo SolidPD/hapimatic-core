@@ -7,7 +7,7 @@ import {
   useNavigate,
 } from "@tanstack/react-router";
 import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
-import type { MessagesResponse } from "@/types/api";
+import type { MessagesResponse, SyncEvent } from "@/types/api";
 import { getTelegramWebApp, isTelegramApp } from "@/hooks/useTelegram";
 import { initializeTheme } from "@/hooks/useTheme";
 import { useAuth } from "@/hooks/useAuth";
@@ -40,6 +40,7 @@ import { AuthErrorBanner } from "@/components/AuthErrorBanner";
 import { SyncingBanner } from "@/components/SyncingBanner";
 import { LoadingState } from "@/components/LoadingState";
 import { BrandedFrame } from "@/components/BrandedFrame";
+import { TreeEnd } from "@/components/layouts/TreeEnd";
 import { ThreadFullscreenProvider } from "@/lib/thread-fullscreen-context";
 import { ToastProvider, useToast } from "@/components/Toast";
 import { NotificationListener } from "@/components/NotificationListener";
@@ -60,6 +61,7 @@ import { migrateLegacyQueue } from "@/lib/migrateLegacyQueue";
 import { useFocusRestoration } from "@/hooks/useFocusRestoration";
 import { getLastSeenSeq, clearSeqTracker } from "@/lib/seq-tracker";
 import { upsertMessagesInCache } from "@/lib/messages";
+import { readAfterGap } from "@/lib/missedEvents";
 import { signOut } from "@/lib/signOut";
 
 export function App() {
@@ -389,23 +391,41 @@ export function App() {
     // Backfill missed messages for the active session using seq tracking.
     // This recovers messages lost during SSE gaps (reconnect, subscription
     // transition, or network interruption).
+    // #8126: the hub can fail at this moment, and no later live message asks for the
+    // gap: the question is asked again after 1, 2, 4, 8, 16, 30, 30 and 30 seconds.
     const backfillPromise =
       selectedSessionId && api
         ? (async () => {
             const lastSeq = getLastSeenSeq(selectedSessionId);
             if (lastSeq === null) return;
             try {
-              const { messages } = await api.getMessagesAfter(
-                selectedSessionId,
-                lastSeq
-              );
+              const { messages } = await queryClient.fetchQuery({
+                queryKey: ["missed-messages", selectedSessionId, token],
+                queryFn: () => api.getMessagesAfter(selectedSessionId, lastSeq),
+                retry: 8,
+                retryDelay: tries => Math.min(1_000 * 2 ** tries, 30_000),
+                gcTime: 0,
+                // A browser can say "offline" while the line works: 1.12.1 asked then too.
+                networkMode: "always",
+              });
               if (messages.length > 0) {
                 console.debug(
                   `[backfill] Recovered ${messages.length} message(s) for session ${selectedSessionId} after seq=${lastSeq}`
                 );
                 queryClient.setQueryData<InfiniteData<MessagesResponse>>(
                   queryKeys.messages(selectedSessionId),
-                  data => upsertMessagesInCache(data, messages)
+                  // A chat that was removed meanwhile stays removed. One that was loaded
+                  // anew takes nothing from below its pages: "Load older" brings that.
+                  data =>
+                    data &&
+                    upsertMessagesInCache(
+                      data,
+                      messages.filter(
+                        m =>
+                          (m.seq ?? Infinity) >=
+                          (data.pages.at(-1)?.page.nextBeforeSeq ?? 0)
+                      )
+                    )
                 );
               }
             } catch {
@@ -453,7 +473,10 @@ export function App() {
       });
   }, [queryClient, selectedSessionId, startSync, endSync, api]);
 
-  const handleSseEvent = useCallback(() => {}, []);
+  const handleSseEvent = useCallback(
+    (event: SyncEvent) => readAfterGap(queryClient, event),
+    [queryClient]
+  );
 
   // Always subscribe to all events to eliminate the SSE reconnection gap
   // that occurs when switching between session list and session detail views.
@@ -484,6 +507,22 @@ export function App() {
   // an offline→online transition (the primary state-preserving reconnect lives
   // in useSSE). No UI — observes the same online/SSE lifecycle as the banners.
   usePwaRecovery();
+
+  // #8129: one object until a part of it changes, because App is drawn again at
+  // every change of the address and each reader of this context with it.
+  const appContext = useMemo(
+    () =>
+      api && token
+        ? {
+            api,
+            token,
+            onLogout: isTelegram ? undefined : handleSignOut,
+            refreshPushSubscription,
+            user,
+          }
+        : null,
+    [api, token, isTelegram, handleSignOut, refreshPushSubscription, user]
+  );
 
   // Loading auth source
   if (isAuthSourceLoading) {
@@ -541,7 +580,7 @@ export function App() {
   }
 
   // Auth error
-  if (authError || !token || !api) {
+  if (authError || !token || !api || !appContext) {
     // If using access token and auth failed, show login again
     if (authSource.type === "accessToken") {
       return (
@@ -586,15 +625,7 @@ export function App() {
       <ReloginLinkListener />
       {/* #2150: a remote spawn that fails or times out after the node accepted it */}
       <RemoteSpawnFailedToastListener />
-      <AppContextProvider
-        value={{
-          api,
-          token,
-          onLogout: isTelegram ? undefined : handleSignOut,
-          refreshPushSubscription,
-          user,
-        }}
-      >
+      <AppContextProvider value={appContext}>
         {/* #6780: the read-back after a tracked Create; inside the context
             because it reads the session's record with `api`. */}
         <TrackedStartListener />
@@ -620,10 +651,15 @@ export function App() {
               <ErrorBoundary resetKey={pathname}>
                 <div className="h-full flex flex-col">
                   <Outlet />
+                  {/* #8129: the page is never the last one here while the router
+                      takes its <script> out and puts a new one in. */}
+                  <TreeEnd />
                 </div>
               </ErrorBoundary>
             </BrandedFrame>
           </ThreadFullscreenProvider>
+          {/* #8129: whatever is drawn beside the frame goes behind this one. */}
+          <TreeEnd />
           <InstallPrompt />
           <SettingsDrawer />
           {/* #3865: the in-app first-run tour — one app-level host (auto-present

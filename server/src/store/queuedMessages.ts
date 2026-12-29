@@ -4,6 +4,8 @@ import { ORIGIN_CLASSES } from "../sync/callerOrigin";
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 
+import { hasMessageWithLocalId } from "./messages";
+
 /**
  * Issue #1325: server-backed message queue.
  *
@@ -15,7 +17,8 @@ import { randomUUID } from "node:crypto";
  * receive {result: "deduplicated", row} instead of a duplicate insert — this
  * is how the legacy sessionStorage migration path stays safe across retries.
  *
- * Ordering: position is a per-session monotonic integer assigned at enqueue.
+ * Ordering: position is a per-session monotonic integer assigned at enqueue,
+ * from the hub's clock (#8229); it has gaps, and no message's place moves.
  * popHeadQueuedMessage performs a transactional SELECT min(position) + DELETE
  * for atomicity against concurrent removeQueuedMessageAt calls.
  */
@@ -86,6 +89,9 @@ export type EnqueueResult =
   | { result: "inserted"; row: StoredQueuedMessage }
   | { result: "deduplicated"; row: StoredQueuedMessage };
 
+/** #8229: see the places in {@link enqueueQueuedMessage}. */
+const FIRST_PLACE_JUMP = 1_000;
+
 export function enqueueQueuedMessage(
   db: Database,
   args: {
@@ -98,7 +104,11 @@ export function enqueueQueuedMessage(
     // Only the two put-backs pass them; no route does.
     createdAt?: number;
     updatedAt?: number;
-  }
+    // #8229: the row that a failed send took out. Only the two put-backs pass it.
+    putBack?: { id: string; position: number };
+  },
+  // #8229: the last place this hub gave out in the session; none since its start.
+  lastPlace?: number
 ): EnqueueResult {
   const txn = db.transaction((): EnqueueResult => {
     if (args.clientGeneratedId) {
@@ -119,11 +129,27 @@ export function enqueueQueuedMessage(
         "SELECT COALESCE(MAX(position), -1) + 1 AS next FROM queued_messages WHERE session_id = ?"
       )
       .get(args.sessionId) as { next: number } | undefined;
-    const position = nextPosRow?.next ?? 0;
-
+    const next = nextPosRow?.next ?? 0;
     const now = Date.now();
+    // #8229: a place is an order and an address, and an edit from an old list
+    // goes by it, so no place is given out twice. The clock holds that over a
+    // restart; `lastPlace` holds it for several messages in one millisecond.
+    // The first place after a start jumps past those that ran ahead of a clock
+    // that was set back. A message put back into an empty queue is found where
+    // it was.
+    const { putBack } = args;
+    let position = Math.max(next, now);
+    if (putBack && next === 0) position = putBack.position;
+    else if (lastPlace === undefined) position += FIRST_PLACE_JUMP;
+    else position = Math.max(position, lastPlace + 1);
+
     const createdAt = args.createdAt ?? now;
-    const id = randomUUID();
+    // #8229: an X names the id, so a put-back keeps it, unless the chat holds a
+    // message under it already: the delivery's double check would skip this one.
+    const id =
+      putBack && !hasMessageWithLocalId(db, args.sessionId, putBack.id)
+        ? putBack.id
+        : randomUUID();
 
     db.prepare(
       `INSERT INTO queued_messages (
@@ -147,6 +173,8 @@ export function enqueueQueuedMessage(
     return { result: "inserted", row: rowToStored(row) };
   });
 
+  // #8229: not `.immediate()`, on purpose. An enqueue that waits for a held
+  // database holds the whole hub up (#7998); it fails at once instead (#7535).
   return txn();
 }
 
@@ -253,27 +281,39 @@ export function updateQueuedMessageAt(
   return txn();
 }
 
+/**
+ * The X of an older page, which knows the place alone. #8229: it moves no other
+ * message, so a place that a page has read never comes to mean another one.
+ */
 export function removeQueuedMessageAt(
   db: Database,
   sessionId: string,
   namespace: string,
   position: number
 ): boolean {
-  const txn = db.transaction((): boolean => {
-    const deleted = db
+  return (
+    db
       .prepare(
         "DELETE FROM queued_messages WHERE session_id = ? AND namespace = ? AND position = ?"
       )
-      .run(sessionId, namespace, position);
-    if (deleted.changes === 0) return false;
-    db.prepare(
-      `UPDATE queued_messages
-       SET position = position - 1
-       WHERE session_id = ? AND namespace = ? AND position > ?`
-    ).run(sessionId, namespace, position);
-    return true;
-  });
-  return txn();
+      .run(sessionId, namespace, position).changes > 0
+  );
+}
+
+/** #8229: the X on a waiting message: that one, wherever it stands, or none. */
+export function removeQueuedMessageById(
+  db: Database,
+  sessionId: string,
+  namespace: string,
+  id: string
+): boolean {
+  return (
+    db
+      .prepare(
+        "DELETE FROM queued_messages WHERE session_id = ? AND namespace = ? AND id = ?"
+      )
+      .run(sessionId, namespace, id).changes > 0
+  );
 }
 
 export function clearQueuedMessages(

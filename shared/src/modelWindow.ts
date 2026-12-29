@@ -269,20 +269,35 @@ export interface ReportedWindow {
   launcherKind?: string | null;
 }
 
+/** `claude-<family>-<version>`, dated or not, as a family and a number to compare. */
+function parseModelId(id: string): { family: string; ver: number } | null {
+  const m = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?$/.exec(undatedModelId(id));
+  return m && { family: m[1], ver: Number(m[2]) * 1000 + Number(m[3] ?? 0) };
+}
+
 /** Newer than the published models, or of a family that is not among them. */
 function isNewerThanList(id: string): boolean {
-  const parse = (value: string): { family: string; ver: number } | null => {
-    const m = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?$/.exec(value);
-    return m && { family: m[1], ver: Number(m[2]) * 1000 + Number(m[3] ?? 0) };
-  };
-  const model = parse(undatedModelId(id));
+  const model = parseModelId(id);
   if (!model) return false;
-  const newest = PUBLISHED_1M_MODEL_IDS.map(parse).reduce(
+  const newest = PUBLISHED_1M_MODEL_IDS.map(parseModelId).reduce(
     (max, listed) =>
       listed?.family === model.family ? Math.max(max, listed.ver) : max,
     -1
   );
   return model.ver > newest;
+}
+
+/**
+ * Whether a chosen model has a window of 200,000 by itself (#6113), so that a
+ * session on it which reports 200,000 got what its user asked for: a Claude model
+ * that is not published as a 1M model and is not newer than those. An id with
+ * `[1m]` asked for the large window; an id of another form is not known. A new
+ * model with a window of 200,000 reads as newer until the list has its generation.
+ */
+export function runsAtSmallWindow(model: string | null | undefined): boolean {
+  const pin = splitModelPin(model);
+  if (!pin || pin.oneMillion || !parseModelId(pin.id)) return false;
+  return !isPublished1M(pin.id) && !isNewerThanList(pin.id);
 }
 
 /**

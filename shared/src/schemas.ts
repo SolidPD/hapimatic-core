@@ -497,7 +497,7 @@ export const MetadataSchema = z
     claudeAccount: ClaudeAccountInfoSchema.optional(),
     /** Origin of this session: "scheduler" (includes heartbeat mode) | "heartbeat" (legacy, maps to scheduled badge) | undefined (user-created) */
     source: z.enum(["scheduler", "heartbeat"]).optional(),
-    /** Schedule kind for scheduler-created sessions */
+    /** Schedule kind for scheduler-created sessions. "at" also for a job whose limit of runs is 1: the standard first block of a later run passes such a session by (#7938) */
     scheduleKind: z.enum(["at", "cron", "every"]).optional(),
     /** Schedule ID for deep-linking back to the spawning schedule */
     scheduleId: z.string().optional(),
@@ -931,6 +931,8 @@ export const SessionSchema = z
         resetText: z.string(),
         resetAt: z.number().nullable(),
         since: z.number(),
+        // #4569: when a message last met the limit with no answer begun yet.
+        unansweredAt: z.number().optional(),
       })
       .nullable()
       .optional(),
@@ -946,6 +948,56 @@ export const SessionSchema = z
       .object({ path: z.string(), since: z.number() })
       .nullable()
       .optional(),
+    /**
+     * Issue #8019: messages of this session wait in the OWNING node's memory,
+     * because its database takes none; `since` is when the oldest of them was
+     * written, `diskFull` that all of them come when its disk has room again.
+     * `null` = none waits. Absent = not known: an older hub, or an
+     * answer given in place of a machine that could not be asked, so a page keeps
+     * what it last read. Ephemeral, as above.
+     */
+    messagesNotSaved: z
+      .object({ since: z.number(), diskFull: z.boolean() })
+      .nullable()
+      .optional(),
+    /**
+     * Issue #7735: the session's restart for its account's new sign-in waits, and
+     * why. `null` = no restart waits; `since` is when the hub first gave this
+     * reason. The words are the hub's `RestartWaitWord`; here `reason` is plain
+     * text, so that an older page never fails on a newer word. Ephemeral like
+     * `workingFolderMissing`; an older machine of the mesh sends no field.
+     */
+    signInRestartWait: z
+      .object({ reason: z.string(), since: z.number() })
+      .nullable()
+      .optional(),
+    /**
+     * Issue #7735: when the hub last knew the session's terminal as held or as
+     * free, by its own clock. Once that is over a minute ago while the session
+     * goes on speaking, a mark that still stands is nobody's (the hub's
+     * `terminalHeld`). Ephemeral like `workingFolderMissing`.
+     */
+    terminalAt: z.number().optional(),
+    /**
+     * Issue #8037: Claude's last word in this session is a refused sign-in, since
+     * then; the hub holds the session's queue while it stands. The program says it
+     * in its heartbeat. `null` = no; ephemeral like `rateLimited`.
+     */
+    signInRefused: z.object({ since: z.number() }).nullable().optional(),
+    /**
+     * Issue #8219: Claude could not answer, since then. The same hold; `trialAt`:
+     * when one waiting message goes as a try, null: never.
+     */
+    noAnswer: z
+      .object({ since: z.number(), trialAt: z.number().nullable() })
+      .nullable()
+      .optional(),
+    /**
+     * Issue #4569: a person has stopped this session, or nobody can tell whether
+     * one has, and no word came since: at a usage limit nothing wakes it by
+     * itself, its queue neither. Written by the hub; ephemeral like `rateLimited`.
+     */
+    limitWaitsForPress: z.boolean().nullable().optional(),
     /**
      * Issue #4383: the full background-Agent snapshot (counts + the bounded
      * per-agent list the modal reads). Ephemeral (no DB persistence — same as
@@ -1305,6 +1357,8 @@ export const SyncEventSchema = z.discriminatedUnion("type", [
     data: z
       .object({
         status: z.string(),
+        /** #8215: the machine whose events this hub missed until now. */
+        nodeId: z.string().optional(),
       })
       .optional(),
   }),

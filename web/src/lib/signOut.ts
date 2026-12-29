@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { buildGatewayLogoutUrl } from "@/lib/ssoStartUrl";
+import { dropAllTyped } from "@/lib/typedDrafts";
 
 /**
  * Sign this browser out of the instance — Settings → Sign Out's single code path
@@ -18,9 +19,12 @@ import { buildGatewayLogoutUrl } from "@/lib/ssoStartUrl";
  * sheet over the still-loaded app, and a bfcache Back or a blocked navigation also leaves
  * this page alive.
  *
+ * What was typed on a question card and not sent goes too (#8234), because the next
+ * person to sign in on this browser may be another one.
+ *
  * The auth-error banner's "Log In" deliberately does NOT use this: it re-authenticates to
  * THIS instance (its sign-in page keeps the Google return hint), so it stays plain
- * `clearAuth` and never ends the gateway session.
+ * `clearAuth`, never ends the gateway session, and keeps what was typed.
  *
  * @param redirect test seam; defaults to a top-level navigation.
  * @returns the gateway URL navigated to, or `null` when the instance page is kept.
@@ -35,6 +39,7 @@ export function signOut({
   redirect?: (url: string) => void;
 }): string | null {
   clearAuth();
+  dropAllTyped();
   if (!ssoEnabled) return null;
   const url = buildGatewayLogoutUrl();
   redirect(url);

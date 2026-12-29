@@ -28,11 +28,13 @@ import type { Session } from "@hapi/protocol/types";
 import {
   inheritSpawnPosture,
   respawnYoloFromPosture,
+  tryResolveHarnessManifest,
   type BillableSwitchBranchClaim,
 } from "@hapi/protocol";
 import type { SpawnSessionOptions } from "./syncEngine";
 import {
   RECORD_CHANGED_CODE,
+  RECORD_GONE_CODE,
   inheritedSessionPins,
   respawnRecordText,
 } from "./respawnBase";
@@ -111,6 +113,41 @@ export interface SessionRespawnDeps {
    * behaves as before.
    */
   wasCutOffByIdentity?: (sessionId: string) => boolean;
+  /**
+   * Issue #6656: ends (when connected) and deletes a session. `hasWindow`: its
+   * agent runs in a tmux window, which the deletion ends. False: its program can
+   * take no stop yet, or its line is gone, so the row stands and may be tried again.
+   * `stillUnwanted` is read right before the row goes.
+   */
+  discardSession?: (
+    sessionId: string,
+    hasWindow: boolean,
+    stillUnwanted: () => boolean
+  ) => Promise<boolean>;
+}
+
+/**
+ * Issue #6656: how long after a start its program may still register. The
+ * longest wait in the code is 125 s from the press: the last order leaves within
+ * 45 s (60 at most), then the daemon waits 20 s for the program and 60 s for its
+ * report. The daemon counts a deletion's mark for the same five minutes
+ * (`isPendingKillStale`).
+ */
+const LATE_REGISTER_MS = 5 * 60_000;
+
+/** Issue #6656: a start that is over and may still bring its session back. */
+interface EndedStart {
+  tag: string;
+  namespace: string;
+  /** The record it began from; one with another id came back. */
+  sessionId: string;
+  startedAt: number;
+  endedAt: number;
+  hasWindow: boolean;
+  /** The row that was tried: once only, because a refusal would come again. */
+  tried?: string;
+  /** The row whose program could take no stop yet: each sign of life asks again. */
+  waits?: string;
 }
 
 export class SessionRespawn {
@@ -123,6 +160,17 @@ export class SessionRespawn {
   private readonly getLoopCronCoupler: () => LoopCronLifecycleCoupler | null;
   private readonly notifyUser: (input: ProducerNotification) => void;
   private readonly wasCutOffByIdentity: (sessionId: string) => boolean;
+  private readonly discardSession: NonNullable<
+    SessionRespawnDeps["discardSession"]
+  >;
+  /** Issue #6656: by tag. Two sessions share one only as `backOf` says. */
+  private readonly endedStarts = new Map<string, EndedStart>();
+  /**
+   * Issue #6656: by tag, the row that Reconnect was pressed on last, or the one that
+   * stood beside it when it was deleted. It is wanted, so no older start takes it
+   * back. One short text for each tag, until a restart.
+   */
+  private readonly wanted = new Map<string, string>();
 
   constructor(deps: SessionRespawnDeps) {
     this.sessionCache = deps.sessionCache;
@@ -134,6 +182,86 @@ export class SessionRespawn {
     this.getLoopCronCoupler = deps.getLoopCronCoupler ?? (() => null);
     this.notifyUser = deps.notifyUser ?? (() => {});
     this.wasCutOffByIdentity = deps.wasCutOffByIdentity ?? (() => false);
+    this.discardSession = deps.discardSession ?? (async () => true);
+    this.eventPublisher.subscribe(event => {
+      if (event.type === "session-removed") this.keepBeside(event.sessionId);
+      if (event.type !== "session-added" && event.type !== "session-updated") {
+        return;
+      }
+      for (const start of this.endedStarts.values()) {
+        if (this.backOf(start)?.id !== event.sessionId) continue;
+        // Afterwards: the register that brings the row is still being answered.
+        setTimeout(() => void this.takeBack(start), 0);
+      }
+    });
+  }
+
+  /**
+   * Issue #6656: a row that stands under the tag of a session as that one goes came
+   * while its record stood. It is a session of its own, which nobody deleted.
+   */
+  private keepBeside(removed: string): void {
+    for (const [tag, id] of this.wanted) {
+      const beside =
+        id === removed &&
+        this.sessionCache.getSessions().find(s => s.tag === tag);
+      if (beside) this.wanted.set(tag, beside.id);
+    }
+  }
+
+  /**
+   * Issue #6656: the row that the program of `start` made after the session was
+   * deleted: under its tag, with another id, and younger than the start. None while
+   * the session's record stands, nor one that came while it stood (`keepBeside`): a
+   * session from before #185 can have its tag in the metadata alone, and then a late
+   * program makes a second row unasked.
+   */
+  private backOf(start: EndedStart): Session | undefined {
+    const back = this.sessionCache.getSessionByTagAndNamespace(
+      start.tag,
+      start.namespace
+    );
+    if (!back || this.sessionCache.getSession(start.sessionId))
+      return undefined;
+    if (back.id === this.wanted.get(start.tag)) return undefined;
+    return back.createdAt >= start.startedAt ? back : undefined;
+  }
+
+  /**
+   * Issue #6656: ends and deletes that row, and no other. An agent without a tmux
+   * window is waited for until it is connected and can take a stop, because only
+   * then can its program be ended; without its row nobody would see it run. When
+   * the five minutes end for one that was connected, one line says so; one that
+   * never connected stays without a line. A Reconnect pressed on the row ends all
+   * of this at once (`wanted`).
+   */
+  private async takeBack(start: EndedStart): Promise<void> {
+    const back = this.backOf(start);
+    if (!back || back.id === start.tried) return;
+    const left = start.endedAt + LATE_REGISTER_MS - Date.now();
+    if (left < 0 && back.id !== start.waits) return;
+    if (left >= 0 && !start.hasWindow && !back.active) return;
+    start.tried = back.id;
+    const stillUnwanted = () => this.backOf(start)?.id === back.id;
+    try {
+      if (left < 0) {
+        throw new Error("its program took no stop within five minutes");
+      }
+      if (await this.discardSession(back.id, start.hasWindow, stillUnwanted)) {
+        return;
+      }
+      start.tried = undefined;
+      if (start.waits === back.id) return;
+      start.waits = back.id;
+      setTimeout(() => void this.takeBack(start), left + 1_000).unref();
+    } catch (err) {
+      // Somebody else has deleted it meanwhile.
+      if (!stillUnwanted()) return;
+      this.errorLogger?.error(
+        `Reconnect session ${start.sessionId}: it was deleted while it started, and the session ${back.id} that came back could not be removed: ${err instanceof Error ? err.message : String(err)}`,
+        { category: "sync", sessionId: back.id }
+      );
+    }
   }
 
   /** #6647 (Task 12a): marked cut off and no CLI socket connected; false on a fault. */
@@ -369,6 +497,10 @@ export class SessionRespawn {
     | { type: "success"; newSessionId: string }
     | { type: "error"; message: string; code?: string }
   > {
+    // Issue #6656: before the first wait, also when this press is refused below, and
+    // while an older start may still be under way.
+    const pressedTag = this.sessionCache.getSessionTag(sessionId);
+    if (pressedTag) this.wanted.set(pressedTag, sessionId);
     const ctx = await this.resolveRespawnContext(sessionId, {
       logLabel: "Reconnect",
       rejectIfActive: true,
@@ -581,7 +713,7 @@ export class SessionRespawn {
       if (now && carried(now) === carried(session)) return null;
       return {
         type: "error" as const,
-        code: now ? RECORD_CHANGED_CODE : "record_gone",
+        code: now ? RECORD_CHANGED_CODE : RECORD_GONE_CODE,
         message: now
           ? "The session was changed again while it was being reconnected, so it was not started."
           : "The session was deleted, so it was not started again.",
@@ -603,6 +735,11 @@ export class SessionRespawn {
     // run against an already-managed worktree directory (the parent's cwd
     // when it lives inside an existing worktree). Same omission pattern
     // fixed for branchSession in #1238.
+    // Issue #6656: what an older start of this tag brought is this start's to end, so
+    // it counts from the beginning of that one.
+    const older = this.endedStarts.get(sessionTag);
+    const startedAt = older?.startedAt ?? Date.now();
+    this.endedStarts.delete(sessionTag);
     const result = await spawnWithRetry(
       () =>
         this.spawnSession({
@@ -709,11 +846,40 @@ export class SessionRespawn {
       }
     );
 
+    // Issue #6656: the record decides, never how the start ended. When the session
+    // was deleted meanwhile, a program that this start brought back goes again.
+    // The deletion ends the window under the start, so an error or no answer at
+    // all is as likely as success, and the program can register before this line
+    // or after it. (`getSession` asks the store before it says gone.)
+    const refusal = refuseSend();
+    const gone = refusal?.code === RECORD_GONE_CODE;
+    if (gone || result.type === "error") {
+      const start: EndedStart = {
+        tag: sessionTag,
+        namespace: session.namespace,
+        sessionId,
+        startedAt,
+        endedAt: Date.now(),
+        hasWindow:
+          tryResolveHarnessManifest(agent)?.sessionPersistence.tmuxSafe ===
+          true,
+      };
+      for (const [tag, { endedAt }] of this.endedStarts) {
+        if (start.endedAt - endedAt > LATE_REGISTER_MS) {
+          this.endedStarts.delete(tag);
+        }
+      }
+      this.endedStarts.set(sessionTag, start);
+      if (gone) {
+        await this.takeBack(start);
+        return refusal;
+      }
+    }
+
     // Issue #7463: an order failed and the record has changed, so the failure may
     // be the old payer's. A session that has come back meanwhile is the answer;
     // else the press is taken once more, from its beginning. Once only.
-    const refusal = result.type === "error" ? refuseSend() : null;
-    if (refusal?.code === RECORD_CHANGED_CODE) {
+    if (result.type === "error" && refusal) {
       if (this.sessionCache.getSession(sessionId)?.active) {
         return { type: "success", newSessionId: sessionId };
       }

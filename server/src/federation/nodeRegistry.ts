@@ -73,7 +73,12 @@ import {
 } from "@hapi/protocol";
 import { z } from "zod";
 import type { PeerStore } from "../store/peerStore";
-import type { CachedRemoteSessions, NodeRegistryOptions } from "./types";
+import {
+  SESSION_NAMESPACES_HEADER,
+  type CachedRemoteSessions,
+  type NodeRegistryOptions,
+  type StoredRemoteSession,
+} from "./types";
 import { createHomeUrlGuard } from "./secretTransport";
 import type { FileClaimSync } from "./fileClaimSync";
 import type { FileClaimSyncSnapshot } from "@hapi/protocol";
@@ -105,6 +110,7 @@ import type {
   DeviceAuthStatusResult,
 } from "../services/codexLoginService";
 import { readPeerJsonObject } from "./proxyFetchSignal";
+import { inBackground } from "../utils/inBackground";
 
 const FETCH_TIMEOUT_MS = 10_000;
 /**
@@ -402,6 +408,9 @@ export const MAX_PEERS = 50;
  */
 export const EVICTION_THRESHOLD = 10;
 
+/** #8262: a machine up for less has just begun; its agents may not have reported. */
+const JUST_BEGUN_MS = 10_000;
+
 /** Backoff delays for SSE event bridge reconnection (ms): 1s → 30s cap */
 const EVENT_BRIDGE_BACKOFF = [1000, 2000, 4000, 8000, 16000, 30000];
 
@@ -695,6 +704,16 @@ export class NodeRegistry {
   /** SSE event bridge: one persistent connection per remote node. */
   private eventBridgeSseManager: SSEManager | null = null;
   private eventBridgeAbortControllers = new Map<string, AbortController>();
+  /**
+   * #8215: machines whose events were missed until their stream came back, with the
+   * number of the last poll begun before that. The first later poll tells the pages.
+   */
+  private missedEvents = new Map<string, number>();
+  /** #8215: when a connect last began a poll of its own (at most one in 5 s). */
+  private connectPollAt = new Map<string, number>();
+  /** #8215: polls are numbered as they begin; per machine, the newest that landed. */
+  private pollSeq = 0;
+  private landedPoll = new Map<string, number>();
   private eventBridgeReconnectAttempts = new Map<string, number>();
   /** Inactivity ceiling per bridge stream (see EVENT_BRIDGE_IDLE_TIMEOUT_MS). */
   private readonly eventBridgeIdleTimeoutMs: number;
@@ -843,6 +862,8 @@ export class NodeRegistry {
     this.eventBridgeAbortControllers.clear();
     this.eventBridgeReconnectAttempts.clear();
     this.pollBackoffUntil.clear();
+    this.missedEvents.clear();
+    this.connectPollAt.clear();
 
     // Cancel pending reconnect timers
     for (const timer of this.eventBridgeReconnectTimers.values()) {
@@ -903,6 +924,9 @@ export class NodeRegistry {
 
     // 5. Remove from poll backoff
     this.pollBackoffUntil.delete(nodeId);
+    this.missedEvents.delete(nodeId);
+    this.connectPollAt.delete(nodeId);
+    this.landedPoll.delete(nodeId);
   }
 
   /**
@@ -1068,6 +1092,7 @@ export class NodeRegistry {
       console.log(
         `[Federation] Event bridge connected to ${nodeConfig.id} (${nodeConfig.label})`
       );
+      this.pollAfterMissedEvents(nodeConfig);
 
       const bodyReader = resp.body.getReader();
       reader = bodyReader;
@@ -1190,6 +1215,28 @@ export class NodeRegistry {
   }
 
   /**
+   * #8215: what a machine said while its stream was down reached no page. Ask it now:
+   * when that poll has landed, the hub can answer for it again and tells its pages.
+   */
+  private pollAfterMissedEvents(nodeConfig: FederationNodeConfig): void {
+    const { id } = nodeConfig;
+    this.missedEvents.set(id, this.pollSeq);
+    this.pollBackoffUntil.delete(id);
+    const now = Date.now();
+    if (now - (this.connectPollAt.get(id) ?? 0) < 5_000) return; // the next sweep does it
+    this.connectPollAt.set(id, now);
+    void this.pollNode(nodeConfig, "bridge-connect").catch(() => {});
+  }
+
+  /** #8215: a newer poll has landed, or the machine was removed (and maybe is back). */
+  private isOutdatedPoll(state: FederationNodeState, seq: number): boolean {
+    const { id } = state.config;
+    return (
+      this.nodeStates.get(id) !== state || seq < (this.landedPoll.get(id) ?? 0)
+    );
+  }
+
+  /**
    * Schedule the next bridge connect for `nodeConfig`, or suspend while the
    * node is offline. `ownSignal` is the calling run's signal: only the run that
    * still owns the node's live controller may act, so a superseded run's late
@@ -1257,7 +1304,8 @@ export class NodeRegistry {
   }
 
   /** Every remote session the registry has polled, from every peer (mesh-wide
-   *  visibility, #6759), with federation metadata.
+   *  visibility, #6759), with federation metadata. #7862: the one exit of the
+   *  whole list, so the name a machine said comes off here: no answer holds it.
    */
   getAllRemoteSessions(): SessionSummary[] {
     const now = Date.now();
@@ -1266,10 +1314,16 @@ export class NodeRegistry {
       const state = this.nodeStates.get(cached.nodeId);
       const nodeStatus = state?.status ?? "offline";
       const nodeUrl = state?.config.url;
-      const enriched = cached.sessions.map(s => ({
-        ...s,
-        nodeStatus,
-        nodeUrl,
+      for (const s of cached.sessions) {
+        const row: StoredRemoteSession = { ...s };
+        // #7862: off this copy only; the stored row keeps the name. Before the
+        // fields below: a delete after them slows the list on full rows.
+        delete row.namespace;
+        row.nodeStatus = nodeStatus;
+        row.nodeUrl = nodeUrl;
+        // Issue #7735 (R5): with its hub away nobody can say that a restart is
+        // still asked for. Read-path only, like `active` below.
+        if (nodeStatus === "offline") row.signInRestartWait = null;
         // Issue #2761 (Fix B): dual-corroborated read-path projection. Show an
         // offline node's frozen-zombie session as `active:false` to consumers of
         // /api/federation/all-sessions — but ONLY when the node is offline AND the
@@ -1291,12 +1345,12 @@ export class NodeRegistry {
         // Read-path only (R2): this is a fresh spread, so the cached
         // `SessionSummary` in `sessionCache` is never mutated — `markSessionInactive`'s
         // targeted mutations and the next successful poll's write are left intact.
-        active:
+        row.active =
           nodeStatus === "offline" && !isActiveAtFresh(s.activeAt, now)
             ? false
-            : s.active,
-      }));
-      all.push(...enriched);
+            : s.active;
+        all.push(row);
+      }
     }
     return all;
   }
@@ -1326,12 +1380,13 @@ export class NodeRegistry {
    * `findNodeForSession` returns null for an offline owner — the same as for an
    * unknown id — while `getAllRemoteSessions` keeps listing that node's
    * sessions; a bulk action must tell "node_offline" from "not_found". Also
-   * returns the hub's cached summary (the remote Stop turn reads `thinking`).
+   * returns the hub's cached summary (the remote Stop turn reads `thinking`):
+   * the stored row itself, with the name its machine said (#7862).
    */
   locateSession(sessionId: string): {
     nodeId: string;
     status: "online" | "degraded" | "offline";
-    session: SessionSummary;
+    session: StoredRemoteSession;
   } | null {
     for (const cached of this.sessionCache.values()) {
       const match = cached.sessions.find(s => s.id === sessionId);
@@ -1358,10 +1413,10 @@ export class NodeRegistry {
   locateSessionByTag(tag: string): {
     nodeId: string;
     status: "online" | "degraded" | "offline";
-    session: SessionSummary;
+    session: StoredRemoteSession;
   } | null {
     if (!tag) return null;
-    let found: { nodeId: string; session: SessionSummary } | null = null;
+    let found: { nodeId: string; session: StoredRemoteSession } | null = null;
     for (const cached of this.sessionCache.values()) {
       for (const session of cached.sessions) {
         if (session.tag !== tag) continue;
@@ -1942,6 +1997,15 @@ export class NodeRegistry {
       session.workingFolderMissing =
         (data.workingFolderMissing as {
           path: string;
+          since: number;
+        } | null) ?? null;
+    }
+    // Issue #7735 (mirrors #7083 workingFolderMissing): why the session's restart
+    // for a new sign-in waits, by the same `in` guard.
+    if ("signInRestartWait" in data) {
+      session.signInRestartWait =
+        (data.signInRestartWait as {
+          reason: string;
           since: number;
         } | null) ?? null;
     }
@@ -2857,7 +2921,7 @@ export class NodeRegistry {
     );
     if (result.type === "success") {
       // Fire-and-forget cache refresh (R11) — don't block the set on the poll.
-      void this.pollNodeById(nodeId);
+      inBackground(`asking machine ${nodeId} anew`, this.pollNodeById(nodeId));
     }
     return result;
   }
@@ -3344,6 +3408,21 @@ export class NodeRegistry {
       "/api/federation/billable-switch/peer-reports",
       body
     );
+  }
+
+  /**
+   * #8262: a machine that has just begun calls every session not active until its
+   * agent has reported. One that stood as connected here stays so for this poll.
+   */
+  private keepConnected(nodeId: string, sessions: SessionSummary[]): void {
+    for (const was of this.sessionCache.get(nodeId)?.sessions ?? []) {
+      // Not one that the list calls ended: its machine was away for minutes (#2761).
+      if (!was.active || !isActiveAtFresh(was.activeAt, Date.now())) continue;
+      const s = sessions.find(row => row.id === was.id);
+      if (!s || s.active) continue;
+      s.active = true;
+      s.activeAt = was.activeAt; // it says the day the session was made
+    }
   }
 
   private keepNewerBillableSwitch(
@@ -4180,6 +4259,7 @@ export class NodeRegistry {
   ): Promise<void> {
     const state = this.nodeStates.get(nodeConfig.id);
     if (!state) return;
+    const seq = ++this.pollSeq;
     // #6210: read before any fetch — a session evicted after this point may
     // still be in the snapshot this poll is about to receive.
     const startSeq = this.evictionSeq;
@@ -4197,12 +4277,14 @@ export class NodeRegistry {
         this.fetchNodeSessions(nodeConfig),
         this.fetchNodeClaims(nodeConfig),
       ]);
+      if (this.isOutdatedPoll(state, seq)) return;
+      this.landedPoll.set(nodeConfig.id, seq);
 
       // Mark sessions with federation origin
       // #6210: drop sessions deleted while this poll was in flight, before the
       // cache write and the new-id diff below (no spurious `session-added`).
-      const sessions: SessionSummary[] = (
-        sessionsResponse.sessions as SessionSummary[]
+      const sessions: StoredRemoteSession[] = (
+        sessionsResponse.sessions as StoredRemoteSession[]
       )
         .filter(s => !this.evictedSince(s.id, nodeConfig.id, startSeq))
         .map(s => ({
@@ -4217,6 +4299,11 @@ export class NodeRegistry {
           nodeId: nodeConfig.id,
           nodeLabel: nodeConfig.label,
         }));
+      // #7862: whose a row is; a value that is no text, or is empty, is not said.
+      for (const s of sessions) {
+        const said: unknown = s.namespace;
+        if (typeof said !== "string" || said === "") delete s.namespace;
+      }
 
       // #6681 R2-1: this poll started after these relaunches: its snapshot is
       // their sessions' truth (put back above, or gone).
@@ -4269,6 +4356,13 @@ export class NodeRegistry {
       // this poll started is newer than the snapshot: keep the cached switch.
       this.keepNewerBillableSwitch(nodeConfig.id, sessions, billableWriteStart);
 
+      // From another machine: an older one may not say it, or say no number.
+      const up: unknown = info?.uptime;
+      const justBegun = typeof up === "number" && up >= 0 && up < JUST_BEGUN_MS;
+      if (trigger === "bridge-connect" || justBegun) {
+        this.keepConnected(nodeConfig.id, sessions); // #8262
+      }
+
       // Update session cache
       this.sessionCache.set(nodeConfig.id, {
         nodeId: nodeConfig.id,
@@ -4276,6 +4370,20 @@ export class NodeRegistry {
         sessions,
         fetchedAt: Date.now(),
       });
+
+      const missedAt = this.missedEvents.get(nodeConfig.id);
+      if (missedAt !== undefined && seq > missedAt) {
+        this.missedEvents.delete(nodeConfig.id);
+        try {
+          // To this hub's own pages: the link of another hub does not carry it.
+          this.eventBridgeSseManager?.broadcast({
+            type: "connection-changed",
+            data: { status: "bridge-connected", nodeId: nodeConfig.id },
+          });
+        } catch (err) {
+          console.warn("[Federation] Pages not told of missed events:", err);
+        }
+      }
 
       // Issue #6646: the node's header report, in its own try (never the poll's).
       this.applyBillableSwitchReport(
@@ -4319,6 +4427,10 @@ export class NodeRegistry {
         this.fileClaimSync?.mergeSnapshot(claimsResponse);
       }
     } catch (err) {
+      // #8215: a third failure would take a machine away that is just coming back.
+      if (trigger === "bridge-connect" || this.isOutdatedPoll(state, seq)) {
+        return;
+      }
       // Update state — failure
       state.consecutiveFailures += 1;
       state.lastError =
@@ -4369,13 +4481,20 @@ export class NodeRegistry {
     return body.node;
   }
 
-  /** Fetch /api/federation/sessions from a remote node. */
+  /** Fetch /api/federation/sessions from a remote node, asking whose each row
+   *  is (#7862). A header and no query word: the address stays as it was. */
   private async fetchNodeSessions(nodeConfig: FederationNodeConfig): Promise<{
     sessions: unknown[];
     billableSwitchHeaders?: BillableSwitchHeader[];
   }> {
     const url = `${nodeConfig.url}/api/federation/sessions`;
-    const res = await this.fetchWithAuth(url);
+    const res = await this.fetchWithAuth(
+      url,
+      "GET",
+      undefined,
+      FETCH_TIMEOUT_MS,
+      { [SESSION_NAMESPACES_HEADER]: "1" }
+    );
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} from ${url}`);
     }

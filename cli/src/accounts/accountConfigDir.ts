@@ -18,6 +18,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   isDeadlineDisproved,
   isPlausibleDeadline,
+  keepKnownPlan,
   parseSignInMarker,
   SIGN_IN_MARKER_FILE,
   type StoredAccount,
@@ -36,7 +37,7 @@ import {
   withNativeStorageWriteLock,
   type NativeLockBudgetSet,
 } from "@/accounts/nativeCredentialLock";
-import { FileLockTimeoutError } from "@/utils/fileLock";
+import { FileLockTimeoutError, withFileLock } from "@/utils/fileLock";
 
 /**
  * Per-account isolated config dirs (issue #1551 — the #1546 Path A true-fix).
@@ -523,8 +524,31 @@ export async function provisionUserScopeConfigDir(
   return result;
 }
 
+/** A settings file's text as an object. Throws when it is none. */
+function parseSettings(raw: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(raw);
+  if (typeof parsed !== "object" || !parsed || Array.isArray(parsed)) {
+    throw new TypeError("not a JSON object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+/** The `oauthAccount` a settings file of `account` carries. */
+function identityOf(account: StoredAccount): Record<string, unknown> {
+  return {
+    accountUuid: account.accountUuid,
+    emailAddress: account.emailAddress,
+    organizationUuid: account.organizationUuid,
+    organizationName: account.organizationName,
+    displayName: account.displayName,
+    billingType: account.billingType,
+  };
+}
+
 /**
- * Build the isolated `.claude.json` for a bound account (#1551 patch).
+ * Build the isolated `.claude.json` for a bound account (#1551 patch) whose
+ * folder has no settings file that can be read; one that can is kept
+ * ({@link settleSettingsFile}, #8053).
  *
  * A non-host session's `claude` reads its ENTIRE config — `mcpServers`,
  * `projects`/trust, `numStartups`, onboarding flags — from
@@ -546,28 +570,17 @@ export async function provisionUserScopeConfigDir(
  * Hapimatic `hapi` MCP is injected separately at spawn, so it is fine that the
  * host config does not list it. Token VALUES never live in `.claude.json` (they
  * are in `.credentials.json`), so the deep copy carries no OAuth secret. If the
- * host config is unreadable, fall back to the minimal identity config (degraded —
- * the session may still lack MCP servers, but seeding never fails the spawn).
+ * host config is unreadable or no JSON object, fall back to the minimal identity
+ * config (degraded: the session may still lack MCP servers, but seeding never
+ * fails the spawn).
  */
 async function buildIsolatedClaudeJson(
   account: StoredAccount,
   hostClaudeConfigPath: string
 ): Promise<Record<string, unknown>> {
-  const identity = {
-    accountUuid: account.accountUuid,
-    emailAddress: account.emailAddress,
-    organizationUuid: account.organizationUuid,
-    organizationName: account.organizationName,
-    displayName: account.displayName,
-    billingType: account.billingType,
-  };
-
   let base: Record<string, unknown> = {};
   try {
-    base = JSON.parse(await readFile(hostClaudeConfigPath, "utf-8")) as Record<
-      string,
-      unknown
-    >;
+    base = parseSettings(await readFile(hostClaudeConfigPath, "utf-8"));
   } catch (err) {
     // #5694: never log the parser message - a malformed host file can put a
     // bare-word secret in it. Name the path and the error code or name only.
@@ -595,7 +608,7 @@ async function buildIsolatedClaudeJson(
 
   return {
     ...base,
-    oauthAccount: identity,
+    oauthAccount: identityOf(account),
     hasCompletedOnboarding: true,
     hasTrustDialogAccepted: true,
     theme: typeof base.theme === "string" ? base.theme : "dark",
@@ -604,12 +617,68 @@ async function buildIsolatedClaudeJson(
 }
 
 /**
+ * Issue #8053: make the account's `.claude.json` fit for its next session and
+ * keep what the account has of its own in it (MCP servers, trusted folders).
+ *
+ *  - It names this account and carries the first-launch mark: left as it is.
+ *  - It lacks one of the two (a sign-out can take both off): only these are
+ *    set, and `userID` goes when the file did not name this account.
+ *  - It is missing: built from the machine's file.
+ *  - It cannot be read or is no JSON object: kept beside itself as
+ *    `.claude.json.corrupted.<ms>` (0600: it can hold keys of MCP servers), then
+ *    built from the machine's file. The rename comes first, because on a test
+ *    instance the machine's file IS this path (#6980).
+ *
+ * Returns the kept file's path, or `null` when nothing was set aside.
+ */
+async function settleSettingsFile(
+  account: StoredAccount,
+  hostClaudeConfigPath: string
+): Promise<string | null> {
+  const path = isolatedConfigPath(account.accountUuid);
+  let next: Record<string, unknown>;
+  let keptAt: string | null = null;
+  try {
+    next = parseSettings(await readFile(path, "utf-8"));
+    const owner = next.oauthAccount as { accountUuid?: unknown } | undefined;
+    const isOwn = owner?.accountUuid === account.accountUuid;
+    if (isOwn && next.hasCompletedOnboarding === true) return null;
+    if (!isOwn) {
+      delete next.userID;
+      next.oauthAccount = identityOf(account);
+    }
+    next.hasCompletedOnboarding = true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      keptAt = `${path}.corrupted.${Date.now()}`;
+      await rename(path, keptAt);
+      await chmod(keptAt, 0o600).catch(() => {});
+      // #5694: the path only, never the parser message.
+      logger.warn(
+        `[ACCOUNT_CONFIG_DIR] unreadable ${path} kept at ${keptAt} (#8053)`
+      );
+    }
+    next = await buildIsolatedClaudeJson(account, hostClaudeConfigPath);
+  }
+  try {
+    await atomicWrite600(path, JSON.stringify(next, null, 2));
+  } catch (err) {
+    // A full disk: put the old file back rather than leave the folder without one.
+    if (keptAt) await rename(keptAt, path).catch(() => {});
+    throw err;
+  }
+  return keptAt;
+}
+
+/**
  * Seed (or refresh) an account's isolated config dir from a {@link StoredAccount}.
  *
- * Writes `.credentials.json` (tokens native reads + rotates) and a minimal
- * `.claude.json` (identity + onboarding/trust flags so native never first-run
- * prompts — `interactiveHelpers.tsx` gates onboarding on `theme` +
- * `hasCompletedOnboarding`, and `TrustDialog` on `hasTrustDialogAccepted`).
+ * Writes `.credentials.json` (tokens native reads + rotates), then sees to
+ * `.claude.json` ({@link settleSettingsFile}): a file the account already has is
+ * kept, whichever caller seeds (#8053); a folder without one gets a deep copy of
+ * the machine's, with this account's identity and the flags that keep native from
+ * its first-run prompts (`hasCompletedOnboarding`, `theme`,
+ * `hasTrustDialogAccepted`).
  *
  * `overwrite` is the single-owner safety valve:
  *  - `overwrite: false` — bootstrap only. Seeds ONLY when `.credentials.json` is
@@ -645,6 +714,8 @@ export async function seedAccountConfigDir(
     writer?: string;
     /** Skip when the file on disk holds a newer pair than `account` (#5020). */
     skipIfOnDiskNewer?: boolean;
+    /** Told the path of a settings file that could not be read (#8053). */
+    onSettingsSetAside?: (keptAt: string) => void;
     /** Test seam; production uses {@link NATIVE_LOCK_BUDGETS}. */
     nativeLockBudgets?: NativeLockBudgetSet;
   }
@@ -675,27 +746,15 @@ export async function seedAccountConfigDir(
   const seedDeadline =
     isPlausibleDeadline(deadline, Date.now()) &&
     !isDeadlineDisproved(deadline, account.lastRefreshedAt, account.expiresAt);
-  const credentials: IsolatedCredentialsFile = {
-    claudeAiOauth: {
-      accessToken: account.accessToken,
-      refreshToken: account.refreshToken,
-      expiresAt: account.expiresAt,
-      scopes: account.scopes,
-      subscriptionType: account.subscriptionType,
-      rateLimitTier: account.rateLimitTier,
-      ...(seedDeadline ? { refreshTokenExpiresAt: deadline } : {}),
-    },
+  const oauth: IsolatedClaudeAiOauth = {
+    accessToken: account.accessToken,
+    refreshToken: account.refreshToken,
+    expiresAt: account.expiresAt,
+    scopes: account.scopes,
+    subscriptionType: account.subscriptionType,
+    rateLimitTier: account.rateLimitTier,
+    ...(seedDeadline ? { refreshTokenExpiresAt: deadline } : {}),
   };
-
-  // A COMPLETE config the isolated session's `claude` can actually launch and run
-  // against — deep-copied from the host `~/.claude.json` (so it carries the full
-  // `mcpServers`, `projects`/trust, and `numStartups`), with the account identity
-  // overridden to the bound account. (#1551 patch: the prior minimal config lacked
-  // mcpServers/projects and crashed non-host sessions on first message.)
-  const config = await buildIsolatedClaudeJson(
-    account,
-    opts.hostClaudeConfigPath ?? join(homedir(), ".claude.json")
-  );
 
   const uuid = account.accountUuid;
   const refreshToken = account.refreshToken;
@@ -713,6 +772,10 @@ export async function seedAccountConfigDir(
           const onDisk = await readIsolatedCredentials(uuid);
           if (onDisk && onDisk.expiresAt > account.expiresAt) return "newer";
         }
+        const { top } = await readCredentialsStateWithTop(uuid);
+        const credentials: IsolatedCredentialsFile = {
+          claudeAiOauth: keepKnownPlan(oauth, planOnDisk(top)),
+        };
         await atomicWrite600(
           isolatedCredentialsPath(uuid),
           JSON.stringify(credentials, null, 2)
@@ -737,10 +800,23 @@ export async function seedAccountConfigDir(
     );
     return false;
   }
-  await atomicWrite600(
-    isolatedConfigPath(uuid),
-    JSON.stringify(config, null, 2)
-  );
+  // Issue #8053: under the lock that the porter and `projectMcpConfig.ts` take,
+  // and read only once it is held. When the wait runs out the file is read then
+  // and written all the same: a session must not start without settings.
+  const settle = () =>
+    settleSettingsFile(
+      account,
+      opts.hostClaudeConfigPath ?? join(homedir(), ".claude.json")
+    );
+  const lockPath = `${isolatedConfigPath(uuid)}.lock`;
+  // No file, nothing to keep: no wait, a second start would find none (#8053 F1).
+  const there = await stat(isolatedConfigPath(uuid)).catch(() => null);
+  const settling = there ? withFileLock({ lockPath }, settle) : settle();
+  const keptAt = await settling.catch(err => {
+    if (err instanceof FileLockTimeoutError) return settle();
+    throw err;
+  });
+  if (keptAt) opts.onSettingsSetAside?.(keptAt);
 
   // Issue #1562: provision the host's user-scope config (skills/commands/agents/
   // plugins/rules/projects/CLAUDE.md/settings.json) into the isolated dir so the
@@ -923,6 +999,17 @@ async function readCredentialsStateWithTop(accountUuid: string): Promise<{
 }
 
 /**
+ * The object that holds the file's plan, for {@link keepKnownPlan} (#6113). From
+ * the raw file, not from {@link readIsolatedCredentials}: that one is null for a
+ * file native cleared, although its plan is still there.
+ */
+function planOnDisk(top: Record<string, unknown> | null) {
+  return top?.claudeAiOauth as
+    | { subscriptionType?: unknown; rateLimitTier?: unknown }
+    | undefined;
+}
+
+/**
  * Write back an account's isolated `claudeAiOauth` (atomic 0600). Used by the
  * Hapimatic rotation (force-refresh harness, idle backstop, spawn-time
  * recovery) to persist the rotated token native will pick up on its next read —
@@ -1041,7 +1128,8 @@ async function folderExists(dir: string): Promise<boolean> {
  * attempt waiting past the lock's stale time, and makes the late-writer
  * decision on a read taken under that lock, so a pair another writer saved
  * during the wait is never overwritten. Every write keeps the file's other
- * top-level keys. The deadline is checked before each attempt, so the bound is
+ * top-level keys, and none empties the plan the file names (#6113: a parked pair
+ * can hold none). The deadline is checked before each attempt, so the bound is
  * `deadlineMs` plus at most one attempt's wait. A lock timeout loops at once;
  * any other error backs off (1 s; ENOSPC doubles on each consecutive one)
  * because a full disk or EIO may clear. A folder that is gone fails at once and
@@ -1106,7 +1194,8 @@ export async function writeRotatedCredentials(
           if (decision.kind === "skip") {
             return { kind: "skipped", reason: decision.reason };
           }
-          const body = { ...(top ?? {}), claudeAiOauth: decision.oauth };
+          const oauth = keepKnownPlan(decision.oauth, planOnDisk(top));
+          const body = { ...(top ?? {}), claudeAiOauth: oauth };
           await write(
             isolatedCredentialsPath(accountUuid),
             JSON.stringify(body, null, 2)
@@ -1114,10 +1203,10 @@ export async function writeRotatedCredentials(
           logIsolatedWrite(
             opts.writer ?? "rotation",
             accountUuid,
-            decision.oauth.refreshToken,
-            decision.oauth.expiresAt
+            oauth.refreshToken,
+            oauth.expiresAt
           );
-          return { kind: "written", oauth: decision.oauth };
+          return { kind: "written", oauth };
         },
         budgets
       );

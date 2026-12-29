@@ -6,7 +6,7 @@
  * All interactive features are handled by the Telegram Mini App.
  */
 
-import { Bot, Context, InlineKeyboard } from "grammy";
+import { Bot, Context, GrammyError, InlineKeyboard } from "grammy";
 import { SyncEngine, Session } from "../../sync/syncEngine";
 import { handleCallback, CallbackContext } from "./callbacks";
 import {
@@ -31,6 +31,13 @@ export interface HappyBotConfig {
 }
 
 /**
+ * The pauses before a refused bot is started again (#7997): the first one,
+ * doubled each time up to the longest, so that Telegram is never asked often.
+ */
+const FIRST_PAUSE_MS = 60_000;
+const LONGEST_PAUSE_MS = 15 * 60_000;
+
+/**
  * HAPI Telegram Bot - Notification-only mode
  */
 export class HappyBot implements NotificationChannel {
@@ -40,12 +47,18 @@ export class HappyBot implements NotificationChannel {
   private readonly miniAppUrl: string;
   private readonly store: Store;
   private readonly errorLogger: ErrorLogger | null;
+  private readonly botToken: string;
+  private nextPauseMs = FIRST_PAUSE_MS;
+  private pauseTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Telegram does not take the token (401, 404), and the log has said so. */
+  private tokenRefused = false;
 
   constructor(config: HappyBotConfig) {
     this.syncEngine = config.syncEngine;
     this.miniAppUrl = config.miniAppUrl;
     this.store = config.store;
     this.errorLogger = config.errorLogger ?? null;
+    this.botToken = config.botToken;
 
     this.bot = new Bot<BotContext>(config.botToken);
     this.setupMiddleware();
@@ -77,27 +90,103 @@ export class HappyBot implements NotificationChannel {
   async start(): Promise<void> {
     if (this.isRunning) return;
 
-    console.log("[HAPIBot] Starting Telegram bot...");
+    if (!this.tokenRefused) console.log("[HAPIBot] Starting Telegram bot...");
     this.isRunning = true;
+    const startedAt = Date.now();
 
-    // Start polling
-    this.bot.start({
-      onStart: botInfo => {
-        console.log(`[HAPIBot] Bot @${botInfo.username} started`);
-      },
-    });
+    // Start polling. Nobody waits for it, and it fails when Telegram refuses
+    // the bot: without the catch that ended the hub, at every start (#7997).
+    this.bot
+      .start({
+        onStart: botInfo => {
+          this.tokenRefused = false;
+          console.log(`[HAPIBot] Bot @${botInfo.username} started`);
+        },
+      })
+      .catch(error => this.handleRefusal(error, Date.now() - startedAt));
+  }
+
+  /**
+   * The bot does not run any more. One line says why and what follows. A wrong
+   * or withdrawn token (401, 404) mostly stays wrong until somebody changes it,
+   * so Telegram is asked again seldom and only the first refusal is a line;
+   * anything else, a second program on the same token above all (409), can pass
+   * by itself sooner.
+   */
+  private handleRefusal(error: unknown, ranForMs: number): void {
+    if (!this.isRunning) return; // The hub has stopped it.
+    this.isRunning = false;
+
+    const code = error instanceof GrammyError ? error.error_code : null;
+    if (code === 401 || code === 404) {
+      if (!this.tokenRefused)
+        this.logRefusal(
+          error,
+          "No message goes out and no button works. Telegram is asked again every 15 min; a changed token needs a new start of the hub."
+        );
+      this.tokenRefused = true;
+      this.startAfter(LONGEST_PAUSE_MS);
+      return;
+    }
+    this.tokenRefused = false;
+
+    // Only a long run makes the pause short again, never a start that went
+    // well: Telegram says a 409 at the first poll, after `onStart`.
+    if (ranForMs >= LONGEST_PAUSE_MS) this.nextPauseMs = FIRST_PAUSE_MS;
+    const pauseMs = this.nextPauseMs;
+    this.nextPauseMs = Math.min(2 * pauseMs, LONGEST_PAUSE_MS);
+    this.startAfter(pauseMs);
+    this.logRefusal(
+      error,
+      `Its buttons do nothing until then. Next try in ${pauseMs / 60_000} min.`
+    );
+  }
+
+  private startAfter(pauseMs: number): void {
+    this.pauseTimer = setTimeout(() => {
+      this.pauseTimer = null;
+      void this.start();
+    }, pauseMs);
+  }
+
+  /**
+   * Never the error itself: it can carry the address of the request, and the
+   * bot's token is a part of that address.
+   */
+  private logRefusal(error: unknown, whatFollows: string): void {
+    const answer =
+      error instanceof GrammyError
+        ? `${error.error_code}: ${error.description}`
+        : error instanceof Error
+          ? error.message
+          : String(error);
+    const msg =
+      `Telegram bot is not running (${answer.replaceAll(this.botToken, "<token>")}). ` +
+      whatFollows;
+    if (this.errorLogger) {
+      // A category of its own: the logger drops lines of a category that has
+      // many, and messages that could not be sent are many when a bot is refused.
+      this.errorLogger.warn(`[HAPIBot] ${msg}`, {
+        category: "telegram-bot-refused",
+      });
+    } else {
+      console.error(`[HAPIBot] ${msg}`);
+    }
   }
 
   /**
    * Stop the bot
    */
   async stop(): Promise<void> {
+    if (this.pauseTimer) clearTimeout(this.pauseTimer);
+    this.pauseTimer = null;
     if (!this.isRunning) return;
 
     console.log("[HAPIBot] Stopping Telegram bot...");
 
-    await this.bot.stop();
+    // Before the wait, so that a start that ends by it is no refusal.
     this.isRunning = false;
+    await this.bot.stop();
   }
 
   /**

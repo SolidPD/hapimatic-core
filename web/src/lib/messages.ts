@@ -124,6 +124,16 @@ export function mergeMessages(
   return result;
 }
 
+/**
+ * #8140: only what came live is here, and the hub has older messages. No page of the hub
+ * has the limit 0; it marks the page that `upsertMessagesInCache` makes out of nothing.
+ * A new chat whose messages came live from number 1 on is whole.
+ */
+export function holdsOnlyLive(data?: InfiniteData<MessagesResponse>): boolean {
+  const last = data?.pages.at(-1)?.page;
+  return last?.limit === 0 && last.hasMore;
+}
+
 export function upsertMessagesInCache(
   data: InfiniteData<MessagesResponse> | undefined,
   incoming: DecryptedMessage[]
@@ -131,15 +141,16 @@ export function upsertMessagesInCache(
   const mergedIncoming = mergeMessages([], incoming);
 
   if (!data || data.pages.length === 0) {
+    const first = mergedIncoming[0]?.seq ?? null;
     return {
       pages: [
         {
           messages: mergedIncoming,
           page: {
-            limit: 50,
+            limit: 0,
             beforeSeq: null,
-            nextBeforeSeq: null,
-            hasMore: false,
+            nextBeforeSeq: first,
+            hasMore: (first ?? 0) > 1,
           },
         },
       ],

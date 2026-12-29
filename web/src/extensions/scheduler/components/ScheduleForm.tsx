@@ -331,7 +331,11 @@ export function ScheduleForm({
       )}
 
       {/* ScheduleSection — collapsible layers matching Create screen */}
-      <ScheduleSection state={scheduleState} onChange={setScheduleState} />
+      <ScheduleSection
+        state={scheduleState}
+        onChange={setScheduleState}
+        isOneTime={scheduleType === "at"}
+      />
 
       {/* Action buttons */}
       <div className="flex justify-end gap-2 px-3 py-2.5">

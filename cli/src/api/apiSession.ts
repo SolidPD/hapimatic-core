@@ -55,7 +55,11 @@ import {
   CONTEXT_RESET_EVENTS,
   RUNNER_SUPERSEDED,
   RUNNER_SUPERSEDED_EVENT,
+  SOCKET_MESSAGE_LIMIT_BYTES,
   abandonedArmIds,
+  chatLineTooLarge,
+  fitAgentState,
+  fitChatContent,
   readContextResetArmAnswer,
   type ContextResetArmRequest,
   type ContextResetArmResult,
@@ -798,6 +802,38 @@ export class ApiSessionClient extends EventEmitter {
     }
   }
 
+  /**
+   * Every chat line leaves here. One over the websocket's limit would close the
+   * connection and be lost with every open request, so it goes without its
+   * largest texts, or a notice stands in its place (#7897).
+   */
+  private emitChatContent(content: unknown): void {
+    // What socket.io writes around the line, 76 bytes: the last line that fits
+    // goes out whole.
+    const frame = JSON.stringify([
+      "message",
+      { sid: this.sessionId, message: 0 },
+    ]);
+    const { content: message, bytes } = fitChatContent(
+      content,
+      SOCKET_MESSAGE_LIMIT_BYTES - Buffer.byteLength(`42/cli,${frame}`) + 1
+    );
+    if (bytes !== undefined) {
+      logger.debug(
+        `[apiSession] A chat line of ${bytes} bytes is over the limit of ${SOCKET_MESSAGE_LIMIT_BYTES}: ` +
+          (message === null ? "a notice was sent" : "it was sent shortened")
+      );
+      if (message === null) {
+        this.sendSessionEvent({
+          type: "message",
+          message: chatLineTooLarge(bytes),
+        });
+        return;
+      }
+    }
+    this.socket.emit("message", { sid: this.sessionId, message });
+  }
+
   sendClaudeSessionMessage(body: RawJSONLines): void {
     let content: MessageContent;
 
@@ -842,10 +878,7 @@ export class ApiSessionClient extends EventEmitter {
       );
     }
 
-    this.socket.emit("message", {
-      sid: this.sessionId,
-      message: content,
-    });
+    this.emitChatContent(content);
 
     if (body.type === "summary" && "summary" in body && "leafUuid" in body) {
       this.updateMetadata(metadata => ({
@@ -876,10 +909,7 @@ export class ApiSessionClient extends EventEmitter {
       },
     };
 
-    this.socket.emit("message", {
-      sid: this.sessionId,
-      message: content,
-    });
+    this.emitChatContent(content);
   }
 
   sendClaudePtyOutput(data: string): void {
@@ -903,10 +933,7 @@ export class ApiSessionClient extends EventEmitter {
         generatedAt: Date.now(),
       },
     };
-    this.socket.emit("message", {
-      sid: this.sessionId,
-      message: content,
-    });
+    this.emitChatContent(content);
   }
 
   sendSessionEvent(
@@ -950,10 +977,7 @@ export class ApiSessionClient extends EventEmitter {
       },
     };
 
-    this.socket.emit("message", {
-      sid: this.sessionId,
-      message: content,
-    });
+    this.emitChatContent(content);
   }
 
   keepAlive(
@@ -1184,12 +1208,21 @@ export class ApiSessionClient extends EventEmitter {
     this.agentStateLock.inLock(async () => {
       await backoff(async () => {
         const current = this.agentState ?? ({} as AgentState);
-        const updated = handler(current);
+        // #7897: a state over the websocket's limit would close the connection
+        // at each of the endless tries. The hub's answer becomes this session's
+        // own state, so the state is shortened once.
+        const { state: agentState, bytes } = fitAgentState(handler(current));
+        if (bytes !== undefined) {
+          logger.debug(
+            `[apiSession] A state of ${bytes} bytes is over the limit of ${SOCKET_MESSAGE_LIMIT_BYTES}: ` +
+              "it was sent without what answered requests asked for"
+          );
+        }
 
         const answer = (await this.socket.emitWithAck("update-state", {
           sid: this.sessionId,
           expectedVersion: this.agentStateVersion,
-          agentState: updated,
+          agentState,
         })) as unknown;
 
         applyVersionedAck(answer, {

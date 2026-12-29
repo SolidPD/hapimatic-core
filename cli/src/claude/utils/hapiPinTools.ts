@@ -130,7 +130,7 @@ const PLAIN_TEXT_DESCRIPTION =
 const OPTIONS_DESCRIPTION =
   "On a decision or variants pin, the answers. On a steps pin, the choices the operator types in the chat: each id is the words to type.";
 const STEPS_DESCRIPTION =
-  "Drawn on every kind, links and copy values included; only a steps pin's steps are ticked.";
+  "Drawn on every kind, links and copy values included; only a steps pin's steps are ticked. A pin that asks the operator to put words into a chat holds those exact words and a link to that chat, never the hour or the heading of a message.";
 /** #7726: until #6457 can show a page in a pin. */
 const EVIDENCE_DESCRIPTION =
   "The files the pin shows: pictures (image) and diffs (diff), each by its path. Of an HTML page (page) it shows only the name, because a pin cannot show one yet: attach pictures of it, put its text in context, or give an address the operator can open without a sign-in.";

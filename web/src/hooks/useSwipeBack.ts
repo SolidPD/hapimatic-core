@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useRef } from "react";
+import { isInOwnBox } from "@/lib/ownBox";
 import { usePlatform } from "./usePlatform";
 
 type UseSwipeBackOptions = {
@@ -57,8 +58,9 @@ export function useSwipeBack(options: UseSwipeBackOptions): UseSwipeBackReturn {
       const touch = e.touches[0];
       const startX = touch.clientX;
 
-      // Only track if started near left edge
-      if (startX > edgeThreshold) {
+      // Only track if started near left edge, and not in a dialog or picker that
+      // the page holds: its touches come up here too (#7551)
+      if (startX > edgeThreshold || !isInOwnBox(e)) {
         isTrackingRef.current = false;
         return;
       }

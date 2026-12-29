@@ -29,6 +29,9 @@
  *  - REPORTS a malformed file to `error_logs` once per change, without flagging:
  *    spawn-time recovery can still repair it from a store head the lineage
  *    guard accepts.
+ *  - FILLS a blank plan (#6113): a store record without a plan type takes the
+ *    plan and the tier the readable file names, which Claude Code keeps there. A
+ *    plan the store has always stands, because the file's can be older.
  *
  * It never writes the credentials file and never calls OAuth. It runs on every
  * daemon (each instance has its own store; the same reason #4423's stale-flag
@@ -43,6 +46,7 @@ import type { StoredAccount } from "@hapi/protocol/accounts";
 import {
   HOST_CHAIN_SHARED_REASON,
   isEnvTokenAccount,
+  keepKnownPlan,
 } from "@hapi/protocol/accounts";
 import {
   pendingWriteBackBlocks,
@@ -175,9 +179,13 @@ export interface IsolatedMirrorDeps {
 /** Process-wide report dedupe: one `error_logs` entry per file change. */
 const reportedMtimes = new Map<string, number>();
 
-/** Test hook: forget every reported mtime. */
+/** Accounts whose folder names no plan, said once per daemon start (#6113). */
+const reportedNoPlan = new Set<string>();
+
+/** Test hook: forget every reported mtime and every folder without a plan. */
 export function clearMirrorReportCache(): void {
   reportedMtimes.clear();
+  reportedNoPlan.clear();
 }
 
 function defaultReport(r: MirrorReport): void {
@@ -191,6 +199,53 @@ function defaultReport(r: MirrorReport): void {
 
 function fp8(fingerprint: string | null): string {
   return fingerprint ? fingerprint.slice(0, 8) : "none";
+}
+
+/**
+ * Issue #6113 (R2, R7): fill a blank plan of the store record from the account's
+ * own folder. One merge of the two plan fields and nothing else, decided again on
+ * the record read under the store lock, so a plan a sign-in stored meanwhile
+ * stands. Makes no request; a merge that fails leaves the plan blank for the next
+ * pass and never stops the mirror of the same account. Takes a record the store
+ * loaded: its plan is always a text.
+ */
+async function fillBlankPlan(
+  deps: IsolatedMirrorDeps,
+  account: StoredAccount,
+  folder: IsolatedClaudeAiOauth
+): Promise<void> {
+  if (account.subscriptionType.trim()) return;
+  const uuid = account.accountUuid;
+  const id = uuid.slice(0, 8);
+  // The file is Claude Code's: its fields can be null or missing.
+  const { subscriptionType: type, rateLimitTier: tier } =
+    folder as Partial<IsolatedClaudeAiOauth>;
+  if (typeof type !== "string" || !type.trim()) {
+    if (reportedNoPlan.has(uuid)) return;
+    reportedNoPlan.add(uuid);
+    logger.info(`[ACCOUNT_PLAN] ${id}: its folder names no plan yet`);
+    return;
+  }
+  try {
+    let filled = false;
+    await deps.mergeStore(uuid, current => {
+      if (current.subscriptionType.trim()) return current;
+      const next = keepKnownPlan(current, {
+        subscriptionType: type,
+        rateLimitTier: tier,
+      });
+      filled = next !== current;
+      return next;
+    });
+    if (!filled) return;
+    logger.info(
+      `[ACCOUNT_PLAN] ${id}: filled from its folder (plan=${type} tier=${tier || "none"})`
+    );
+  } catch (err) {
+    logger.warn(
+      `[ACCOUNT_PLAN] ${id}: not filled: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
 }
 
 /**
@@ -258,6 +313,9 @@ export async function runIsolatedCredentialsMirror(
         (await deps.sharesHostChain(state.oauth.refreshToken))
       ) {
         continue;
+      }
+      if (state.kind === "readable") {
+        await fillBlankPlan(deps, account, state.oauth);
       }
       const pending =
         state.kind === "cleared" &&

@@ -23,7 +23,7 @@ type LazyWithPreloadOptions<P extends object> = {
    * Rendered in place of the component when its module fails to load. Leave it
    * out to let the failure reach the nearest error boundary. (In a build, the
    * failed import has already fired `vite:preloadError`, and main.tsx's handler
-   * reloads the app once per boot.)
+   * reloads the app, at most once: lib/partReload.ts.)
    */
   onLoadError?: ComponentType<P>;
 };
@@ -122,7 +122,8 @@ export function lazyWithLoadError<P extends object>(
  * Preloads components once the browser is idle (Safari has no
  * requestIdleCallback, so it gets a short timeout). The rejection is not
  * surfaced here, but in a build a failed import still fires
- * `vite:preloadError`, and main.tsx's handler reloads the app once per boot.
+ * `vite:preloadError`, and main.tsx's handler reloads the app, at most once
+ * (lib/partReload.ts).
  * Returns a cancel function for an effect cleanup.
  */
 export function preloadWhenIdle(

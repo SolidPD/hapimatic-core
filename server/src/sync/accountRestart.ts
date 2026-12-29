@@ -23,9 +23,15 @@
  * `engine.rpcGateway.spawnSession` still apply.
  */
 
-import { sessionBusyReason } from "@hapi/protocol/sessionBusy";
 import { buildRespawnBase } from "./respawnBase";
 import { gracefulTurnInterruptBeforeKill } from "./gracefulTurnInterrupt";
+import type { CutTurnLine } from "./cutTurnLine";
+import {
+  endForNewSignIn,
+  lookBeforeRestart,
+  restartWaits,
+  type RestartWait,
+} from "./restartLook";
 import {
   ACCOUNT_SWITCH_SLOT_WAIT_DEADLINE_MS,
   resolveSwitchTarget,
@@ -85,7 +91,7 @@ type ArchiveSessionFn = (
     isRespawn?: boolean;
     stillHolds?: () => boolean;
   }
-) => Promise<void>;
+) => Promise<{ stop: string } | undefined>;
 
 /**
  * Issue #6542: resolve a key reference that names another node (`<uuid>@<home>`,
@@ -113,6 +119,8 @@ export interface AccountRestartDeps {
   archiveSession: ArchiveSessionFn;
   /** The SyncEngine facade's spawnSession (universal spawn choke point). */
   spawnSession: SpawnSessionFn;
+  /** #7735 (R7): the key by which a turn that the end did cut is found. */
+  cutTurnLine?: Omit<CutTurnLine, "onStop" | "onAlive">;
   /**
    * Lazy read — TurnLifecycle is injected into SyncEngine post-construction
    * (mirrors SessionRespawn's getTurnLifecycle). Issue #2002: switchAccount /
@@ -252,6 +260,7 @@ export class AccountRestart {
   private readonly errorLogger?: ErrorLogger | null;
   private readonly getAccountService: () => AccountValidator | null;
   private readonly archiveSession: ArchiveSessionFn;
+  private readonly cutTurnLine: AccountRestartDeps["cutTurnLine"];
   private readonly spawnSession: SpawnSessionFn;
   private readonly getTurnLifecycle: () => TurnLifecycle | null;
   private readonly getApiKeyById: (
@@ -270,6 +279,7 @@ export class AccountRestart {
     this.getAccountService = deps.getAccountService;
     this.archiveSession = deps.archiveSession;
     this.spawnSession = deps.spawnSession;
+    this.cutTurnLine = deps.cutTurnLine;
     this.getTurnLifecycle = deps.getTurnLifecycle;
     // Issue #4823: fail closed when no vault reader was wired.
     this.getApiKeyById = deps.getApiKeyById ?? (async () => null);
@@ -755,7 +765,7 @@ export class AccountRestart {
       },
       {
         capacityMode: "tail",
-        signal,
+        // #8010: no request signal behind the kill; a closed page must not undo the change.
         onWaitingForSlot: info => {
           // TODO(#4912): legacy waiting-for-slot SyncEvent, kept for one
           // release so a pre-#4915 web client still toasts. Remove its SSE/web
@@ -1096,25 +1106,21 @@ export class AccountRestart {
    *    killing the process, so a revoked account surfaces a re-login state
    *    rather than spawn-failing opaquely.
    *
-   * R6: a busy session is NOT interrupted — returns {type:"deferred"} so the
-   * daemon retries. Issue #4679: "busy" is the shared `sessionBusyReason`
-   * predicate (`@hapi/protocol/sessionBusy`) — mid-inference, OR background
-   * agents running, OR background shells running — the same predicate the
-   * daemon's rotation defer uses, so the two never disagree. The daemon retries
-   * a deferred restart until the session is idle (no longer abandoned after
-   * 90s) and, past its ceiling, sends `force` — which skips ONLY this busy
-   * guard; every other guard below (API-key refusal, unrefreshable re-check,
-   * capacity probe, graceful turn interrupt) still applies.
+   * R6, #7735: a session that somebody holds, that works, or that the hub
+   * cannot judge is NOT ended: {type:"deferred"}, and the daemon asks again
+   * until it can be (`restartLook.ts`). `force`, which the daemon sends past its
+   * clock, skips nothing; it stays for older daemons and for a protected seat's
+   * notices.
    * R4 (no restart storms) is enforced at the daemon layer via the per-account
    * in-flight guard in restartBoundSessions().
    */
   async tokenRefreshRestart(
     sessionId: string,
     accountUuid: string,
-    opts?: { force?: boolean }
+    _opts?: { force?: boolean }
   ): Promise<
     | { type: "success" }
-    | { type: "deferred"; reason: string }
+    | RestartWait
     | { type: "error"; message: string; code?: string; httpStatus?: number }
   > {
     const session = this.sessionCache.getSession(sessionId);
@@ -1169,19 +1175,21 @@ export class AccountRestart {
       "tokenRefreshRestart"
     );
     if ("type" in run) {
-      return {
-        type: "deferred",
-        reason: "a payment-method change for this session is still running",
-      };
+      return restartWaits(
+        "other",
+        "a payment-method change for this session is still running"
+      );
     }
     try {
-      return await this.runTokenRefresh(
+      const answer = await this.runTokenRefresh(
         sessionId,
         session,
         accountUuid,
-        run,
-        opts
+        run
       );
+      // #8037: nothing was ended, so what an earlier look has held goes on.
+      if (answer.type === "deferred") this.cutTurnLine?.givenUp(sessionId);
+      return answer;
     } finally {
       this.switchGuard.leave(run.holder, {
         respawnStarted: run.respawnStarted,
@@ -1194,20 +1202,23 @@ export class AccountRestart {
     sessionId: string,
     session: Session,
     accountUuid: string,
-    run: ChangeRun,
-    opts?: { force?: boolean }
+    run: ChangeRun
   ): Promise<
     | { type: "success" }
-    | { type: "deferred"; reason: string }
+    | RestartWait
     | { type: "error"; message: string; code?: string; httpStatus?: number }
   > {
-    // R6 (+ #4679): never interrupt a busy session unless the daemon forces it
-    // (its token is already rotated, so the turn cannot complete). The daemon
-    // retries a deferral until the session is idle.
-    const busy = sessionBusyReason(session);
-    if (busy !== null && !opts?.force) {
-      return { type: "deferred", reason: `session is ${busy}` };
-    }
+    // #7735: the first look, before any question goes out.
+    const line = this.cutTurnLine;
+    const turnOpen = (): boolean => line?.newestTurnIsOpen(sessionId) ?? false;
+    const lineWaits = (): boolean => line?.waitsToBeRead(sessionId) ?? false;
+    const wait = lookBeforeRestart(
+      session,
+      turnOpen(),
+      Date.now(),
+      lineWaits()
+    );
+    if (wait) return wait;
 
     // R3: re-check the account is still refreshable before killing the process.
     // AccountService.getRaw() is synchronous (plain file read). If the account
@@ -1302,47 +1313,32 @@ export class AccountRestart {
     // respawn will credit, not an under-count that would defer spuriously.
     //
     // The fail-safe is probe-once -> DEFER, NOT switchAccount's bounded wait: this
-    // path is automatic and already returns {type:"deferred"} for a mid-inference
-    // session (above), and the daemon's TokenRefreshService retries a deferred
-    // until the restart succeeds (#4679). So if the respawn is not admittable, do
-    // NOT kill — return deferred and let the daemon retry; never block on a slot loop.
-    //
-    // probe === null (RPC error / daemon offline / uncertain) OR wouldAdmit ⇒ proceed
-    // exactly as today (R3, no regression on the normal-load path) — mirrors
-    // waitForCapacityBeforeKill's `probe === null || probe.wouldAdmit` admit test.
-    // Ordered AFTER the mid-inference guard (a thinking session defers for THAT
-    // reason) and BEFORE gracefulTurnInterruptBeforeKill so a deferral leaves the
-    // session fully untouched — no turn interrupt, no kill.
+    // path is automatic, and the daemon asks again (#4679). #7735: no answer
+    // defers as well, because the start needs that same daemon.
     const capacityProbe = await this.rpcGateway.probeCapacity(
       machineId,
       sessionTag
     );
-    if (capacityProbe !== null && !capacityProbe.wouldAdmit) {
+    if (capacityProbe === null) {
+      return restartWaits(
+        "other",
+        "the machine's background service does not answer"
+      );
+    }
+    if (!capacityProbe.wouldAdmit) {
       this.errorLogger?.info(
         `tokenRefreshRestart ${sessionTag}: instance at capacity and own slot not creditable — deferring the refresh restart (session left running); the daemon retries until the restart succeeds (#4679)`,
         { category: "sync" }
       );
-      return {
-        type: "deferred",
-        reason: "instance at capacity — token-refresh restart deferred",
-      };
+      return restartWaits(
+        "other",
+        "instance at capacity — token-refresh restart deferred"
+      );
     }
 
-    // #2002 (R1a-opt): bounded graceful turn interrupt before the hard kill.
     // #6771 (R11): a change that lost its hold acts on nothing further.
-    let lost = this.lostHold(sessionId, run, "the turn interrupt");
+    let lost = this.lostHold(sessionId, run, "the kill");
     if (lost) return lost;
-    await this.gracefulTurnInterruptBeforeKill(sessionId, "token-refresh");
-    // #6771 (R11, R9): as the switch, no await between these checks and the kill.
-    lost = this.lostHold(sessionId, run, "the kill");
-    if (lost) return lost;
-    if (this.leftDuringWaits(sessionId)) {
-      return {
-        type: "error",
-        message: "Session not active",
-        code: "not_active",
-      };
-    }
 
     // Clean kill, then respawn with --resume + the SAME account. sessionType
     // "simple" is MANDATORY (#1248/#1425): a reconnect-style respawn must NEVER
@@ -1350,10 +1346,25 @@ export class AccountRestart {
     // picks up the freshly-refreshed stored token.
     // #2453 (Task 7): a respawn — do NOT auto-pause the session's loops.
     // #6771 (RES-1): as the switch, a late archive after a lost hold kills nothing.
-    await this.archiveSession(sessionId, {
-      isRespawn: true,
-      stillHolds: () => this.switchGuard.owns(run.holder),
+    // #7735: what the program is asked before the kill, and when, is v1.11.0's, but
+    // only behind the last look: a turn that the hub knows of is never stopped.
+    const notEnded = await endForNewSignIn({
+      read: () => this.sessionCache.getSession(sessionId),
+      turnOpen,
+      lineWaits,
+      mark: () => line?.mark(sessionId), // R7: was a turn cut after all?
+      asksFirst: () => line?.asksFirst(sessionId) ?? false,
+      interrupt: () =>
+        this.gracefulTurnInterruptBeforeKill(sessionId, "token-refresh"),
+      holds: () => this.switchGuard.owns(run.holder),
+      archive: async stillHolds => {
+        const opts = { isRespawn: true, stillHolds };
+        const end = await this.archiveSession(sessionId, opts);
+        if (end?.stop === "acked") line?.ended(sessionId);
+      },
     });
+    // MUST return: a start now would stand beside the living process.
+    if (notEnded) return notEnded;
     // #6771 (R11): as the switch, nothing more after a hold lost during the kill.
     lost = this.lostHold(sessionId, run, "the turn clean-up after the kill");
     if (lost) return lost;

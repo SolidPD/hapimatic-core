@@ -6,7 +6,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object";
 }
 
-type Edit = { old_string: string; new_string: string };
+type Edit = { old_string: string; new_string: string; everywhere: boolean };
 
 const MAX_COMPACT_EDITS = 3;
 
@@ -17,6 +17,7 @@ function extractEdits(input: unknown): Edit[] {
     .map(edit => ({
       old_string: typeof edit.old_string === "string" ? edit.old_string : "",
       new_string: typeof edit.new_string === "string" ? edit.new_string : "",
+      everywhere: edit.replace_all === true,
     }))
     .filter(edit => edit.old_string.length > 0 || edit.new_string.length > 0);
 }
@@ -46,16 +47,23 @@ export function MultiEditView(props: ToolViewProps) {
 export function MultiEditFullView(props: ToolViewProps) {
   const edits = extractEdits(props.block.tool.input);
   if (edits.length === 0) return null;
+  const isAsked = Boolean(props.block.tool.permission);
 
   return (
     <div className="flex flex-col gap-2">
       {edits.map((edit, idx) => (
-        <DiffView
-          key={idx}
-          oldString={edit.old_string}
-          newString={edit.new_string}
-          variant="inline"
-        />
+        <div key={idx}>
+          {isAsked && edit.everywhere ? (
+            <div className="mb-1 text-sm text-[var(--app-fg)]">
+              Every place in the file
+            </div>
+          ) : null}
+          <DiffView
+            oldString={edit.old_string}
+            newString={edit.new_string}
+            variant="inline"
+          />
+        </div>
       ))}
     </div>
   );

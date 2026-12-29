@@ -6,6 +6,7 @@ import type { SessionSummary } from "@/types/api";
 import type { BulkSessionResult } from "@hapi/protocol/bulkSessionResult";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/Toast";
+import { readDeleteFilesNote, withFilesNote } from "@/lib/deleteFilesNote";
 import { queryKeys } from "@/lib/query-keys";
 import {
   summarizeBulkSessionResult,
@@ -391,9 +392,12 @@ export function SelectModeChipRow({
           title: someConnected
             ? `${connectedSelected.length} of ${n} selected session${n === 1 ? " is" : "s are"} still connected`
             : "Delete Selected Sessions",
-          description: someConnected
-            ? `Disconnect ${connectedSelected.length === 1 ? "it" : "them"} automatically and delete all ${n} selected session${n === 1 ? "" : "s"}? This action cannot be undone.`
-            : `Delete ${n} disconnected session${n === 1 ? "" : "s"}? This action cannot be undone.`,
+          description: withFilesNote(
+            someConnected
+              ? `Disconnect ${connectedSelected.length === 1 ? "it" : "them"} automatically and delete all ${n} selected session${n === 1 ? "" : "s"}? This action cannot be undone.`
+              : `Delete ${n} disconnected session${n === 1 ? "" : "s"}? This action cannot be undone.`,
+            readDeleteFilesNote(queryClient, guardable)
+          ),
           confirmLabel: n === 1 ? "Delete" : "Continue",
         },
         second: {

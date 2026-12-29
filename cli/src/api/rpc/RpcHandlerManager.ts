@@ -4,6 +4,7 @@
  * Manages RPC method registration and handler execution (no encryption).
  */
 
+import { SOCKET_MESSAGE_LIMIT_BYTES, fitRpcAnswer } from "@hapi/protocol";
 import { logger as defaultLogger } from "@/ui/logger";
 import { NO_META_TEARDOWN } from "./types";
 import type {
@@ -72,7 +73,23 @@ export class RpcHandlerManager {
     }
   }
 
+  /**
+   * Every answer of a session and of the daemon passes here, so here one that
+   * is too large for the websocket becomes a refusal (#7897).
+   */
   async handleRequest(request: RpcRequest): Promise<string> {
+    const { json, refusedBytes } = fitRpcAnswer(await this.answer(request));
+    if (refusedBytes) {
+      this.logger("[RPC] [ERROR] Answer too large, refused", {
+        method: request.method,
+        bytes: refusedBytes,
+        limit: SOCKET_MESSAGE_LIMIT_BYTES,
+      });
+    }
+    return json;
+  }
+
+  private async answer(request: RpcRequest): Promise<string> {
     try {
       const handler = this.handlers.get(request.method);
       if (!handler) {

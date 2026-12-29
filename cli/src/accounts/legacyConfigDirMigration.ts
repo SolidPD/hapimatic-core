@@ -35,9 +35,10 @@
 import { lstat, readdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type {
-  StoredAccount,
-  ValidateAccountResult,
+import {
+  keepKnownPlan,
+  type StoredAccount,
+  type ValidateAccountResult,
 } from "@hapi/protocol/accounts";
 import {
   handoffEnabled,
@@ -240,7 +241,9 @@ export async function migrateLegacyIsolatedDir(
     );
 
     // Identity for the seeded `.claude.json` comes from the store record; the
-    // token fields are overridden with the LIVE legacy head.
+    // token fields are overridden with the LIVE legacy head. The plan is the
+    // store's too; the legacy folder's, which can be older, only fills a field the
+    // store does not know (#6113).
     const storeGet = deps.storeGet ?? (uuid => accountStore.get(uuid));
     const res = await storeGet(accountUuid);
     if (!res || !res.ok) {
@@ -250,13 +253,11 @@ export async function migrateLegacyIsolatedDir(
       return "skipped";
     }
     const merged: StoredAccount = {
-      ...res.account,
+      ...keepKnownPlan(res.account, winner.oauth),
       accessToken: winner.oauth.accessToken,
       refreshToken: winner.oauth.refreshToken,
       expiresAt: winner.oauth.expiresAt,
       scopes: winner.oauth.scopes,
-      subscriptionType: winner.oauth.subscriptionType,
-      rateLimitTier: winner.oauth.rateLimitTier,
     };
 
     const seed = deps.seedFn ?? seedAccountConfigDir;

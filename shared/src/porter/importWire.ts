@@ -68,7 +68,8 @@ export interface Conflict {
   incomingHash: string;
   /**
    * SHA-256 hex, or the server's `SPECIAL_FILE_HASH` (`"special-file"`) for a
-   * FIFO, socket or device, which is never read (#5759).
+   * FIFO, socket or device, which is never read (#5759), or `"unreadable"` for
+   * a place that the commit could not read again (#8050).
    */
   existingHash: string;
 }
@@ -668,7 +669,8 @@ export interface ImportResult {
   notices?: Omission[];
   /**
    * #5625: the subset of `notices` whose item the commit held back (#5760: a
-   * file item settings.json resolves through). Each row is also in `notices`
+   * file item settings.json resolves through; #8050: what changed since the
+   * review). Each row is also in `notices`
    * as an equal row (same surface and reason), matched by value on the wire.
    * The panel lists them under "Not imported". Absent from a server that
    * predates #5625.

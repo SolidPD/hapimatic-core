@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { Hono } from "hono";
 import { join } from "node:path";
-import { lstat, readFile, stat, unlink } from "node:fs/promises";
+import {
+  access,
+  type FileHandle,
+  link,
+  lstat,
+  mkdir,
+  readFile,
+  stat,
+  unlink,
+} from "node:fs/promises";
 import { constants, existsSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { SyncEngine } from "../../sync/syncEngine";
+import { classifyFolderError } from "../../sync/workingFolder";
 import type { NodeRegistry } from "../../federation/nodeRegistry";
 import type { ErrorLogger } from "../../logging/errorLogger";
 import { federationHeadersSignal } from "../../federation/proxyFetchSignal";
@@ -89,6 +99,19 @@ export function generateStoredFilename(
   originalName: string,
   buffer: Buffer
 ): string {
+  return storedNames(originalName, buffer)(1);
+}
+
+/** The names one upload may get, by a count: 1 is the first one, 2 the one beside it. */
+export type StoredNames = (count: number) => string;
+
+/**
+ * The names an upload may get (#7957). The first is {@link generateStoredFilename}'s; a
+ * later one carries its count at the end of the base, `2026-12-25_note_2_abc123.txt`, so
+ * date, name, six signs and ending keep their places for whoever reads them. It is no
+ * longer than the first one can be. Date and checksum are made once, for all of them.
+ */
+export function storedNames(originalName: string, buffer: Buffer): StoredNames {
   const date = new Date().toISOString().split("T")[0]; // YYYY-MM-DD
   let ext = getExtension(originalName);
   let baseName: string;
@@ -105,7 +128,11 @@ export function generateStoredFilename(
   // Generate 6-char hash from file content
   const hash = createHash("md5").update(buffer).digest("hex").slice(0, 6);
 
-  return `${date}_${sanitizedBase}_${hash}${ext}`;
+  return count => {
+    const mark = count === 1 ? "" : `_${count}`;
+    const base = sanitizedBase.slice(0, STORED_BASE_MAX_CHARS - mark.length);
+    return `${date}_${base}${mark}_${hash}${ext}`;
+  };
 }
 
 /**
@@ -180,6 +207,7 @@ export type UploadResponse = {
   success: boolean;
   file?: UploadedFile;
   error?: string;
+  code?: string;
 };
 
 /**
@@ -205,52 +233,192 @@ export async function verifyWrittenFile(
 export const UPLOADS_FOLDER = "UserFileUploads";
 
 export type StoredUpload = {
-  /** The file is on the disk with its whole size. */
+  /** The file is on the disk with its whole size, under `storedName`. */
   persisted: boolean;
-  /** Something stood at its name before. */
+  /** The same bytes stood there already and were taken; nothing was written. */
   existed: boolean;
+  /** The name it has. Without `persisted`, the first name it would have had. */
+  storedName: string;
 };
 
 /**
- * Put an upload into the project's upload folder and check what is there afterwards
- * (#1442: a write that resolves without its bytes must never read as success). A file is
- * only ever made new: one with the right size is kept, a cut-off earlier one is removed
- * by its name and made again. A link its owner made at the folder is followed; a link, a
- * folder or a pipe at the file's name is left alone with one line, and the upload fails
- * (#7627).
+ * The session's own folder is not there: its worktree was removed, say, or somebody moved
+ * the folder away. Nothing was made at its place (#7987).
  */
-export async function storeUpload(
-  cwd: string,
-  storedName: string,
-  buffer: Buffer
-): Promise<StoredUpload> {
-  try {
-    return await inOwnFolder(
-      join(cwd, UPLOADS_FOLDER),
-      [],
-      folder =>
-        inUploadTurn(uploadKey(folder, storedName), () =>
-          storeIn(folder, storedName, buffer)
-        ),
-      0o777
+export class SessionFolderGoneError extends Error {
+  constructor(folder: string) {
+    super(
+      `This session's working folder ${folder} no longer exists, so this file was not uploaded. Start a new session, or archive this one.`
     );
-  } catch (error) {
-    const { code, message } = error as NodeJS.ErrnoException;
-    if (!(error instanceof NotOwnPlaceError) && code !== "EEXIST") throw error;
-    console.warn(`[Upload] ${message}`);
-    return { persisted: false, existed: true };
+    this.name = "SessionFolderGoneError";
   }
 }
 
+/** What both upload roads answer to it, with status 409. No lost file, so no audit row. */
+export function folderGoneAnswer(
+  error: SessionFolderGoneError
+): UploadResponse {
+  console.warn(`[Upload] ${error.message}`);
+  return { success: false, error: error.message, code: "cwd_missing" };
+}
+
+/** So many names are tried for one file on one day. */
+const NAMES_A_FILE = 100;
+/** Compared in steps, so that a file of 200 MB is not in memory a second time. */
+const COMPARE_STEP_BYTES = 1024 * 1024;
+
+/**
+ * Put an upload into the project's upload folder and check what is there afterwards
+ * (#1442: a write that resolves without its bytes must never read as success).
+ *
+ * Nothing that stands at a stored name is ever removed or written over (#7957): it can be
+ * an attached file that a person or Claude has edited since, and neither its size nor its
+ * content tells an edit from a cut-off one. Only the same bytes are the same file, and
+ * that one is taken. Beside anything else the upload gets the next name with a count, and
+ * the caller names the file by the `storedName` it gets back. A link, a folder, a pipe or
+ * a file that cannot be read is stepped over the same way, untouched, with one line
+ * (#7627). A link its owner made at the folder itself is followed.
+ *
+ * The upload folder is made when it is missing, and no folder above it (#7987): what stands
+ * at the place of a removed worktree is the project's to git, and so is all work in it.
+ * Throws {@link SessionFolderGoneError} when the session's folder `cwd` is gone, also when
+ * it went while the file was stored, and took it along into the trash.
+ */
+export async function storeUpload(
+  cwd: string,
+  nameOf: StoredNames,
+  buffer: Buffer
+): Promise<StoredUpload> {
+  const failed = { persisted: false, existed: false, storedName: nameOf(1) };
+  const uploads = join(cwd, UPLOADS_FOLDER);
+  // With the slash a file at that place is no folder.
+  const isGone = (): Promise<boolean> => isMissing(`${cwd}/`);
+  try {
+    await makeUploadsFolder(uploads);
+    const stored = await inOwnFolder(uploads, [], folder =>
+      inUploadTurn(uploadKey(folder, nameOf(1)), () =>
+        storeIn(folder, nameOf, buffer)
+      )
+    );
+    // Looked at by the path that is answered: a folder that is moved takes the file along.
+    if (stored && !(await isMissing(join(uploads, stored.storedName)))) {
+      return stored;
+    }
+    if (!(await isGone())) return failed;
+  } catch (error) {
+    if (!(await isGone())) {
+      if (!(error instanceof NotOwnPlaceError)) throw error;
+      console.warn(`[Upload] ${error.message}`);
+      return failed;
+    }
+  }
+  throw new SessionFolderGoneError(cwd);
+}
+
+/**
+ * Make the upload folder if it is missing: this one level, so the folder above it has to be
+ * there. A drive may answer the making of a folder that is there with any refusal, so it is
+ * looked for before and after: only one that is still missing then is an error.
+ */
+async function makeUploadsFolder(uploads: string): Promise<void> {
+  if (!(await isMissing(uploads))) return;
+  try {
+    await mkdir(uploads, 0o777);
+  } catch (error) {
+    if (!(await isMissing(uploads))) return; // another upload made it meanwhile
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    throw new NotOwnPlaceError(uploads, "a link that leads nowhere");
+  }
+}
+
+/** Only a clear answer counts, as for a message (#7083): not a drive with another error. */
+async function isMissing(path: string): Promise<boolean> {
+  return access(path).then(
+    () => false,
+    error => classifyFolderError(error).state === "missing"
+  );
+}
+
+/**
+ * Store `buffer` under the first name that is free, or find it there. Null: its bytes did
+ * not reach the disk, or no name was free.
+ *
+ * It is written under a hidden name of its own first and measured there, so only a whole
+ * file ever gets a stored name, and the only file this function removes is that hidden
+ * one. `link` gives the name: unlike `rename`, it fails when anything stands there.
+ */
 async function storeIn(
+  folder: OwnFolder,
+  nameOf: StoredNames,
+  buffer: Buffer
+): Promise<StoredUpload | null> {
+  const hidden = `.upload-${randomBytes(8).toString("hex")}.tmp`;
+  let hiddenIsWhole = false;
+  let secondNames = true;
+  let count = 1;
+  try {
+    // Bounded by the looks too, should somebody take and leave one name again and again.
+    for (let looks = 0; looks < 2 * NAMES_A_FILE; looks++) {
+      if (count > NAMES_A_FILE) return null;
+      const storedName = nameOf(count);
+      const there = await whatStandsAt(folder, storedName, buffer);
+      if (there === "the same file") {
+        return { persisted: true, existed: true, storedName };
+      }
+      if (there === "something else") {
+        count++;
+        continue;
+      }
+      const stored = { persisted: true, existed: false, storedName };
+      if (secondNames) {
+        hiddenIsWhole ||= await writeNew(folder, hidden, buffer).catch(notMade);
+        if (!hiddenIsWhole && (await isThere(folder, hidden))) return null;
+        // Only a whole one gets the name. Not there at all: the same as no second names.
+        const given =
+          hiddenIsWhole &&
+          (await giveName(folder, hidden, storedName, buffer.length));
+        if (given === "given") return stored;
+        if (given === "taken") continue; // somebody was quicker: look at it again
+        // Gone before the next write, so that no upload needs its size on the drive twice.
+        // The second try below tells when it cannot be removed.
+        secondNames = false;
+        await unlink(folder.at(hidden)).catch(() => undefined);
+      }
+      // A drive without second names for a file: written straight at the free name, as
+      // before #7957. What stands there afterwards stays, whole or not.
+      try {
+        return (await writeNew(folder, storedName, buffer)) ? stored : null;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+    }
+    return null;
+  } finally {
+    await removeHidden(folder, hidden);
+  }
+}
+
+/**
+ * Remove the hidden file, if there is one. The upload is as good as it was when that
+ * fails, but the rest takes room that nobody sees, so one line tells.
+ */
+async function removeHidden(folder: OwnFolder, hidden: string): Promise<void> {
+  try {
+    await unlink(folder.at(hidden));
+  } catch (error) {
+    if (!(await isThere(folder, hidden))) return;
+    const { code } = error as NodeJS.ErrnoException;
+    const place = join(folder.path, hidden);
+    console.warn(`[Upload] ${place} could not be removed (${code})`);
+  }
+}
+
+/** Make the file `name` new. True when all its bytes are on the disk (#1442). */
+async function writeNew(
   folder: OwnFolder,
   name: string,
   buffer: Buffer
-): Promise<StoredUpload> {
-  const size = await uploadSize(folder, name);
-  const existed = size !== null;
-  if (size === buffer.length) return { persisted: true, existed };
-  if (existed) await unlink(folder.at(name));
+): Promise<boolean> {
   const { O_WRONLY, O_CREAT, O_EXCL } = constants;
   const flags = O_WRONLY | O_CREAT | O_EXCL;
   const file = await openOwnFileHandle(folder, name, flags, 0o666);
@@ -259,41 +427,126 @@ async function storeIn(
   } finally {
     await file.close();
   }
-  const persisted = await verifyWrittenFile(folder.at(name), buffer.length);
-  // A later upload of the same file must not take the rest for the whole.
-  if (!persisted) await unlink(folder.at(name)).catch(() => undefined);
-  return { persisted, existed };
+  return verifyWrittenFile(folder.at(name), buffer.length);
 }
 
-/** The size of the plain file `name`; null when nothing is there. */
-async function uploadSize(
+/**
+ * Refused before it was made: a share may take no such name (a rule against *.tmp files).
+ * A full drive, or a write that broke off, is an error: no other name helps then.
+ */
+function notMade(error: NodeJS.ErrnoException): false {
+  if (error.syscall === "open" && error.code !== "ENOSPC") return false;
+  throw error;
+}
+
+/** Give the whole hidden file its stored name, if nothing stands there. */
+async function giveName(
   folder: OwnFolder,
-  name: string
-): Promise<number | null> {
+  hidden: string,
+  storedName: string,
+  size: number
+): Promise<"given" | "taken" | "no second names"> {
   try {
-    const file = await openOwnFileHandle(folder, name, constants.O_RDONLY);
-    try {
-      return (await file.stat()).size;
-    } finally {
-      await file.close();
-    }
+    await link(folder.at(hidden), folder.at(storedName));
+    // Looked at under the name that is answered (#1442): a file, no link, and whole. A
+    // drive that copies where it should link can say yes to an empty or a cut-off one.
+    const named = await lstat(folder.at(storedName)).catch(() => null);
+    const whole = named?.isFile() && named.size === size;
+    return whole ? "given" : "no second names";
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw error;
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === "EEXIST") return "taken";
+    // Network drives and memory cards say it in many ways, so every other answer counts,
+    // also that something cleared the hidden file away.
+    return "no second names";
   }
+}
+
+/**
+ * What stands at a stored name. Only the same bytes are the same file; whatever else is
+ * there, or cannot be proven, is somebody's and stays.
+ */
+async function whatStandsAt(
+  folder: OwnFolder,
+  name: string,
+  buffer: Buffer
+): Promise<"nothing" | "the same file" | "something else"> {
+  const place = join(folder.path, name);
+  const unreadable = (code: string | undefined): NotOwnPlaceError =>
+    new NotOwnPlaceError(place, `it cannot be read, ${code}`);
+  let file: FileHandle;
+  try {
+    file = await openOwnFileHandle(folder, name, constants.O_RDONLY);
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === "ENOENT") return "nothing";
+    let known = error instanceof NotOwnPlaceError ? error : null;
+    // Of the file it is stepped over, whatever a drive calls it (its rights, or a program
+    // that holds it); of the folder it is an error, once.
+    if (code && (await isThere(folder, name))) {
+      known = unreadable(code);
+    }
+    if (!known) throw error;
+    console.warn(`[Upload] ${known.message}`);
+    return "something else";
+  }
+  try {
+    const before = await file.stat();
+    if (before.size !== buffer.length) return "something else";
+    if (!(await holdsBytes(file, buffer))) return "something else";
+    // Changed, or exchanged for another one, while it was read? The number of the file is
+    // not asked: not every drive has a steady one. An opened file that has lost its last
+    // name was exchanged, also by one of the same size and time.
+    const after = await lstat(folder.at(name)).catch(() => null);
+    const steady =
+      after?.size === before.size && after.mtimeMs === before.mtimeMs;
+    const exchanged = before.nlink > 0 && (await file.stat()).nlink === 0;
+    return steady && !exchanged ? "the same file" : "something else";
+  } catch (error) {
+    // It opens, and its bytes do not come: a lock of another program, or a bad drive.
+    const { code } = error as NodeJS.ErrnoException;
+    console.warn(`[Upload] ${unreadable(code).message}`);
+    return "something else";
+  } finally {
+    await file.close();
+  }
+}
+
+async function isThere(folder: OwnFolder, name: string): Promise<boolean> {
+  return lstat(folder.at(name)).then(
+    () => true,
+    () => false
+  );
+}
+
+/** True when `file`, which has the size of `buffer`, has its bytes too. */
+async function holdsBytes(file: FileHandle, buffer: Buffer): Promise<boolean> {
+  const step = Buffer.allocUnsafe(Math.min(COMPARE_STEP_BYTES, buffer.length));
+  let at = 0;
+  while (at < buffer.length) {
+    const wanted = Math.min(step.length, buffer.length - at);
+    const { bytesRead } = await file.read(step, 0, wanted, at);
+    if (bytesRead === 0) return false; // it got shorter meanwhile
+    if (step.compare(buffer, at, at + bytesRead, 0, bytesRead) !== 0) {
+      return false;
+    }
+    at += bytesRead;
+  }
+  return true;
 }
 
 /** The writes that go on, by the file they write. */
 const uploadTurns = new Map<string, Promise<unknown>>();
 
-/** One key for one file, however the path to its project is spelled. */
+/** One key for the names of one file, however the path to its project is spelled. */
 export function uploadKey(folder: OwnFolder, storedName: string): string {
   return `${folder.info.dev}:${folder.info.ino}/${storedName}`;
 }
 
 /**
- * Let writes of the same file wait for each other: the second would take the half-written
- * first one for a cut-off one. Only the write to the disk is waited for, never a request
+ * Let writes of the same file wait for each other, so that the second finds the first one
+ * whole and takes it: on a drive without second names it would see a half-written one and
+ * store the file twice (#7957). Only the write to the disk is waited for, never a request
  * that is still coming in; one that fails frees the next, and other files go on (#7627).
  */
 export async function inUploadTurn<T>(
@@ -672,14 +925,19 @@ export function createUploadRoutes(
       const arrayBuffer = await file.arrayBuffer();
       const buffer = Buffer.from(arrayBuffer);
 
-      // Generate stored filename
-      const storedName = generateStoredFilename(file.name, buffer);
-
       // Write the file and check it on the disk (issue #1442): success is only
       // returned when its size there is what we wrote; a divergence is a per-file
       // 500, so the client marks the attachment failed and leaves it out of the
-      // message footer.
-      const relativePath = `${UPLOADS_FOLDER}/${storedName}`;
+      // message footer. The answer and the audit name the file that was stored: it
+      // lies beside an earlier one that was edited meanwhile (#7957).
+      let stored: StoredUpload;
+      try {
+        stored = await storeUpload(cwd, storedNames(file.name, buffer), buffer);
+      } catch (error) {
+        if (!(error instanceof SessionFolderGoneError)) throw error;
+        return c.json<UploadResponse>(folderGoneAnswer(error), 409);
+      }
+      const { persisted, existed, storedName } = stored;
       const auditBase = {
         sessionId: session.id,
         cwd,
@@ -689,7 +947,6 @@ export function createUploadRoutes(
         site: "local" as const,
       };
 
-      const { persisted, existed } = await storeUpload(cwd, storedName, buffer);
       if (!persisted) {
         logUploadAudit(options?.errorLogger, {
           ...auditBase,
@@ -717,7 +974,7 @@ export function createUploadRoutes(
         file: {
           name: file.name,
           storedName,
-          path: relativePath,
+          path: `${UPLOADS_FOLDER}/${storedName}`,
           size: file.size,
           type: file.type,
         },

@@ -244,6 +244,8 @@ export interface HookSettingsOptions {
    * when unset or empty.
    */
   env?: Record<string, string>;
+  /** Issue #4684: also register `StopFailure` (tmux and pty sessions alone). */
+  stopFailure?: boolean;
 }
 
 export function generateHookSettingsFile(
@@ -258,6 +260,7 @@ export function generateHookSettingsFile(
     apiKeyBinding,
     mcpPolicy,
     env,
+    stopFailure,
   } = options;
   const hooksDir = join(configuration.happyHomeDir, "tmp", "hooks");
   mkdirSync(hooksDir, { recursive: true });
@@ -320,6 +323,10 @@ export function generateHookSettingsFile(
       UserPromptSubmit: hookEntry,
       Stop: hookEntry,
       Notification: hookEntry,
+      // Issue #4684: `StopFailure` runs in place of Stop when a turn ends on an
+      // API error, behind Claude's own retries (Claude Code 2.1.78 and later).
+      // Not for the default launcher: its turns, bills and restarts would differ.
+      ...(stopFailure && { StopFailure: hookEntry }),
     },
     // Issue #4821: interactive Claude Code shows a one-time warning before a
     // bypass-mode session, with "No, exit" pre-selected. It comes before

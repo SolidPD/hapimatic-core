@@ -498,7 +498,7 @@ function getComputerUsePresentation(
     health_check: () => "Health check",
   };
 
-  const titleFn = titles[action];
+  const titleFn = Object.hasOwn(titles, action) ? titles[action] : undefined;
   if (!titleFn) return null;
 
   return {
@@ -528,7 +528,10 @@ export function getToolPresentation(
     };
   }
 
-  const known = knownTools[opts.toolName];
+  // An entry of the list alone, never what every object has under that name
+  const known = Object.hasOwn(knownTools, opts.toolName)
+    ? knownTools[opts.toolName]
+    : undefined;
   if (known) {
     const minimal =
       typeof known.minimal === "function"

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ApiClient } from "@/api/client";
 import type { ChatToolCall } from "@/chat/types";
 import { Badge } from "@/components/ui/badge";
@@ -12,6 +12,7 @@ import {
 import { cn } from "@/lib/utils";
 import { usePlatform } from "@/hooks/usePlatform";
 import { Spinner } from "@/components/Spinner";
+import { keepTyped, readTyped } from "@/lib/typedDrafts";
 
 function SelectionMark(props: { checked: boolean; mode: "single" | "multi" }) {
   // U+FE0E asks for the text form of the tick. Without it, a phone or a desktop
@@ -127,7 +128,16 @@ function computeAnswersForQuestion(
   return answers;
 }
 
-export function AskUserQuestionFooter(props: {
+/** Each question has a card of its own, so nothing of one comes into another. */
+export function AskUserQuestionFooter(
+  props: Parameters<typeof QuestionCard>[0]
+) {
+  return (
+    <QuestionCard key={`${props.sessionId}:${props.tool.id}`} {...props} />
+  );
+}
+
+function QuestionCard(props: {
   api: ApiClient;
   sessionId: string;
   tool: ChatToolCall;
@@ -142,26 +152,52 @@ export function AskUserQuestionFooter(props: {
   );
   const questions = parsed.questions;
 
-  const [step, setStep] = useState(0);
-  const [selectedByQuestion, setSelectedByQuestion] = useState<number[][]>([]);
-  const [otherSelectedByQuestion, setOtherSelectedByQuestion] = useState<
-    boolean[]
-  >([]);
-  const [otherTextByQuestion, setOtherTextByQuestion] = useState<string[]>([]);
-  const [fallbackText, setFallbackText] = useState("");
+  // What he chose and typed outlives the card (#8234).
+  const [kept] = useState(() => readTyped(props.sessionId, props.tool.id));
+  const [step, setStep] = useState(kept?.step ?? 0);
+  const [selectedByQuestion, setSelectedByQuestion] = useState(
+    kept?.selected ?? []
+  );
+  const [otherSelectedByQuestion, setOtherSelectedByQuestion] = useState(
+    kept?.other ?? []
+  );
+  const [otherTextByQuestion, setOtherTextByQuestion] = useState(
+    kept?.text ?? []
+  );
+  const [fallbackText, setFallbackText] = useState(kept?.free ?? "");
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    setStep(0);
-    setSelectedByQuestion(questions.map(() => []));
-    setOtherSelectedByQuestion(questions.map(() => false));
-    setOtherTextByQuestion(questions.map(() => ""));
-    setFallbackText("");
-    setLoading(false);
-    setError(null);
-  }, [props.tool.id]);
+  // The first drawing shows what was kept. Every later change is his.
+  const drawn = useRef(false);
+  const had = useRef(kept !== undefined);
+  useLayoutEffect(() => {
+    if (drawn.current) {
+      const data = {
+        step,
+        selected: selectedByQuestion,
+        other: otherSelectedByQuestion,
+        text: otherTextByQuestion,
+        free: fallbackText,
+      };
+      had.current = keepTyped(
+        props.sessionId,
+        props.tool.id,
+        data,
+        had.current
+      );
+    }
+    drawn.current = true;
+  }, [
+    props.sessionId,
+    props.tool.id,
+    step,
+    selectedByQuestion,
+    otherSelectedByQuestion,
+    otherTextByQuestion,
+    fallbackText,
+  ]);
 
   if (!permission || permission.status !== "pending") return null;
   if (!isAskUserQuestionToolName(props.tool.name)) return null;

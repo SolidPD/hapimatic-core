@@ -3381,13 +3381,22 @@ export class ApiClient {
     );
   }
 
+  /**
+   * #8229: names the message by its id. The place goes along for a machine of an
+   * older release, which knows nothing else. A 404 is an answer here (the
+   * message is not there any more), so it is thrown and not reported.
+   */
   async removeQueuedMessage(
     sessionId: string,
-    position: number
+    { id, position }: Pick<QueuedMessage, "id" | "position">
   ): Promise<{ ok: true; removed: true }> {
     return await this.request<{ ok: true; removed: true }>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/queue/${position}`,
-      { method: "DELETE" }
+      `/api/sessions/${encodeURIComponent(sessionId)}/queue/${position}?id=${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+      0,
+      undefined,
+      undefined,
+      { expectedStatuses: [404] }
     );
   }
 

@@ -28,7 +28,7 @@ function EmptyGrid(): ReactElement {
 // the trigger preloads it, so the grid normally renders with the search input
 // rather than after a loading box. If its chunk cannot load, the error stays
 // out of the error boundary and the picker keeps its input and Remove button
-// (main.tsx's vite:preloadError handler still reloads the app once per boot).
+// (main.tsx's vite:preloadError handler still reloads the app, see lib/partReload.ts).
 const EmojiPickerBody = lazyWithPreload(
   () => import("@/components/EmojiPickerBody"),
   { fallback: <EmptyGrid />, onLoadError: EmptyGrid }

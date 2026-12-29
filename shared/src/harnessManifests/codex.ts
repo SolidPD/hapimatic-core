@@ -71,8 +71,8 @@ export const codexManifest: HarnessManifest = {
   // `experimental_resume`. The PROVIDER is fixed per thread, so "live" covers the
   // native catalog (#3962 PR-1); an OpenRouter-to-OpenRouter change is #3962
   // PR-3, and a change between the two catalogs is refused.
-  // reasoningEffort verified against the installed binary (codex-cli 0.147.0
-  // ~/.codex/models_cache.json 2026-09-21) — see codexModelCatalog.ts.
+  // reasoningEffort verified against the installed binary (codex-cli 0.167.0
+  // $CODEX_HOME/models_cache.json 2026-12-28) — see codexModelCatalog.ts.
   modelSelection: {
     catalogSources: [
       { source: "openrouter-gateway", catalogId: "openrouter" },

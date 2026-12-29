@@ -25,6 +25,7 @@
 import {
   UtilizationSchema,
   computeUtilizationScore,
+  hasWeeklyPercentage,
   withEffectiveFiveHour,
 } from "@hapi/protocol/usage";
 import {
@@ -119,6 +120,7 @@ export interface UtilizationSamplerDeps {
  *   - other non-OK (5xx …)  → `{ status: "unknown", score: null }`
  *   - empty `{}` (no scope) → `{ status: "unknown", score: null }`
  *   - malformed body        → `{ status: "unknown", score: null }`
+ *   - no weekly percentage  → `{ status: "unknown", score: null }` (#6113)
  *   - parseable utilization → `{ status: "ok", score: <computeUtilizationScore> }`
  *   - network / timeout     → `{ status: "unknown", score: null }`
  */
@@ -160,6 +162,11 @@ export async function sampleAccountUtilization(
     }
     const parsed = UtilizationSchema.safeParse(data);
     if (!parsed.success) return { status: "unknown", score: null };
+    // #6113: an answer without a weekly percentage says nothing about the account; its
+    // score would be 0, the best there is.
+    if (!hasWeeklyPercentage(parsed.data)) {
+      return { status: "unknown", score: null };
+    }
     // #6095: a missing 5-hour window on this successful read is a 5-hour limit at
     // 0 % with no reset (Anthropic removed it from Max 20x), not "no signal".
     const util = withEffectiveFiveHour(parsed.data);
@@ -167,8 +174,8 @@ export async function sampleAccountUtilization(
       status: "ok",
       score: computeUtilizationScore(util, { now: now() }),
       // #3611: stash the raw window utilizations from the SAME parsed usage for the
-      // optimal-pick tie-break (R9). `?? null` keeps a window that is still unknown
-      // (no weekly meter either) as "no signal".
+      // optimal-pick tie-break (R9). `?? null` keeps a 5-hour window with a reset time
+      // and no percentage (#6113) as "no signal".
       fiveHourUtilization: util.five_hour?.utilization ?? null,
       sevenDayUtilization: util.seven_day?.utilization ?? null,
     };

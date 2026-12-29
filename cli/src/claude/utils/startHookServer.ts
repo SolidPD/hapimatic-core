@@ -123,6 +123,15 @@ export interface HookServerOptions {
    */
   onTurnFinalize?: (data: SessionHookData) => void;
   /**
+   * Issue #4684: called when Claude Code reports that the open turn ended on an
+   * API error (`StopFailure`, which runs in place of Stop). It comes before
+   * `onThinkingChange(false)`, so that the hub hears of the error before it closes
+   * the billed interval. Not called for a subagent, nor for a report about a
+   * prompt before the open one: Claude Code ignores this hook's answer and does not
+   * say that it waits for it, so a report may come late.
+   */
+  onTurnFail?: (data: SessionHookData) => void;
+  /**
    * Issue #6455: asked on every top-level Stop. A `block` answer goes back to
    * Claude Code as the hook's JSON decision, which keeps the turn going, so the
    * Stop does not clear thinking or finalize the turn; the next Stop does. Null,
@@ -202,12 +211,16 @@ export async function startHookServer(
     onNotification,
     onTurnOpen,
     onTurnFinalize,
+    onTurnFail,
     onStopDecision,
     onBackgroundTasks,
   } = options;
   const stopDecisionTimeoutMs =
     options.stopDecisionTimeoutMs ?? STOP_DECISION_TIMEOUT_MS;
   const hookToken = options.token || randomBytes(16).toString("hex");
+  // Issue #4684: the `prompt_id` of the open prompt and of those before it.
+  let openPrompt: unknown;
+  const formerPrompts = new Set<unknown>();
 
   return new Promise((resolve, reject) => {
     const server: Server = createServer(
@@ -285,6 +298,8 @@ export async function startHookServer(
             // sub-agent finishing does not mark the whole session idle mid-turn.
             const eventName = data.hook_event_name;
             if (eventName === "UserPromptSubmit") {
+              if (openPrompt) formerPrompts.add(openPrompt);
+              openPrompt = data.prompt_id;
               onThinkingChange?.(true);
               // Issue #1664: open a turn row. Fired alongside (not replacing)
               // onThinkingChange, before the early 200-return is preserved.
@@ -319,6 +334,19 @@ export async function startHookServer(
               if (!res.headersSent && !res.writableEnded) {
                 res.writeHead(200, { "Content-Type": "text/plain" }).end("ok");
               }
+              return;
+            }
+            // Issue #4684: like Notification below, it carries a `session_id` and
+            // must not reach the SessionStart part. In every doubt the turn ends.
+            if (eventName === "StopFailure") {
+              const id = data.prompt_id;
+              const late =
+                openPrompt && id !== openPrompt && formerPrompts.has(id);
+              if (!data.agent_id && !late) {
+                onTurnFail?.(data);
+                onThinkingChange?.(false);
+              }
+              res.writeHead(200, { "Content-Type": "text/plain" }).end("ok");
               return;
             }
             // Issue #1653: Notification hook (a TUI prompt is waiting for the

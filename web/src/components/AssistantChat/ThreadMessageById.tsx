@@ -9,6 +9,8 @@ import {
   type AssistantEventCallback,
   type AssistantEventSelector,
 } from "@assistant-ui/react";
+import { LostRow } from "@/components/AssistantChat/messages/AssistantMessage";
+import { NotShownWall } from "@/components/ToolCard/NotShown";
 
 /**
  * #6122: one thread row that resolves its message by id.
@@ -101,7 +103,14 @@ export const ThreadMessageById = memo(function ThreadMessageById(props: {
 }): ReactNode {
   return (
     <MessageByIdProvider id={props.id}>
-      <MessageByRole components={props.components} />
+      <NotShownWall
+        card={props.id}
+        of={props.id}
+        keeps
+        instead={error => <LostRow error={error} />}
+      >
+        <MessageByRole components={props.components} />
+      </NotShownWall>
     </MessageByIdProvider>
   );
 });

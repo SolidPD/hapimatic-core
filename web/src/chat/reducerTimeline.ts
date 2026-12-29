@@ -11,6 +11,7 @@ import {
   ensureToolBlock,
   extractTitleFromChangeTitleInput,
   isChangeTitleToolName,
+  leaveEndedStep,
   type PermissionEntry,
   wordsOfCall,
 } from "@/chat/reducerTools";
@@ -37,6 +38,8 @@ export function reduceTimeline(
 } {
   const blocks: ChatBlock[] = [];
   const toolBlocksById = new Map<string, ToolCallBlock>();
+  /** Calls of another agent: their question has a shape of its own (#7963). */
+  const otherShapes = new Set<string>();
   let hasReadyEvent = false;
 
   // Issue #1020: Map of message-uuid → Skill tool_use_id for any user-turn
@@ -205,12 +208,15 @@ export function reduceTimeline(
             continue;
           }
 
+          if (entry && c.otherShape) otherShapes.add(c.id);
           const block = ensureToolBlock(blocks, toolBlocksById, c.id, {
             createdAt: msg.createdAt,
             localId: msg.localId,
             meta: msg.meta,
             name: c.name,
-            ...wordsOfCall(c, entry?.input),
+            ...(entry
+              ? wordsOfCall(c, entry.input)
+              : { input: c.input, description: c.description }),
             permission: entry?.permission,
           });
 
@@ -312,7 +318,17 @@ export function reduceTimeline(
             localId: msg.localId,
             meta: msg.meta,
             name: permissionEntry?.toolName ?? "Tool",
-            input: permissionEntry?.input ?? null,
+            input: otherShapes.has(c.tool_use_id)
+              ? wordsOfCall(
+                  {
+                    name: toolBlocksById.get(c.tool_use_id)?.tool.name ?? "",
+                    input: toolBlocksById.get(c.tool_use_id)?.tool.input,
+                    description: null,
+                    otherShape: true,
+                  },
+                  permissionEntry?.input
+                ).input
+              : (permissionEntry?.input ?? null),
             description: null,
             permission,
           });
@@ -343,6 +359,10 @@ export function reduceTimeline(
         }
       }
     }
+  }
+
+  for (const [id, block] of toolBlocksById) {
+    leaveEndedStep(block, context.permissionsById.get(id));
   }
 
   // #3154 (Task 3, KD2) + #3267 (fail-open, contiguous-run): interstitial-vs-final

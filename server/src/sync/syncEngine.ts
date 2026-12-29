@@ -14,6 +14,7 @@
  * barrel: all public methods and type re-exports are preserved.
  */
 
+import { homedir, hostname } from "node:os";
 import type { HarnessModelGate } from "../harness/modelSupportService";
 import type {
   DecryptedMessage,
@@ -47,6 +48,7 @@ import type {
   CacheKeepaliveResponse,
   ClaudeModelsResponse,
   NotesWrite,
+  PasteNoteClaim,
 } from "@hapi/protocol";
 import {
   JOB_KIND_IN_PROCESS_LOOP,
@@ -58,11 +60,13 @@ import {
   type HarnessSignal,
   isEnvTokenAccount,
   isMaxClassSubscription,
+  runsAtSmallWindow,
   isQualifiedApiKeyRef,
   generateSessionId,
   fieldMcpServerStatuses,
   type JobRegistry,
 } from "@hapi/protocol";
+import { closedAsWritten, type FileStep } from "@hapi/protocol/closedPlaces";
 import { resolveSpawnPosture } from "@hapi/protocol/modes";
 import type {
   ApplySessionConfig,
@@ -155,6 +159,8 @@ import {
   type PaymentMethodSwitchResult,
   type PaymentMethodStageResult,
 } from "./accountRestart";
+import { CutTurnLine, restartIsEnding } from "./cutTurnLine";
+import type { RestartWaitWord } from "./restartLook";
 import { configuration } from "../configuration";
 import { readRedactedApiKeyById } from "../web/routes/apiKeys";
 import { SessionDeletion } from "./sessionDeletion";
@@ -173,6 +179,7 @@ import {
 } from "./sessionRelaunch";
 import type { LoopCronLifecycleCoupler } from "./loopCronLifecycle";
 import { RespawnMarks } from "./respawnMarks";
+import type { QueuePlace } from "./queuePlace";
 import {
   RpcGateway,
   type DirectoryEntry,
@@ -205,7 +212,7 @@ import {
   seedExcludedBackgroundAgents,
   type ExcludedBackgroundAgent,
 } from "./backgroundAgentSeed";
-import type { TurnBillingBinding } from "../store/turns/types";
+import type { TurnBillingBinding, TurnRow } from "../store/turns/types";
 import { isValidAgentId } from "./agentId";
 import { BillableIntervalTracker } from "../billable/intervalTracker";
 import { IntervalWriteService } from "../billable/intervalWriteService";
@@ -246,6 +253,8 @@ import type {
   TurnMirrorOriginStatus,
 } from "@hapi/protocol";
 import type { ErrorLogger } from "../logging/errorLogger";
+import { isSqliteBusy } from "../socket/handlers/cli/messageWriteRetryQueue";
+import { messageHooksEnabled } from "./messageHooks";
 import type { Notifier } from "../notifications/notifier";
 import type { NotificationService } from "../notifications/notificationService";
 import {
@@ -297,7 +306,9 @@ import {
 } from "./protectedSeat";
 import type { KnownToHub, WindowAnswer } from "./disconnectCleanup";
 import { InactiveCheck } from "./inactiveCheck";
+import { askDatabase, DatabaseLook } from "./databaseLook";
 import { isDaemonTokenRefreshPending } from "../utils/daemonControlClient";
+import { inBackground } from "../utils/inBackground";
 import { OWN_RESTART, resolveOwnPlace, type OwnPlace } from "./ownPlace";
 
 /**
@@ -642,6 +653,8 @@ export function isSessionModelDowngraded(session: {
   // Explicit Fable selection is likewise intentional (issue #1633) — mirror of
   // web/src/lib/sessionHelpers.ts `isModelDowngraded`. Keep the two in sync.
   if (session.modelMode === "fable") return false;
+  // #6113: so is Haiku from the menu; Haiku 4.5 has 200,000 by itself.
+  if (session.modelMode === "haiku") return false;
   const resolved = session.resolvedModel?.toLowerCase() ?? "";
   // #2882 iter AD — a PINNED model (rawModel) is a deliberate choice; evaluate it
   // only once the running model has SETTLED onto the pin (mirror of the web
@@ -659,11 +672,51 @@ export function isSessionModelDowngraded(session: {
     const settled =
       resolved !== "" && (resolved.startsWith(raw) || raw.startsWith(resolved));
     if (!settled) return false;
+    // #6113: a chosen model whose own window is 200,000 (Opus 4.6, 4.5) runs as asked.
+    if (runsAtSmallWindow(session.rawModel)) return false;
   }
   const isSonnetFamily = resolved.includes("sonnet");
   const ctx = session.contextWindowTokens;
   const isBelowEntitlementWindow = ctx != null && ctx <= 200_000;
   return isSonnetFamily || isBelowEntitlementWindow;
+}
+
+/** What the look for a smaller model saw (#1509, #7998). */
+type SeenModel = Pick<
+  Session,
+  "metadata" | "resolvedModel" | "contextWindowTokens" | "modelMode"
+>;
+
+/** #7998: what one session would write, kept while the database is held. */
+type KeptWrites = {
+  smallerModel?: SeenModel;
+  lostApprovals: Array<Parameters<MessageService["persistGateNotice"]>[1]>;
+  /**
+   * Background agents whose use is to be recorded: one entry each, the last,
+   * with the turn it ended in, because the session can begin a new
+   * conversation in the wait, whose folder does not hold the agent's file.
+   */
+  agents: Map<string, { agent: BackgroundAgentEntry; turn: TurnRow | null }>;
+  /** A queued message could not be taken out at the end of a turn. */
+  queue?: true;
+};
+
+function keptInWords(kept: KeptWrites): string {
+  const words: string[] = [];
+  if (kept.smallerModel) {
+    const model = kept.smallerModel.resolvedModel ?? "unknown";
+    words.push(`the notice of a smaller model (${model})`);
+  }
+  for (const { params } of kept.lostApprovals) {
+    const issue = params?.issueNumber;
+    const what = issue === undefined ? "" : `#${issue}, `;
+    words.push(`the notice of a lost approval (${what}given ${params?.at})`);
+  }
+  if (kept.agents.size > 0) {
+    const ids = [...kept.agents.keys()].join(", ");
+    words.push(`the use of the background agents ${ids}`);
+  }
+  return words.join("; ");
 }
 
 /**
@@ -699,6 +752,15 @@ const MODEL_DOWNGRADE_NOTICE = [
  */
 const SESSION_FATAL_ESCALATION_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes
 
+/** #7735 (R5): the answer to the daemon's question after a sign-in renewal. */
+type TokenRefreshAnswer =
+  | { type: "success" }
+  | { type: "deferred"; reason: string; wait?: RestartWaitWord }
+  | { type: "error"; message: string; code?: string };
+
+/** #7735 (B8): the page's word goes when nobody asked for this long; the daemon asks every 30 s. */
+const SIGN_IN_WAIT_STANDS_MS = 2 * 60 * 1000;
+
 /** #2503 (B1): told after a successful non-null link write; see `setLinkedIssueListener`. */
 export type LinkedIssueListener = (
   issue: { repo: string; number: number },
@@ -727,6 +789,8 @@ export class SyncEngine {
   });
   private readonly eventPublisher: EventPublisher;
   private readonly sessionCache: SessionCache;
+  /** Whether a session's home folder is the one on this disk (issue #8045). */
+  private readonly thisMachine = { home: homedir(), host: hostname() };
   /** #7629: the questions of the five-minute check. */
   private readonly inactiveCheck = new InactiveCheck({
     getSession: sessionId => this.sessionCache.getSession(sessionId),
@@ -761,6 +825,10 @@ export class SyncEngine {
   private midnightResetTimer: NodeJS.Timeout | null = null;
   // #1968: periodic orphan-file-claim reaper (60s). See reapOrphanedFileClaims().
   private fileClaimReaperTimer: NodeJS.Timeout | null = null;
+  /** #7997: ends a hub that can keep nothing any more. */
+  private readonly databaseLook = new DatabaseLook(() =>
+    askDatabase(this.store.getRawDb())
+  );
   // #6586: the daily billable check, a setTimeout chain (armed unless off).
   private billableReconcileTimer: NodeJS.Timeout | null = null;
   private billableReconcileStopped = false;
@@ -775,6 +843,14 @@ export class SyncEngine {
   private readonly timelogReset: TimelogResetService;
   private readonly mcpConfigStore: McpConfigStore;
   private readonly sessionRespawn: SessionRespawn;
+  private readonly cutTurnLine: CutTurnLine;
+  /** #4569: when he last pressed Stop; `running` by the clock the hub runs on (#8191). */
+  readonly stoppedAt = new Map<string, { wall: number; running: number }>();
+  /** #7735 (R5): when the page's word goes by itself, for each session. */
+  private readonly signInWaitTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
   private readonly accountRestart: AccountRestart;
   private readonly sessionDeletion: SessionDeletion;
   private readonly sessionLifecycleOps: SessionLifecycleOps;
@@ -812,6 +888,14 @@ export class SyncEngine {
    * `handleSessionEnd` (consumed once, 60 s TTL — see respawnMarks.ts).
    */
   private readonly respawnMarks = new RespawnMarks();
+  /** #3726: ended sessions whose file claims stand yet, with the time of the end. */
+  private readonly claimsOwed = new Map<string, number>();
+  /**
+   * #7998: what a held database keeps from being written behind a session's
+   * sign of life or its end. The look that found it is done; only what it has
+   * to write waits (`keepFor`), and is written once (`settleKept`).
+   */
+  private readonly kept = new Map<string, KeptWrites>();
 
   /**
    * Issue #1664 (epic #1662, Sub B): turn-lifecycle orchestrator, used here for
@@ -1017,7 +1101,13 @@ export class SyncEngine {
       this.billableWrites,
       this.jobNode,
       this.billableEffectiveMode,
-      errorLogger
+      errorLogger,
+      {
+        // #4684: terminal launchers alone; Codex says `errored` as well.
+        turnFailed: ({ id, metadata }) =>
+          ["tmux", "pty"].includes(metadata?.launcherKind ?? "") &&
+          this.turnLifecycle?.failedTurns.has(id) === true,
+      }
     );
     this.eventPublisher = new EventPublisher(sseManager, event =>
       this.resolveNamespace(event)
@@ -1028,7 +1118,14 @@ export class SyncEngine {
       sessionId => store.messages.getMaxSeq(sessionId),
       store.pinUnsentMarks
     );
+    // The registry's own record first: it knows an attach whose row waits.
+    const attachedAt = ({ id, namespace }: Session): number =>
+      (
+        this.runnerIdentity?.recordOf(id, namespace) ??
+        store.sessions.getRunnerRecord(id, namespace)
+      )?.attachedAt ?? 0;
     this.sessionCache = new SessionCache(store, this.eventPublisher, {
+      attachedAt,
       // Escalate to process cleanup when a session has been inactive
       // for >5 minutes. Archives the session, which triggers killSession
       // RPC and process tree cleanup. (Issue #849)
@@ -1432,13 +1529,46 @@ export class SyncEngine {
       notifyUser: input => this.notifyUser(input),
       // #6647 (Task 12a, R15): Reconnect respawns a cut-off live wrapper.
       wasCutOffByIdentity: sessionId => this.wasCutOffByIdentity(sessionId),
+      // #6656: a Reconnect whose session was deleted while it started.
+      discardSession: async (sid, hasWindow, stillUnwanted) => {
+        if (this.getSession(sid)?.active) {
+          // Without a window nothing but the stop ends the program. It says
+          // "alive" some seconds before it can take one: until then nothing is
+          // touched, because an archive can hold the row down for good.
+          if (!hasWindow && !this.rpcGateway.canTakeStop(sid)) return false;
+          const { stop } = await this.archiveSession(sid, {
+            reapRemoteWindow: true,
+          });
+          if (!hasWindow && stop === "failed") {
+            throw new Error(`its program did not take the stop (${stop})`);
+          }
+          // Its line was gone.
+          if (!hasWindow && stop !== "acked") return false;
+        }
+        // He may have pressed Reconnect on it meanwhile: his latest order wins.
+        if (!stillUnwanted()) return true;
+        await this.deleteSession(sid, { detachCleanup: true });
+        return true;
+      },
     });
     // Issue #2080: account-keyed restart delegate (switchAccount +
     // tokenRefreshRestart). archiveSession + spawnSession stay facade methods
     // (routed via lazy callbacks so test spies on engine.archiveSession /
     // rpcGateway.spawnSession still apply); accountService is read lazily since
     // it is injected post-construction.
+    this.cutTurnLine = new CutTurnLine({
+      io,
+      store,
+      sessionCache: this.sessionCache,
+      messageService: this.messageService,
+      getTurnLifecycle: () => this.turnLifecycle,
+      isContextResetPending: sid => this.isContextResetPending(sid),
+      databaseIsFree: () => this.lock() === "free",
+      attachedAt,
+      errorLogger,
+    });
     this.accountRestart = new AccountRestart({
+      cutTurnLine: this.cutTurnLine,
       sessionCache: this.sessionCache,
       rpcGateway: this.rpcGateway,
       eventPublisher: this.eventPublisher,
@@ -1454,7 +1584,7 @@ export class SyncEngine {
         );
         // #7405: the respawn inside an authorized restart passes by name; the
         // options (#6771's stillHolds included) reach the lifecycle op whole.
-        await this.archiveSession(sid, { ...opts, [ARCHIVE_PASS]: "respawn" });
+        return this.archiveSession(sid, { ...opts, [ARCHIVE_PASS]: "respawn" });
       },
       spawnSession: opts => this.spawnSession(opts),
       // Issue #2002: close the mid-turn session's open telemetry turn around the
@@ -1493,6 +1623,7 @@ export class SyncEngine {
       onSessionDeleted: sid => {
         this.roleOverrideSeeded.delete(sid);
         this.downgradeNotified.delete(sid);
+        this.stoppedAt.delete(sid);
         // #7083 (ruling P8-1, P-F3): the send-time folder warning's limit map.
         this.workingFolderUnknownWarnedAt.delete(sid);
         // #6550: drop the session's harness-signal dedupe and storm state.
@@ -1601,7 +1732,9 @@ export class SyncEngine {
         lastTickAt: Date.now(),
       });
       this.reapOrphanedFileClaims();
+      this.databaseLook.look();
     }, 60_000);
+    this.databaseLook.start();
 
     // #1963: register-only — these 3 SyncEngine timers are visible in the
     // runtime job registry (Sub-D #1964) but, per ratified scope, carry NO
@@ -1731,6 +1864,8 @@ export class SyncEngine {
       this.inactivityTimer = null;
     }
     this.inactiveCheck.stop();
+    for (const timer of this.signInWaitTimers.values()) clearTimeout(timer);
+    this.signInWaitTimers.clear();
     if (this.midnightResetTimer) {
       clearInterval(this.midnightResetTimer);
       this.midnightResetTimer = null;
@@ -1739,6 +1874,7 @@ export class SyncEngine {
       clearInterval(this.fileClaimReaperTimer);
       this.fileClaimReaperTimer = null;
     }
+    this.databaseLook.stop();
     // #6586: close every open billable interval at its last observed keepAlive
     // (`hub_shutdown`) and flush the queue. Both are synchronous on purpose: the
     // shutdown path reaches process.exit(0) with no await in between, so no
@@ -1754,6 +1890,10 @@ export class SyncEngine {
     } catch (error) {
       console.error("[billable-intervals] write service stop failed", error);
     }
+    // #3726: no later tick comes. Last, as the flush above can wait out the lock.
+    this.sessionCache.storeOwed(true);
+    this.settleOwedClaims();
+    this.settleKept(true);
     for (const name of [
       "sync-inactivity-expiry",
       "sync-midnight-reset",
@@ -1897,9 +2037,10 @@ export class SyncEngine {
    * the account's config dir. #4385/#4387 import this by name.
    */
   getAgentTranscriptPaths(
-    sessionId: string
+    sessionId: string,
+    ofTurn: TurnRow | null = null
   ): { subagentsDir: string; ccSessionId: string } | null {
-    const turn = this.store.turns.getLatestTurnForSession(sessionId);
+    const turn = ofTurn ?? this.store.turns.getLatestTurnForSession(sessionId);
     const transcriptPath = turn?.transcriptPath ?? undefined;
     const ccSessionId =
       turn?.ccSessionId ??
@@ -2345,6 +2486,8 @@ export class SyncEngine {
     compactsAtSetting?: boolean;
     // Issue #1653: blocked-on-TUI-prompt state riding the keepAlive runtime.
     blockedOnTuiPrompt?: { message: string; since: number } | null;
+    signInRefused?: { since: number } | null; // #8037: rides the runtime as well
+    noAnswer?: { since: number; trialAt: number | null } | null; // #8219
     // Issue #1647: rate-limited (429 session-limit) state riding the runtime.
     rateLimited?: {
       resetText: string;
@@ -2381,6 +2524,8 @@ export class SyncEngine {
       void this.loopCronCoupler?.onReconnect(payload.sid);
     }
     this.checkModelDowngrade(payload.sid);
+    // #7735 (R7): did the last restart for a new sign-in cut a turn?
+    this.cutTurnLine.onAlive(payload.sid);
     // #3563: on the `rateLimited` rising edge (a genuinely new session-limit 429),
     // check for a grant minted in the aborting turn and post a proactive notice.
     if (aliveResult.rateLimitedRisingEdge) this.checkOrphanGrant(payload.sid);
@@ -2389,11 +2534,29 @@ export class SyncEngine {
     // callback and bounded to the agents that changed on this tick — never a
     // per-tick scan of every agent.
     const completed = aliveResult.completedBackgroundAgents;
-    if (completed.length > 0) {
-      setImmediate(() => {
-        this.recordBackgroundAgentUsage(payload.sid, completed);
-      });
+    if (completed.length > 0) this.recordAgentsSoon(payload.sid, completed);
+  }
+
+  /**
+   * #4385: off the socket's callback, because the read is synchronous. #7998:
+   * while the database is held, the agents wait.
+   */
+  private recordAgentsSoon(
+    sessionId: string,
+    agents: readonly BackgroundAgentEntry[]
+  ): void {
+    const kept = this.keepFor(sessionId);
+    if (kept) {
+      const now = this.latestTurn(sessionId);
+      for (const agent of agents) {
+        const turn = kept.agents.get(agent.id)?.turn ?? now;
+        kept.agents.set(agent.id, { agent, turn });
+      }
+      return;
     }
+    setImmediate(() => {
+      this.recordBackgroundAgentUsage(sessionId, agents);
+    });
   }
 
   /**
@@ -2413,12 +2576,14 @@ export class SyncEngine {
    */
   recordBackgroundAgentUsage(
     sessionId: string,
-    agents: readonly BackgroundAgentEntry[]
+    agents: readonly BackgroundAgentEntry[],
+    /** #7998: the turn the agents ended in, when that was not just now. */
+    endedIn: TurnRow | null = null
   ): void {
     try {
       const session = this.getSession(sessionId);
       if (!session) return;
-      const paths = this.getAgentTranscriptPaths(sessionId);
+      const paths = this.getAgentTranscriptPaths(sessionId, endedIn);
       if (!paths) {
         // No turn row with a transcript path yet. The `workingDirectory`
         // reconstruction is never used: it resolves to host ~/.claude on an
@@ -2437,7 +2602,8 @@ export class SyncEngine {
         );
         return;
       }
-      const latestTurn = this.store.turns.getLatestTurnForSession(sessionId);
+      const latestTurn =
+        endedIn ?? this.store.turns.getLatestTurnForSession(sessionId);
       const mainPath = latestTurn?.transcriptPath ?? null;
       // #4824: the binding comes from the turn LEDGER, never `session.metadata`.
       // On a switch (#4823) `archiveSession` → `handleSessionEnd` defers this
@@ -2732,9 +2898,7 @@ export class SyncEngine {
   ): void {
     if (agents.length === 0) return;
     if (this.sessionCache.getSession(sessionId)?.backgroundAgents) return;
-    setImmediate(() => {
-      this.recordBackgroundAgentUsage(sessionId, agents);
-    });
+    this.recordAgentsSoon(sessionId, agents);
   }
 
   /**
@@ -2759,18 +2923,26 @@ export class SyncEngine {
    * (the dedup invariant that makes the overlapping triggers post exactly once).
    * Synchronous + fail-open. Posts NO agent-directed message and never
    * mints/consumes a grant (R5) — the notice is a `role:"agent"` event record,
-   * NOT a `role:"user"` message `apiSession` would enqueue.
+   * NOT a `role:"user"` message `apiSession` would enqueue. #7998: a held
+   * database keeps the notice alone, never the look: a later look could answer
+   * otherwise (the grant is used by then, or a clean end dropped its record).
    */
   checkOrphanGrant(sessionId: string): void {
     runOrphanGrantCheck(sessionId, {
       readMintRecords: sid => this.orphanGrantStore.read(sid),
       dropRecord: (sid, nonce) => this.orphanGrantStore.dropByNonce(sid, nonce),
-      persistNotice: (sid, params) =>
-        this.messageService.persistGateNotice(sid, {
+      persistNotice: (sid, params) => {
+        const notice = {
           hookId: APPROVAL_TOKEN_HOOK_ID,
           code: "grant-orphaned",
           params,
-        }),
+          at: new Date().toISOString(),
+        };
+        // Also with nothing owed: refused after 5 s, it would be dropped for good.
+        if (this.keepFor(sid)) {
+          this.keepMore(sid).lostApprovals.push(notice);
+        } else this.messageService.persistGateNotice(sid, notice);
+      },
       log: (message, context) => this.errorLogger?.info(message, context),
     });
   }
@@ -2813,21 +2985,33 @@ export class SyncEngine {
     if (this.downgradeNotified.has(sessionId)) return;
     const session = this.sessionCache.getSession(sessionId);
     if (!session || !isSessionModelDowngraded(session)) return;
+    // #6113: right after a menu switch the record still names the old model.
+    if (this.sessionCache.isModelSwitchUnsettled(sessionId)) return;
 
     // Mark BEFORE side effects so a throw below cannot cause a re-notify loop.
     this.downgradeNotified.add(sessionId);
 
-    const account = session.metadata?.claudeAccount;
+    // #7998: what was seen now is what the notice says, also when it waits.
+    const { metadata, resolvedModel, contextWindowTokens, modelMode } = session;
+    const seen = { metadata, resolvedModel, contextWindowTokens, modelMode };
+    const kept = this.keepFor(sessionId);
+    if (kept) kept.smallerModel = seen;
+    else this.announceModelDowngrade(sessionId, seen);
+  }
+
+  /** The three notices (G1 to G3) of the smaller model that was `seen`. */
+  private announceModelDowngrade(sessionId: string, seen: SeenModel): void {
+    const account = seen.metadata?.claudeAccount;
     // G1 — record the anomaly once in error_logs (category "model-downgrade").
     this.errorLogger?.warn(
-      `Model downgrade: session ${sessionId} bound to ${account?.planLabel ?? "a Max account"} resolved to ${session.resolvedModel ?? "an unknown model"} (contextWindowTokens=${session.contextWindowTokens ?? "n/a"}) — below entitlement. See issue #1509 / #1506.`,
+      `Model downgrade: session ${sessionId} bound to ${account?.planLabel ?? "a Max account"} resolved to ${seen.resolvedModel ?? "an unknown model"} (contextWindowTokens=${seen.contextWindowTokens ?? "n/a"}) — below entitlement. See issue #1509 / #1506.`,
       {
         category: "model-downgrade",
         sessionId,
         context: {
-          resolvedModel: session.resolvedModel ?? null,
-          contextWindowTokens: session.contextWindowTokens ?? null,
-          modelMode: session.modelMode ?? null,
+          resolvedModel: seen.resolvedModel ?? null,
+          contextWindowTokens: seen.contextWindowTokens ?? null,
+          modelMode: seen.modelMode ?? null,
           subscriptionType: account?.subscriptionType ?? null,
           planLabel: account?.planLabel ?? null,
         },
@@ -2853,7 +3037,7 @@ export class SyncEngine {
     // `downgradeNotified` dedupe (marked above), so exactly once per session per
     // process; R12's restart-survivable cooldown guards re-escalation across
     // restarts. Additive — G1 + G2 above are unchanged (R3, Fallback Preservation).
-    this.escalateSessionFatalCondition(sessionId, "model-downgrade");
+    this.escalateSessionFatalCondition(sessionId, seen, "model-downgrade");
     // Phase 2 (issue #1883) — config-gated auto-abort, DEFAULT OFF (R7). No-op
     // unless BOTH the env switch and the settings flag are on.
     this.maybeAutoAbortOnSessionFatal(sessionId, "model-downgrade");
@@ -2867,6 +3051,7 @@ export class SyncEngine {
    */
   private escalateSessionFatalCondition(
     sessionId: string,
+    seen: SeenModel,
     reason: SessionFatalReason
   ): void {
     if (!this.notifier) return; // G3 not wired → G1+G2 cover.
@@ -2876,7 +3061,8 @@ export class SyncEngine {
     // window (persisted in error_logs, survives restart).
     if (this.sessionFatalEscalationOnCooldown(sessionId, reason)) return;
 
-    const { subject, body } = buildEscalationPayload(session, reason);
+    const then = { ...session, ...seen };
+    const { subject, body } = buildEscalationPayload(then, reason);
     void this.notifier
       .notify(subject, body)
       .then(result => {
@@ -3662,18 +3848,24 @@ export class SyncEngine {
     // #1968 (R2): auto-release this session's file claims. Covers end + archive
     // (archiveSession funnels through handleSessionEnd). Idempotent.
     // #2088: best-effort — a DB error releasing advisory claims must never break
-    // core session teardown. The 60s reaper is the backstop.
+    // core session teardown. A held database is waited for 250 ms, once: while a
+    // release is owed no further end waits (#3726), and the 5 s tick settles it.
     let releasedClaims = 0;
+    const waitMs = this.claimsOwed.size === 0 ? 250 : 0;
+    this.claimsOwed.set(payload.sid, Date.now());
     try {
-      releasedClaims = this.store.fileClaims.releaseClaimsBySession(
-        payload.sid
-      );
+      releasedClaims = this.releaseOwedClaims(waitMs);
     } catch (err) {
       this.errorLogger?.warn(
         `Failed to release file claims on session end for ${payload.sid}: ${
           err instanceof Error ? err.message : String(err)
         }`,
-        { category: "sync", sessionId: payload.sid }
+        {
+          category: "sync",
+          sessionId: payload.sid,
+          // The row would wait for the same lock.
+          persist: !isSqliteBusy(err),
+        }
       );
     }
     // #1969 (R1): ONLY when this end actually released claims does the live
@@ -3764,6 +3956,150 @@ export class SyncEngine {
       this.recordAgentsOfEndedSession(sessionId, agents);
     }
     this.machineCache.expireInactive();
+    this.settleOwedClaims();
+    this.settleKept();
+  }
+
+  /**
+   * #7998: where to keep what this session would write now, or null: write it.
+   * Once something is kept, what follows joins it, so that nothing older is
+   * written after something newer.
+   */
+  private keepFor(sessionId: string): KeptWrites | null {
+    const kept = this.kept.get(sessionId);
+    if (kept) return kept;
+    // With nothing owed as well: the end of an idle session with an agent.
+    const held = this.sessionCache.isHeldBack(sessionId);
+    if (!held && this.lock() !== "held") return null;
+    return this.keepMore(sessionId);
+  }
+
+  private keepMore(sessionId: string): KeptWrites {
+    const kept: KeptWrites = this.kept.get(sessionId) ?? {
+      lostApprovals: [],
+      agents: new Map(),
+    };
+    this.kept.set(sessionId, kept);
+    return kept;
+  }
+
+  /** A read, which no lock holds up; a failure costs the caller nothing. */
+  private latestTurn(sessionId: string): TurnRow | null {
+    try {
+      return this.store.turns.getLatestTurnForSession(sessionId);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * #7998: writes what was kept, at the tick and at the hub's stop (`atStop`),
+   * once the lock is seen to be free. While it is held nothing waits: the next
+   * tick asks again, and at the stop a line names what is left.
+   */
+  private settleKept(atStop = false): void {
+    let free = true;
+    for (const [sid, kept] of [...this.kept]) {
+      // Asked anew for each session: one that writes long gives the lock time
+      // to be taken again.
+      free = free && this.lock() === "free";
+      const words = keptInWords(kept);
+      let lost = "";
+      if (!free) {
+        if (atStop) lost = "the hub stops, the database is held";
+      } else {
+        this.kept.delete(sid);
+        if (!this.sessionCache.getSession(sid)) {
+          lost = "the session is removed";
+        } else {
+          this.writeKept(sid, kept);
+          // The message hooks answer later, and by then the process is gone.
+          if (atStop && kept.smallerModel && messageHooksEnabled()) {
+            lost = "the hub stops, and its message may not reach the chat";
+          }
+        }
+      }
+      if (lost && words) {
+        console.error(`[SyncEngine] session ${sid}: ${lost}: ${words}`);
+      }
+    }
+  }
+
+  /** The write lock as it is now, without a wait. */
+  private lock(): "free" | "held" | "failed" {
+    try {
+      return this.store.turns.tryWriteLock(0) ? "free" : "held";
+    } catch {
+      return "failed";
+    }
+  }
+
+  private writeKept(sessionId: string, kept: KeptWrites): void {
+    if (kept.smallerModel) {
+      this.announceModelDowngrade(sessionId, kept.smallerModel);
+    }
+    for (const notice of kept.lostApprovals) {
+      try {
+        this.messageService.persistGateNotice(sessionId, notice);
+      } catch (error) {
+        // The lock is taken again: the next tick.
+        if (isSqliteBusy(error)) {
+          this.keepMore(sessionId).lostApprovals.push(notice);
+        }
+        this.errorLogger?.warn(
+          `The notice of a lost approval of session ${sessionId} could not be written: ${error instanceof Error ? error.message : String(error)}`,
+          {
+            category: "orphan-grant",
+            sessionId,
+            persist: !isSqliteBusy(error),
+          }
+        );
+      }
+    }
+    for (const { agent, turn } of kept.agents.values()) {
+      this.recordBackgroundAgentUsage(sessionId, [agent], turn);
+    }
+    if (kept.queue) {
+      const { namespace } = this.sessionCache.getSession(sessionId) ?? {};
+      if (!namespace) return;
+      // `enqueue` is the one reason that lets an idle session's queue go on.
+      this.eventPublisher.emit({
+        type: "queue-changed",
+        sessionId,
+        namespace,
+        reason: "enqueue",
+      });
+    }
+  }
+
+  /**
+   * #3726: releases what ended sessions still claim; one that is back keeps
+   * what it claimed since. Throws while the database is held: all stays owed.
+   */
+  private releaseOwedClaims(waitMs: number): number {
+    return this.store.turns.withBusyTimeout(waitMs, () => {
+      const claims = this.store.fileClaims;
+      let released = 0;
+      for (const [sid, claimedUntil] of this.claimsOwed) {
+        released += claims.releaseClaimsBySession(
+          sid,
+          Date.now(),
+          claimedUntil
+        );
+        this.claimsOwed.delete(sid);
+      }
+      return released;
+    });
+  }
+
+  /** #3726: the same at the tick and at the hub's stop, without waiting. */
+  private settleOwedClaims(): void {
+    if (this.claimsOwed.size === 0) return;
+    try {
+      if (this.releaseOwedClaims(0) > 0) this.emitFileClaimDelta();
+    } catch {
+      // Still held: the next tick asks again.
+    }
   }
 
   /**
@@ -3781,9 +4117,12 @@ export class SyncEngine {
     // claims in an advisory monitor are cosmetic. Mirrors the try/catch-and-log
     // pattern of the sibling SyncEngine timers (e.g. checkMidnightReset).
     try {
-      const released = reapOrphanedClaims(
-        this.store.fileClaims,
-        liveSessionIdSet(this.getActiveSessions())
+      // #7998: never waits for the lock: what stays is found again a minute later.
+      const released = this.store.turns.withBusyTimeout(0, () =>
+        reapOrphanedClaims(
+          this.store.fileClaims,
+          liveSessionIdSet(this.getActiveSessions())
+        )
       );
       // #1969 (R1/R6): the reaper released a crashed session's orphan claims →
       // the live snapshot changed, so publish a delta to drop the phantom on
@@ -3791,6 +4130,21 @@ export class SyncEngine {
       // anti-entropy poll already re-reconciles idle state).
       if (released > 0) this.emitFileClaimDelta();
     } catch (err) {
+      if (isSqliteBusy(err)) {
+        // #7998: no row, it would wait for the same lock; and not `stalled`,
+        // because nothing here takes that mark off again.
+        this.errorLogger?.warn(
+          "The database is held: file claims of ended sessions are released at a later look",
+          { category: "sync", persist: false }
+        );
+        try {
+          // The lock can come between two sessions: tell of the first one's.
+          this.emitFileClaimDelta();
+        } catch {
+          // The 15 s poll is the backstop.
+        }
+        return;
+      }
       this.errorLogger?.error(`Orphan file-claim reaper tick failed`, {
         category: "sync",
         context: { error: err instanceof Error ? err.message : String(err) },
@@ -3909,6 +4263,9 @@ export class SyncEngine {
       // #6559: `content.meta.contextReset` — passed only by the context-reset
       // service; see MessageService.sendMessage.
       contextReset?: { armId: string };
+      // #7908: which parts of the text were pasted; see
+      // MessageService.sendMessage.
+      pasteNote?: PasteNoteClaim;
       followedBy?: FollowingMessage;
     }
   ): Promise<SendMessageResult> {
@@ -3931,6 +4288,14 @@ export class SyncEngine {
     opts: { silent?: boolean } = {}
   ): boolean {
     return this.sessionCache.setWorkingFolderMissing(sessionId, value, opts);
+  }
+
+  /** Issue #8019: whether messages of a session wait, for the open chat. */
+  setMessagesNotSaved(
+    sessionId: string,
+    value: { since: number; diskFull: boolean } | null
+  ): boolean {
+    return this.sessionCache.setMessagesNotSaved(sessionId, value);
   }
 
   /** #7083 R1a: last `unknown`-read warning per session (5-minute limit). */
@@ -4026,6 +4391,8 @@ export class SyncEngine {
     // Only the two put-backs pass them; no route does.
     createdAt?: number;
     updatedAt?: number;
+    /** #8229: the row a failed send took out; the two put-backs alone pass it. */
+    putBack?: { id: string; position: number };
     // Issue #3235: distinguishes a genuine user enqueue (default) from the
     // #1362 send-failure re-enqueue. QueueDrainObserver level-triggers a drain
     // ONLY on reason "enqueue" — a "requeue" MUST NOT re-drain, else a failing
@@ -4128,13 +4495,13 @@ export class SyncEngine {
   removeQueuedMessageAt(
     sessionId: string,
     namespace: string,
-    position: number
+    place: QueuePlace
   ): boolean {
-    const removed = this.store.queuedMessages.removeAt(
-      sessionId,
-      namespace,
-      position
-    );
+    const queue = this.store.queuedMessages;
+    const removed =
+      typeof place === "number"
+        ? queue.removeAt(sessionId, namespace, place)
+        : queue.removeById(sessionId, namespace, place.id);
     if (removed) {
       this.eventPublisher.emit({
         type: "queue-changed",
@@ -4165,9 +4532,14 @@ export class SyncEngine {
    * later begins behind it. Only the connection is asked: a session whose
    * heartbeats are late counts as inactive and still takes messages. A session
    * this hub does not hold, and a connection it cannot read, count as there.
+   *
+   * #8037: a program that a restart for a new sign-in is ending is not there any
+   * more: what it took now would be gone. Both drains ask here, the press too.
    */
   private isThere(sessionId: string): boolean {
-    if (!this.sessionCache.getSession(sessionId)) return true;
+    const session = this.sessionCache.getSession(sessionId);
+    if (!session) return true;
+    if (restartIsEnding(session, Date.now())) return false;
     try {
       return this.rpcGateway.hasConnectedCli(sessionId);
     } catch {
@@ -4188,6 +4560,20 @@ export class SyncEngine {
    * next one wakes the queue ({@link QueueDrainObserver.connected}).
    */
   popHeadQueuedMessage(sessionId: string): StoredQueuedMessage | null {
+    try {
+      const taken = this.takeHeadQueuedMessage(sessionId);
+      // One went out after all: its own turn's end brings the next one.
+      if (taken) delete this.kept.get(sessionId)?.queue;
+      return taken;
+    } catch (error) {
+      // #7998: the pop reads before it writes, so a held lock is an error at
+      // once (#3631). No edge may come to ask again: the 5 s look does.
+      if (isSqliteBusy(error)) this.keepMore(sessionId).queue = true;
+      throw error;
+    }
+  }
+
+  private takeHeadQueuedMessage(sessionId: string): StoredQueuedMessage | null {
     if (!this.isThere(sessionId)) return null;
     // Fix round 4 (pin-z46jxcn9th): both drains pop here. On a guarded seat
     // the pop takes the first message that is not held, in order; a held one
@@ -4330,6 +4716,7 @@ export class SyncEngine {
           // #7669 (R3): a failed send does not make the words younger.
           createdAt: row.createdAt,
           updatedAt: row.updatedAt,
+          putBack: row, // #8229: an X on it still finds it.
           reason: "requeue", // Issue #3235: a re-enqueue MUST NOT re-drain.
         });
         const origMsg = err instanceof Error ? err.message : String(err);
@@ -4377,9 +4764,15 @@ export class SyncEngine {
      * `X-Hapi-Session-Id`, never from the caller's body; a peer takes it from
      * the entry hub's federation forward (#6606 R18).
      */
-    answeredBy?: "session"
+    answeredBy?: "session",
+    /**
+     * The `createdAt` of the request that was read, as the session stored it,
+     * so that the session drops an answer to an earlier request with the same
+     * id (#7975). Telegram sends it; the page does not.
+     */
+    askedAt?: number
   ): Promise<PermissionDeclined | null> {
-    // #6606 round 9 (F4): the CLI's decline of the answer set, or null.
+    // #6606 round 9 (F4): the CLI's decline of the answer, or null.
     return readPermissionDecline(
       await this.rpcGateway.approvePermission(
         sessionId,
@@ -4388,7 +4781,8 @@ export class SyncEngine {
         allowTools,
         decision,
         answers,
-        answeredBy
+        answeredBy,
+        askedAt
       )
     );
   }
@@ -4396,9 +4790,17 @@ export class SyncEngine {
   async denyPermission(
     sessionId: string,
     requestId: string,
-    decision?: "approved" | "approved_for_session" | "denied" | "abort"
-  ): Promise<void> {
-    await this.rpcGateway.denyPermission(sessionId, requestId, decision);
+    decision?: "approved" | "approved_for_session" | "denied" | "abort",
+    askedAt?: number
+  ): Promise<PermissionDeclined | null> {
+    return readPermissionDecline(
+      await this.rpcGateway.denyPermission(
+        sessionId,
+        requestId,
+        decision,
+        askedAt
+      )
+    );
   }
 
   /**
@@ -4418,6 +4820,12 @@ export class SyncEngine {
       this.contextResetHooks?.abort(sessionId);
     } catch (err) {
       this.warnContextReset("abort hook failed", sessionId, err);
+    }
+    if (origin === "user") {
+      this.cutTurnLine.onStop(sessionId); // #7735 (R7 c)
+      const running = performance.now();
+      this.stoppedAt.set(sessionId, { wall: Date.now(), running });
+      this.setLimitWaitsForPress(sessionId, true); // #4569
     }
     await this.rpcGateway.abortSession(sessionId, origin);
   }
@@ -4525,6 +4933,11 @@ export class SyncEngine {
         errorLogger: this.errorLogger,
       }
     );
+    // #7735: archived on purpose. What it cut, no line may set going again. With
+    // `stillHolds` alone the hub closes a session that had ended: that is no Stop.
+    if (!opts?.isRespawn && !opts?.stillHolds) {
+      this.cutTurnLine.onStop(sessionId);
+    }
     // #5655: what the archive did (folder gone, how its kill ended), for the
     // archive answers. Callers that need nothing ignore it.
     return this.sessionLifecycleOps.archiveSession(sessionId, opts);
@@ -4638,10 +5051,16 @@ export class SyncEngine {
         ...(session.metadata?.stagedMcpDesired ?? {}),
         ...partialDesired,
       };
-      void this.sessionCache.updateSessionMetadataFields(sessionId, m => ({
-        ...m,
-        stagedMcpDesired: { ...(m.stagedMcpDesired ?? {}), ...partialDesired },
-      }));
+      inBackground(
+        `keeping the tool choice of session ${sessionId}`,
+        this.sessionCache.updateSessionMetadataFields(sessionId, m => ({
+          ...m,
+          stagedMcpDesired: {
+            ...(m.stagedMcpDesired ?? {}),
+            ...partialDesired,
+          },
+        }))
+      );
       return {
         sessionId,
         desired: merged,
@@ -4674,11 +5093,14 @@ export class SyncEngine {
       if (projectDir !== undefined && session.metadata?.path !== projectDir) {
         continue;
       }
-      void this.sessionCache.updateSessionMetadataFields(session.id, m => {
-        const next = { ...m };
-        delete next.stagedMcpDesired;
-        return next;
-      });
+      inBackground(
+        `clearing the kept tool choice of session ${session.id}`,
+        this.sessionCache.updateSessionMetadataFields(session.id, m => {
+          const next = { ...m };
+          delete next.stagedMcpDesired;
+          return next;
+        })
+      );
       try {
         this.mcpBatchCoordinator.setDesired(session.id, staged);
       } catch (err) {
@@ -4743,9 +5165,39 @@ export class SyncEngine {
     return this.store.messages.hasLocalId(sessionId, localId);
   }
 
+  /** Issue #4569: see `limitWaitsForPress` in the session's schema. */
+  setLimitWaitsForPress(sessionId: string, value: boolean, said = true): void {
+    this.sessionCache.setLimitWaitsForPress(sessionId, value, said);
+  }
+
+  /** Issue #4569: the note of a usage limit over a restart, the owed one first. */
+  limitNote(session: Session): ReturnType<SessionCache["limitNote"]> {
+    return this.sessionCache.limitNote(session);
+  }
+
+  /** Issue #4569: how the ledger's newest turn stands; undefined: unreadable. */
+  newestTurnStatus(sessionId: string): string | undefined {
+    try {
+      return this.store.turns.getLatestTurnForSession(sessionId)?.status;
+    } catch {
+      return undefined;
+    }
+  }
+
   /** #7623: one chat line for each `localId`; see `MessageService.persistNoticeOnce`. */
   persistNoticeOnce(sessionId: string, localId: string, message: string): void {
     this.messageService.persistNoticeOnce(sessionId, localId, message);
+  }
+
+  /** #7998: the same at a sign of life: a held database refuses it at once. */
+  tryNoticeOnce(sessionId: string, localId: string, message: string): void {
+    try {
+      this.store.turns.withBusyTimeout(0, () =>
+        this.persistNoticeOnce(sessionId, localId, message)
+      );
+    } catch (error) {
+      if (!isSqliteBusy(error)) throw error; // else the next one tries again
+    }
   }
 
   /**
@@ -5045,9 +5497,9 @@ export class SyncEngine {
   }
 
   /**
-   * Delete a single session: tmux + worktree cleanup, DB/cache removal,
-   * file-claim release, MCP batch-state teardown (issue #2080: delegated to
-   * SessionDeletion).
+   * Delete a single session: DB/cache removal, file-claim release, MCP
+   * batch-state teardown, then tmux + worktree cleanup (issue #2080: delegated
+   * to SessionDeletion; #6656: a refused delete has cleaned nothing).
    */
   async deleteSession(
     sessionId: string,
@@ -5059,6 +5511,7 @@ export class SyncEngine {
       this.sessionCache.getSession(sessionId),
       "delete"
     );
+    this.settleKept(); // #7998: what was kept needs the session's record
     await this.sessionDeletion.deleteSession(sessionId, opts);
     // Issue #1883 (in-path leak fix) — prune the model-downgrade + auto-abort
     // dedupe sets. `downgradeNotified` leaked one entry per downgraded session
@@ -5084,6 +5537,7 @@ export class SyncEngine {
     for (const id of sessionIds) {
       assertProtectedSeatAllows(this.sessionCache.getSession(id), "delete");
     }
+    this.settleKept(); // #7998
     const result = await this.sessionDeletion.deleteSessions(
       sessionIds,
       namespace,
@@ -6264,8 +6718,11 @@ export class SyncEngine {
       return this.accountRestart.stageAccount(sessionId, accountUuid);
     }
     // #7405 Task 16: the respawn's kill asks again (a seat protected meanwhile).
-    return runRestartScope({ sessionId, action: "payment-switch" }, () =>
-      this.accountRestart.switchAccount(sessionId, accountUuid, signal)
+    return this.sayUndoneChange(
+      sessionId,
+      await runRestartScope({ sessionId, action: "payment-switch" }, () =>
+        this.accountRestart.switchAccount(sessionId, accountUuid, signal)
+      )
     );
   }
 
@@ -6289,10 +6746,36 @@ export class SyncEngine {
       return this.accountRestart.stagePaymentMethod(sessionId, target);
     }
     // #7405 Task 16: as the account switch, asked again at the kill.
-    return runRestartScope({ sessionId, action: "payment-switch" }, () =>
-      this.accountRestart.switchPaymentMethod(sessionId, target, signal)
+    return this.sayUndoneChange(
+      sessionId,
+      await runRestartScope({ sessionId, action: "payment-switch" }, () =>
+        this.accountRestart.switchPaymentMethod(sessionId, target, signal)
+      )
     );
   }
+
+  /** #8010: a change that did not happen is said in the chat while the session is
+   *  billed to an API key, because the page that asked may be closed. */
+  private sayUndoneChange<T extends { type: string; code?: string }>(
+    sessionId: string,
+    result: T
+  ): T {
+    const set = this.sessionCache.getSession(sessionId)?.metadata;
+    const undone = /^(at_capacity$|not_active$|switch_failed_)/.test(
+      result.code ?? ""
+    );
+    if (!undone || !set?.apiKeyId) return result;
+    const key = set.authBinding?.displayIdentity ?? set.apiKeyMasked;
+    const line = `The change of this session's payment did not go through. It is still set to the API key "${key}", and its messages are billed to that key. Open Session Configuration to change it again.`;
+    try {
+      this.messageService.persistPinFenceNotice(sessionId, line);
+    } catch (error) {
+      const message = `#8010: the chat line was not written (${String(error)})`;
+      this.errorLogger?.warn(message, { category: "sync", sessionId });
+    }
+    return result;
+  }
+
   /**
    * Issue #1507: restart a bound session with a freshly refreshed token
    * (same-account; mid-inference sessions defer). Issue #2080: delegated to
@@ -6302,11 +6785,55 @@ export class SyncEngine {
     sessionId: string,
     accountUuid: string,
     opts?: { force?: boolean }
-  ): Promise<
-    | { type: "success" }
-    | { type: "deferred"; reason: string }
-    | { type: "error"; message: string; code?: string }
-  > {
+  ): Promise<TokenRefreshAnswer> {
+    const hostPid = (): number | undefined =>
+      this.sessionCache.getSession(sessionId)?.metadata?.hostPid;
+    this.signInWaitTimers.get(sessionId)?.refresh();
+    const asked = hostPid();
+    let answer: TokenRefreshAnswer | null = null;
+    try {
+      answer = await this.answerTokenRefresh(sessionId, accountUuid, opts);
+      return answer;
+    } finally {
+      // Another number stands there by now, most often a new process that took the
+      // new sign-in at its start. The daemon looks whether its own is gone; when it
+      // still lives, the next question brings the word back.
+      this.noteSignInWait(sessionId, hostPid() === asked ? answer : null);
+    }
+  }
+
+  /**
+   * #7735 (R5): the one writer of the page's word, for every answer to the
+   * daemon's question. "Not now" sets it (`other` when the answer brings no word
+   * of the look, as a protected seat's early one); anything else takes it back.
+   * When the daemon stops asking no answer comes, so the word also goes by
+   * itself (B8); each question starts that time anew.
+   */
+  private noteSignInWait(
+    sessionId: string,
+    answer: TokenRefreshAnswer | null
+  ): void {
+    clearTimeout(this.signInWaitTimers.get(sessionId));
+    this.signInWaitTimers.delete(sessionId);
+    const waits = answer?.type === "deferred";
+    this.sessionCache.setSignInRestartWait(
+      sessionId,
+      waits ? { reason: answer.wait ?? "other", since: Date.now() } : null
+    );
+    if (!waits) return;
+    const timer = setTimeout(
+      () => this.noteSignInWait(sessionId, null),
+      SIGN_IN_WAIT_STANDS_MS
+    );
+    timer.unref?.();
+    this.signInWaitTimers.set(sessionId, timer);
+  }
+
+  private async answerTokenRefresh(
+    sessionId: string,
+    accountUuid: string,
+    opts?: { force?: boolean }
+  ): Promise<TokenRefreshAnswer> {
     // #7405 R6 (OD2: allowed), narrowed by Task 15: the restart of a guarded
     // seat passes by its named reason only when this node's daemon says it is
     // restarting the seat for a sign-in renewal of that account now; it comes
@@ -6439,10 +6966,54 @@ export class SyncEngine {
     return await this.rpcGateway.getGitDiffNumstat(sessionId, options);
   }
 
+  /**
+   * issue #8045: the answer to a step that, as its path is written, meets one of the
+   * places with Hapimatic's own data or the sign-ins on the session's machine. The session
+   * asks too, on the disk; this comes first, so that it holds for one that was started
+   * before it could ask. The home folder and the data folder are those of the session's
+   * record. Without them nothing is known here, and the step goes on to the session.
+   */
+  private closedTo(
+    sessionId: string,
+    ...asked: {
+      path: string;
+      step: FileStep;
+      cwd?: string;
+      holding?: boolean;
+    }[]
+  ): { success: false; error: string } | undefined {
+    const metadata = this.sessionCache.getSession(sessionId)?.metadata;
+    if (!metadata?.path || !metadata.homeDir || !metadata.happyHomeDir) {
+      return undefined;
+    }
+    const { home, host } = this.thisMachine;
+    // Another machine can have a home folder of the same name.
+    const onThisDisk = metadata.homeDir === home && metadata.host === host;
+    const places = {
+      home: metadata.homeDir,
+      dataDir: metadata.happyHomeDir,
+      configHome: onThisDisk ? process.env.XDG_CONFIG_HOME?.trim() : undefined,
+      platform: metadata.os ?? process.platform,
+      onThisDisk,
+    };
+    for (const question of asked) {
+      const closed = closedAsWritten(
+        { ...question, cwd: question.cwd ?? metadata.path },
+        places
+      );
+      if (closed) return { success: false, error: closed.file };
+    }
+    return undefined;
+  }
+
   async getGitDiffFile(
     sessionId: string,
     options: { cwd?: string; filePath: string; staged?: boolean; base?: string }
   ): Promise<RpcCommandResponse> {
+    const { cwd, filePath: path } = options;
+    const asked = { path, cwd, step: "read", holding: true } as const;
+    const closed = this.closedTo(sessionId, asked);
+    if (closed) return closed;
     return await this.rpcGateway.getGitDiffFile(sessionId, options);
   }
 
@@ -6457,6 +7028,8 @@ export class SyncEngine {
     sessionId: string,
     path: string
   ): Promise<RpcReadFileResponse> {
+    const closed = this.closedTo(sessionId, { path, step: "read" });
+    if (closed) return closed;
     return await this.rpcGateway.readSessionFile(sessionId, path);
   }
 
@@ -6464,6 +7037,9 @@ export class SyncEngine {
     sessionId: string,
     options: { path: string; content: string; expectedHash?: string | null }
   ): Promise<RpcWriteFileResponse> {
+    const { path } = options;
+    const closed = this.closedTo(sessionId, { path, step: "change" });
+    if (closed) return closed;
     return await this.rpcGateway.writeSessionFile(sessionId, options);
   }
 
@@ -6480,6 +7056,8 @@ export class SyncEngine {
     sessionId: string,
     path: string
   ): Promise<RpcMutationResponse> {
+    const closed = this.closedTo(sessionId, { path, step: "change" });
+    if (closed) return closed;
     return await this.rpcGateway.createSessionDirectory(sessionId, path);
   }
 
@@ -6487,6 +7065,12 @@ export class SyncEngine {
     sessionId: string,
     options: { path: string; newPath: string }
   ): Promise<RpcMutationResponse> {
+    const closed = this.closedTo(
+      sessionId,
+      { path: options.path, step: "remove" },
+      { path: options.newPath, step: "change" }
+    );
+    if (closed) return closed;
     return await this.rpcGateway.renameSessionPath(sessionId, options);
   }
 
@@ -6494,6 +7078,9 @@ export class SyncEngine {
     sessionId: string,
     options: { path: string; recursive?: boolean }
   ): Promise<RpcMutationResponse> {
+    const { path } = options;
+    const closed = this.closedTo(sessionId, { path, step: "remove" });
+    if (closed) return closed;
     return await this.rpcGateway.deleteSessionPath(sessionId, options);
   }
 

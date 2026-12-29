@@ -14,7 +14,7 @@ import type {
 } from "@/types/api";
 import type { ChatBlock, NormalizedMessage } from "@/chat/types";
 import type { Suggestion } from "@/hooks/useActiveSuggestions";
-import { normalizeDecryptedMessage } from "@/chat/normalize";
+import { buildChatBlocks, normalizeOne } from "@/chat/buildChat";
 import { isUserMessage } from "@/lib/messages";
 import {
   getComposerModelProps,
@@ -24,7 +24,6 @@ import {
 } from "@/lib/sessionHelpers";
 import { useSessionAccountEmail } from "@/hooks/queries/useSessionAccountEmail";
 import { EditSessionParamsModal } from "@/components/session";
-import { reduceChatBlocks } from "@/chat/reducer";
 import { elicitationHidesJumpRow } from "@/chat/elicitationPending";
 import { reconcileChatBlocks } from "@/chat/reconcile";
 import { useThinkingPlaceholder } from "@/hooks/useThinkingPlaceholder";
@@ -39,9 +38,12 @@ import {
 import { useHappyRuntime } from "@/lib/assistant-runtime";
 import { useKeptWords } from "@/hooks/useKeptWords";
 import { SessionHeader } from "@/components/SessionHeader";
+import { LoadFailedBar } from "@/components/session/LoadFailedBar";
+import { NotSavedBar } from "@/components/session/NotSavedBar";
 import { SessionOfflineBar } from "@/components/session/SessionOfflineBar";
 import { useToast } from "@/components/Toast";
 import { apiErrorServerMessage } from "@/lib/apiErrorMessage";
+import { dropSettled } from "@/lib/typedDrafts";
 import { SessionNotes } from "@/components/SessionNotes";
 import {
   MAX_NOTES_LENGTH,
@@ -98,6 +100,8 @@ import {
   ThreadMinimizeIcon,
 } from "@/components/SessionChat.icons";
 import { SessionChatTuiPromptBanner } from "@/components/SessionChat.tuiPromptBanner";
+import { RestartNotice } from "@/components/SignInRestartWait";
+import { UsageLimitNotice } from "@/components/UsageLimitNotice";
 
 export function SessionChat(props: {
   api: ApiClient;
@@ -106,6 +110,7 @@ export function SessionChat(props: {
   parentMessages?: DecryptedMessage[];
   isLoadingParentMessages?: boolean;
   messagesWarning: string | null;
+  loadFailed?: boolean;
   hasMoreMessages: boolean;
   isLoadingMessages: boolean;
   isLoadingMoreMessages: boolean;
@@ -456,7 +461,7 @@ export function SessionChat(props: {
         if (cached.normalized) normalized.push(cached.normalized);
         continue;
       }
-      const next = normalizeDecryptedMessage(message);
+      const next = normalizeOne(message);
       cache.set(message.id, { source: message, normalized: next });
       if (next) normalized.push(next);
     }
@@ -474,7 +479,7 @@ export function SessionChat(props: {
     if (!parentMessages?.length) return [];
     const result: NormalizedMessage[] = [];
     for (const message of parentMessages) {
-      const next = normalizeDecryptedMessage(message);
+      const next = normalizeOne(message);
       if (next) {
         result.push({ ...next, isInherited: true });
       }
@@ -513,10 +518,12 @@ export function SessionChat(props: {
     branchSummary,
   ]);
 
+  const { agentState, id: sessionId } = props.session;
   const reduced = useMemo(
-    () => reduceChatBlocks(allNormalizedMessages, props.session.agentState),
-    [allNormalizedMessages, props.session.agentState]
+    () => buildChatBlocks(allNormalizedMessages, agentState, sessionId),
+    [allNormalizedMessages, agentState, sessionId]
   );
+  useEffect(() => dropSettled(sessionId, agentState), [sessionId, agentState]);
   // #3177: the activity placeholder is appended to the blocks here; the
   // running-tool signals (incl. #3505's recency input) live in the hook.
   const {
@@ -956,6 +963,19 @@ export function SessionChat(props: {
           header block — i.e. under the Session Details panel when expanded, under
           the Basic Info Bar when collapsed — never the old 5-line gray bubble. */}
       {controlsDisabled ? <SessionOfflineBar /> : null}
+      <NotSavedBar
+        api={props.api}
+        session={props.session}
+        truncate={props.loadFailed}
+      />
+      {props.loadFailed ? (
+        <LoadFailedBar
+          sessionId={props.session.id}
+          words={props.messagesWarning}
+          loading={props.isLoadingMoreMessages}
+          onRetry={props.onLoadMore}
+        />
+      ) : null}
 
       {/* Extension session-detail info bar (#1285, Sub-Issue U of epic #1264).
           Sub-Issue C (#1267) shipped <SessionDetailInfoFields /> unmounted and
@@ -1074,7 +1094,7 @@ export function SessionChat(props: {
             onRetryMessage={props.onRetryMessage}
             prefillComposer={prefillComposer}
             isLoadingMessages={props.isLoadingMessages}
-            messagesWarning={props.messagesWarning}
+            messagesWarning={props.loadFailed ? null : props.messagesWarning}
             hasMoreMessages={props.hasMoreMessages}
             isLoadingMoreMessages={props.isLoadingMoreMessages}
             onLoadMore={props.onLoadMore}
@@ -1259,37 +1279,12 @@ export function SessionChat(props: {
 
           {/* Bottom dock area: Composer + Session Notes + Token Usage */}
           <div ref={dockRef} className="flex-shrink-0">
-            {/* Issue #1647: a 429 session-limit aborts the turn but fires no
-                Stop hook under the tmux/pty launchers, so the session would
-                otherwise show "thinking" forever (the frozen-session signature).
-                This chip truthfully reports the rate-limited state with the reset
-                time; the thinking dot is already cleared server-side
-                (setRateLimited sets thinking=false at the turn boundary). Gated
-                on session.active so a dead/expired session never shows a stale
-                chip. Clears reactively when rateLimited nulls (SSE
-                session-updated → refetch) — e.g. when the session resumes after
-                the quota window resets. */}
-            {props.session.active && props.session.rateLimited ? (
-              <div className="px-3 pb-1">
-                <div
-                  className="mx-auto flex w-full max-w-content items-center gap-2.5 rounded-md border border-[var(--app-badge-warning-border)] bg-[var(--app-badge-warning-bg)] p-3 text-left text-sm text-[var(--app-badge-warning-text)]"
-                  title="This session hit the Anthropic subscription session limit and is waiting for the quota window to reset"
-                >
-                  <span className="text-base leading-none" aria-hidden="true">
-                    ⏳
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block font-semibold">Rate-limited</span>
-                    <span className="block truncate opacity-90">
-                      {props.session.rateLimited.resetText
-                        ? `Session limit reached — resets ${props.session.rateLimited.resetText}`
-                        : "Session limit reached — waiting for the quota window to reset"}
-                    </span>
-                  </span>
-                </div>
-              </div>
-            ) : null}
-            {/* Issue #1653: SessionChat.tuiPromptBanner.tsx. */}
+            <UsageLimitNotice api={props.api} session={props.session} />
+            <RestartNotice
+              api={props.api}
+              session={props.session}
+              scrollState={scrollState}
+            />
             <SessionChatTuiPromptBanner
               session={props.session}
               onOpenTerminal={handleViewClaudePty}

@@ -13,13 +13,15 @@ import {
 import { queryClient } from "./lib/query-client";
 import { createAppRouter } from "./router";
 import { errorReporter } from "./lib/error-reporter";
-import { registerServiceWorker, reloadWhenPinsSaved } from "./lib/sw-update";
+import { registerServiceWorker } from "./lib/sw-update";
+import { reloadForMissingPart } from "./lib/partReload";
 import {
   restoreUnsentBubbles,
   saveUnsentBubblesAtPageHide,
 } from "./lib/unsentBubbles";
 import { getLastRoute, saveLastRoute } from "./lib/route-persistence";
 import { SplitViewProvider } from "./lib/split-view-context";
+import { onCaughtError } from "./components/ToolCard/NotShown";
 import { ThemeProvider } from "./design/ThemeProvider";
 import { ThemePersistenceBridge } from "./design/ThemePersistenceBridge";
 import { installTapThroughGuard } from "./lib/tapThroughGuard";
@@ -33,10 +35,6 @@ declare global {
     __hapiReactMounted?: boolean;
   }
 }
-
-// Issue #1793 (R3): sessionStorage one-shot flag so a persistently-bad chunk
-// cannot infinite-loop the recovery reload. Cleared on a successful mount.
-const CHUNK_RELOAD_FLAG = "hapi:chunk-reload-once";
 
 // #7310 (4d): index.html's mount-failure detector sets this one-shot flag
 // (SELF_HEAL_FLAG there) before its self-heal reload. Cleared on a successful
@@ -176,7 +174,9 @@ async function bootstrap() {
   // dialog (#7562). Before React, whose own listeners must not hear it first.
   installTapThroughGuard();
 
-  ReactDOM.createRoot(document.getElementById("root")!).render(
+  // A development build prints a lost card's error whole, as React does (#8047)
+  const options = import.meta.env.DEV ? {} : { onCaughtError };
+  ReactDOM.createRoot(document.getElementById("root")!, options).render(
     <React.StrictMode>
       <QueryClientProvider client={queryClient}>
         {/* Runtime theme engine (#1986, C1) wraps the router so the whole app —
@@ -203,11 +203,10 @@ async function bootstrap() {
   );
 
   // Issue #1793 (R3/R5c): signal a successful React render so the index.html
-  // bootstrap-independent mount-failure detector cancels its beacon/self-heal,
-  // and reset the chunk-load one-shot reload guard now that we booted cleanly.
+  // bootstrap-independent mount-failure detector cancels its beacon/self-heal.
+  // The mark of a reload for a missing part stays (#8060, lib/partReload.ts).
   window.__hapiReactMounted = true;
   try {
-    sessionStorage.removeItem(CHUNK_RELOAD_FLAG);
     sessionStorage.removeItem(MOUNT_RELOAD_FLAG);
   } catch {
     // sessionStorage unavailable — nothing to reset.
@@ -256,8 +255,9 @@ async function loadExtensionsBeforeBootstrap(): Promise<void> {
  * must never strand the PWA on the bare `#1E0A3E` shell. Register the recovery
  * handler BEFORE any dynamic import runs (the extension loaders, the Sentry
  * import, and lazy routes all use `import()`), then perform at most ONE clean
- * reload — visibility-guarded (R2, via reloadWhenVisible) and one-shot-guarded
- * via sessionStorage so a persistently-bad chunk cannot infinite-loop.
+ * reload — visibility-guarded (R2, via reloadWhenVisible), and one for each
+ * build (#8060, lib/partReload.ts) so a persistently-bad chunk cannot
+ * infinite-loop.
  * #7310 (F1): while staged Pins answers exist only in memory, the reload waits
  * until they are submitted, cleared, or saved (a page held past an update has
  * lost the chunks it never loaded).
@@ -271,17 +271,7 @@ function installChunkLoadRecovery(): void {
       severity: "error",
       context: "vite:preloadError",
     });
-    let alreadyReloaded = false;
-    try {
-      alreadyReloaded = sessionStorage.getItem(CHUNK_RELOAD_FLAG) !== null;
-      if (!alreadyReloaded) sessionStorage.setItem(CHUNK_RELOAD_FLAG, "1");
-    } catch {
-      // sessionStorage unavailable — best-effort: reload once anyway (the
-      // visibility gate still applies; only the loop guard is lost).
-    }
-    if (!alreadyReloaded) {
-      reloadWhenPinsSaved("chunk-load");
-    }
+    reloadForMissingPart();
   });
 }
 

@@ -110,11 +110,13 @@ function reconnectErrorMessage(err: unknown): string {
   // points to a retry, then Sign in again; show it as is. With no readable line,
   // fall through to the generic text below. #7522: the sandbox's refusal names
   // the path and what to do, so it is shown the same way.
-  // #7546: the same for a session that was left as it is.
+  // #7546: the same for a session that was left as it is, #6656: and for one that
+  // was deleted meanwhile.
   if (
     err instanceof ApiError &&
     (err.code === "native_sign_in_unreadable" ||
       err.code === "account_folders_not_kept" ||
+      err.code === "record_gone" ||
       isRefusal(err))
   ) {
     const line = apiErrorServerMessage(err);

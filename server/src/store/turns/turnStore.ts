@@ -19,6 +19,7 @@ import type {
 } from "@hapi/protocol";
 
 import { CEILING_RATE_WINDOW_MS } from "../../sync/ceilingGuardEvaluator";
+import { withBusyTimeout } from "../busyTimeout";
 import { newUuidV7 } from "./ids";
 import { BINDING_COLUMNS, tableHasColumns } from "./schema";
 import { createApiKeySpendReader, sumApiKeyCostIn } from "./apiKeySpend";
@@ -809,18 +810,15 @@ export class TurnStore {
         this.writeReconcilePair(hapiSessionId, issueNumber, nodeId, collapsed);
       }
     });
-    const previousTimeout = this.readBusyTimeout();
     try {
-      this.setBusyTimeout(
-        opts.busyTimeoutMs ?? RECONCILE_WRITE_BUSY_TIMEOUT_MS
+      this.withBusyTimeout(
+        opts.busyTimeoutMs ?? RECONCILE_WRITE_BUSY_TIMEOUT_MS,
+        () => txn.immediate()
       );
-      txn.immediate();
       return { busy: false };
     } catch (error) {
       if (!isSqliteBusy(error)) throw error;
       return { busy: true };
-    } finally {
-      this.setBusyTimeout(previousTimeout);
     }
   }
 
@@ -854,13 +852,7 @@ export class TurnStore {
 
   /** #2503 fix round 2 (R2-2): `fn` at a lowered busy_timeout, restored after. */
   withBusyTimeout<T>(busyTimeoutMs: number, fn: () => T): T {
-    const previousTimeout = this.readBusyTimeout();
-    this.setBusyTimeout(busyTimeoutMs);
-    try {
-      return fn();
-    } finally {
-      this.setBusyTimeout(previousTimeout);
-    }
+    return withBusyTimeout(this.db, busyTimeoutMs, fn);
   }
 
   /**
@@ -888,19 +880,6 @@ export class TurnStore {
         return false;
       }
     });
-  }
-
-  private readBusyTimeout(): number {
-    const row = this.db.prepare("PRAGMA busy_timeout").get() as
-      | Record<string, unknown>
-      | undefined;
-    const value = row ? Object.values(row)[0] : undefined;
-    return typeof value === "number" ? value : 5000;
-  }
-
-  private setBusyTimeout(ms: number): void {
-    const safe = Math.max(0, Math.floor(ms));
-    this.db.prepare(`PRAGMA busy_timeout = ${safe}`).get();
   }
 
   /**

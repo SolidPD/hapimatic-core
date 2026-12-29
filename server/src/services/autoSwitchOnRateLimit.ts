@@ -253,6 +253,8 @@ export class AutoSwitchOnRateLimitService {
   private postKillTimestamps: number[] = [];
   /** targetUuid → last-chosen time (target spread). */
   private readonly recentTargetAt = new Map<string, number>();
+  /** #7997: sessions whose switch failed, and whether one more try is owed. */
+  private readonly oneMoreTry = new Map<string, boolean>();
   /** Guards the single async pump loop. */
   private pumping = false;
 
@@ -288,6 +290,7 @@ export class AutoSwitchOnRateLimitService {
     this.lastAttemptAt.clear();
     this.postKillTimestamps = [];
     this.recentTargetAt.clear();
+    this.oneMoreTry.clear();
     console.log("[AutoSwitchOnRateLimit] Stopped");
   }
 
@@ -326,7 +329,13 @@ export class AutoSwitchOnRateLimitService {
     if (prev === null && next !== null) {
       this.handleRisingEdge(id);
     } else if (prev !== null && next === null) {
+      this.oneMoreTry.delete(id);
       this.handleCleared(id);
+    } else if (next !== null && this.oneMoreTry.get(id)) {
+      // #7997: the edge comes once, so a switch that failed would never come
+      // again while the limit stands. Once more, at the next sign of life.
+      this.oneMoreTry.set(id, false);
+      void this.considerSwitch(id, this.syncEngine.getSession(id));
     }
   }
 
@@ -453,7 +462,18 @@ export class AutoSwitchOnRateLimitService {
         const id = this.queue.shift();
         if (id === undefined) break;
         this.queued.delete(id);
-        await this.executeSwitch(id);
+        // #7997: here and not around the loop, or the sessions behind the failed
+        // one would stay marked as waiting until some other session hits its
+        // limit.
+        try {
+          await this.executeSwitch(id);
+        } catch (err) {
+          this.errorLogger.error(
+            `auto-switch failed: ${err instanceof Error ? err.message : String(err)}`,
+            { category: SWITCH_LOG.error, sessionId: id }
+          );
+          this.oneMoreTry.set(id, !this.oneMoreTry.has(id));
+        }
       }
     } finally {
       this.pumping = false;
@@ -699,6 +719,7 @@ export class AutoSwitchOnRateLimitService {
 
   private forgetSession(id: string): void {
     this.lastSince.delete(id);
+    this.oneMoreTry.delete(id);
     this.lastAttemptAt.delete(id);
     this.queued.delete(id);
     const qi = this.queue.indexOf(id);

@@ -2,7 +2,8 @@
 /**
  * CardRemoveButton — the trash icon of an expanded card on the Accounts page
  * (issue #4466 R8, #7763), at the right end of the node row or of a key card's
- * actions: the deep-red token, a 44px touch area around a 16px icon. `label` is
+ * actions: the deep-red token, a 44px touch area around a 16px icon, which a
+ * long text beside it never narrows (#8127). `label` is
  * its name and its tooltip. The account, OpenAI and key cards share it so the
  * look is one class list. The click stops at the button, so a card-level handler
  * never also sees it; the caller owns the confirm and the layout around it.
@@ -31,7 +32,7 @@ export function CardRemoveButton(props: {
         e.stopPropagation();
         props.onRemove();
       }}
-      className={`size-11 text-[var(--destructive)] hover:opacity-80 ${props.className}`}
+      className={`size-11 shrink-0 text-[var(--destructive)] hover:opacity-80 ${props.className}`}
     >
       <Trash2 className="h-4 w-4" aria-hidden />
     </Button>

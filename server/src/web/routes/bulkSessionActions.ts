@@ -385,8 +385,8 @@ export async function runBulkSessionAction(params: {
 
 /**
  * #3815 Task 1b: per-session delete. Local ids are namespace-checked BEFORE
- * `engine.deleteSessions` (which gathers tmux + worktree cleanup for every id
- * it is handed — a foreign id must never reach it). Remote ids are deleted one
+ * `engine.deleteSessions`, so a foreign id gets its own answer (the call itself
+ * skips it and cleans up nothing for it, #6656). Remote ids are deleted one
  * SESSION at a time through `registry.deleteOnNode` (the peer's
  * `DELETE /api/federation/sessions/:id`) so each gets its own outcome.
  *
@@ -444,9 +444,8 @@ export async function runBulkDelete(params: {
     } else if (target.kind === "local") {
       // A still-connected session is refused HERE, with the cache's own rule
       // (#1443: an orphaned one — its CWD is gone — may be deleted while
-      // active). Handing it to `engine.deleteSessions` would only have it
-      // skipped AFTER that call gathered and fired its tmux + worktree cleanup
-      // (sessionDeletion.ts; the in-call fix is #4000's E15).
+      // active), so that it gets its own answer. `engine.deleteSessions` would
+      // skip it too, and clean up nothing for it (#6656).
       if (target.session.active && !engine.isSessionOrphaned(id)) {
         byId.set(id, { id, ok: false, skipped: true, code: "session_active" });
       } else if (seatIsGuarded(target.session)) {

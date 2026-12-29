@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { scrubSecretTokens } from "@hapi/protocol";
+import { MCP_ELICITATION_TOOL, scrubSecretTokens } from "@hapi/protocol";
 import { isObject } from "@/chat/normalizeUtils";
 import type { AgentState } from "@/types/api";
 import type {
@@ -26,7 +26,7 @@ export function getPermissions(
     for (const [id, entry] of Object.entries(completed)) {
       map.set(id, {
         toolName: entry.tool,
-        input: entry.arguments,
+        input: bounded(entry.arguments, entry.tool),
         permission: {
           id,
           status: entry.status,
@@ -37,6 +37,7 @@ export function getPermissions(
           answers: entry.answers,
           createdAt: entry.createdAt ?? null,
           completedAt: entry.completedAt ?? null,
+          askedKeys: keysOf(entry.arguments),
         },
       });
     }
@@ -44,17 +45,25 @@ export function getPermissions(
 
   const requests = agentState?.requests ?? null;
   if (requests) {
-    for (const [id, request] of Object.entries(requests)) {
+    for (const [requestId, request] of Object.entries(requests)) {
+      // An id can be asked again after its request ended (#7975): while the new
+      // one waits it has a card of its own, and the finished one keeps its card.
+      const ended = map.get(requestId)?.permission;
+      const time = request.createdAt ?? null;
+      const askedAgain = !!ended && time !== null && time !== ended.createdAt;
+      const id = askedAgain ? `${requestId}@${time}` : requestId;
       if (map.has(id)) continue;
-      const asked = request.arguments ?? null;
+      const asked = bounded(request.arguments, request.tool) ?? null;
       map.set(id, {
         toolName: request.tool,
-        input: request.arguments,
+        input: bounded(request.arguments, request.tool),
         permission: {
-          id,
+          id: requestId,
+          askedAgain,
           status: "pending",
           createdAt: request.createdAt ?? null,
-          hidesWords: asKept(asked) !== asked,
+          hidesWords: hidesAny(request.tool, asked),
+          askedKeys: keysOf(asked),
         },
       });
     }
@@ -74,10 +83,143 @@ function sameJson(left: unknown, right: unknown): boolean {
   );
 }
 
+/** The work on an input is done once, because each new line reads every card. */
+const keptInputs = new WeakMap<object, unknown>();
+
 /** An input as the hub keeps it in a message: masked, or itself if whole. */
 function asKept(input: unknown): unknown {
-  const kept: unknown = JSON.parse(scrubSecretTokens(JSON.stringify(input)));
-  return sameJson(kept, input) ? input : kept;
+  const known = isObject(input) ? keptInputs.get(input) : undefined;
+  if (known !== undefined) return known;
+  const json = JSON.stringify(input);
+  const masked = scrubSecretTokens(json);
+  const result: unknown = masked === json ? input : JSON.parse(masked);
+  if (isObject(input)) keptInputs.set(input, result);
+  return result;
+}
+
+/** Levels that a phone's stack bears, those that stay of a deeper input. */
+const [DEEPEST, SHOWN, NOTE] = [500, 50, "A part cannot be shown"];
+
+function cutAt(value: unknown, levels: number): unknown {
+  if (!isObject(value)) return value;
+  if (levels === 0) return NOTE;
+  const entries = Object.entries(value).map(
+    ([key, item]) => [key, cutAt(item, levels - 1)] as const
+  );
+  if (entries.every(([key, item]) => item === value[key])) return value;
+  const copy = Object.fromEntries(entries);
+  return Array.isArray(value) ? Object.values(copy) : copy;
+}
+
+/** What stands for each input: the work is done once, not at each new line. */
+const bounds = new WeakMap<object, unknown>();
+/** Those that were cut: their cards say that a part is hidden. */
+const shortened = new WeakSet<object>();
+
+/** An input that the walks of its card read to the end (#7963). */
+export function bounded(input: unknown, tool: string): unknown {
+  if (!isObject(input)) return input;
+  if (!bounds.has(input)) {
+    const isWhole = cutAt(input, DEEPEST) === input;
+    bounds.set(input, isWhole ? input : maskTexts(tool, cutAt(input, SHOWN)));
+    if (!isWhole) shortened.add(bounds.get(input) as object);
+  }
+  return bounds.get(input);
+}
+
+type Fields = Record<string, unknown>;
+const isFields = (value: unknown): value is Fields =>
+  isObject(value) && !Array.isArray(value);
+
+/** Whether the place at the end of these keys holds a path. */
+type IsPath = (trail: readonly string[]) => boolean;
+
+const CODEX_ACCESS = ["permissions", "additionalPermissions"];
+const isCodexPath: IsPath = ([first = "", second = "", ...deeper]) =>
+  second === ""
+    ? first === "cwd" || first === "grant_root"
+    : first === "changes"
+      ? deeper.at(-1) === "move_path"
+      : CODEX_ACCESS.includes(first) &&
+        /^file_?system$/i.test(second) &&
+        (["read", "write"].includes(deeper[0] ?? "") ||
+          deeper.at(-1) === "path");
+
+/**
+ * A question's own words as a card may show them (#7963): each text masked by
+ * itself, as the hub masks a line. Never a key, and of Codex no path, because
+ * two files must not become one. The value itself when nothing is hidden.
+ */
+export function maskTexts(tool: string, asked: unknown): unknown {
+  const isPath: IsPath = tool.startsWith("Codex") ? isCodexPath : () => false;
+  const mask = (value: unknown, trail: readonly string[]): unknown => {
+    if (typeof value === "string") {
+      return isPath(trail) ? value : scrubSecretTokens(value);
+    }
+    if (!isObject(value)) return value;
+    const entries = Object.entries(value).map(
+      ([key, item]) => [key, mask(item, [...trail, key])] as const
+    );
+    if (entries.every(([key, item]) => item === value[key])) return value;
+    return Array.isArray(value)
+      ? entries.map(([, item]) => item)
+      : Object.fromEntries(entries);
+  };
+  try {
+    return mask(asked, []);
+  } catch {
+    // Nested too deep for a walk; the way of the hub bears more
+    return asKept(asked);
+  }
+}
+
+const isEmpty = (value: unknown): boolean =>
+  value == null ||
+  value === "" ||
+  (isObject(value) && Object.keys(value).length === 0);
+
+/**
+ * The words of another agent's question over those of the line of its step
+ * (#7963). The line's word stays where the question has none, or the same.
+ */
+function joinAsked(tool: string, line: Fields, asked: Fields): Fields {
+  const masked = maskTexts(tool, asked) as Fields;
+  const { command } = asked;
+  const isOther =
+    !isEmpty(command) &&
+    !isEmpty(line.command) &&
+    !sameJson(asKept(command), line.command);
+  // A question about another command: what the line says is of that one
+  if (isOther) return masked;
+  const joined = new Map(Object.entries(line));
+  for (const [key, own] of Object.entries(asked)) {
+    if (joined.has(key)) {
+      if (isEmpty(own)) continue;
+      const said = joined.get(key);
+      // A path is the question's, because the line's is masked
+      const hasPath =
+        isCodexPath([key]) || ["changes", ...CODEX_ACCESS].includes(key);
+      const same = hasPath ? own : asKept(own);
+      if (sameJson(same, said)) continue;
+    }
+    joined.set(key, masked[key]);
+  }
+  const result = Object.fromEntries(joined);
+  return sameJson(result, line) ? line : result;
+}
+
+/** The last join of each line, so that its card is not drawn anew. */
+const joins = new WeakMap<Fields, { asked: Fields; joined: Fields }>();
+
+function joinedOnce(tool: string, line: Fields, asked: Fields): Fields {
+  const last = joins.get(line);
+  if (last?.asked === asked) return last.joined;
+  const fresh = joinAsked(tool, line, asked);
+  const joined = last && sameJson(last.joined, fresh) ? last.joined : fresh;
+  const isCut = shortened.has(line) || shortened.has(asked);
+  if (isCut && JSON.stringify(joined).includes(NOTE)) shortened.add(joined);
+  joins.set(line, { asked, joined });
+  return joined;
 }
 
 /**
@@ -85,25 +227,103 @@ function asKept(input: unknown): unknown {
  * where it carries any and they mean something else than the message's.
  */
 export function wordsOfCall(
-  call: { input: unknown; description: string | null; otherShape?: true },
+  call: {
+    name: string;
+    input: unknown;
+    description: string | null;
+    otherShape?: true;
+  },
   asked: unknown
 ): { input: unknown; description: string | null; changedByHook?: true } {
-  const { input, description } = call;
+  const { description } = call;
+  const input = bounded(call.input, call.name);
+  if (call.otherShape && input != null) {
+    if (!isFields(input) || !isFields(asked)) return { input, description };
+    return { input: joinedOnce(call.name, input, asked), description };
+  }
   if (
     asked == null ||
-    (call.otherShape && input != null) ||
     sameJson(asked, input) ||
     sameJson(asKept(asked), input)
   ) {
     return { input, description };
   }
-  const kept = asKept(asked);
+  const kept = call.otherShape ? maskTexts(call.name, asked) : asKept(asked);
+  // The masked copy of a question that was cut is cut as well
+  if (shortened.has(asked as object)) shortened.add(kept as object);
   const named = (kept as { description?: unknown }).description;
   return {
     input: kept,
     description: typeof named === "string" ? named : null,
     ...(input == null ? {} : { changedByHook: true }),
   };
+}
+
+/**
+ * The cards that stay as they are before their step has come (#8160): what they
+ * send is made of the words on the card. A question, an MCP server's form, and
+ * our own form for a key.
+ */
+const ANSWERS_WITH_ITS_WORDS: readonly string[] = [
+  "AskUserQuestion",
+  "ask_user_question",
+  MCP_ELICITATION_TOOL,
+  "mcp__hapi__register_service_key",
+  "hapi__register_service_key",
+];
+
+/**
+ * The card of a request that waits before its step has come (#8160): the words
+ * that it will have with its step, by the same rule, as if the line held the
+ * request's own words.
+ */
+export function wordsBeforeStep({
+  toolName,
+  input,
+  permission,
+}: PermissionEntry): Pick<PermissionEntry, "input" | "permission"> & {
+  description: string | null;
+} {
+  if (ANSWERS_WITH_ITS_WORDS.includes(toolName)) {
+    const asBefore = { ...permission, hidesWords: false };
+    return { input, description: null, permission: asBefore };
+  }
+  const line = asKept(input);
+  const named = isFields(line) ? line.description : null;
+  // Only Claude's line has a description of its own
+  const isCodex = toolName.startsWith("Codex");
+  const call = {
+    name: toolName,
+    input: line,
+    description: !isCodex && typeof named === "string" ? named : null,
+    ...(isCodex ? { otherShape: true as const } : {}),
+  };
+  const words = wordsOfCall(call, input);
+  // A yes for the session names the request's own command, never the masked one
+  const isWhole = words.input === input;
+  return {
+    ...words,
+    permission: isWhole ? permission : { ...permission, asked: input },
+  };
+}
+
+/**
+ * A tool's name as the page draws it while its request waits (#8160): Gemini
+ * and OpenCode name a tool by a title. The name itself stays the request's,
+ * because an answer can name it.
+ */
+export function drawnNameOf({ name, permission }: ChatToolCall): string {
+  return permission?.status === "pending" ? scrubSecretTokens(name) : name;
+}
+
+const keysOf = (asked: unknown): string[] =>
+  isFields(asked) ? Object.keys(asked) : [];
+
+/** Whether the card of a question that waits masks a part of its words. */
+function hidesAny(tool: string, asked: unknown): boolean {
+  if (shortened.has(asked as object)) return true;
+  if (asKept(asked) === asked) return false;
+  return !tool.startsWith("Codex") || maskTexts(tool, asked) !== asked;
 }
 
 export function ensureToolBlock(
@@ -122,6 +342,11 @@ export function ensureToolBlock(
   }
 ): ToolCallBlock {
   const existing = toolBlocksById.get(id);
+  if (seed.permission) {
+    const isCut = shortened.has((seed.input ?? existing?.tool.input) as object);
+    const hidesWords = isCut || seed.permission.hidesWords;
+    seed = { ...seed, permission: { ...seed.permission, hidesWords } };
+  }
   if (existing) {
     const isPlaceholderToolName = (name: string): boolean => {
       const normalized = name.trim().toLowerCase();
@@ -214,6 +439,21 @@ export function ensureToolBlock(
   toolBlocksById.set(id, block);
   blocks.push(block);
   return block;
+}
+
+/**
+ * The card of a request that waits under the id of a step that has ended (#8160)
+ * is the one before a step: with nothing that the ended one said or gave.
+ */
+export function leaveEndedStep(block: ToolCallBlock, asked?: PermissionEntry) {
+  const waits = (one: ToolCallBlock): boolean =>
+    one.tool.permission?.status === "pending";
+  if (!asked || !waits(block) || block.tool.completedAt === null) return;
+  const own = { ...block, name: asked.toolName, ...wordsBeforeStep(asked) };
+  block.tool = ensureToolBlock([], new Map(), block.id, own).tool;
+  block.children = block.children.filter(
+    child => child.kind === "tool-call" && waits(child)
+  );
 }
 
 export function collectToolIdsFromMessages(

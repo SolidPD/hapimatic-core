@@ -484,6 +484,8 @@ async function inTurns(
 
 /** One removal, with all the folders below its entry. */
 interface Removal extends Walk {
+  /** How many entries it has taken away. */
+  gone: number;
   /** Whether it no longer takes what came into a folder after its listing. */
   old(): boolean;
   /** Its first error, which is the one it throws in the end. */
@@ -493,7 +495,7 @@ interface Removal extends Walk {
 function newRemoval(clock: () => number): Removal {
   const start = clock();
   const old = (): boolean => clock() - start >= YOUNG_FOR;
-  return { entries: 0, opened: new Set(), old };
+  return { entries: 0, gone: 0, opened: new Set(), old };
 }
 
 /**
@@ -523,6 +525,14 @@ export function removeOwnEntry(
   }
 }
 
+/** The errors of removals that had taken something away before they ended. */
+const inPart = new WeakSet<Error>();
+
+/** Whether `error` ended a removal in turns that has taken a part of its folder away. */
+export function isRemovedInPart(error: unknown): boolean {
+  return error instanceof Error && inPart.has(error);
+}
+
 /** `removeOwnEntry` for a daemon that has other work: a session chooses how many files lie there. */
 export async function removeOwnEntryInTurns(
   folder: OwnFolder,
@@ -530,7 +540,12 @@ export async function removeOwnEntryInTurns(
   clock: () => number = runningTime
 ): Promise<void> {
   const run = newRemoval(clock);
-  await inTurns(run, removal(folder, name, run, false));
+  try {
+    await inTurns(run, removal(folder, name, run, false));
+  } catch (error) {
+    if (run.gone > 0 && error instanceof Error) inPart.add(error);
+    throw error;
+  }
 }
 
 /**
@@ -554,6 +569,7 @@ function* removal(
     if (info === undefined) return;
     if (!info.isDirectory()) {
       unlinkSync(path);
+      run.gone++;
       return;
     }
     const below = open(path, pathBelow(folder, name), false);
@@ -593,6 +609,7 @@ function* emptyAndRemove(
     if (failure !== undefined) throw failure;
     try {
       rmdirSync(path);
+      run.gone++;
       return;
     } catch (error) {
       if (codeOf(error) !== "ENOTEMPTY" || tries === TRIES || run.old()) {

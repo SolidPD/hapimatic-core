@@ -27,6 +27,7 @@ import {
 import { ApiError, isMissingPin, type ApiClient } from "@/api/client";
 import { resolveNoteMax } from "@/lib/pins/staging";
 import { queryKeys } from "@/lib/query-keys";
+import { onMissedEvents } from "@/lib/missedEvents";
 import { patchOpenPinCount, subscribePinChanges } from "@/lib/pinEvents";
 
 /**
@@ -422,13 +423,13 @@ function startSync(
       }
     );
   };
-  window.addEventListener("hapi:sseConnected", onConnect);
+  const unsubscribeMissed = onMissedEvents(sessionId, onConnect);
 
   return () => {
     disposed = true;
     unsubscribeChanges();
     unsubscribeCache();
-    window.removeEventListener("hapi:sseConnected", onConnect);
+    unsubscribeMissed();
     // Changes still being applied are dropped with the owner. Mark the
     // session's pin caches stale so they are not lost: the next visit loads
     // them fresh, even within the stale time.

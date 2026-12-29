@@ -2,8 +2,11 @@
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import type { Store, StoredMachine } from "../../../store";
+import type { ErrorLogger } from "../../../logging/errorLogger";
 import type { SyncEvent } from "../../../sync/syncEngine";
 import type { SocketWithData } from "../../socketTypes";
+import { safeOn, type SafeOnOptions } from "../safeOn";
+import { hasAnswer } from "./answer";
 
 type MachineAlivePayload = {
   machineId: string;
@@ -42,6 +45,8 @@ export type MachineHandlersDeps = {
   emitAccessError: EmitAccessError;
   onMachineAlive?: (payload: MachineAlivePayload) => void;
   onWebappEvent?: (event: SyncEvent) => void;
+  /** #3726: where a listener's failure is written. */
+  errorLogger?: ErrorLogger | null;
 };
 
 export function registerMachineHandlers(
@@ -55,9 +60,12 @@ export function registerMachineHandlers(
     onMachineAlive,
     onWebappEvent,
   } = deps;
+  const net: SafeOnOptions = { errorLogger: deps.errorLogger };
 
-  socket.on(
+  safeOn(
+    socket,
     "machine-alive",
+    { ...net, errorAnswer: { ok: false } },
     (data: MachineAlivePayload, cb?: (ack: { ok: boolean }) => void) => {
       if (
         !data ||
@@ -80,8 +88,9 @@ export function registerMachineHandlers(
 
   const handleMachineMetadataUpdate = (
     data: unknown,
-    cb: (answer: unknown) => void
+    cb?: (answer: unknown) => void
   ) => {
+    if (!hasAnswer(socket, "machine-update-metadata", cb)) return;
     const parsed = machineUpdateMetadataSchema.safeParse(data);
     if (!parsed.success) {
       cb({ result: "error" });
@@ -136,8 +145,9 @@ export function registerMachineHandlers(
 
   const handleMachineStateUpdate = (
     data: unknown,
-    cb: (answer: unknown) => void
+    cb?: (answer: unknown) => void
   ) => {
+    if (!hasAnswer(socket, "machine-update-state", cb)) return;
     const parsed = machineUpdateStateSchema.safeParse(data);
     if (!parsed.success) {
       cb({ result: "error" });
@@ -190,6 +200,6 @@ export function registerMachineHandlers(
     }
   };
 
-  socket.on("machine-update-metadata", handleMachineMetadataUpdate);
-  socket.on("machine-update-state", handleMachineStateUpdate);
+  safeOn(socket, "machine-update-metadata", net, handleMachineMetadataUpdate);
+  safeOn(socket, "machine-update-state", net, handleMachineStateUpdate);
 }

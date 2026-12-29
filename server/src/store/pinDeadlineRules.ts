@@ -6,6 +6,8 @@ import {
   type PinDeadlineBy,
 } from "@hapi/protocol";
 
+import type { PinRow } from "./pinStore";
+
 /**
  * The rules for a pin's automatic-pick deadline (issue #6452, epic #6446), as
  * pure functions so every transition is one table test. `PinStore` only decides
@@ -288,6 +290,26 @@ export function deadlineOffForQuestion(
   now: number
 ): DeadlineState {
   return { ...prev, at: null, by: "off", changedAt: now };
+}
+
+/**
+ * #8157: an answer or dismissal of the operator's was recorded moot. No pick may
+ * answer the pin against it: their own off, but silent, because the message that
+ * brought the answer says it; an untold change of a running pick stays to be told.
+ * Null on an off or a closed pin (superseded: withdrawn, a closure not reopened).
+ */
+export function deadlineOffForMootAnswer(
+  row: PinRow,
+  content: PinContent
+): DeadlineState | null {
+  const prev = deadlineOf(row);
+  const waits =
+    row.status === "open" ||
+    (row.status === "withdrawn" && (!row.closure_json || row.reopened_at));
+  if (!waits || prev.by === "off") return null;
+  return prev.at !== null && isAutoPickEligible(content)
+    ? { ...prev, at: null, by: "off" }
+    : operatorOffWithoutPick(prev, row.revision);
 }
 
 /**

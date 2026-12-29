@@ -326,10 +326,12 @@ export function differingSettingsKeys(
 /**
  * Does a settings key land in the merge? Not when it already exists, its value
  * differs (`conflictKeys`) and the operator did not choose to overwrite it.
- * `mergeSettings` applies this per key. The D4 hold reads the same plan-time
- * `conflictKeys` (`differingSettingsKeys`) but not the commit-time
- * `keyExists`, so a kept key deleted between plan and commit lands while its
- * script stays held (the plan/commit window the doc's Known limits name).
+ * `mergeSettings` applies this per key. Since #8050 its `conflictKeys` are the
+ * review's and those the commit found when it read the file again before its
+ * first copy (./sinceReview). The D4 hold reads the review's rows and the
+ * Overwrites that still count, so a kept key deleted between plan and commit
+ * lands while its script stays held (the doc's Known limits name this and the
+ * other divergence).
  */
 export function settingsKeyLands(
   key: string,

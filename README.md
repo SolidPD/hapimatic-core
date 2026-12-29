@@ -74,12 +74,13 @@ Gemini CLI and OpenCode sessions do not persist through a restart of the Hapimat
 
 The paid hosted service gives you your own VM, with Hapimatic installed; we prepare each new version, and you choose when to install it.
 
-The hosted service is in pilot. Its paid add-ons are now in preparation.
+The hosted service is in pilot. These are its paid add-ons:
 
 - The Issue Workflow turns your GitHub issues into the work queue and moves each task through fixed stages, with the evidence attached.
 - The Project Manager is an agent that assigns the work, watches its progress, clears whatever blocks it, and brings you only the decisions that are yours.
+- The Hardware Bench gives your agents lab instruments, a bench camera, and PCB design tools.
 
-Everything in the first list is in this repository, and it runs without a payment and without an account with us. The add-ons are separate products, now in preparation for the hosted service, and they are not in this repository.
+Everything in the first list is in this repository, and it runs without a payment and without an account with us. The add-ons are separate products for the hosted service, and they are not in this repository.
 
 ---
 

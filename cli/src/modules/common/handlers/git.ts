@@ -4,10 +4,11 @@ import { realpathSync } from "fs";
 import { isAbsolute, resolve } from "path";
 import { promisify } from "util";
 import { cleanRemoteAddress } from "@hapi/protocol";
+import { closedToDiff } from "@hapi/protocol/closedPlaces";
 import { validateBranchName } from "@hapi/protocol/gitBranches";
 import type { RpcHandlerManager } from "@/api/rpc/RpcHandlerManager";
-import { validatePath } from "../pathSecurity";
-import { rpcError } from "../rpcResponses";
+import { ownPlaces, validatePath } from "../pathSecurity";
+import { getErrorMessage, rpcError } from "../rpcResponses";
 import {
   GIT_STATUS_META,
   GIT_DIFF_NUMSTAT_META,
@@ -104,17 +105,33 @@ function validateFilePath(
  */
 const NO_REFRESH = ["-c", "diff.autoRefreshIndex=false"];
 
+/**
+ * issue #8045: git takes the path as it is written and not as a pattern: no `*`, no `[`,
+ * no `:(top)`. A person may have set one of the other three in the environment, and git
+ * refuses them beside this one.
+ */
+const LITERAL_PATH = "--literal-pathspecs";
+const OTHER_PATH_SWITCHES = [
+  "GIT_GLOB_PATHSPECS",
+  "GIT_NOGLOB_PATHSPECS",
+  "GIT_ICASE_PATHSPECS",
+];
+
 async function runGitCommand(
   args: string[],
   cwd: string,
   timeout?: number
 ): Promise<GitCommandResponse> {
   try {
+    const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: "0" };
+    if (args.includes(LITERAL_PATH)) {
+      for (const name of OTHER_PATH_SWITCHES) delete env[name];
+    }
     const options: ExecFileOptions = {
       cwd,
       timeout: timeout ?? 10_000,
       maxBuffer: (args.includes("--numstat") ? 8 : 1) * 1024 * 1024,
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      env,
     };
     const { stdout, stderr } = await execFileAsync(
       "git",
@@ -312,7 +329,8 @@ async function runDiffWithBase(
 
 export function registerGitHandlers(
   rpcHandlerManager: RpcHandlerManager,
-  workingDirectory: string
+  workingDirectory: string,
+  places = ownPlaces()
 ): void {
   rpcHandlerManager.registerHandler<GitStatusRequest, GitCommandResponse>(
     "git-status",
@@ -363,9 +381,19 @@ export function registerGitHandlers(
       if (fileError) {
         return rpcError(fileError);
       }
+      // issue #8045: git reads the path from the folder that it runs in.
+      const path = resolve(workingDirectory, resolved.cwd, data.filePath);
+      try {
+        const closed = closedToDiff(path, places);
+        if (closed) return rpcError(closed.file);
+      } catch (error) {
+        // Without a look there is no diff, and the answer is what the disk said.
+        return rpcError(getErrorMessage(error, "Failed to load diff"));
+      }
 
       const look = (...more: string[]): Promise<GitCommandResponse> =>
         runDiffWithBase(data.base, resolved.cwd, data.timeout, mergeBase => [
+          LITERAL_PATH,
           "diff",
           ...(data.staged ? ["--cached"] : []),
           "--no-ext-diff",

@@ -35,6 +35,7 @@
  */
 import { useState } from "react";
 import { useSessionMuteEntry } from "@/hooks/useSessionMuteEntry";
+import { withFilesNote } from "@/lib/deleteFilesNote";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Spinner } from "@/components/Spinner";
@@ -94,6 +95,8 @@ export type SessionActionClusterProps = {
   // Dialog copy + pending state for the R5 confirm.
   sessionName: string;
   isPending: boolean;
+  /** #6656: what becomes of this session's files; asked for by the press alone. */
+  readFilesNote?: () => string;
 
   // List-surface kebab hover Notes Preview (R3).
   notesValue?: string;
@@ -122,10 +125,12 @@ export function SessionActionCluster({
   extraKebabEntries = [],
   sessionName,
   isPending,
+  readFilesNote,
   notesValue,
   sessionTitle,
 }: SessionActionClusterProps) {
   const [disconnectAndDeleteOpen, setDisconnectAndDeleteOpen] = useState(false);
+  const [filesNote, setFilesNote] = useState<string>();
   const isList = surface === "list";
   // #6660: the menu's open state drives the mute entry's device push check; the
   // container's own handler (#4480 prefetch) still hears every change.
@@ -254,8 +259,9 @@ export function SessionActionCluster({
         size="icon"
         data-testid="session-cluster-trash"
         onClick={guard(() => {
-          if (isActive) setDisconnectAndDeleteOpen(true);
-          else onDelete();
+          if (!isActive) return onDelete();
+          setFilesNote(readFilesNote?.());
+          setDisconnectAndDeleteOpen(true);
         })}
         className="text-[var(--app-badge-error-text)] hover:text-[var(--app-badge-error-text)]"
         title={isActive ? "Disconnect and delete session" : "Delete session"}
@@ -312,7 +318,10 @@ export function SessionActionCluster({
         isOpen={disconnectAndDeleteOpen}
         onClose={() => setDisconnectAndDeleteOpen(false)}
         title="Disconnect and Delete Session"
-        description={`"${sessionName}" is still connected. Disconnect it and delete? This action cannot be undone.`}
+        description={withFilesNote(
+          `"${sessionName}" is still connected. Disconnect it and delete? This action cannot be undone.`,
+          filesNote
+        )}
         confirmLabel="Disconnect & Delete"
         confirmingLabel="Deleting..."
         onConfirm={onDisconnectAndDelete}

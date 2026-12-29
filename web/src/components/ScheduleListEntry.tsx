@@ -43,6 +43,7 @@ import { Button } from "@/components/ui/button";
 import { BareButton } from "@/components/ui/BareButton";
 import { HoverTooltip } from "@/components/ui/tooltip";
 import { apiErrorServerMessage, failureSentence } from "@/lib/apiErrorMessage";
+import { MIXED_FILES_NOTE } from "@/lib/deleteFilesNote";
 import { isInOwnBox } from "@/lib/ownBox";
 import {
   formatScheduleRelativeTime,
@@ -486,7 +487,7 @@ export function ScheduleDeleteDialog({
             has {childCount} spawned {sessionNoun}. Deleting only the schedule
             keeps {childCount === 1 ? "it as an" : "them as"} independent,
             top-level {sessionNoun}. Its execution history is removed either
-            way.
+            way. {MIXED_FILES_NOTE}
           </DialogDescription>
         </DialogHeader>
 
@@ -642,7 +643,10 @@ export function ScheduleListRow({
   const handleRowClick = (e: React.MouseEvent) => {
     if (isInOwnBox(e)) onEdit(task);
   };
+  // The row is a button of its own, so a key pressed on anything inside it (the
+  // emoji picker, its search) is not the row's (#7551).
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.target !== e.currentTarget) return;
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       onEdit(task);
@@ -1029,8 +1033,12 @@ export function HeartbeatListEntry(props: {
     }
   };
 
-  const handleRowClick = () => props.onEdit?.();
+  // As in the schedule row: not a tap in the picker, nor a key on anything inside.
+  const handleRowClick = (e: React.MouseEvent) => {
+    if (isInOwnBox(e)) props.onEdit?.();
+  };
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.target !== e.currentTarget) return;
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       props.onEdit?.();

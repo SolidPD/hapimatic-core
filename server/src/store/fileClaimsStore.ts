@@ -28,6 +28,8 @@ export interface ReleaseClaimsScope {
   repo?: string;
   /** Restrict to one path. */
   path?: string;
+  /** Restrict to claims made at or before this time (ms). */
+  claimedUntil?: number;
 }
 
 interface FileClaimRow {
@@ -244,6 +246,10 @@ export class FileClaimsStore {
       where.push("path = ?");
       args.push(scope.path);
     }
+    if (scope.claimedUntil !== undefined) {
+      where.push("claimed_at <= ?");
+      args.push(scope.claimedUntil);
+    }
     const res = this.db
       .prepare(
         `UPDATE session_file_claims
@@ -262,8 +268,12 @@ export class FileClaimsStore {
    * FileClaimsStore.releaseClaims} with no scope — behavior is unchanged, so
    * #1966's existing tests (which pass `now` positionally) stay green.
    */
-  releaseClaimsBySession(sessionId: string, now: number = Date.now()): number {
-    return this.releaseClaims(sessionId, {}, now);
+  releaseClaimsBySession(
+    sessionId: string,
+    now: number = Date.now(),
+    claimedUntil?: number
+  ): number {
+    return this.releaseClaims(sessionId, { claimedUntil }, now);
   }
 
   /**

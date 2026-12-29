@@ -38,7 +38,13 @@ import {
 } from "@/hooks/queries/usePins";
 import { usePinsViewDefaults } from "@/hooks/usePinsViewDefaults";
 import { usePinDeadlineOf } from "@/lib/pins/deadline";
-import { pinAge, toPinViewModel } from "@/lib/pins/ledger";
+import { useKeptOpen } from "@/lib/pins/keptOpen";
+import {
+  COMPLETED_STATUSES,
+  pinAge,
+  toPinViewModel,
+  type PinViewModel,
+} from "@/lib/pins/ledger";
 import { useStagedPins } from "@/lib/pins/staging";
 import { resolvePinZone } from "@/lib/pins/zoneTime";
 import {
@@ -59,6 +65,7 @@ function isSectionOpen(
 }
 
 const NO_KEYS: ReadonlySet<string> = new Set();
+const NO_SECTIONS: readonly PinViewSection[] = [];
 function EmptyLine(props: { children: ReactNode }) {
   return (
     <div className="px-2.5 py-3.5 text-center text-[length:var(--text-body-dense)] text-[var(--app-hint)]">
@@ -78,6 +85,11 @@ function EmptyLine(props: { children: ReactNode }) {
  */
 export const PinsList = memo(function PinsList(props: {
   sections: readonly PinViewSection[];
+  /**
+   * #8155: the pins whose row stands where they last stood (`useKeptOpen`),
+   * each as it is now. Its section draws it, and a closed one is not counted.
+   */
+  kept: ReadonlyMap<string, PinViewModel>;
   expandedKeys: ReadonlySet<string>;
   onExpandedChange: (key: string, expanded: boolean) => void;
   onStar: (key: string, starred: boolean) => void;
@@ -117,59 +129,67 @@ export const PinsList = memo(function PinsList(props: {
     (key: string) => onExpandedChange(key, !expandedRef.current.has(key)),
     [onExpandedChange]
   );
+  const rows = sections.map(section => {
+    const pins = section.pins.map(
+      model => props.kept.get(model.pin.key) ?? model
+    );
+    return (
+      <PinsSection
+        key={section.id}
+        id={section.id}
+        look={section.look}
+        kind={section.kind}
+        title={section.title}
+        count={
+          section.completed
+            ? pins.length
+            : pins.filter(m => !COMPLETED_STATUSES.has(m.pin.status)).length
+        }
+        open={isSectionOpen(props.openSections, section.id)}
+        onToggle={props.onToggleSection}
+      >
+        {pins.length === 0 ? (
+          <EmptyLine>Nothing here</EmptyLine>
+        ) : section.completed ? (
+          pins.map(model => (
+            <CompletedPinRow
+              key={model.pin.key}
+              model={model}
+              expanded={expandedKeys.has(model.pin.key)}
+              armed={armed.has(model.pin.key)}
+              onToggle={toggleRow}
+              observe={observe}
+              onReopen={props.onReopen}
+              onFindPin={props.onFindPin}
+            />
+          ))
+        ) : (
+          pins.map(model => (
+            <PinRow
+              key={model.pin.key}
+              model={model}
+              expanded={expandedKeys.has(model.pin.key)}
+              {...pinAge(model.pin, now, timeZone)}
+              armed={armed.has(model.pin.key)}
+              onToggle={toggleRow}
+              onStar={onStar}
+              onReopen={props.onReopen}
+              observe={observe}
+            />
+          ))
+        )}
+      </PinsSection>
+    );
+  });
+  // #8155: one keyed place among the sections, so a first Completed pin does not
+  // draw the Project Managers section, and a field in it, anew.
   const firstCompleted = sections.findIndex(section => section.completed);
-  return (
-    <>
-      {sections.map((section, index) => {
-        const open = isSectionOpen(props.openSections, section.id);
-        return (
-          <Fragment key={section.id}>
-            {index === firstCompleted ? props.beforeCompleted : null}
-            <PinsSection
-              id={section.id}
-              look={section.look}
-              kind={section.kind}
-              title={section.title}
-              count={section.pins.length}
-              open={open}
-              onToggle={props.onToggleSection}
-            >
-              {section.pins.length === 0 ? (
-                <EmptyLine>Nothing here</EmptyLine>
-              ) : section.completed ? (
-                section.pins.map(model => (
-                  <CompletedPinRow
-                    key={model.pin.key}
-                    model={model}
-                    expanded={expandedKeys.has(model.pin.key)}
-                    armed={armed.has(model.pin.key)}
-                    onToggle={toggleRow}
-                    observe={observe}
-                    onReopen={props.onReopen}
-                    onFindPin={props.onFindPin}
-                  />
-                ))
-              ) : (
-                section.pins.map(model => (
-                  <PinRow
-                    key={model.pin.key}
-                    model={model}
-                    expanded={expandedKeys.has(model.pin.key)}
-                    {...pinAge(model.pin, now, timeZone)}
-                    armed={armed.has(model.pin.key)}
-                    onToggle={toggleRow}
-                    onStar={onStar}
-                    observe={observe}
-                  />
-                ))
-              )}
-            </PinsSection>
-          </Fragment>
-        );
-      })}
-      {firstCompleted === -1 ? props.beforeCompleted : null}
-    </>
+  rows.splice(
+    firstCompleted === -1 ? rows.length : firstCompleted,
+    0,
+    <Fragment key="before-completed">{props.beforeCompleted}</Fragment>
   );
+  return <>{rows}</>;
 });
 
 /**
@@ -264,6 +284,17 @@ export function PinsView(props: {
     () => (pins ? pins.map(toPinViewModel) : null),
     [pins]
   );
+  // #8155: filtered, grouped and sorted as they last stood, drawn as they are.
+  const places = useKeptOpen(sessionId, pins);
+  const kept = useMemo(
+    () =>
+      new Map(
+        (models ?? [])
+          .filter(model => places.has(model.pin.key))
+          .map(model => [model.pin.key, model])
+      ),
+    [models, places]
+  );
   // `now` and staging feed the view only when it reads them, so the list is
   // not rebuilt each minute or on each staging edit.
   const viewNow =
@@ -288,8 +319,19 @@ export function PinsView(props: {
   );
   const built = useMemo(
     () =>
-      models ? buildPinsView(models, view, deferredSearch, ctx, idQuery) : null,
-    [models, view, deferredSearch, ctx, idQuery]
+      models
+        ? buildPinsView(
+            models.map(model => {
+              const place = places.get(model.pin.key);
+              return place ? toPinViewModel(place) : model;
+            }),
+            view,
+            deferredSearch,
+            ctx,
+            idQuery
+          )
+        : null,
+    [models, places, view, deferredSearch, ctx, idQuery]
   );
   // "In the tab" is decided against every listed pin, completed ones included,
   // never against the filtered view, so a facet never sends a pin that is here to
@@ -476,25 +518,24 @@ export function PinsView(props: {
             </Button>
           </EmptyLine>
         ) : null}
-        {built.shown === 0 && built.filtered ? (
-          projectManagers
-        ) : (
-          <PinsList
-            sections={built.sections}
-            expandedKeys={expanded}
-            onExpandedChange={onExpandedChange}
-            onStar={starPin}
-            onReopen={reopenPin}
-            onFindPin={setSearch}
-            openSections={openSections}
-            onToggleSection={onToggleSection}
-            now={now}
-            timeZone={zone}
-            layoutKey={layoutKey}
-            scrollRoot={scrollRoot}
-            beforeCompleted={projectManagers}
-          />
-        )}
+        <PinsList
+          sections={
+            built.shown === 0 && built.filtered ? NO_SECTIONS : built.sections
+          }
+          kept={kept}
+          expandedKeys={expanded}
+          onExpandedChange={onExpandedChange}
+          onStar={starPin}
+          onReopen={reopenPin}
+          onFindPin={setSearch}
+          openSections={openSections}
+          onToggleSection={onToggleSection}
+          now={now}
+          timeZone={zone}
+          layoutKey={layoutKey}
+          scrollRoot={scrollRoot}
+          beforeCompleted={projectManagers}
+        />
         {query.data.hasMore ? (
           <EmptyLine>
             {`Not every pin is shown: the list stops at ${PIN_LIST_MAX_LIMIT}`}

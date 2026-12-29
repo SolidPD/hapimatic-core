@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { randomUUID } from "node:crypto";
-import { CONTEXT_RESET_META_KEY } from "@hapi/protocol";
+import { createHash, randomUUID } from "node:crypto";
+import { CONTEXT_RESET_META_KEY, PASTE_NOTE_META_KEY } from "@hapi/protocol";
 import type { DecryptedMessage } from "@hapi/protocol/types";
 import type { SpendLimitVariant } from "@hapi/protocol/apiErrorClasses";
 import type {
   GateDenialOutcome,
   HookCoverageRecord,
   Metadata,
+  PasteNote,
+  PasteNoteClaim,
 } from "@hapi/protocol";
 import {
+  parsePasteNoteClaim,
   resolveDenialOutcome,
+  scrubSecretTokens,
+  storedPasteNote,
   tryResolveHarnessManifest,
 } from "@hapi/protocol";
 import type { Server } from "socket.io";
@@ -98,6 +103,32 @@ export type FollowingMessage = {
   /** The caller's last look, after the hooks: `record` then acts on it. */
   lastLook: () => Promise<void>;
 };
+
+/**
+ * #7908: what a sender says about the pasted parts of `text`, or undefined ("not
+ * known") when it does not fit the text, or when the sender shows no browser:
+ * only the page's own message box can know. For a send from another node that is
+ * the first hub's verdict, in `via`. The evidence is a hint and no proof
+ * (`callerOrigin.ts`). Both send routes ask here, and {@link MessageService} looks
+ * at both conditions again when it stores. A note that is not taken never costs the
+ * message.
+ */
+export function takePasteNoteClaim(
+  value: unknown,
+  text: string,
+  origin: MessageOrigin | undefined
+): PasteNoteClaim | undefined {
+  if (!sentByBrowser(origin)) return undefined;
+  return parsePasteNoteClaim(value, text) ?? undefined;
+}
+
+function sentByBrowser(origin: MessageOrigin | undefined): boolean {
+  const sender = origin?.class === "federation" ? origin.via : origin;
+  return sender?.class === "web-user" && sender.evidence === "browser";
+}
+
+const sha256Hex = (text: string): string =>
+  createHash("sha256").update(text, "utf8").digest("hex");
 
 /**
  * Dependencies the #3124 message-hook stage needs from the engine. Injected
@@ -228,6 +259,10 @@ export class MessageService {
       // given. Only the context-reset service passes it (R9); the CLI socket's
       // `message` path strips it from socket-written content.
       contextReset?: { armId: string };
+      // #7908: which parts of `text` were pasted, as the page says it. Checked
+      // again here and stored as `meta.pasteNote`; it only tells, and is never
+      // forwarded to the hook stage.
+      pasteNote?: PasteNoteClaim;
       // #7440: the message that follows this one, in its transaction.
       followedBy?: FollowingMessage;
     }
@@ -375,8 +410,29 @@ export class MessageService {
     return { text, ...(notice ? { notice } : {}) };
   }
 
-  private contentOf(payload: Omit<SendPayload, "text">, text: string) {
+  /**
+   * #7908: the paste note to store beside `text`, or undefined ("not known"). It
+   * is bound to the exact text the row will hold: none when a message hook
+   * changed the text, and none when the store will mask a word of it. The mask
+   * runs over the row's JSON (`store/messages.ts`), so the same form is asked.
+   */
+  private pasteNoteOf(
+    payload: Pick<SendPayload, "text" | "origin" | "pasteNote">,
+    text: string
+  ): PasteNote | undefined {
+    if (payload.pasteNote === undefined || text !== payload.text) {
+      return undefined;
+    }
+    if (!sentByBrowser(payload.origin)) return undefined;
+    const json = JSON.stringify(text);
+    if (scrubSecretTokens(json) !== json) return undefined;
+    return storedPasteNote(payload.pasteNote, text, sha256Hex) ?? undefined;
+  }
+
+  /** The row of `payload`, with `text` as the hook stage gave it back. */
+  private contentOf(payload: SendPayload, text: string) {
     const origin = payload.origin;
+    const pasteNote = this.pasteNoteOf(payload, text);
     return {
       role: "user",
       content: {
@@ -395,6 +451,7 @@ export class MessageService {
         ...(payload.contextReset
           ? { [CONTEXT_RESET_META_KEY]: { armId: payload.contextReset.armId } }
           : {}),
+        ...(pasteNote ? { [PASTE_NOTE_META_KEY]: pasteNote } : {}),
       },
     };
   }

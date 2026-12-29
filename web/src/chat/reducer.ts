@@ -18,6 +18,7 @@ import {
   collectToolIdsFromMessages,
   ensureToolBlock,
   getPermissions,
+  wordsBeforeStep,
 } from "@/chat/reducerTools";
 import { reduceTimeline } from "@/chat/reducerTimeline";
 
@@ -91,10 +92,8 @@ export function reduceChatBlocks(
       createdAt,
       localId: null,
       name: entry.toolName,
-      input: entry.input,
-      description: null,
-      // No message yet: these words stand whole
-      permission: { ...entry.permission, hidesWords: false },
+      // No message yet: the words that the card will have with it (#8160)
+      ...wordsBeforeStep(entry),
     });
   }
 

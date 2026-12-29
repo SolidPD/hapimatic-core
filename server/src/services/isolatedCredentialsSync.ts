@@ -45,10 +45,11 @@ import { getServerInstanceKind } from "./serverInstanceKind";
  * starvation bug tracked in #3541. An account with no isolated dir is served
  * from the store (Tier 2), which this login path already wrote correctly.
  *
- * Merge semantics: only the four token fields are replaced. `subscriptionType`
- * and `rateLimitTier` — which native Claude Code writes and Hapimatic's login
- * response does not carry — are PRESERVED, as is any unrecognized key, so this
- * write never degrades identity metadata that another writer owns.
+ * Merge semantics: the token fields are replaced. `subscriptionType` and
+ * `rateLimitTier`, which native Claude Code writes too, are replaced only by a
+ * value this sign-in's own profile named, and PRESERVED when it named none
+ * (#6113). Any unrecognized key is preserved, so this write never degrades
+ * identity metadata that another writer owns.
  *
  * Issue #6161 (R3): the sign-in also writes its deadline,
  * `claudeAiOauth.refreshTokenExpiresAt`, and removes `loginEnded`. Before #6161
@@ -80,6 +81,13 @@ export interface FreshOauthToken {
    * Code rebuilds that object from a fixed key list on every save.
    */
   refreshTokenExpiresAt: number;
+  /**
+   * Issue #6113: the plan this sign-in's profile named. Empty or absent leaves
+   * the file's own value: Claude Code renews the plan in this file by itself, so
+   * a plan the store merely kept can be older and is never passed here.
+   */
+  subscriptionType?: string;
+  rateLimitTier?: string;
 }
 
 export interface IsolatedCredentialsSyncOptions {
@@ -667,9 +675,15 @@ export function syncIsolatedCredentials(
     const next: ClaudeAiOauthFile = {
       ...parsed,
       claudeAiOauth: {
-        // Preserve subscriptionType / rateLimitTier / any unknown key —
-        // native Claude Code owns those and the login response has none.
+        // Preserve any unknown key, and the plan fields this sign-in's profile
+        // did not name (#6113): native Claude Code writes those too.
         ...keptOauth,
+        ...(token.subscriptionType?.trim()
+          ? { subscriptionType: token.subscriptionType }
+          : {}),
+        ...(token.rateLimitTier?.trim()
+          ? { rateLimitTier: token.rateLimitTier }
+          : {}),
         accessToken: token.accessToken,
         refreshToken: token.refreshToken,
         expiresAt: token.expiresAt,

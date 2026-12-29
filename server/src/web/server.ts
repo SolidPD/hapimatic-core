@@ -5,6 +5,7 @@ import { constantTimeEquals } from "../utils/crypto";
 import type { SyncEngine } from "../sync/syncEngine";
 import type { HonoRouteFactory } from "@hapi/protocol/ext";
 import type { CatalogEntry } from "@hapi/protocol";
+import { SOCKET_MESSAGE_LIMIT_BYTES } from "@hapi/protocol";
 import { UsageService } from "../accounts/usageService";
 import type { ProviderUsageService } from "../accounts/providerUsageService";
 import type { ImpactService } from "../selfUpdate/impactService";
@@ -234,6 +235,9 @@ export async function startWebServer(options: {
   // and federation terminal connections based on ws.data type.
   const socketWs = socketHandler.websocket;
   const compositeWebsocket = {
+    // #7897: written here, because this object takes the place of the engine's
+    // own, whose number would be the 220 MB of plain HTTP.
+    maxPayloadLength: SOCKET_MESSAGE_LIMIT_BYTES,
     open(ws: ServerWebSocket<CombinedWsData>) {
       if (isDesktopWs(ws.data)) {
         desktopHandler?.handleOpen(ws as ServerWebSocket<DesktopWsData>);

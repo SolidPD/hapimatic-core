@@ -10,7 +10,11 @@ import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 import type { ApiClient } from "@/api/client";
 import type { DecryptedMessage, MessagesResponse } from "@/types/api";
 import { landMessagePages } from "@/lib/landMessagePages";
-import { mergeMessages, reconcileOptimisticStore } from "@/lib/messages";
+import {
+  holdsOnlyLive,
+  mergeMessages,
+  reconcileOptimisticStore,
+} from "@/lib/messages";
 import {
   describeNodeUnavailableAfterRetries,
   describeNodeUnavailable,
@@ -21,6 +25,8 @@ import { queryKeys } from "@/lib/query-keys";
 // Stable empty default so the client-only optimistic-store read never returns a
 // fresh array identity on each render (issue #2556).
 const EMPTY_BUBBLES: DecryptedMessage[] = [];
+// #8140: while the hub refuses, live messages load a chat once in this time.
+const LOAD_PAUSE_MS = 10_000;
 
 // The query option is typed for any data; this query holds message pages.
 const landPages = (current: unknown, landed: unknown): unknown =>
@@ -39,6 +45,8 @@ export function useMessages(
 ): {
   messages: DecryptedMessage[];
   warning: string | null;
+  /** #8140: true from a failed first load until the chat has loaded. */
+  loadFailed: boolean;
   isLoading: boolean;
   isLoadingMore: boolean;
   hasMore: boolean;
@@ -47,8 +55,12 @@ export function useMessages(
 } {
   const resolvedSessionId = sessionId ?? "unknown";
   const queryClient = useQueryClient();
+  const queryKey = useMemo(
+    () => queryKeys.messages(resolvedSessionId),
+    [resolvedSessionId]
+  );
   const query = useInfiniteQuery<MessagesResponse>({
-    queryKey: queryKeys.messages(resolvedSessionId),
+    queryKey,
     queryFn: async ({ pageParam }) => {
       if (!api || !sessionId) {
         throw new Error("Messages unavailable");
@@ -127,32 +139,91 @@ export function useMessages(
     );
   }, [survivingStore, optimisticStore, queryClient, resolvedSessionId]);
 
+  // #8140: not `error`: a live message clears it, and each new load of an empty chat.
+  const { data, refetch, fetchNextPage } = query;
+  const onlyLive = holdsOnlyLive(data);
+  const loadFailed = (!data || onlyLive) && query.errorUpdateCount > 0;
+
   const warning = useMemo(() => {
-    if (!query.error) return null;
+    if (!query.error && !loadFailed) return null;
     // #5375: the session's node stayed offline past the retry budget — say so
     // in words instead of the raw `HTTP 503 : {…}` text.
     if (isNodeUnavailableError(query.error)) {
       return describeNodeUnavailableAfterRetries(query.error);
     }
+    if (loadFailed) return "This chat could not be loaded.";
     return query.error instanceof Error
       ? query.error.message
       : "Failed to load messages";
-  }, [query.error]);
+  }, [query.error, loadFailed]);
+
+  // #8140: adds what stands before the live messages: a load anew would cut them to 50. It
+  // reads the pages of this moment, and joins a load on its way (both halves of a split).
+  const loadFirst = useCallback(async () => {
+    const now = queryClient.getQueryData<typeof data>(queryKey);
+    if (now && !holdsOnlyLive(now)) return;
+    await (now ? fetchNextPage : refetch)({ cancelRefetch: false });
+  }, [queryClient, queryKey, refetch, fetchNextPage]);
+
+  // It goes by itself when the line is back and at a live message, there after the pause
+  // once two loads were refused. Hung on the error or its count it would ask without end.
+  useEffect(() => {
+    if (options?.enabled === false || !loadFailed) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ask = () => {
+      const state = queryClient.getQueryState(queryKey);
+      const pause = state?.errorUpdateCount === 1 ? 0 : LOAD_PAUSE_MS;
+      const since = Math.abs(Date.now() - (state?.errorUpdatedAt ?? 0));
+      // The load on its way can fail: this message then gets one of its own.
+      const busy = state?.fetchStatus === "fetching";
+      const wait = busy ? LOAD_PAUSE_MS : pause - since;
+      if (wait > 0) timer = setTimeout(ask, wait);
+      else void loadFirst();
+    };
+    if (data) ask();
+    window.addEventListener("hapi:sseConnected", loadFirst);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("hapi:sseConnected", loadFirst);
+    };
+  }, [options?.enabled, loadFailed, data, queryClient, queryKey, loadFirst]);
 
   const loadMore = async () => {
-    if (!query.hasNextPage || query.isFetchingNextPage) return;
+    if (loadFailed) return loadFirst();
+    if (onlyLive || !query.hasNextPage || query.isFetchingNextPage) return;
     await query.fetchNextPage();
   };
 
   return {
     messages,
     warning,
+    loadFailed,
     isLoading: query.isLoading,
-    isLoadingMore: query.isFetchingNextPage,
-    hasMore: Boolean(query.hasNextPage),
+    isLoadingMore: query.isFetchingNextPage || (loadFailed && query.isFetching),
+    hasMore: !onlyLive && Boolean(query.hasNextPage),
     loadMore,
     refetch: query.refetch,
   };
+}
+
+/**
+ * #8126: the messages that the open chat has loaded, for a reader beside it: an
+ * approval card, the token field, the feedback assist. It follows each change of the
+ * pages and never fetches.
+ *
+ * Every reader but the chat itself takes this hook, because `useMessages` fetches when
+ * it mounts on stale pages, and each live message marks them stale. That fetch trims
+ * the chat to 50 messages plus the older pages, and the person loses their place.
+ * `useMessages.readers.test.ts` holds who may take `useMessages`.
+ *
+ * It needs the client although it fetches nothing: the query keeps the options of the
+ * reader that rendered last, and a later fetch of the pages can run with them.
+ */
+export function useLoadedMessages(
+  api: ApiClient | null,
+  sessionId: string | null
+): DecryptedMessage[] {
+  return useMessages(api, sessionId, { enabled: false }).messages;
 }
 
 /**
@@ -181,7 +252,7 @@ export function useMessagesReconnecting(
     const state = queryClient.getQueryState(
       queryKeys.messages(resolvedSessionId)
     );
-    if (!state || state.error) return null;
+    if (!state || state.error || state.fetchStatus === "idle") return null;
     return isNodeUnavailableError(state.fetchFailureReason)
       ? describeNodeUnavailable(state.fetchFailureReason)
       : null;

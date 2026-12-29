@@ -4,9 +4,10 @@
  * #4466 R6 + R7; issue #6161 NP-1 / NP-2: pattern C, the health strip).
  *
  * Collapsed (the default) it is ONE line whatever the node count, so the card
- * keeps one height at 1, 6 and 25 nodes: a chevron, the node count with a
- * fixed-width strip of one cell per node (`HealthStrip`; colour = the node's
- * state, worst first, so it reads as a stacked bar), then the attention text.
+ * keeps one height at 1, 6 and 25 nodes: a chevron, the label "Nodes" (#8127),
+ * the node count with a strip of one cell per node (`HealthStrip`; colour = the
+ * node's state, worst first, so it reads as a stacked bar) that fills the free
+ * width, then the attention text.
  * The text is bounded by the states, never by the count: a state with one node
  * names it as its pill (re-login, ending, quarantined, undated), a state with
  * more shows a count ("2 ending"), and an account on one node shows that node's
@@ -70,6 +71,7 @@ import { HealthStrip } from "@/components/ui/HealthStrip";
 import { HoverTooltipButton } from "@/components/ui/tooltip";
 import { ChevronIcon } from "@/components/icons";
 import { NodeBadge } from "@/components/NodeBadge";
+import { FadeTruncate } from "@/components/session/FadeTruncate";
 import { useNodeActiveAccount } from "@/hooks/queries/useNodeActiveAccount";
 import { useAccountActions } from "@/hooks/mutations/useAccountActions";
 import { requestRelogin } from "@/lib/reloginLink";
@@ -927,6 +929,13 @@ export function AccountNodeRow(props: AccountNodeRowProps) {
             collapsed={!open}
           />
         </Button>
+        <span
+          data-testid="account-node-label"
+          aria-hidden="true"
+          className="shrink-0 text-[length:var(--text-caption)] leading-none text-[var(--app-hint)]"
+        >
+          Nodes
+        </span>
         <HealthStrip
           tones={members.map(m => memberHealthTone(m.state))}
           tooltip={
@@ -938,18 +947,17 @@ export function AccountNodeRow(props: AccountNodeRowProps) {
           }
           aria-label={`${members.length} ${nodesWord}: ${tipLines.slice(1).join("; ")}`}
           data-testid="account-node-strip"
-          // On a phone the strip gives the trailing icon's width back to the
-          // text, so "sign in again" (#7134) still fits before the fade.
-          className={trailing ? "max-sm:basis-22" : undefined}
         />
-        <span
+        {/* As wide as its words, so the strip gets the rest (#8127). A chip the
+            line cannot fit fades out at the edge instead of being cut. The side
+            padding holds a pill's ring (2 px outside it) and the age token's
+            touch area (4 px past its text), which are not cut text. */}
+        <FadeTruncate
           data-testid="account-node-summary-text"
-          // A chip the line cannot fit fades out at the edge (CSS ellipsis
-          // only applies to text), instead of being cut mid-label.
-          className="block min-w-0 flex-1 truncate text-[length:var(--text-caption)] leading-7 [mask-image:linear-gradient(90deg,black_calc(100%_-_1rem),transparent)]"
+          className="block pl-0.5 pr-1 text-[length:var(--text-caption)] leading-7"
         >
           <AttentionText members={members} ctx={ctx} />
-        </span>
+        </FadeTruncate>
         {trailing}
       </div>
       {open ? (

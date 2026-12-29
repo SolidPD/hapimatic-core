@@ -19,7 +19,12 @@
  * so every control reads one change at a time; PR-1's client-level confirm
  * stays the backstop for a trigger that missed this.
  */
-import { useCallback, useMemo, useSyncExternalStore } from "react";
+import {
+  createElement,
+  useCallback,
+  useMemo,
+  useSyncExternalStore,
+} from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   isProtectedSeat,
@@ -37,6 +42,7 @@ import {
   markActionPending,
   subscribeActionPending,
 } from "@/lib/session-action-pending";
+import { LockIcon, LockOpenIcon } from "@/components/icons";
 import { useToast } from "@/components/Toast";
 import type { SessionKebabEntry } from "@/components/session/SessionKebabMenu";
 
@@ -625,6 +631,11 @@ export function useProtectedSeatToggle(
   return {
     key: "protected-seat",
     label: isProtected ? "Remove protection" : "Protect this session",
+    // #8127: the lock shows the state the entry leads to, as the mute entry's
+    // bell does.
+    icon: createElement(isProtected ? LockOpenIcon : LockIcon, {
+      className: "h-4 w-4",
+    }),
     onSelect,
     disabled: !api,
   };

@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import type { ApiClient } from "@/api/client";
 import type { SessionMetadataSummary } from "@/types/api";
 import type { ChatToolCall, ToolPermission } from "@/chat/types";
 import { usePlatform } from "@/hooks/usePlatform";
 import { Spinner } from "@/components/Spinner";
 import { Button } from "@/components/ui/button";
-import { heldPressProps } from "@/components/ToolCard/elicitationPressHold";
+import {
+  cardAnswerSent,
+  cardFooterDrawn,
+  cardFooterGone,
+  heldPressProps,
+  holdOtherCards,
+} from "@/components/ToolCard/elicitationPressHold";
 
 /** Tools whose card shows one command: a yes for the session names it. */
 const COMMAND_TOOLS = ["Bash", "Monitor", "PowerShell"];
@@ -140,6 +146,8 @@ export function PermissionFooter(props: {
   tool: ChatToolCall;
   disabled: boolean;
   onDone: () => void;
+  /** The request could not be shown (#8047): a no to it alone, and no yes. */
+  onlyNo?: boolean;
 }) {
   const { haptic } = usePlatform();
   const permission = props.tool.permission;
@@ -155,6 +163,25 @@ export function PermissionFooter(props: {
     [props.metadata, props.tool.name]
   );
 
+  // The card of a request that is asked again (#7975) can come under a finger
+  // that just answered the first one, and another card can come under it when
+  // this one goes. The hold goes by the card's own id, so it holds this card
+  // too, whose presses go by the id of its request.
+  useEffect(() => {
+    if (!permission?.askedAgain) return;
+    holdOtherCards(props.tool.id);
+    return () => holdOtherCards(props.tool.id);
+  }, [permission?.askedAgain, props.tool.id]);
+
+  // A lost card (#8047) holds them as a whole form does: when it leaves after
+  // its No was sent from here, not when it is only drawn anew.
+  const lostId = props.onlyNo && permission?.id;
+  useLayoutEffect(() => {
+    if (!lostId) return;
+    cardFooterDrawn(lostId);
+    return () => cardFooterGone(lostId);
+  }, [lostId]);
+
   if (!permission) return null;
 
   const summary = formatPermissionSummary(
@@ -164,6 +191,10 @@ export function PermissionFooter(props: {
     codex
   );
   const isPending = permission.status === "pending";
+  // Codex asks for the same command again to run it outside its sandbox: only
+  // the reason tells the two cards apart (#7975).
+  const whyAgain =
+    permission.askedAgain && getInputStringAny(props.tool.input, ["reason"]);
 
   const run = async (
     action: () => Promise<void>,
@@ -230,8 +261,9 @@ export function PermissionFooter(props: {
     if (!canAllowForSession || loading || loadingAllEdits || loadingForSession)
       return;
     setLoadingForSession(true);
+    const asked = permission.asked ?? props.tool.input;
     const command = COMMAND_TOOLS.includes(toolName)
-      ? getInputStringAny(props.tool.input, ["command", "cmd"])
+      ? getInputStringAny(asked, ["command", "cmd"])
       : null;
     const toolIdentifier = command ? `${toolName}(${command})` : toolName;
     await run(
@@ -247,8 +279,14 @@ export function PermissionFooter(props: {
   const deny = async () => {
     if (!isPending || loading || loadingAllEdits || loadingForSession) return;
     setLoading("deny");
+    if (props.onlyNo) cardAnswerSent(permission.id);
     await run(
-      () => props.api.denyPermission(props.sessionId, permission.id),
+      () =>
+        props.onlyNo
+          ? props.api.denyPermission(props.sessionId, permission.id, {
+              decision: "denied",
+            })
+          : props.api.denyPermission(props.sessionId, permission.id),
       "success"
     );
     setLoading(null);
@@ -295,6 +333,7 @@ export function PermissionFooter(props: {
   };
 
   if (!isPending) {
+    if (props.onlyNo) return null;
     // Keep the thread minimal: approval is already reflected by tool state/icon.
     // Only surface a short message when the permission was denied/canceled and we have a reason.
     if (permission.status !== "denied" && permission.status !== "canceled")
@@ -304,16 +343,41 @@ export function PermissionFooter(props: {
     return <div className="mt-2 text-xs text-red-600">{permission.reason}</div>;
   }
 
+  const no = (
+    <PermissionRowButton
+      label="Deny"
+      tone="deny"
+      loading={loading === "deny"}
+      disabled={
+        props.disabled ||
+        loading !== null ||
+        loadingAllEdits ||
+        loadingForSession
+      }
+      onClick={deny}
+    />
+  );
+
   // A press on this card is ignored while another card holds it (an MCP
-  // elicitation card just answered or gone: the chat slides; #6606 round 9).
+  // elicitation card just answered or gone: the chat slides; #6606 round 9), or
+  // when the card of a request that is asked again came or went (#7975).
   return (
     <div className="mt-2" {...heldPressProps(permission.id)}>
-      <div className="text-xs text-[var(--app-hint)]">{summary}</div>
+      {props.onlyNo ? null : (
+        <div className="text-xs text-[var(--app-hint)]">{summary}</div>
+      )}
+      {whyAgain && !props.onlyNo ? (
+        <div className="mt-1 break-words text-sm text-[var(--app-fg)]">
+          Reason: {whyAgain}
+        </div>
+      ) : null}
 
       {error ? <div className="mt-2 text-xs text-red-600">{error}</div> : null}
 
       <div className="mt-2 flex flex-col gap-1">
-        {codex ? (
+        {props.onlyNo ? (
+          no
+        ) : codex ? (
           <>
             <PermissionRowButton
               label="Yes"
@@ -379,18 +443,7 @@ export function PermissionFooter(props: {
                 onClick={approveAllEdits}
               />
             ) : null}
-            <PermissionRowButton
-              label="Deny"
-              tone="deny"
-              loading={loading === "deny"}
-              disabled={
-                props.disabled ||
-                loading !== null ||
-                loadingAllEdits ||
-                loadingForSession
-              }
-              onClick={deny}
-            />
+            {no}
           </>
         )}
       </div>

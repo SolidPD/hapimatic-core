@@ -56,6 +56,7 @@ import {
   defaultPurgeGuardDeps,
   deleteBranchAt,
   finishPurge,
+  ignoredUploads,
   isListedWorktree,
   isPresent,
   isTrashRecord,
@@ -4749,8 +4750,8 @@ async function stagedButNotIn(
 /**
  * #4891: what the entry itself holds and no snapshot does: a git operation in
  * progress, whose autostash only its git directory names, files in a submodule
- * folder, and staged versions that `wipRef` misses (a later pass takes an earlier
- * one's snapshot as it is).
+ * folder, uploads that git ignores (#6656), and staged versions that `wipRef`
+ * misses (a later pass takes an earlier one's snapshot as it is).
  * Null without a `.git`: that is what a removal which was cut off has left.
  */
 async function heldByNoSnapshot(
@@ -4776,6 +4777,8 @@ async function heldByNoSnapshot(
       const detail = `${filled}: files in a submodule that was never initialised`;
       return { reason: "uncommitted-work", detail };
     }
+    const upload = await ignoredUploads(holdingPath, purgeGuard().git);
+    if (upload !== null) return upload;
     const missed = wipRef ? await stagedButNotIn(wipRef, holdingPath) : null;
     if (missed === null) return null;
     const detail = `${missed}: its staged version is in no snapshot`;

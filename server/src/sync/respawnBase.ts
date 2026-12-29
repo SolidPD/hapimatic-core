@@ -10,6 +10,9 @@ import type { SpawnSessionOptions } from "./syncEngine";
  */
 export const RECORD_CHANGED_CODE = "record_changed";
 
+/** Issue #6656: a Reconnect ended because its session was deleted meanwhile. */
+export const RECORD_GONE_CODE = "record_gone";
+
 /**
  * Issue #7546: the daemon refused a Reconnect and ended nothing, because it could
  * not show that the session's process has ended. So the session may still work,

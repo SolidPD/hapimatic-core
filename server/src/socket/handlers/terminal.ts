@@ -4,7 +4,9 @@ import type {
   TerminalRegistry,
   TerminalRegistryEntry,
 } from "../terminalRegistry";
+import type { ErrorLogger } from "../../logging/errorLogger";
 import type { SocketServer, SocketWithData } from "../socketTypes";
+import { safeOn, type SafeOnOptions } from "./safeOn";
 import type { RemoteTerminalProxy } from "../../federation/remoteTerminalProxy";
 
 const terminalCreateSchema = z.object({
@@ -36,6 +38,8 @@ const terminalCloseSchema = z.object({
 
 export type TerminalHandlersDeps = {
   io: SocketServer;
+  /** #3726: where a listener's failure is written. */
+  errorLogger?: ErrorLogger | null;
   getSession: (
     sessionId: string
   ) => { active: boolean; namespace: string } | null;
@@ -137,7 +141,10 @@ export function registerTerminalHandlers(
     return null;
   };
 
-  socket.on("terminal:create", (data: unknown) => {
+  const net: SafeOnOptions = { errorLogger: deps.errorLogger };
+
+  const opens = { ...net, errorEvent: "terminal:error" };
+  safeOn(socket, "terminal:create", opens, (data: unknown) => {
     const parsed = terminalCreateSchema.safeParse(data);
     if (!parsed.success) {
       return;
@@ -321,7 +328,7 @@ export function registerTerminalHandlers(
     terminalRegistry.markActivity(terminalId);
   });
 
-  socket.on("terminal:write", (data: unknown) => {
+  safeOn(socket, "terminal:write", net, (data: unknown) => {
     const parsed = terminalWriteSchema.safeParse(data);
     if (!parsed.success) {
       return;
@@ -357,7 +364,7 @@ export function registerTerminalHandlers(
     terminalRegistry.markActivity(terminalId);
   });
 
-  socket.on("terminal:resize", (data: unknown) => {
+  safeOn(socket, "terminal:resize", net, (data: unknown) => {
     const parsed = terminalResizeSchema.safeParse(data);
     if (!parsed.success) {
       return;
@@ -393,7 +400,7 @@ export function registerTerminalHandlers(
     terminalRegistry.markActivity(terminalId);
   });
 
-  socket.on("terminal:close", (data: unknown) => {
+  safeOn(socket, "terminal:close", net, (data: unknown) => {
     const parsed = terminalCloseSchema.safeParse(data);
     if (!parsed.success) {
       return;
@@ -419,7 +426,7 @@ export function registerTerminalHandlers(
     emitCloseToCli(entry);
   });
 
-  socket.on("disconnect", () => {
+  safeOn(socket, "disconnect", net, () => {
     // Clean up local terminals. #4517 (R2): a persistent entry DETACHES — it is
     // dropped from the registry (so CLI output stops routing to this dead
     // socket) but the CLI is NOT told to close, so the shell survives for the

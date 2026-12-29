@@ -89,6 +89,8 @@ export function usePwaRecovery(): void {
       }
     };
     window.addEventListener("hapi:sseConnected", onSseConnected);
+    // #8216: the stream outlived the outage, so there is nothing to recover.
+    window.addEventListener("hapi:sseAlive", onSseConnected);
 
     graceTimerRef.current = setTimeout(() => {
       graceTimerRef.current = null;
@@ -104,6 +106,7 @@ export function usePwaRecovery(): void {
 
     return () => {
       window.removeEventListener("hapi:sseConnected", onSseConnected);
+      window.removeEventListener("hapi:sseAlive", onSseConnected);
       if (graceTimerRef.current) {
         clearTimeout(graceTimerRef.current);
         graceTimerRef.current = null;

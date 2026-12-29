@@ -6,6 +6,7 @@ import {
 } from "../../sync/openPinCountReads";
 import {
   RECORD_CHANGED_CODE,
+  RECORD_GONE_CODE,
   WINDOW_TAKEN_CODE,
   WINDOW_UNCLEAR_CODE,
   WINDOW_UNREAD_CODE,
@@ -35,6 +36,7 @@ import { resolveLocalNodeIdentity } from "../../config/nodeLabel";
 import { z } from "zod";
 import type { SyncEngine, Session } from "../../sync/syncEngine";
 import type { MessageOrigin } from "../../sync/sentFrom";
+import { databaseFailed } from "../../sync/databaseLook";
 import { nativeConfigProblem } from "../../sync/nativeSessionConfig";
 import { deriveCallerOrigin, readRequestFacts } from "../../sync/callerOrigin";
 import { reconcile, listForNamespace } from "../../sync/pendingSpawns";
@@ -58,6 +60,11 @@ import {
   runMaybeConfirmed,
 } from "./protectedSeatGuard";
 import { isProtectedSeatRefusal } from "../../sync/protectedSeat";
+import {
+  missingRowBody,
+  readQueuePlace,
+  sentCode,
+} from "../../sync/queuePlace";
 import {
   archiveResponseBody,
   peerArchiveOpenPinCount,
@@ -430,7 +437,7 @@ export function createSessionsRoutes(
 
       // #1032: coalesce concurrent computations. If another request is already
       // computing this namespace's session list, await its result instead of
-      // re-running everything. The map entry is cleared via `.finally()`
+      // re-running everything. The map entry is cleared by a `.then()`
       // chained AFTER `.set()` below so we never serve a stale resolved
       // Promise — this is request-deduplication, not a TTL cache.
       //
@@ -449,10 +456,18 @@ export function createSessionsRoutes(
         // Defence-in-depth: only delete if the Map entry still points at this
         // computation. Given the `if (!existing)` guard a later computation
         // can't replace the entry before ours settles, but the guard is cheap.
-        void computation.finally(() => {
+        const clear = () => {
           if (inFlightSessionsByNamespace.get(namespace) === computation) {
             inFlightSessionsByNamespace.delete(namespace);
           }
+        };
+        // #7997: both ends, never `.finally()`. That gives a second promise
+        // which fails with the same error, and nobody holds it: one failed read
+        // ended the hub for everybody. Whoever asked still gets the error, from
+        // `computation` below.
+        void computation.then(clear, (error: unknown) => {
+          clear();
+          databaseFailed(error);
         });
       }
 
@@ -982,9 +997,11 @@ export function createSessionsRoutes(
         }
         // Issue #7546: the daemon ended nothing, because the session may still
         // work. A conflict, with the daemon's own sentence for the person. The
-        // hub's own refusal of #7463 takes the same way: the session was changed.
+        // hub's own refusal of #7463 takes the same way: the session was changed, or
+        // deleted (#6656).
         if (
           result.code === RECORD_CHANGED_CODE ||
+          result.code === RECORD_GONE_CODE ||
           result.code === WINDOW_UNREAD_CODE ||
           result.code === WINDOW_UNCLEAR_CODE
         ) {
@@ -4134,9 +4151,8 @@ export function createSessionsRoutes(
       const engine = requireSyncEngine(c, getSyncEngine);
       if (engine instanceof Response) return engine;
 
-      const positionParam = c.req.param("position");
-      const position = Number.parseInt(positionParam, 10);
-      if (!Number.isInteger(position) || position < 0) {
+      const place = readQueuePlace(c.req.param("position"), c.req.query("id"));
+      if (place === null) {
         return c.json(
           { error: "Invalid position: expected non-negative integer" },
           400
@@ -4159,16 +4175,21 @@ export function createSessionsRoutes(
       const result = await service.removeQueuedMessageAt(
         sessionId,
         namespace,
-        position
+        place
       );
       if (result.type === "success") {
         return c.json({ ok: true, removed: true });
       }
       if (result.type === "not-found") {
-        return c.json({ error: "Queued message not found" }, 404);
+        return c.json(
+          localSession
+            ? missingRowBody(engine, sessionId, place)
+            : { error: "Queued message not found" },
+          404
+        );
       }
       return c.json(
-        { error: result.message },
+        { error: result.message, ...sentCode(result.code) },
         result.status as 400 | 500 | 502
       );
     }

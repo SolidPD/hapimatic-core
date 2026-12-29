@@ -93,6 +93,11 @@ import {
   openPinsArchiveNote,
   withOpenPinsNote,
 } from "@/lib/pins/archiveWarning";
+import {
+  readDeleteFilesNote,
+  withDescendants,
+  withFilesNote,
+} from "@/lib/deleteFilesNote";
 
 export function SessionHeader(props: {
   session: Session;
@@ -373,6 +378,14 @@ export function SessionHeader(props: {
   ).length;
 
   const hasChildren = childCount > 0;
+  // #6656: what the delete questions below say about files, read only while one
+  // is asked; a group walks the list.
+  const deleted = {
+    ...session,
+    nodeId: props.nodeId,
+    nodeLabel: props.nodeLabel,
+  };
+  const readFilesNote = () => readDeleteFilesNote(queryClient, [deleted]);
 
   // Derive reconnect spinner visibility (needs isReconnecting from above).
   useEffect(() => {
@@ -563,6 +576,7 @@ export function SessionHeader(props: {
                   staleness={staleness}
                   rateLimited={!!session.rateLimited}
                   workingFolderMissing={session.workingFolderMissing}
+                  protectedSeat={session.protectedSeat}
                   onToggle={action => onToggleReadStatus?.(action)}
                   popoverPosition="bottom"
                 />
@@ -889,6 +903,7 @@ export function SessionHeader(props: {
                 extraKebabEntries: [protectEntry],
                 sessionName: title,
                 isPending,
+                readFilesNote,
               }}
             />
           </div>
@@ -972,13 +987,24 @@ export function SessionHeader(props: {
             void deleteSessionCascade().catch(() => {});
           }}
           isPending={isPending}
+          filesNote={
+            deleteOpen
+              ? readDeleteFilesNote(
+                  queryClient,
+                  withDescendants(queryClient, deleted)
+                )
+              : undefined
+          }
         />
       ) : (
         <ConfirmDialog
           isOpen={deleteOpen}
           onClose={() => setDeleteOpen(false)}
           title="Delete Session"
-          description={`Are you sure you want to delete "${title}"? This action cannot be undone.`}
+          description={withFilesNote(
+            `Are you sure you want to delete "${title}"? This action cannot be undone.`,
+            deleteOpen ? readFilesNote() : undefined
+          )}
           confirmLabel="Delete"
           confirmingLabel="Deleting..."
           onConfirm={handleDelete}

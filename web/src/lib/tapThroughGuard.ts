@@ -16,8 +16,9 @@
  *   the finger is down (a server's answer closes it, a menu has faded out), the
  *   rest of that press is taken away too: it was never meant for what lies
  *   below now. Code that heard it begin and waits at the document for its end
- *   (the drag of a session row) is told `pointercancel` in its place, or it
- *   would wait on and lift the row.
+ *   (a drag library's own sensor) is told `pointercancel` in its place, or it
+ *   would wait on and lift the row. The page's own drag sensors do not hear
+ *   such a press begin (`ownBox.ts`).
  *
  * Both are comparisons made when an event comes. There is no timer and no layer
  * that stays, so nothing can be left standing when the page changes. What must
@@ -51,7 +52,8 @@ export const TAP_HOLD_MS = 500;
  */
 export const TAP_HOLD_PX = 32;
 
-const LAYER =
+/** Every dialog, menu and hand-drawn layer. `ownBox.ts` finds them by it too. */
+export const LAYER =
   '[role="dialog"]:not([aria-modal="false"]), [role="menu"], [data-tap-layer]';
 
 const TYPED_IN =

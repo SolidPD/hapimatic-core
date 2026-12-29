@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { receiveForwardedOrigin } from "../../../sync/callerOrigin";
+import { missingRowBody, readQueuePlace } from "../../../sync/queuePlace";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { defineCapability } from "@hapi/protocol";
@@ -326,20 +327,17 @@ export function createQueueMutationRoutes(
       const nsCheck = checkCallerNamespace(c, session);
       if (nsCheck) return nsCheck;
 
-      const positionParam = c.req.param("position");
-      const position = Number.parseInt(positionParam, 10);
-      if (!Number.isInteger(position) || position < 0) {
-        return c.json({ error: "Invalid position" }, 400);
-      }
+      const place = readQueuePlace(c.req.param("position"), c.req.query("id"));
+      if (place === null) return c.json({ error: "Invalid position" }, 400);
 
       try {
         const removed = engine.removeQueuedMessageAt(
           sessionId,
           session.namespace,
-          position
+          place
         );
         if (!removed) {
-          return c.json({ error: "Queued message not found" }, 404);
+          return c.json(missingRowBody(engine, sessionId, place), 404);
         }
         return c.json({ ok: true, removed: true });
       } catch (error) {

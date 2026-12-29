@@ -10,6 +10,7 @@ import { useAppGoBack } from "@/hooks/useAppGoBack";
 import { queryKeys } from "@/lib/query-keys";
 import { langAlias, useShikiHighlighter } from "@/lib/shiki";
 import { decodeBase64, encodeBase64 } from "@/lib/utils";
+import { isClosedPlaceText } from "@hapi/protocol";
 import { isNoRepoGitError } from "@/lib/files-view";
 import { friendlyRpcError } from "@/extensions/git-rpc/browse/browseModel";
 import {
@@ -235,7 +236,11 @@ export default function FilePage() {
   // #6224: in a folder that is not a Git repo there is simply no diff; git's
   // usage text must not show. A broken-repo error is not this and still shows.
   const diffNotARepo = isNoRepoGitError(rawDiffError);
-  const diffError = diffNotARepo ? null : rawDiffError;
+  // #8045: the page asks for the diff and for the file, and in a place with
+  // Hapimatic's own data both answer the same sentence. The file's answer shows it.
+  const saidByFile =
+    isClosedPlaceText(rawDiffError) && fileQuery.data?.error === rawDiffError;
+  const diffError = diffNotARepo || saidByFile ? null : rawDiffError;
   const diffSuccess = diffQuery.data?.success === true;
   const diffFailed = diffQuery.data?.success === false || diffQuery.isError;
 

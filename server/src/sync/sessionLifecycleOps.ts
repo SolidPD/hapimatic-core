@@ -963,7 +963,7 @@ export class SessionLifecycleOps {
         // one (never a newer archive-for-reconnect mark). Called with no await
         // before it: the metadata write has no internal await, so it lands
         // before the next heartbeat.
-        void this.clearHeldArchiveMark(sessionId, ARCHIVE_REASON_CWD_GONE);
+        await this.clearHeldArchiveMark(sessionId, ARCHIVE_REASON_CWD_GONE);
         this.errorLogger?.info(
           `#5655 Session ${sessionId}: folder ${entry.path} is back; its heartbeats count again`,
           { category: "sync-archive-session", sessionId }

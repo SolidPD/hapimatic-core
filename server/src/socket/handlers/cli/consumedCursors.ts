@@ -20,6 +20,7 @@ import type { Store } from "../../../store";
  * - `recorded`: set when this process was the session's recorded runner at its
  *   attach (#7531), left out otherwise. Only such a process keeps its place
  *   when it ends before its first report (`silentPlaceSeq`).
+ * - `takenAt`: when the running program last took a message (#7735).
  *
  * Keyed by the `Store` instance like `cliConnectFloors.ts`, so the socket
  * handler and the routes share one table and each test gets its own. Never on
@@ -33,6 +34,7 @@ export type ConsumedCursor = {
   attachFloor: { messageId: string | null; seqAtAttach: number } | null;
   runnerKey: string | null;
   recorded?: true;
+  takenAt?: number;
 };
 
 export type ConsumedReportOutcome =
@@ -136,6 +138,8 @@ export function applyConsumedReport(
       runnerKey: socketRunnerKey,
     };
     if (id !== null) {
+      if (known && id !== known.lastConsumedMessageId)
+        known.takenAt = Date.now();
       cursor.capable = true;
       cursor.lastConsumedMessageId = id;
     } else if (cursor.attachFloor !== null) {

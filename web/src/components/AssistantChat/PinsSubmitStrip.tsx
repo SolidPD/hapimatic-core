@@ -9,7 +9,7 @@ import { WithPromptToggle } from "@/components/pins/WithPromptToggle";
 import { lazyWithLoadError } from "@/lib/lazyWithPreload";
 import { usePinsAttached } from "@/hooks/usePinsPromptSend";
 import { clearPromptDraftIfEquals } from "@/hooks/usePromptDraft";
-import { isReloadHeldForPins } from "@/lib/sw-update";
+import { isReloadHeldForPins, pinsAnswersAtRisk } from "@/lib/sw-update";
 import { useVersion } from "@/hooks/useVersion";
 import {
   attachToPrompt,
@@ -43,7 +43,8 @@ type SubmitDialogProps = {
 /**
  * #7310 (F1): while a reload waits for answers that exist only in memory, a
  * reload would lose them, and the Pins page cannot load either (it imports the
- * dialog through PinsSubmitBar), so the text says they are kept instead.
+ * dialog through PinsSubmitBar), so the text says they are kept instead. #8060:
+ * also when no reload waits, because the one for a missing part is used up.
  */
 const LOAD_ERROR_HELD_TEXT =
   "Could not load Submit. Your answers are kept while this page stays open, and a refresh loses them.";
@@ -57,7 +58,7 @@ export function SubmitDialogLoadError(props: SubmitDialogProps): null {
     if (said.current) return;
     said.current = true;
     showToast(
-      isReloadHeldForPins()
+      isReloadHeldForPins() || pinsAnswersAtRisk()
         ? LOAD_ERROR_HELD_TEXT
         : "Could not load Submit. Reload the app and try again",
       { type: "error" }

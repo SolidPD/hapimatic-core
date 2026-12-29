@@ -95,6 +95,10 @@ const MESSAGE_ID_SEPARATOR = "\u0000";
 
 // The band above the viewport in which the top sentinel starts a load-older.
 const TOP_SENTINEL_MARGIN_PX = 200;
+// #6122: the last pin while following: content height and view top. A hidden view has none.
+const UNPINNED = { h: Number.POSITIVE_INFINITY, top: 0 };
+const pinOf = (v: HTMLElement) =>
+  v.clientHeight ? { h: v.scrollHeight, top: v.scrollTop } : UNPINNED;
 // Jump-to-top holds the viewport until its smooth scroll ends: `scrollend`, user
 // input, or this cap, whichever comes first (the cap is the backstop where
 // `scrollend` never fires), so no compensation cuts it short (#6122).
@@ -307,8 +311,7 @@ export function HappyThread(props: {
   const [newMessageCount, setNewMessageCount] = useState(0);
   const prevRenderedCountRef = useRef(props.renderedMessagesCount);
   const autoScrollEnabledRef = useRef(autoScrollEnabled);
-  // #6122: the scrollHeight the view was last pinned at while following.
-  const followedHeightRef = useRef(Number.POSITIVE_INFINITY);
+  const followedRef = useRef(UNPINNED);
   const newMessageCountRef = useRef(newMessageCount);
   const hasBootstrappedRef = useRef(false);
   const { showToast } = useToast();
@@ -329,7 +332,7 @@ export function HappyThread(props: {
     autoScrollEnabledRef.current = next;
     // #6122: leaving follow forgets the last pin. Follow can return without one (the
     // near-bottom band, the at-bottom safety net); a stale pin reads as pending growth.
-    if (!next) followedHeightRef.current = Number.POSITIVE_INFINITY;
+    if (!next) followedRef.current = UNPINNED;
     setAutoScrollEnabled(next);
   }, []);
 
@@ -453,7 +456,7 @@ export function HappyThread(props: {
         viewport.scrollTop,
         detail
       );
-      followedHeightRef.current = viewport.scrollHeight;
+      followedRef.current = pinOf(viewport);
       requestAnimationFrame(() => {
         isScrollingToBottomRef.current = false;
       });
@@ -523,7 +526,7 @@ export function HappyThread(props: {
           if (newMessageCountRef.current > 0) setNewMessageCount(0);
         }
         if (autoScrollEnabledRef.current) {
-          followedHeightRef.current = viewport.scrollHeight;
+          followedRef.current = pinOf(viewport);
         }
       } else if (distanceFromBottom < NEAR_BOTTOM_THRESHOLD_PX) {
         // User is near bottom - enable if not already. Same #2414 gate: without
@@ -548,24 +551,21 @@ export function HappyThread(props: {
       // used to stay at the pre-write position, so the next user scroll was
       // measured from a stale top.
       const guarded = isScrollingToBottomRef.current;
-      // #6122: following, and the content grew since the view was last pinned. This
-      // frame's scroll event can come before the content observer's follow writer: the
-      // browser clamping the pinned position during a commit is one such event (43px
-      // measured after a jump to the bottom). Follow first, as the observer would, or
-      // the thresholds below read the grown distance as leaving follow. The event does
-      // not say who moved, so only a move of under 120px up qualifies, and none while a
-      // thread-scroll claim is held. A move of 120px or more (an instant PageUp, a
-      // find-in-page or reduced-motion navigator jump) reaches the thresholds and leaves
-      // follow. Known limits, for positive intent detection: a small keyboard step in a
-      // frame with large growth is pinned back; a clamp of 120px or more loses follow.
-      const pinnedTop = followedHeightRef.current - viewport.clientHeight;
+      // #6122: following, and the content grew since the last pin. This frame's scroll
+      // event can come before the content observer's follow writer: the browser clamps the
+      // pinned position during a commit (43px after a jump to the bottom; #8140: 44px as
+      // the bar above goes). Follow first, or the thresholds below read the grown distance
+      // as leaving follow. The event does not say who moved: only under 120px up qualifies,
+      // and none under a thread-scroll claim. Known limits: a small key step in a frame
+      // with large growth is pinned back; a clamp of 120px or more loses follow.
+      const pinned = followedRef.current;
       const catchUp =
         !guarded &&
         autoScrollEnabledRef.current &&
         !isRestoringRef.current &&
         !isThreadScrollClaimed(viewport) &&
-        viewport.scrollHeight > followedHeightRef.current &&
-        Math.abs(lastScrollTopForDirRef.current - pinnedTop) < 2 &&
+        viewport.scrollHeight > pinned.h &&
+        Math.abs(lastScrollTopForDirRef.current - pinned.top) < 2 &&
         lastScrollTopForDirRef.current - viewport.scrollTop <
           NEAR_BOTTOM_THRESHOLD_PX;
       if (catchUp) followToBottom(viewport, "catch-up");
@@ -786,7 +786,7 @@ export function HappyThread(props: {
       viewport.scrollTop,
       `landed-dist=${Math.round(viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight)}`
     );
-    followedHeightRef.current = viewport.scrollHeight;
+    followedRef.current = pinOf(viewport);
     setFollowing(true);
     setNewMessageCount(0);
     // Clear the guard after a SINGLE frame (#2858): the instant scroll completes
@@ -1008,7 +1008,7 @@ export function HappyThread(props: {
           before,
           viewport.scrollTop
         );
-        followedHeightRef.current = viewport.scrollHeight;
+        followedRef.current = pinOf(viewport);
         requestAnimationFrame(() => {
           isScrollingToBottomRef.current = false;
         });

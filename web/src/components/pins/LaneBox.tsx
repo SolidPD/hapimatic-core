@@ -13,6 +13,7 @@ import { ArrowRight, Pin as PinGlyph, Timer } from "lucide-react";
 import {
   isReservedPinKey,
   PIN_LANE_STAGE_EMOJI,
+  type Pin,
   type PinLaneStage,
 } from "@hapi/protocol";
 import type { ApiClient } from "@/api/client";
@@ -48,6 +49,7 @@ import {
   type LaneModel,
   type LaneSessionModel,
 } from "@/lib/pins/dashboards";
+import { useKeptOpen } from "@/lib/pins/keptOpen";
 import { pinAge, PIN_SORTS, toPinViewModel } from "@/lib/pins/ledger";
 import { resolvePinZone } from "@/lib/pins/zoneTime";
 import { formatRelativeTimeCompact } from "@/lib/sessionHelpers";
@@ -147,7 +149,7 @@ function IssueLink(props: {
   );
 }
 
-/** One lane session's open pins, answered for that session (ruling D1). */
+/** One lane session's open pins (and kept closed ones), answered for that session (ruling D1). */
 function LaneSessionPins(props: {
   api: ApiClient | null;
   session: LaneSessionModel & { id: string };
@@ -173,14 +175,15 @@ function LaneSessionPins(props: {
   // #6969 (D2): the lane session's note limit, from the same list.
   const noteMaxChars =
     query.data?.kind === "ready" ? query.data.noteMaxChars : undefined;
-  const models = useMemo(
-    () =>
-      (pins ?? [])
-        .filter(pin => pin.status === "open" && !isReservedPinKey(pin.key))
-        .sort((a, b) => PIN_SORTS.priority(a, b))
-        .map(toPinViewModel),
-    [pins]
-  );
+  // #8155: a closed pin with his words on it keeps its row and its place.
+  const kept = useKeptOpen(session.id, pins);
+  const models = useMemo(() => {
+    const place = (pin: Pin) => kept.get(pin.key) ?? pin;
+    return (pins ?? [])
+      .filter(pin => place(pin).status === "open" && !isReservedPinKey(pin.key))
+      .sort((a, b) => PIN_SORTS.priority(place(a), place(b)))
+      .map(toPinViewModel);
+  }, [pins, kept]);
   const context = useMemo<PinsContextValue>(
     () => ({
       api,

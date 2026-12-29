@@ -879,7 +879,8 @@ function RadioRowEntry() {
   );
 }
 
-// #6161 NP-1 (extension 5): one cell per member, worst first, fixed width.
+// #6161 NP-1 (extension 5): one cell per member, worst first; the bar fills
+// the free width of its row (#8127).
 function HealthStripEntry() {
   const fleet = (n: number, attention: HealthTone[]): HealthTone[] => [
     ...attention,
@@ -892,14 +893,14 @@ function HealthStripEntry() {
         tooltip={`${tones.length} members`}
         aria-label={`${tones.length} members`}
       />
-      <span className="truncate text-xs text-[var(--app-hint)]">
+      <span className="min-w-0 truncate text-xs text-[var(--app-hint)]">
         attention text
       </span>
     </div>
   );
   return (
     <CatalogEntry id="health-strip" title="HealthStrip" kind="primitive">
-      <SpecimenRow label="member counts (the box keeps its width)">
+      <SpecimenRow label="member counts (the bar fills the row at any count)">
         <Specimen caption="1">{row(fleet(1, []))}</Specimen>
         <Specimen caption="6">
           {row(fleet(6, ["hot", "warn", "warn"]))}

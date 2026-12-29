@@ -14,6 +14,12 @@
 
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
+import {
+  DEFAULT_PRE_WORK_INSTRUCTIONS,
+  currentInstructions,
+  holdsBlock,
+  runsOnce,
+} from "@hapi/protocol";
 import type { SyncEngine, SyncEvent } from "../../../sync/syncEngine";
 import {
   RECORD_CHANGED_CODE,
@@ -58,6 +64,11 @@ import {
 
 const execAsync = promisify(exec);
 
+/**
+ * How many sessions of scheduled runs the clock opens beside each other at most,
+ * those at rest among them (#8267): the machine's places are a person's too.
+ */
+const MAX_OPEN_RUNS = 3;
 /** How long to wait for a session to become active after spawn */
 const SESSION_ACTIVE_TIMEOUT_MS = 30_000; // 30 seconds
 /** Polling interval when waiting for session to become active */
@@ -134,9 +145,9 @@ export function isCapPressureSkip(
 }
 
 export type ExecuteOptions = {
-  /** The tick's shared pressure reader; absent ⇒ a fresh read (#2703). */
+  /** The tick's shared pressure reader (#2703); absent, or beside a rest: a fresh read. */
   pressure?: PressureReader;
-  /** Skip the cap-pressure gate — operator "Run now" (#2703 R11). */
+  /** Operator "Run now": skip the cap-pressure gate (#2703 R11) and MAX_OPEN_RUNS. */
   bypassCapPressure?: boolean;
 };
 
@@ -191,6 +202,12 @@ export class TaskExecutor {
     }
   }
 
+  /** At its usage limit a live session rests, for hours or days (#4569, #8267). */
+  private rests({ sessionId }: TaskExecution): boolean {
+    const session = sessionId && this.syncEngine.getSession(sessionId);
+    return !!session && !!session.rateLimited && !session.thinking;
+  }
+
   /**
    * Execute a scheduled task. Returns the execution result.
    * This is the full lifecycle — called by SchedulerService on each due task.
@@ -205,11 +222,17 @@ export class TaskExecutor {
     // Count distinct live sessions spawned by the scheduler, not just
     // execution records in 'running' state. Executions transition to
     // 'delivered' in ~2s but sessions can run for hours (#608).
-    const activeExecs = this.store.getActiveExecutions();
-    const liveSessionIds = new Set(
-      activeExecs.filter(e => this.isLiveRun(e)).map(e => e.sessionId)
-    );
-    if (liveSessionIds.size >= MAX_CONCURRENT_RUNS) {
+    const live = this.store
+      .getActiveExecutions()
+      .filter(e => this.isLiveRun(e));
+    const liveSessionIds = new Set(live.map(e => e.sessionId));
+    // #8267: one at rest keeps no other job from its run, but its own job gets no
+    // second session beside it, whatever its overlap policy says.
+    const busy = live.filter(e => e.taskId === task.id || !this.rests(e));
+    const busySessionIds = new Set(busy.map(e => e.sessionId));
+    const isFull =
+      liveSessionIds.size >= MAX_OPEN_RUNS && !opts.bypassCapPressure;
+    if (busySessionIds.size >= MAX_CONCURRENT_RUNS || isFull) {
       const execution = this.store.createExecution(task.id, now);
       this.store.updateExecution(execution.id, {
         status: "skipped",
@@ -325,6 +348,7 @@ export class TaskExecutor {
         task,
         machineId,
         opts.pressure,
+        liveSessionIds,
         now
       );
       if (deferred) return deferred;
@@ -338,6 +362,7 @@ export class TaskExecutor {
     });
 
     let foundSession = (): void => {};
+    let keeps = runsOnce(task);
     try {
       // ── Session reuse for heartbeat tasks ────────────────────────
       // Only heartbeat tasks reuse sessions across ticks. Non-heartbeat
@@ -565,10 +590,18 @@ export class TaskExecutor {
 
         // Set session name, emoji, and source only for fresh sessions
         await this.syncEngine.renameSession(sessionId, task.name);
+        const job = this.lookAgain(task);
+        const once = runsOnce(task) || runsOnce(job);
+        // The run is sent the job that it began with. The standard delete leaves it
+        // when the job is to run once now, or when its stored text has none (#7938).
+        const stored = currentInstructions(job.preWorkInstructions ?? "");
+        keeps = once || !holdsBlock(stored, DEFAULT_PRE_WORK_INSTRUCTIONS);
         await this.syncEngine.updateSessionSource(
           sessionId,
           task.heartbeatMode ? "heartbeat" : "scheduler",
-          task.heartbeatMode ? undefined : task.scheduleType,
+          // #7938: "at" also for a job with a limit of one run. The standard first
+          // block passes by such a session, also when the limit is raised later.
+          task.heartbeatMode ? undefined : once ? "at" : job.scheduleType,
           task.heartbeatMode ? undefined : task.id
         );
         if (task.emoji) {
@@ -594,7 +627,7 @@ export class TaskExecutor {
 
       // ── Send the prompt (fire-and-forget for non-heartbeat) ────────
       await this.syncEngine.sendMessage(sessionId, {
-        text: this.buildFullPrompt(task, execution.id),
+        text: this.buildFullPrompt(task, execution.id, keeps),
         // #3124: programmatic scheduler send (was mislabeled "webapp").
         sentFrom: "scheduler",
       });
@@ -1018,7 +1051,7 @@ export class TaskExecutor {
         settle = setTimeout(check, IDLE_SETTLE_MS);
       } else onEnd(false);
     };
-    // On tmux and pty nothing marks the session idle after an error.
+    // On tmux and pty a program from before #4684 never reads as idle after an error.
     const wait = (isError: boolean): void => {
       settle = setTimeout(isError ? () => onEnd(false) : check, IDLE_SETTLE_MS);
     };
@@ -1097,19 +1130,37 @@ export class TaskExecutor {
   }
 
   /**
+   * The job as it is stored now (#7938). The copy that a run began with can be
+   * minutes old, because the jobs of one tick are read at its start and begun one
+   * behind the other. A run that has its session never fails for this look: then
+   * its copy counts.
+   */
+  private lookAgain(task: ScheduledTask): ScheduledTask {
+    try {
+      return this.store.getTask(task.id, task.namespace) ?? task;
+    } catch {
+      return task;
+    }
+  }
+
+  /**
    * Build the full prompt for a non-heartbeat spawn: pre-work, user prompt,
    * the system completion signal for THIS execution, then the user's closing
    * block (#2701). Assembly lives in `assembleScheduledPrompt` so it is
    * unit-testable without a live executor.
    */
-  private buildFullPrompt(task: ScheduledTask, executionId: string): string {
+  private buildFullPrompt(
+    task: ScheduledTask,
+    executionId: string,
+    once: boolean
+  ): string {
     if (keepsOwnSignIn(task)) {
       this.errorLogger?.info(
         `Task "${task.name}" signs in with its own saved text, sent as it stands`,
         { category: "scheduler" }
       );
     }
-    return assembleScheduledPrompt(task, executionId);
+    return assembleScheduledPrompt(task, executionId, once);
   }
 
   /**
@@ -1142,21 +1193,31 @@ export class TaskExecutor {
     task: ScheduledTask,
     machineId: string,
     pressure: PressureReader | undefined,
+    /** Live runs: past the concurrency gate each is another job's, at rest (#8288). */
+    restingIds: Set<string | null>,
     now: number
   ): Promise<ExecutionResult | null> {
-    const readPressure =
-      pressure ??
+    const readNow =
       this.capPressure.readPressure ??
       (() => readCapPressure(defaultPressureDeps()));
     let reading: PressureReading;
     try {
-      reading = await readPressure();
+      reading = await (pressure ?? readNow)();
+      // Beside one at rest: the tick's count can be from before that run's start.
+      const again = restingIds.size > 0 ? await readNow() : reading;
+      if (again.available) reading = again;
     } catch {
       return null; // fail open
     }
     if (!isPressureOnMachine(reading, machineId) || !reading.available) {
       return null;
     }
+    // A run at rest here fills no place kept for people; the last one stays free.
+    const { effectiveCount: open, maxConcurrent, floor } = reading;
+    const resting = [...restingIds].filter(
+      id => this.syncEngine.getSession(id!)?.metadata?.machineId === machineId
+    ).length;
+    if (open - resting < floor && open + 1 < maxConcurrent) return null;
 
     const errorMessage = `${CAP_PRESSURE_SKIP_PREFIX} (${reading.effectiveCount}/${reading.maxConcurrent} live, floor ${reading.floor}) — yielding the slot to interactive work`;
     const latest = this.store.getExecutionHistory(task.id, 1)[0];

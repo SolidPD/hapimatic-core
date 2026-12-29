@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { z } from "zod";
 import type { ClaudePtyRegistry } from "../claudePtyRegistry";
+import type { ErrorLogger } from "../../logging/errorLogger";
 import type { SocketServer, SocketWithData } from "../socketTypes";
+import { safeOn, type SafeOnOptions } from "./safeOn";
 
 const claudePtySubscribeSchema = z.object({
   sessionId: z.string().min(1),
@@ -24,6 +26,8 @@ const claudePtyUnsubscribeSchema = z.object({
 
 export type ClaudePtyHandlersDeps = {
   io: SocketServer;
+  /** #3726: where a listener's failure is written. */
+  errorLogger?: ErrorLogger | null;
   getSession: (
     sessionId: string
   ) => { active: boolean; namespace: string } | null;
@@ -76,7 +80,10 @@ export function registerClaudePtyWebHandlers(
     return true;
   };
 
-  socket.on("claude:pty-subscribe", (data: unknown) => {
+  const net: SafeOnOptions = { errorLogger: deps.errorLogger };
+
+  const opens = { ...net, errorEvent: "claude:pty-error" };
+  safeOn(socket, "claude:pty-subscribe", opens, (data: unknown) => {
     const parsed = claudePtySubscribeSchema.safeParse(data);
     if (!parsed.success) {
       return;
@@ -90,7 +97,7 @@ export function registerClaudePtyWebHandlers(
     socket.emit("claude:pty-ready", { sessionId });
   });
 
-  socket.on("claude:pty-unsubscribe", (data: unknown) => {
+  safeOn(socket, "claude:pty-unsubscribe", net, (data: unknown) => {
     const parsed = claudePtyUnsubscribeSchema.safeParse(data);
     if (!parsed.success) {
       return;
@@ -99,7 +106,7 @@ export function registerClaudePtyWebHandlers(
     subscribedSessions.delete(parsed.data.sessionId);
   });
 
-  socket.on("claude:pty-write", (data: unknown) => {
+  safeOn(socket, "claude:pty-write", net, (data: unknown) => {
     const parsed = claudePtyWriteSchema.safeParse(data);
     if (!parsed.success) {
       return;
@@ -126,7 +133,7 @@ export function registerClaudePtyWebHandlers(
     cliSocket.emit("claude:pty-write", { sessionId, data: payload });
   });
 
-  socket.on("claude:pty-resize", (data: unknown) => {
+  safeOn(socket, "claude:pty-resize", net, (data: unknown) => {
     const parsed = claudePtyResizeSchema.safeParse(data);
     if (!parsed.success) {
       return;
@@ -153,7 +160,7 @@ export function registerClaudePtyWebHandlers(
     cliSocket.emit("claude:pty-resize", { sessionId, cols, rows });
   });
 
-  socket.on("disconnect", () => {
+  safeOn(socket, "disconnect", net, () => {
     for (const sessionId of subscribedSessions) {
       socket.leave(`session:${sessionId}`);
     }
